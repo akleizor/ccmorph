@@ -1,8 +1,12 @@
 package adapter
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/akleizor/ccmorph/shim"
 	pidstate "github.com/akleizor/ccmorph/util/proc"
 )
 
@@ -23,7 +28,9 @@ func TestServeExternalTranslatorEarlySignalHelper(t *testing.T) {
 	if os.Getenv("CCMORPH_TEST_ADAPTER_EARLY_SIGNAL") != "1" {
 		return
 	}
-	run := &adapterRun{exitCh: make(chan int, 1)}
+	ctx, stop := watchAdapterSignals()
+	defer stop()
+	run := &adapterRun{exitCh: make(chan int, 1), signalCtx: ctx}
 	defer run.runCleanups()
 	done := make(chan int, 1)
 	go func() {
@@ -544,4 +551,273 @@ func TestServingSIGTERMStopsProfileEnvGroupGracefully(t *testing.T) {
 		t.Fatalf("serving adapter after SIGTERM: %v\n%s", waitErr, &output)
 	}
 	fx.assertCleaned(t, envPID, hookPID)
+}
+
+// Exercise Main in a child so real TERM delivery and the resulting exit status
+// do not depend on the test runner's own signal handlers.
+func TestAdapterAudit18SignalHelper(t *testing.T) {
+	mode := os.Getenv("CCMORPH_TEST_AUDIT18")
+	if mode == "" {
+		return
+	}
+	swap(t, &parentPoll, 10*time.Millisecond)
+	root := os.Getenv("HOME")
+	swap(t, &profileDirs, root)
+	upstream := os.Getenv("CCMORPH_TEST_AUDIT18_UPSTREAM")
+	env := map[string]string{"ANTHROPIC_BASE_URL": upstream, "ANTHROPIC_API_KEY": "k"}
+	switch mode {
+	case "env":
+		swap(t, &profileEnvFn, func(_ *adapterRun, ctx context.Context, _ string) map[string]string {
+			if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+				panic(err)
+			}
+			<-ctx.Done()
+			return env
+		})
+	case "prepare":
+		stubProfile(t, env)
+		swap(t, &startShimFn, func(o shim.Options, env map[string]string) (*proc, error) {
+			var spec map[string]any
+			if err := json.Unmarshal([]byte(env["CCMORPH_MODEL_ROUTE"]), &spec); err != nil {
+				return nil, err
+			}
+			spec["adapter"], spec["config"] = filepath.Join(root, "ensure"), filepath.Join(root, "route")
+			env["CCMORPH_MODEL_ROUTE"] = mustJSON(spec)
+			return startShim(o, env)
+		})
+	default:
+		stubProfile(t, env)
+	}
+	os.Exit(Main([]string{"demo", "--auto", "--model", "known"}))
+}
+
+func audit18SignalCommand(t *testing.T, ctx context.Context, root, upstream, mode string) *exec.Cmd {
+	t.Helper()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAdapterAudit18SignalHelper$")
+	cmd.Env = append(os.Environ(), "HOME="+root, "XDG_STATE_HOME="+root, "XDG_CONFIG_HOME="+root,
+		"CCMORPH_STATE_DIR="+root, "CCMORPH_TEST_AUDIT18="+mode, "CCMORPH_TEST_AUDIT18_UPSTREAM="+upstream,
+		"GORACE="+os.Getenv("GORACE")+" atexit_sleep_ms=0")
+	return cmd
+}
+
+func TestAdapterAudit18SIGTERMAtEnvCompletion(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), ensureSignalTimeout)
+	defer cancel()
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("probe launched after SIGTERM: %s %s", r.Method, r.URL.Path)
+		http.Error(w, "unexpected probe", http.StatusInternalServerError)
+	}))
+	defer gw.Close()
+	cmd := audit18SignalCommand(t, ctx, t.TempDir(), gw.URL, "env")
+	if out, err := cmd.CombinedOutput(); err != nil || strings.Contains(string(out), "PORT=") {
+		t.Fatalf("SIGTERM at _env completion: %v\n%s", err, out)
+	}
+}
+
+func startAudit18SignalAdapter(t *testing.T, ctx context.Context, root, upstream, mode string) (*exec.Cmd, string, *bytes.Buffer) {
+	t.Helper()
+	cmd := audit18SignalCommand(t, ctx, root, upstream, mode)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	output := new(bytes.Buffer)
+	cmd.Stderr = output
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewScanner(stdout)
+	for reader.Scan() {
+		if port, ok := strings.CutPrefix(reader.Text(), "PORT="); ok {
+			return cmd, "http://127.0.0.1:" + port, output
+		}
+	}
+	waitErr := cmd.Wait()
+	t.Fatalf("adapter never published its port: %v, %v\n%s", reader.Err(), waitErr, output)
+	return nil, "", nil
+}
+
+func audit18Message(ctx context.Context, base, model string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v1/messages", strings.NewReader(
+		`{"model":"`+model+`","max_tokens":8,"messages":[{"role":"user","content":"hello"}]}`))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-api-key", "k")
+	resp, err := loopback.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	return string(body), err
+}
+
+func TestAdapterAudit18SIGTERMDrainsShimAndReapsPreparation(t *testing.T) {
+	for _, mode := range []string{"drain", "prepare"} {
+		t.Run(mode, func(t *testing.T) { testAudit18ShimSignal(t, mode) })
+	}
+}
+
+func testAudit18ShimSignal(t *testing.T, mode string) {
+	root := t.TempDir()
+	ctx, cancel := context.WithTimeout(t.Context(), ensureSignalTimeout+defaultInstanceShutdownTimeout)
+	defer cancel()
+	entered, signalSent := make(chan struct{}), make(chan struct{})
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			jsonReply(w, map[string]any{"data": []any{map[string]any{"id": "known", "supported_endpoints": []string{"/v1/messages"}}}})
+			return
+		}
+		close(entered)
+		select {
+		case <-signalSent:
+		case <-r.Context().Done():
+			return
+		}
+		// Keep the request active across many supervisor ticks after TERM.
+		time.Sleep(500 * time.Millisecond)
+		jsonReply(w, map[string]any{"id": "msg_drain", "type": "message", "role": "assistant", "model": "known",
+			"content": []any{map[string]any{"type": "text", "text": "complete response"}}, "usage": map[string]any{}})
+	}))
+	defer gw.Close()
+	model := "known"
+	if mode == "prepare" {
+		model = "new"
+		writeFile(t, filepath.Join(root, "ensure"), `#!/bin/sh
+case "$*" in *--ensure-config*) ;; *) exit 42;; esac
+trap 'wait "$child" 2>/dev/null; exit 0' TERM
+sleep 60 &
+child=$!
+printf '%s\n' "$$" > "$HOME/ensure.pid"
+wait "$child"
+`, 0o700)
+	}
+	cmd, base, output := startAudit18SignalAdapter(t, ctx, root, gw.URL, mode)
+	done := make(chan struct{})
+	var waitErr error
+	go func() { defer close(done); waitErr = cmd.Wait() }()
+	defer func() { cancel(); <-done }()
+	body := make(chan string, 1)
+	go func() {
+		raw, err := audit18Message(ctx, base, model)
+		if err != nil {
+			raw = err.Error()
+		}
+		body <- raw
+	}()
+	if mode == "prepare" {
+		assertAudit18PrepareReaped(t, ctx, cmd, done, filepath.Join(root, "ensure.pid"))
+	} else {
+		assertAudit18Drain(t, ctx, cmd, entered, signalSent, body)
+	}
+	<-done
+	if waitErr != nil || strings.Contains(output.String(), "shim exited") {
+		t.Fatalf("adapter did not exit cleanly: %v\n%s", waitErr, output)
+	}
+}
+
+func assertAudit18Drain(t *testing.T, ctx context.Context, cmd *exec.Cmd, entered <-chan struct{}, signalSent chan<- struct{}, body <-chan string) {
+	t.Helper()
+	select {
+	case <-entered:
+	case got := <-body:
+		t.Fatalf("request ended before TERM: %s", got)
+	case <-ctx.Done():
+		t.Fatal("request never reached upstream")
+	}
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	close(signalSent)
+	select {
+	case got := <-body:
+		if !json.Valid([]byte(got)) || !strings.Contains(got, "complete response") {
+			t.Fatalf("in-flight response was incomplete: %s", got)
+		}
+	case <-ctx.Done():
+		t.Fatal("request did not drain")
+	}
+}
+
+func assertAudit18PrepareReaped(t *testing.T, ctx context.Context, cmd *exec.Cmd, done <-chan struct{}, pidPath string) {
+	t.Helper()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	pid := readPIDFile(pidPath)
+	for pid == 0 {
+		select {
+		case <-done:
+			t.Fatal("adapter exited before preparing the model")
+		case <-ctx.Done():
+			t.Fatal("shim did not launch --ensure-config")
+		case <-ticker.C:
+			pid = readPIDFile(pidPath)
+		}
+	}
+	t.Cleanup(func() {
+		if t.Failed() {
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
+		}
+	})
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("--ensure-config PID %d was not reaped at adapter exit: %v", pid, err)
+	}
+	if err := syscall.Kill(-pid, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("--ensure-config process group %d survived adapter exit: %v", pid, err)
+	}
+}
+
+func TestAdapterAudit18SIGTERMCancelsClassification(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), ensureSignalTimeout)
+	defer cancel()
+	entered := make(chan struct{}, 1)
+	canceled := make(chan struct{}, 1)
+	gw := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+			select {
+			case canceled <- struct{}{}:
+			default:
+			}
+		case <-ctx.Done():
+		}
+	}))
+	defer gw.Close()
+	cmd := audit18SignalCommand(t, ctx, t.TempDir(), gw.URL, "classify")
+	var output bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &output, &output
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait(); close(done) }()
+	defer func() { cancel(); <-done }()
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatalf("adapter exited before classification: %v\n%s", err, &output)
+	case <-ctx.Done():
+		t.Fatal("classification never reached the upstream")
+	}
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil || strings.Contains(output.String(), "PORT=") {
+		t.Fatalf("SIGTERM during classification: %v\n%s", err, &output)
+	}
+	select {
+	case <-canceled:
+	case <-ctx.Done():
+		t.Fatal("SIGTERM did not cancel the classification request")
+	}
 }

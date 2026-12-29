@@ -119,7 +119,7 @@ func (api controlAPI) handleLease(w http.ResponseWriter, r *http.Request) {
 	if role != daemonclient.RoleSession {
 		role = daemonclient.RoleSubagent
 	}
-	id, port, err := d.AcquireProfile(req.Profile, req.Model, role, req.LauncherPID)
+	id, port, err := d.AcquireProfile(r.Context(), req.Profile, req.Model, role, req.LauncherPID)
 	if err != nil {
 		if errors.Is(err, errDaemonDraining) {
 			writeDrainingResponse(w)

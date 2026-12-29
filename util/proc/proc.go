@@ -132,6 +132,23 @@ func IsolateCmd(cmd *exec.Cmd) *exec.Cmd {
 	return cmd
 }
 
+// IsolateGracefulCmd puts an already-constructed exec.Cmd in its own process
+// group (Setpgid: true), sending SIGTERM to the group on cancellation and
+// giving the child up to grace via WaitDelay to stop its own helpers. Callers
+// should follow Run/Output/CombinedOutput with DrainGroup to reap any
+// surviving group descendants.
+func IsolateGracefulCmd(cmd *exec.Cmd, grace time.Duration) *exec.Cmd {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+	}
+	cmd.WaitDelay = grace
+	return cmd
+}
+
 // BoundedCmd builds an exec.Cmd bound to ctx and isolated via IsolateCmd.
 func BoundedCmd(ctx context.Context, bin string, args ...string) *exec.Cmd {
 	return IsolateCmd(exec.CommandContext(ctx, bin, args...))

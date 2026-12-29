@@ -12,59 +12,101 @@ import (
 	"unicode"
 )
 
-func docLeadingName(doc *ast.CommentGroup) string {
+func docLeadingWord(doc *ast.CommentGroup) (name string, quoted bool) {
 	text := strings.TrimSpace(doc.Text())
-	i := strings.IndexFunc(text, unicode.IsSpace)
-	if i < 0 {
-		return ""
+	word := text
+	if i := strings.IndexFunc(text, unicode.IsSpace); i >= 0 {
+		word = text[:i]
 	}
-	word, prose := text[:i], strings.TrimSpace(text[i:])
-	if prose == "" {
-		return ""
-	}
-	name := strings.Trim(word, "`")
+	name = strings.Trim(word, "`")
 	if !token.IsIdentifier(name) || name == "_" {
-		return ""
+		return "", false
 	}
+	return name, word == "`"+name+"`"
+}
+
+func docNamesIdentifier(name string) bool {
 	// Standard acronyms, product names and hook events can lead prose.
 	switch name {
 	case "ADR", "HTTP", "JSON", "URL", "API", "CLI", "TTY", "SSH", "PID", "OS", "MCP", "OAuth", "RC", "UI", "SQL", "CSV", "TLS", "CA", "EOF", "INTENT",
 		"Claude", "Anthropic", "Darwin", "Linux", "macOS", "POSIX", "Go", "Note", "TODO", "FIXME", "BUG", "WARNING", "IMPORTANT", "DeepSeek", "OpenRouter", "SessionStart":
-		return ""
-	}
-	if word == "`"+name+"`" {
-		return name
+		return false
 	}
 	runes := []rune(name)
 	for i, r := range runes {
 		if r == '_' || (i > 0 && unicode.IsUpper(r) &&
 			(unicode.IsLower(runes[i-1]) || (i+1 < len(runes) && unicode.IsLower(runes[i+1])))) {
-			return name
+			return true
 		}
 	}
-	return ""
+	return false
 }
 
-func scanDocComments(fset *token.FileSet, files []*ast.File, _ *types.Package, info *types.Info) []string {
+func docPrefix(name, decl string) bool {
+	if len([]rune(name)) < 3 || strings.ToLower(name) != name {
+		return false
+	}
+	suffix, ok := strings.CutPrefix(decl, name)
+	if !ok {
+		return false
+	}
+	for _, r := range suffix {
+		return unicode.IsUpper(r)
+	}
+	return false
+}
+
+func docProseWord(name string) bool {
+	switch strings.ToLower(name) {
+	case "a", "an", "and", "for", "from", "if", "in", "is", "it", "of", "on", "or", "the", "this", "to", "when", "with":
+		return true
+	}
+	return false
+}
+
+func scanDocComments(fset *token.FileSet, files []*ast.File, _ *types.Package, _ *types.Info) []string {
+	topLevel := map[string]bool{}
+	for _, f := range files {
+		for _, decl := range f.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if d.Recv == nil {
+					topLevel[d.Name.Name] = true
+				}
+			case *ast.GenDecl:
+				for _, spec := range d.Specs {
+					switch s := spec.(type) {
+					case *ast.TypeSpec:
+						topLevel[s.Name.Name] = true
+					case *ast.ValueSpec:
+						for _, id := range s.Names {
+							topLevel[id.Name] = true
+						}
+					}
+				}
+			}
+		}
+	}
 	var findings []string
 	check := func(doc *ast.CommentGroup, ids ...*ast.Ident) {
 		if doc == nil || len(ids) == 0 {
 			return
 		}
-		name := docLeadingName(doc)
+		name, quoted := docLeadingWord(doc)
 		if name == "" {
 			return
 		}
 		var declared []string
+		identifier := quoted || docNamesIdentifier(name)
+		prose := !quoted && docProseWord(name)
 		for _, id := range ids {
-			if obj := info.Defs[id]; obj != nil {
-				if obj.Name() == name {
-					return
-				}
-				declared = append(declared, obj.Name())
+			if id.Name == name {
+				return
 			}
+			declared = append(declared, id.Name)
+			identifier = identifier || (!prose && docPrefix(name, id.Name))
 		}
-		if len(declared) != 0 {
+		if identifier || (!prose && topLevel[name]) {
 			findings = append(findings, fmt.Sprintf("%s: doc comment names %s, declaration is %s", fset.PositionFor(doc.Pos(), false), name, strings.Join(declared, ", ")))
 		}
 	}
@@ -189,6 +231,27 @@ type Nested struct {
   CloseNow()
  }
 }
+// reasons returns the causes.
+func reasonsImpl() {}
+// recycles records reuse.
+func recyclesImpl() {}
+// delta returns the difference.
+func deltaOf() {}
+// Runtime installs the launcher.
+func runtimeInstall() {}
+// facts names a different lowercase declaration.
+func next() {}
+// The caller supplies a value.
+func explanation() {}
+// difference returns the delta.
+func difference() {}
+// with the cache ready, startup is immediate.
+func withCache() {}
+`)},
+		"pkg/names.go": {Data: []byte(`package fixture
+ type Runtime struct{}
+ var facts = 1
+ type The struct{}
 `)},
 		"pkg/skip_test.go": {Data: []byte("package fixture\n// testMismatch should not be scanned.\nfunc fixture() {}")},
 	}, nil, scanDocComments)
@@ -200,6 +263,11 @@ type Nested struct {
 		"pkg/doc.go:14:1: doc comment names old, declaration is current",
 		"pkg/doc.go:43:3: doc comment names OldField, declaration is NewField",
 		"pkg/doc.go:51:3: doc comment names OldMethod, declaration is NewMethod",
+		"pkg/doc.go:59:1: doc comment names reasons, declaration is reasonsImpl",
+		"pkg/doc.go:61:1: doc comment names recycles, declaration is recyclesImpl",
+		"pkg/doc.go:63:1: doc comment names delta, declaration is deltaOf",
+		"pkg/doc.go:65:1: doc comment names Runtime, declaration is runtimeInstall",
+		"pkg/doc.go:67:1: doc comment names facts, declaration is next",
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("fixture findings = %q, want %q", got, want)

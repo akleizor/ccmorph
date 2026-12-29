@@ -38,6 +38,7 @@ type TargetCache struct {
 	metaLoads      map[string]*metaLoad
 	entries        map[string]*cachedTarget
 	inFlight       int
+	gateway        func(context.Context, agentproxy.Target, agentproxy.Pick) (agentproxy.Target, func() bool, error)
 	onZeroInFlight func() // Set before the cache is used.
 	ctx            context.Context
 	cancel         context.CancelFunc
@@ -274,6 +275,9 @@ func (c *TargetCache) build(meta *CachedConfMeta, pick agentproxy.Pick) (agentpr
 	t, native, err := prepareGatewayTarget(meta.Env, t, pick.Word)
 	if err != nil || native {
 		return t, nil, err
+	}
+	if c.gateway != nil {
+		return c.gateway(c.ctx, t, pick)
 	}
 	if c.cfg.Gateway == nil {
 		return agentproxy.Target{}, nil, errors.New("no gateway adapter configured")

@@ -16,7 +16,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/akleizor/ccmorph/agentproxy"
@@ -244,15 +243,13 @@ func runDispatchAttempt(ctx context.Context, d Decision, id string, attempt int,
 	settings := `{"disableAllHooks":true,"env":{"CLAUDE_CODE_PROMPT_CACHE_TTL":"5m","CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL":"5m"}}`
 	argv := []string{"run", o.Profile, "--model", o.Model, "--", "--effort", o.Effort, "--strict-mcp-config", "--settings", settings, "--output-format", "stream-json", "--verbose"}
 	cmd := exec.CommandContext(ctx, "ccmorph", append(append(argv, args...), "-p")...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
-	cmd.WaitDelay = 3 * time.Second
+	proc.IsolateGracefulCmd(cmd, 3*time.Second)
 	var log bytes.Buffer
 	cmd.Env, cmd.Dir, cmd.Stdin, cmd.Stderr = env, cwd, strings.NewReader(prompt), &log
 	v := d.start(id, attempt)
 	raw, runErr := cmd.Output()
-	if ctx.Err() != nil && cmd.Process != nil {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	if cmd.Process != nil {
+		proc.DrainGroup(cmd.Process.Pid, 0)
 	}
 	result, final, active := parseStreamOutput(raw)
 	if result.Usage != nil {

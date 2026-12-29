@@ -9,10 +9,10 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // ProxyEnvKeys returns the caller proxy environment keys stripped from RC
@@ -111,9 +111,7 @@ func defaultCoreRunner(ctx context.Context, corePath, argv0 string, args []strin
 		cmd.Args = append([]string{argv0}, args...)
 	}
 	cmd.Stdin = nil
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
-	cmd.WaitDelay = 3 * time.Second
+	proc.IsolateGracefulCmd(cmd, 3*time.Second)
 	if env != nil {
 		cmd.Env = env
 	}
@@ -121,8 +119,8 @@ func defaultCoreRunner(ctx context.Context, corePath, argv0 string, args []strin
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
-	if ctx.Err() != nil && cmd.Process != nil {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	if cmd.Process != nil {
+		proc.DrainGroup(cmd.Process.Pid, 0)
 	}
 	if err != nil {
 		var exitErr *exec.ExitError

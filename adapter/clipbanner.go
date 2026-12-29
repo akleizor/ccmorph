@@ -6,10 +6,10 @@ import (
 	"os/exec"
 	"regexp"
 	"strconv"
-	"syscall"
 	"time"
 
 	"github.com/akleizor/ccmorph/util/budget"
+	pidstate "github.com/akleizor/ccmorph/util/proc"
 	"github.com/akleizor/ccmorph/util/wire"
 )
 
@@ -39,13 +39,11 @@ func ClipBanner(ctx context.Context, path string) string {
 	ctx, cancel := context.WithTimeout(ctx, bannerReadLimit())
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, "-h")
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
-	cmd.WaitDelay = time.Second
+	pidstate.IsolateGracefulCmd(cmd, time.Second)
 	cmd.Env = budget.WithoutTicketBudget(cmd.Environ())
 	out, _ := cmd.CombinedOutput()
-	if ctx.Err() != nil && cmd.Process != nil {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	if cmd.Process != nil {
+		pidstate.DrainGroup(cmd.Process.Pid, 0)
 	}
 	return string(out)
 }

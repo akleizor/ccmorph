@@ -82,6 +82,13 @@ type instanceTranslator struct {
 	listener    net.Listener
 	port        int
 	paidStop    func()
+	lifeCtx     context.Context
+	lifeCancel  context.CancelFunc
+}
+
+func newInstanceTranslator(p *prober, base, proxy string) instanceTranslator {
+	ctx, cancel := context.WithCancel(context.Background())
+	return instanceTranslator{prober: p, renderBase: base, renderProxy: proxy, lifeCtx: ctx, lifeCancel: cancel}
 }
 
 func newRouteMap(profileName, routeIdentity, upstream, key string, usable []Row, modelMap map[string]any, native, guarded bool) map[string]any {
@@ -291,8 +298,11 @@ func prepareRouteSpec(profileName, model string, env map[string]string, pdirs st
 
 // StartInstance classifies opts.Profile and starts its shim (and in-process
 // translator when translation is needed) inside the current process.
-func StartInstance(opts InstanceOptions) (*Instance, error) {
-	return startInstance(context.Background(), opts, defaultProber())
+func StartInstance(ctx context.Context, opts InstanceOptions) (*Instance, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return startInstance(ctx, opts, defaultProber())
 }
 
 // startInstance classifies on the given prober: StartInstance hands in the
@@ -325,6 +335,9 @@ func startInstance(ctx context.Context, opts InstanceOptions, p *prober) (*Insta
 	extras, routeIdentity, cacheFile := spec.extras, spec.routeIdentity, spec.cacheFile
 
 	rows, err := p.classifyInProcess(ctx, upstream, key, cacheFile, required, upstreamProxy, selectTimeout)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if err != nil {
 		return nil, classifyRefusal(opts.Profile, required, opts.Budget, err)
 	}
@@ -341,7 +354,7 @@ func startInstance(ctx context.Context, opts InstanceOptions, p *prober) (*Insta
 		upstream:      upstream,
 		key:           key,
 		upstreamProxy: upstreamProxy,
-		translation:   instanceTranslator{renderBase: upstream, renderProxy: upstreamProxy, prober: p},
+		translation:   newInstanceTranslator(p, upstream, upstreamProxy),
 		cacheFile:     cacheFile,
 		extras:        extras,
 		logf:          opts.Logf,
@@ -412,22 +425,14 @@ func (inst *Instance) startInstanceShim(shimOpts shim.Options, senv map[string]s
 	}
 	shim.MoveFlatRowsAsync()
 	inst.Port = ln.Addr().(*net.TCPAddr).Port
-	p := &proc{done: make(chan struct{}), stop: func() {
+	p := serveShim(srv, ln, func() time.Duration {
 		inst.mu.Lock()
-		timeout := inst.shutdownTimeout
-		inst.mu.Unlock()
-		shutdownServer(srv, timeout)
-		_ = ln.Close()
-		if c, ok := srv.Handler.(interface{ CloseIdleConnections() }); ok {
-			c.CloseIdleConnections()
+		defer inst.mu.Unlock()
+		if inst.shutdownTimeout > 0 {
+			return inst.shutdownTimeout
 		}
-	}}
-	go func() {
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			inst.logf("shim serve failed for profile %s: %v", inst.Profile, err)
-		}
-		close(p.done)
-	}()
+		return defaultInstanceShutdownTimeout
+	}, func(err error) { inst.logf("shim serve failed for profile %s: %v", inst.Profile, err) })
 	inst.mu.Lock()
 	inst.shimProc = p
 	alreadyClosed := inst.closed.Load()
@@ -441,12 +446,9 @@ func (inst *Instance) startInstanceShim(shimOpts shim.Options, senv map[string]s
 
 // ensureModel classifies a newly requested model mid-session and atomically
 // updates the in-process translator without spawning any subprocess or writing
-// a config file to disk. Network I/O runs outside inst.mu so Alive()/Close()
-// never stall behind an upstream probe.
+// a config file to disk. Network I/O runs outside inst.mu so Close can cancel
+// the probe before joining it.
 func (inst *Instance) ensureModel(ctx context.Context, model string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	ctx, cancel := context.WithTimeout(ctx, selectTimeout)
 	defer cancel()
 	model = modelid.TrimWindowMarker(strings.TrimSpace(model))
@@ -468,6 +470,11 @@ func (inst *Instance) ensureModel(ctx context.Context, model string) error {
 		return errors.New("adapter instance closed")
 	}
 
+	stop := context.AfterFunc(inst.translation.lifeCtx, cancel)
+	defer stop()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	ctx = withProbeVia(ctx, netroute.Parse(proxy))
 	listing, advertised, err := p.inventory(ctx, upstream, key, nil)
 	if err != nil {
@@ -509,7 +516,16 @@ func (inst *Instance) Alive() bool {
 
 // Close shuts down the in-process shim, translator, and any paid forwarder.
 func (inst *Instance) Close() {
-	if inst == nil || !inst.closed.CompareAndSwap(false, true) {
+	if inst == nil {
+		return
+	}
+	closeResources := inst.closed.CompareAndSwap(false, true)
+	if inst.translation.lifeCancel != nil {
+		inst.translation.lifeCancel()
+	}
+	inst.ensureMu.Lock()
+	inst.ensureMu.Unlock()
+	if !closeResources {
 		return
 	}
 	inst.mu.Lock()
@@ -566,18 +582,19 @@ func (run *adapterRun) serveInProcess(a *cliArgs, spec inProcessSpec) int {
 		upstream:      spec.upstream,
 		key:           spec.key,
 		upstreamProxy: spec.upstreamProxy,
-		translation:   instanceTranslator{renderBase: spec.upstream, renderProxy: spec.upstreamProxy, prober: defaultProber()},
+		translation:   newInstanceTranslator(defaultProber(), spec.upstream, spec.upstreamProxy),
 		cacheFile:     cachePath(activeProfileDirs(), spec.upstream),
 		extras:        spec.extras,
 		logf:          logf,
 	}
 	var shimProc atomic.Pointer[proc]
-	shutdown := func(status int) {
+	shutdown := run.shutdown(func() {
 		stopProcesses(shimProc.Load())
 		inst.Close()
-		run.exit(status)
+	})
+	if run.signalContext().Err() != nil {
+		shutdown(0)
 	}
-	defer watchSignals(shutdown)()
 
 	if err := inst.bringUpTranslator(spec.env, a.budget); err != nil {
 		var refusal *RefusalError
@@ -604,7 +621,7 @@ func (run *adapterRun) serveInProcess(a *cliArgs, spec inProcessSpec) int {
 	if probeAuth == "" {
 		probeAuth = spec.key
 	}
-	launchShim(a, shimLaunch{
+	run.launchShim(a, shimLaunch{
 		opts: shim.Options{
 			Port:           shimPort,
 			Target:         "http://127.0.0.1:" + strconv.Itoa(inst.translation.port),

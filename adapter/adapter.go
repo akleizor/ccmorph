@@ -39,7 +39,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -451,24 +450,9 @@ func (a *cliArgs) checkParent(shutdown func(int)) {
 	}
 }
 
-// watchSignals runs shutdown(0) on TERM, INT, HUP or QUIT. HUP matters as much
-// as TERM: closing a terminal or killing a tmux session hangs up the process
-// group, and without this the rendered credential is left on disk.
-func watchSignals(shutdown func(int)) func() {
-	ch := make(chan os.Signal, 1)
-	signal.Notify(ch, pidstate.TermSignals()...)
-	done := make(chan struct{})
-	go func() {
-		select {
-		case <-ch:
-			shutdown(0)
-		case <-done:
-		}
-	}()
-	return func() {
-		signal.Stop(ch)
-		close(done)
-	}
+// watchAdapterSignals stays armed from profile lookup until serving stops.
+func watchAdapterSignals() (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(context.Background(), pidstate.TermSignals()...)
 }
 
 // The shim launch ritual, spelled once for the two paths out of Main (#480):
@@ -527,9 +511,14 @@ func shimEnv(route map[string]any, extras map[string]string, token, key string) 
 // fail words the failure — exited distinguishes a child that died from a
 // deadline that passed — and the wait follows it with the shutdown, so
 // anything short of an answer ends the launch non-zero.
-func waitReady(a *cliArgs, shutdown func(int), p *proc, probe func() bool, fail func(exited bool)) {
+func waitReady(ctx context.Context, a *cliArgs, shutdown func(int), p *proc, probe func() bool, fail func(exited bool)) {
 	deadline := time.Now().Add(readyTimeout)
+	ticker := time.NewTicker(400 * time.Millisecond)
+	defer ticker.Stop()
 	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			shutdown(0)
+		}
 		a.checkParent(shutdown)
 		if p.exited() {
 			fail(true)
@@ -538,7 +527,11 @@ func waitReady(a *cliArgs, shutdown func(int), p *proc, probe func() bool, fail 
 		if probe() {
 			return
 		}
-		time.Sleep(400 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			shutdown(0)
+		case <-ticker.C:
+		}
 	}
 	// Never served: a failure. Exiting 0 here made a timed-out launch look
 	// successful to ccmorph, which then ran Claude Code against a dead port.
@@ -567,16 +560,32 @@ type supervised struct {
 // supervise is the loop every shim launch ends in: supervise rather than
 // exec, so an orphan can notice its parent is gone — no trap fires when the
 // wrapper is SIGKILLed.
-func supervise(a *cliArgs, shutdown func(int), watched ...supervised) {
-	for {
+func (run *adapterRun) supervise(a *cliArgs, shutdown func(int), watched ...supervised) {
+	ctx := run.signalContext()
+	ticker := time.NewTicker(parentPoll)
+	defer ticker.Stop()
+	for !run.stopping.Load() {
+		if ctx.Err() != nil {
+			shutdown(0)
+			return
+		}
 		for _, w := range watched {
-			if w.p.exited() {
+			if w.p.exited() && !run.stopping.Load() {
+				if ctx.Err() != nil {
+					shutdown(0)
+					return
+				}
 				logf("%s exited %d", w.name, w.p.code())
 				shutdown(1)
 			}
 		}
 		a.checkParent(shutdown)
-		time.Sleep(parentPoll)
+		select {
+		case <-ctx.Done():
+			shutdown(0)
+			return
+		case <-ticker.C:
+		}
 	}
 }
 
@@ -603,13 +612,17 @@ type shimLaunch struct {
 }
 
 // launchShim is the ritual both paths out of Main run (#480): callers arm
-// watchSignals before allocating temp state or children; launchShim runs the
+// the signal context before allocating temp state or children; launchShim runs the
 // route's earlier wait (the translator's), releases the held port, starts the
 // shim with the environment this route builds, waits for it with the route's
 // probe and failure wording, prints the contract, logs the route's two lines,
 // and supervises the shim plus the route's other processes. It never returns:
 // supervise ends the loop only through a child's exit or the shutdown it calls.
-func launchShim(a *cliArgs, l shimLaunch) {
+func (run *adapterRun) launchShim(a *cliArgs, l shimLaunch) {
+	ctx := run.signalContext()
+	if ctx.Err() != nil {
+		l.shutdown(0)
+	}
 	if l.before != nil {
 		l.before()
 	}
@@ -620,11 +633,11 @@ func launchShim(a *cliArgs, l shimLaunch) {
 		l.shutdown(1)
 	}
 	l.shim.Store(p)
-	waitReady(a, l.shutdown, p, l.probe, func(exited bool) { l.fail(p, exited) })
+	waitReady(ctx, a, l.shutdown, p, l.probe, func(exited bool) { l.fail(p, exited) })
 	logf("%s", l.interposed)
 	printContract(a, l.opts.Port)
 	logf("%s", l.serving)
-	supervise(a, l.shutdown, append(append([]supervised{}, l.watched...), supervised{p, "shim"})...)
+	run.supervise(a, l.shutdown, append(append([]supervised{}, l.watched...), supervised{p, "shim"})...)
 }
 
 // frontDirectly serves an Anthropic-native gateway through the shim
@@ -647,12 +660,8 @@ func (run *adapterRun) frontDirectly(a *cliArgs, upstream, key, routeIdentity st
 		modelMap = map[string]any{}
 	}
 	var shimProc atomic.Pointer[proc]
-	shutdown := func(status int) {
-		stopProcesses(shimProc.Load())
-		run.exit(status)
-	}
-	defer watchSignals(shutdown)()
-	launchShim(a, shimLaunch{
+	shutdown := run.shutdown(func() { stopProcesses(shimProc.Load()) })
+	run.launchShim(a, shimLaunch{
 		opts: shim.Options{Port: port, Target: upstream, PreserveIDs: true, RetryTransport: true,
 			RandomDeviceID: randomDeviceID, Budget: a.budget},
 		route: map[string]any{
@@ -816,7 +825,8 @@ func (run *adapterRun) runMain(argv []string) int {
 	run.prepareEndpoint(a)
 	detachAdapterStdin()
 
-	ctx, stopSignals := signal.NotifyContext(context.Background(), pidstate.TermSignals()...)
+	ctx, stopSignals := watchAdapterSignals()
+	run.signalCtx = ctx
 	defer stopSignals()
 	if a.ensureConfig != "" {
 		var cancel context.CancelFunc
@@ -825,10 +835,8 @@ func (run *adapterRun) runMain(argv []string) int {
 	}
 	env := profileEnvFn(run, ctx, a.profile)
 	run.checkEnsureContext(ctx)
-	if a.ensureConfig == "" {
-		stopSignals()
-	}
 	spec, err := prepareRouteSpec(a.profile, a.model, env, activeProfileDirs(), a.budget, a.ensureConfig == "")
+	run.checkEnsureContext(ctx)
 	if err != nil {
 		var ref *RefusalError
 		if errors.As(err, &ref) {
@@ -897,9 +905,11 @@ func (run *adapterRun) classifyAndServe(a *cliArgs, spec routeSpec, env map[stri
 			shim.PyRepr(required), profile.RedactURL(upstream), int(selectTimeout.Seconds())))
 	}
 	var fallback error
-	ctx := withProbeVia(context.Background(), netroute.Parse(upstreamProxy))
+	ctx := withProbeVia(run.signalContext(), netroute.Parse(upstreamProxy))
+	run.checkEnsureContext(ctx)
 	rows, err := classifyContext(ctx, upstream, key, cacheFile, required, a.auto, nil, &fallback)
 	stop()
+	run.checkEnsureContext(ctx)
 	var fatal classifyFatalError
 	if errors.As(err, &fatal) {
 		run.die("%s", fatal.msg)
@@ -1104,51 +1114,27 @@ func (run *adapterRun) serve(a *cliArgs, rows []Row, required, upstream, key, ro
 }
 
 func (run *adapterRun) serveExternalTranslator(a *cliArgs, spec inProcessSpec) int {
-	var (
-		startupMu    sync.Mutex
-		shuttingDown bool
-		child        *proc
-		shimProc     atomic.Pointer[proc]
-		stop         sync.Once
-	)
-	// Shutdown must not exit until startup either publishes the child or
-	// observes that shutdown won and skips creating state and processes.
-	shutdown := func(status int) {
-		stop.Do(func() {
-			startupMu.Lock()
-			shuttingDown = true
-			startupMu.Unlock()
-			stopProcesses(shimProc.Load(), child)
-		})
-		run.exit(status)
+	var child *proc
+	var shimProc atomic.Pointer[proc]
+	shutdown := run.shutdown(func() { stopProcesses(shimProc.Load(), child) })
+	ctx := run.signalContext()
+	if ctx.Err() != nil {
+		shutdown(0)
 	}
-	defer watchSignals(shutdown)()
 
-	var conf, logPath string
-	var port int
-	rc := func() int {
-		startupMu.Lock()
-		defer startupMu.Unlock()
-		if shuttingDown {
-			return 0
-		}
-		state := run.externalTranslatorState()
-		var err error
-		port, err = freePortFn()
-		if err != nil {
-			run.die("no free port: %v", err)
-		}
-		conf = filepath.Join(state, "config.json")
-		if rc, done := run.writeExternalTranslatorConfig(a, spec, state, conf, port); done {
-			return rc
-		}
-		child, logPath = run.startExternalTranslator(conf, state, a.budget != nil)
-		return 0
-	}()
-	if child == nil {
+	state := run.externalTranslatorState()
+	port, err := freePortFn()
+	if err != nil {
+		run.die("no free port: %v", err)
+	}
+	conf := filepath.Join(state, "config.json")
+	if rc, done := run.writeExternalTranslatorConfig(a, spec, state, conf, port); done {
 		return rc
 	}
-	var err error
+	if ctx.Err() != nil {
+		shutdown(0)
+	}
+	child, logPath := run.startExternalTranslator(conf, state, a.budget != nil)
 
 	shimPort := 0
 	if a.port != nil {
@@ -1162,7 +1148,7 @@ func (run *adapterRun) serveExternalTranslator(a *cliArgs, spec inProcessSpec) i
 		why = append(why, "upstream recycles tool_use ids")
 	}
 	ready := translatorReadiness{key: spec.key, logPath: logPath}
-	launchShim(a, shimLaunch{
+	run.launchShim(a, shimLaunch{
 		opts: shim.Options{Port: shimPort, Target: "http://127.0.0.1:" + strconv.Itoa(port),
 			PreserveIDs: !spec.recyclesIDs, RandomDeviceID: spec.randomDeviceID, Guarded: a.budget != nil},
 		route: map[string]any{
@@ -1175,7 +1161,7 @@ func (run *adapterRun) serveExternalTranslator(a *cliArgs, spec inProcessSpec) i
 		shutdown: shutdown,
 		shim:     &shimProc,
 		before: func() {
-			waitReady(a, shutdown, child, ready.probe(port, ""), func(exited bool) {
+			waitReady(ctx, a, shutdown, child, ready.probe(port, ""), func(exited bool) {
 				ready.failure("translator", port)(child, exited)
 			})
 		},

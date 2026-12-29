@@ -14,7 +14,7 @@ import (
 
 // Track the set of termination signals named by each function or package
 // initializer, independent of how the set is assembled or registered.
-func scanTermSignals(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
+func scanTermSignalSets(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info, values guardValues) []string {
 	const (
 		hup = 1 << iota
 		term
@@ -29,8 +29,22 @@ func scanTermSignals(fset *token.FileSet, files []*ast.File, pkg *types.Package,
 	}
 	var scopes []*scope
 	bindings := map[types.Object]*scope{}
+	numbers := map[int64]uint8{}
+	for name, bit := range map[string]uint8{"SIGHUP": hup, "SIGTERM": term, "SIGINT": interrupt, "SIGQUIT": quit} {
+		if n, ok := syscallTrap(pkg, name); ok {
+			numbers[n] = bit
+		}
+	}
 	collect := func(s *scope, n ast.Node) {
 		ast.Inspect(n, func(n ast.Node) bool {
+			if e, ok := n.(ast.Expr); ok {
+				tv := info.Types[e]
+				if tv.Value != nil && tv.Value.Kind() == constant.Int && isNamedType(tv.Type, "syscall", "Signal") {
+					if n, ok := constant.Int64Val(tv.Value); ok {
+						s.mask |= numbers[n]
+					}
+				}
+			}
 			switch n := n.(type) {
 			case *ast.FuncLit:
 				return false // Each function literal has its own scope.
@@ -59,7 +73,6 @@ func scanTermSignals(fset *token.FileSet, files []*ast.File, pkg *types.Package,
 			return true
 		})
 	}
-	values := collectGuardValues(files, pkg, info)
 	for _, f := range files {
 		if strings.HasPrefix(fset.PositionFor(f.Pos(), false).Filename, "util/proc/") {
 			continue
@@ -79,8 +92,7 @@ func scanTermSignals(fset *token.FileSet, files []*ast.File, pkg *types.Package,
 				fn := info.Defs[n.Name].(*types.Func)
 				results := fn.Signature().Results()
 				for i := range results.Len() {
-					if slice, ok := results.At(i).Type().Underlying().(*types.Slice); ok &&
-						(namedGuardType(slice.Elem(), "os", "Signal") != nil || namedGuardType(slice.Elem(), "syscall", "Signal") != nil) {
+					if isSignalCollection(results.At(i).Type()) {
 						bindings[fn] = s
 						break
 					}
@@ -142,288 +154,201 @@ func TestTermSignalsSingleOwner(t *testing.T) {
 	walkTypedPackages(t, scanTermSignals)
 }
 
-func TestTermSignalsSingleOwnerFixture(t *testing.T) {
-	t.Parallel()
-	const fixture = `package fixture
-import ("context"; "os"; sig "os/signal"; s "syscall")
-var term = [...]os.Signal{s.SIGQUIT, s.SIGTERM, os.Interrupt, s.SIGHUP}
-func direct(ch chan os.Signal, ctx context.Context) {
- sig.Notify(ch, s.SIGHUP, s.SIGINT, s.SIGTERM, s.SIGQUIT)
- sig.NotifyContext(ctx, []os.Signal{s.SIGQUIT, s.SIGTERM, os.Interrupt, s.SIGHUP}...)
-}
-func array(ch chan os.Signal) { sig.Notify(ch, term[:]...) }
-func helper() []os.Signal { return []os.Signal{s.SIGTERM, s.SIGINT, s.SIGHUP, s.SIGQUIT} }
-func fromHelper(ch chan os.Signal) { sig.Notify(ch, helper()...) }
-func loop(ch chan os.Signal) {
- for _, signal := range []os.Signal{s.SIGTERM, s.SIGINT, s.SIGHUP, s.SIGQUIT} { sig.Notify(ch, signal) }
-}
-func split(ch chan os.Signal) {
- sig.Notify(ch, s.SIGINT, s.SIGTERM)
- sig.Notify(ch, s.SIGHUP, s.SIGQUIT)
-}
-func appended(ch chan os.Signal) {
- sigs := append([]os.Signal{s.SIGINT, s.SIGTERM}, s.SIGHUP, s.SIGQUIT)
- sig.Notify(ch, sigs...)
-}
-var first = []s.Signal{s.SIGTERM, s.SIGQUIT}
-var second = []s.Signal{s.SIGHUP}
-func partial() []s.Signal { return append(first, second...) }
-func combined() []s.Signal { return append(partial(), s.SIGINT) }
-func partialRegistration(ch chan os.Signal) {
- sig.Notify(ch, s.SIGWINCH)
- sig.Notify(ch, s.SIGTERM)
- sig.Notify(ch, s.SIGHUP, s.SIGTERM)
-}
-func duplicateInterrupt(ch chan os.Signal) { sig.Notify(ch, s.SIGHUP, s.SIGINT, os.Interrupt, s.SIGTERM) }
-`
-	assertGuardFixture(t, "pkg/signals.go", fixture, scanTermSignals, 3, 4, 8, 9, 10, 11, 14, 18, 25)
-	assertGuardFixture(t, "util/proc/signals.go", fixture, scanTermSignals)
+const guardProcPath = "github.com/akleizor/ccmorph/util/proc"
 
-	const procPath = "github.com/akleizor/ccmorph/util/proc"
-	fset := token.NewFileSet()
-	decl, err := parser.ParseFile(fset, "util/proc/proc.go", `package proc; import "os"; func TermSignals() []os.Signal`, parser.SkipObjectResolution)
-	if err != nil {
-		t.Fatal(err)
+func isSignalCollection(t types.Type) bool {
+	var elem types.Type
+	switch t := t.Underlying().(type) {
+	case *types.Slice:
+		elem = t.Elem()
+	case *types.Array:
+		elem = t.Elem()
+	default:
+		return false
 	}
-	procPkg, _ := guardTypeCheck(t, fset, types.Config{Importer: sharedFixtureImporter}, procPath, []*ast.File{decl})
-	imp := guardBuildImporter{external: sharedFixtureImporter, checked: map[string]*types.Package{procPath: procPkg}}
-	got := typedGuardFixture(t, fstest.MapFS{"pkg/signals.go": {Data: []byte(`package fixture
-import ("os"; "os/signal"; "syscall"; "` + procPath + `")
-func direct(ch chan os.Signal) { signal.Notify(ch, proc.TermSignals()...) }
-func filtered(ch chan os.Signal) {
- for _, sig := range proc.TermSignals() {
-  if sig != syscall.SIGHUP { signal.Notify(ch, sig) }
- }
-}
-`)}}, imp, scanTermSignals)
-	if len(got) != 0 {
-		t.Fatalf("shared termination signals flagged: %v", got)
-	}
+	return isNamedType(elem, "os", "Signal") || isNamedType(elem, "syscall", "Signal")
 }
 
-func namedGuardType(typ types.Type, path, name string) *types.Named {
-	named, ok := types.Unalias(typ).(*types.Named)
-	if ok && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == path && named.Obj().Name() == name {
-		return named
-	}
-	return nil
+func isNamedType(t types.Type, path, name string) bool {
+	named, ok := types.Unalias(t).(*types.Named)
+	return ok && named.Obj().Name() == name && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == path
 }
 
-// Match the two writes on the same command, not merely in the same function.
-// Track literal origins and simple variable aliases; this is not pointer analysis.
-func scanBoundedCmd(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
-	values := collectGuardValues(files, pkg, info)
-	bodies := map[*types.Func]*ast.BlockStmt{}
-	for _, file := range files {
-		for _, decl := range file.Decls {
-			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Body != nil {
-				bodies[info.Defs[fn.Name].(*types.Func)] = fn.Body
+// The outer declaration owns callbacks nested in its body. Package-level
+// function values are named only when the literal is the variable initializer.
+func processGuardOwner(path string, stack []ast.Node, info *types.Info) string {
+	for _, node := range stack {
+		switch decl := node.(type) {
+		case *ast.FuncDecl:
+			fn := info.Defs[decl.Name].(*types.Func)
+			name := fn.Name()
+			if recv := fn.Signature().Recv(); recv != nil {
+				typ := types.Unalias(recv.Type())
+				if ptr, ok := typ.(*types.Pointer); ok {
+					typ = types.Unalias(ptr.Elem())
+				}
+				name = typ.(*types.Named).Obj().Name() + "." + name
+			}
+			return path + ":" + name
+		case *ast.ValueSpec:
+			for i, value := range decl.Values {
+				if lit, ok := ast.Unparen(value).(*ast.FuncLit); ok && slices.Contains(stack, ast.Node(lit)) {
+					return path + ":" + decl.Names[i].Name
+				}
 			}
 		}
 	}
-	type setup struct {
-		setpgid bool
-		cancel  token.Pos
-	}
-	setups := map[httpFlowNode]setup{}
-	groupAttrs := map[httpFlowNode]bool{}
-	isTrue := func(e ast.Expr) bool {
-		return values.matches(e, true, func(e ast.Expr, _ func(ast.Expr) bool) bool {
-			v := info.Types[e].Value
-			return v != nil && v.Kind() == constant.Bool && constant.BoolVal(v)
+	return path + ":"
+}
+
+func processGuardFiles(fset *token.FileSet, files []*ast.File, visit func(string, ast.Node, []ast.Node)) {
+	for _, f := range files {
+		path := fset.PositionFor(f.Pos(), false).Filename
+		if strings.HasPrefix(path, "util/proc/") {
+			continue
+		}
+		ast.PreorderStack(f, nil, func(n ast.Node, stack []ast.Node) bool {
+			visit(path, n, stack)
+			return true
 		})
 	}
-	groupAttr := func(e ast.Expr) bool {
-		return values.matches(e, true, func(e ast.Expr, visit func(ast.Expr) bool) bool {
+}
+
+func usesTermSignals(call *ast.CallExpr, info *types.Info) bool {
+	if len(call.Args) != 2 || !call.Ellipsis.IsValid() {
+		return false
+	}
+	arg, ok := ast.Unparen(call.Args[1]).(*ast.CallExpr)
+	return ok && len(arg.Args) == 0 && guardMember(guardIdent(arg.Fun), info, guardProcPath) == "TermSignals"
+}
+
+func specialSignalRegistration(owner, registration string, call *ast.CallExpr, info *types.Info) bool {
+	if len(call.Args) != 2 {
+		return false
+	}
+	if registration == "NotifyContext" && call.Ellipsis.IsValid() {
+		// The launcher leaves inherited ignores in place for HUP and QUIT.
+		return owner == "rc/launcher.go:launcherSignalContext"
+	}
+	if registration != "Notify" || call.Ellipsis.IsValid() {
+		return false
+	}
+	sig := guardMember(guardIdent(call.Args[1]), info, "syscall")
+	switch owner {
+	case "cli/ui/ui.go:uiTheme.pickKeys":
+		return sig == "SIGWINCH" // Redraw the picker on terminal resize.
+	case "cli/ops/session.go:claudeSession", "cli/ops/session.go:waitPrivateSession":
+		return sig == "SIGPIPE" // Writing a notice to a closed pipe must not kill the session.
+	}
+	return false
+}
+
+func scanTermSignals(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
+	values := collectGuardValues(files, pkg, info)
+	findings := scanTermSignalSets(fset, files, pkg, info, values)
+	processGuardFiles(fset, files, func(path string, n ast.Node, stack []ast.Node) {
+		switch n := n.(type) {
+		case *ast.CallExpr:
+			name := guardMember(guardIdent(n.Fun), info, "os/signal")
+			if (name == "Notify" || name == "NotifyContext") && !usesTermSignals(n, info) &&
+				!specialSignalRegistration(processGuardOwner(path, stack, info), name, n, info) {
+				findings = append(findings, fset.PositionFor(n.Pos(), false).String())
+			}
+		case *ast.Ident:
+			name := guardMember(n, info, "os/signal")
+			// Passing registration around as a function value would move the
+			// call out of the typed chokepoint and hide its signal arguments.
+			if (name == "Notify" || name == "NotifyContext") && !directCallOperand(n, stack) {
+				findings = append(findings, fset.PositionFor(n.Pos(), false).String())
+			}
+		}
+	})
+	return findings
+}
+
+// These owners start or signal supervised or interactive groups with their own
+// lifecycle. A setup exception does not also grant permission to signal a group.
+const (
+	groupSetup = 1 << iota
+	groupSignal
+)
+
+var processGroupOwners = map[string]int{
+	"acpbridge/transport.go:startACPClient":       groupSetup,               // Worker transport owns wait and restart.
+	"acpbridge/transport.go:acpClient.signalTerm": groupSignal,              // Timestamp the first cancellation.
+	"acpbridge/transport.go:reapGroup":            groupSignal,              // Escalate after the remaining cancellation grace.
+	"adapter/adapter.go:runCommandContext":        groupSetup,               // Capture streams while supervising the command.
+	"cli/add.go:signalChild":                      groupSignal,              // Forward interactive signals to the child or its group.
+	"cli/prepare.go:handOffTerminal":              groupSignal,              // Resume the hook after its group takes the foreground.
+	"cli/run_setup.go:prelaunchCommand":           groupSetup | groupSignal, // ALRM on deadline, KILL on parent cancellation.
+	"quota/refresh.go:refreshAuthDir":             groupSetup,               // Signal-aware refresh owns start and wait.
+	"shim/catalogue.go:ModelRoutes.runAdapter":    groupSetup,               // Supervise completion and retain bounded stderr.
+	"translator/bridge.go:runBridge":              groupSetup,               // Supervise child alongside the bridge server.
+	"util/agymodel/agy.go:AgyOutput":              groupSetup,               // Capture output and supervise group shutdown.
+}
+
+func sysProcSetpgid(field *types.Var) bool {
+	return field != nil && field.IsField() && field.Name() == "Setpgid" &&
+		field.Pkg() != nil && field.Pkg().Path() == "syscall"
+}
+
+// Audit the primitives, independently of how a Cmd is stored, configured or
+// cancelled. No matching between SysProcAttr, Cancel and the command is needed.
+func scanBoundedCmd(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
+	values := collectGuardValues(files, pkg, info)
+	isFalse := func(e ast.Expr) bool {
+		return values.matches(e, true, func(e ast.Expr, _ func(ast.Expr) bool) bool {
+			v := info.Types[e].Value
+			return e == nil || (v != nil && v.Kind() == constant.Bool && !constant.BoolVal(v))
+		})
+	}
+	negativePID := func(e ast.Expr) bool {
+		return values.matches(e, false, func(e ast.Expr, visit func(ast.Expr) bool) bool {
+			if v := info.Types[e].Value; v != nil && v.Kind() == constant.Int {
+				return constant.Sign(v) < 0
+			}
 			switch e := e.(type) {
 			case *ast.UnaryExpr:
-				return e.Op == token.AND && visit(e.X)
-			case *ast.Ident:
-				return groupAttrs[httpFlowNode{obj: guardVar(e, info)}]
+				return e.Op == token.SUB || (e.Op == token.ADD && visit(e.X))
+			case *ast.BinaryExpr:
+				return e.Op == token.SUB && values.stableInt(e.X, 0)
 			case *ast.CallExpr:
-				return groupAttrs[httpFlowNode{pos: e.Pos()}]
-			case *ast.CompositeLit:
-				if groupAttrs[httpFlowNode{pos: e.Pos()}] {
-					return true
-				}
-				if namedGuardType(info.TypeOf(e), "syscall", "SysProcAttr") == nil {
-					return false
-				}
-				set := false
-				visitStructLiteral(e, info, func(field *types.Var, value ast.Expr) {
-					if field != nil && field.Name() == "Setpgid" {
-						set = isTrue(value)
-					}
-				})
-				return set
+				return len(e.Args) == 1 && info.Types[e.Fun].IsType() && visit(e.Args[0])
 			}
 			return false
 		})
 	}
-	killsGroup := func(e ast.Expr) bool {
-		return values.matches(e, true, func(e ast.Expr, _ func(ast.Expr) bool) bool {
-			var body *ast.BlockStmt
-			if lit, ok := e.(*ast.FuncLit); ok {
-				body = lit.Body
-			} else {
-				body = bodies[guardFunc(e, info)]
+	var findings []string
+	processGuardFiles(fset, files, func(path string, n ast.Node, stack []ast.Node) {
+		record := func(pos token.Pos, operation int) {
+			if processGroupOwners[processGuardOwner(path, stack, info)]&operation == 0 {
+				findings = append(findings, fset.PositionFor(pos, false).String())
 			}
-			if body == nil {
-				return false
-			}
-			found := false
-			ast.Inspect(body, func(n ast.Node) bool {
-				if _, nested := n.(*ast.FuncLit); nested || found {
-					return false
+		}
+		switch n := n.(type) {
+		case *ast.CompositeLit:
+			visitStructLiteral(n, info, func(field *types.Var, rhs ast.Expr) {
+				if sysProcSetpgid(field) && !isFalse(rhs) {
+					record(rhs.Pos(), groupSetup)
 				}
-				call, ok := n.(*ast.CallExpr)
-				if !ok || guardMember(guardIdent(call.Fun), info, "syscall") != "Kill" {
-					return true
-				}
-				// A cancellation handler that selects a different signal for a different
-				// path does not reproduce the fixed-SIGKILL policy of proc.IsolateCmd.
-				sigkill, ok := syscallTrap(pkg, "SIGKILL")
-				if !ok || !values.stableInt(call.Args[1], sigkill) {
-					return true
-				}
-				found = values.matches(call.Args[0], true, func(e ast.Expr, _ func(ast.Expr) bool) bool {
-					if v := info.Types[e].Value; v != nil && v.Kind() == constant.Int {
-						return constant.Sign(v) < 0
-					}
-					u, ok := e.(*ast.UnaryExpr)
-					return ok && u.Op == token.SUB
-				})
-				return !found
 			})
-			return found
-		})
-	}
-	record := func(node httpFlowNode, field *types.Var, rhs ast.Expr, pos token.Pos) {
-		if field == nil || field.Pkg() == nil || field.Pkg().Path() != "os/exec" {
-			return
-		}
-		state := setups[node]
-		switch field.Name() {
-		case "SysProcAttr":
-			state.setpgid = state.setpgid || groupAttr(rhs)
-		case "Cancel":
-			if !state.cancel.IsValid() && killsGroup(rhs) {
-				state.cancel = pos
-			}
-		default:
-			return
-		}
-		setups[node] = state
-	}
-	fieldOf := func(e ast.Expr, path, typ, name string) *ast.SelectorExpr {
-		sel, _ := ast.Unparen(e).(*ast.SelectorExpr)
-		selection := info.Selections[sel]
-		if selection == nil || selection.Kind() != types.FieldVal || selection.Obj().Name() != name {
-			return nil
-		}
-		recv := selection.Recv()
-		if ptr, ok := types.Unalias(recv).(*types.Pointer); ok {
-			recv = ptr.Elem()
-		}
-		if namedGuardType(recv, path, typ) == nil {
-			return nil
-		}
-		return sel
-	}
-	// Resolve stable pointer copies back to their command or attribute origin.
-	var origin func(ast.Expr, map[*types.Var]bool) httpFlowNode
-	origin = func(e ast.Expr, seen map[*types.Var]bool) httpFlowNode {
-		e = ast.Unparen(e)
-		if u, ok := e.(*ast.UnaryExpr); ok && u.Op == token.AND {
-			return origin(u.X, seen)
-		}
-		if _, ok := types.Unalias(info.TypeOf(e)).(*types.Pointer); ok {
-			if id, ok := e.(*ast.Ident); ok {
-				v := guardVar(id, info)
-				if v != nil && !seen[v] && !values.unknown[v] && len(values.writes[v]) == 1 {
-					if src := values.writes[v][0]; src != nil {
-						seen[v] = true
-						if node := origin(src, seen); node.valid() {
-							return node
-						}
-					}
-				}
-			}
-		}
-		if attr := fieldOf(e, "os/exec", "Cmd", "SysProcAttr"); attr != nil {
-			// Key writes through this field (or a local alias of it) by command.
-			return origin(attr.X, seen)
-		}
-		switch e := e.(type) {
-		case *ast.Ident:
-			return httpFlowNode{obj: guardVar(e, info)}
-		case *ast.CompositeLit, *ast.CallExpr:
-			return httpFlowNode{pos: e.Pos()}
-		}
-		return httpFlowNode{}
-	}
-	// Collect field writes before matching Cmd setups: an attribute can be
-	// mutated either before or after it is attached to the command.
-	for _, f := range files {
-		if strings.HasPrefix(fset.PositionFor(f.Pos(), false).Filename, "util/proc/") {
-			continue
-		}
-		for node := range ast.Preorder(f) {
-			n, ok := node.(*ast.AssignStmt)
-			if !ok || n.Tok != token.ASSIGN || len(n.Lhs) != len(n.Rhs) {
-				continue
+		case *ast.AssignStmt:
+			if n.Tok != token.ASSIGN {
+				return
 			}
 			for i, lhs := range n.Lhs {
-				sel := fieldOf(lhs, "syscall", "SysProcAttr", "Setpgid")
-				if sel == nil || !isTrue(n.Rhs[i]) {
-					continue
-				}
-				if attr := origin(sel.X, map[*types.Var]bool{}); attr.valid() {
-					groupAttrs[attr] = true
+				if sysProcSetpgid(guardVar(lhs, info)) && (len(n.Lhs) != len(n.Rhs) || !isFalse(n.Rhs[i])) {
+					record(lhs.Pos(), groupSetup)
 				}
 			}
-		}
-	}
-	for _, f := range files {
-		if strings.HasPrefix(fset.PositionFor(f.Pos(), false).Filename, "util/proc/") {
-			continue
-		}
-		for n := range ast.Preorder(f) {
-			switch n := n.(type) {
-			case *ast.AssignStmt:
-				if n.Tok != token.ASSIGN || len(n.Lhs) != len(n.Rhs) {
-					continue
-				}
-				for i, lhs := range n.Lhs {
-					if sel, ok := ast.Unparen(lhs).(*ast.SelectorExpr); ok {
-						field := guardVar(sel, info)
-						if field == nil || field.Pkg() == nil || field.Pkg().Path() != "os/exec" || (field.Name() != "SysProcAttr" && field.Name() != "Cancel") {
-							continue
-						}
-						if node := origin(sel.X, map[*types.Var]bool{}); node.valid() {
-							record(node, field, n.Rhs[i], sel.Pos())
-						}
-					}
-				}
-			case *ast.CompositeLit:
-				if namedGuardType(info.TypeOf(n), "os/exec", "Cmd") == nil {
-					continue
-				}
-				visitStructLiteral(n, info, func(field *types.Var, rhs ast.Expr) { record(httpFlowNode{pos: n.Pos()}, field, rhs, n.Pos()) })
+		case *ast.CallExpr:
+			if len(n.Args) == 2 && values.matches(n.Fun, false, func(e ast.Expr, _ func(ast.Expr) bool) bool {
+				return guardMember(guardIdent(e), info, "syscall") == "Kill"
+			}) && negativePID(n.Args[0]) {
+				record(n.Pos(), groupSignal)
 			}
 		}
-	}
-	var positions []token.Pos
-	for cmd, s := range setups {
-		if s.cancel.IsValid() && (s.setpgid || groupAttrs[cmd]) {
-			positions = append(positions, s.cancel)
-		}
-	}
-	slices.Sort(positions)
-	var findings []string
-	for _, pos := range positions {
-		findings = append(findings, fset.PositionFor(pos, false).String())
-	}
+	})
 	return findings
 }
 
@@ -432,40 +357,106 @@ func TestBoundedCmdSingleOwner(t *testing.T) {
 	walkTypedPackages(t, scanBoundedCmd)
 }
 
+func processFixtureImporter(t *testing.T) types.Importer {
+	t.Helper()
+	fset := token.NewFileSet()
+	decl, err := parser.ParseFile(fset, "util/proc/proc.go", `package proc
+import ("context"; "os"; "os/exec"; "time")
+func TermSignals() []os.Signal
+func BoundedCmd(context.Context, string, ...string) *exec.Cmd
+func IsolateCmd(*exec.Cmd) *exec.Cmd
+func IsolateGracefulCmd(*exec.Cmd, time.Duration) *exec.Cmd
+func StopGroup(int, <-chan struct{}, time.Duration)
+func DrainGroup(int, time.Duration)
+`, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	procPkg, _ := guardTypeCheck(t, fset, types.Config{Importer: sharedFixtureImporter}, guardProcPath, []*ast.File{decl})
+	return guardBuildImporter{external: sharedFixtureImporter, checked: map[string]*types.Package{guardProcPath: procPkg}}
+}
+
 func TestBoundedCmdSingleOwnerFixture(t *testing.T) {
 	t.Parallel()
 	const fixture = `package fixture
 import ("os/exec"; s "syscall")
-func run(cmd, other *exec.Cmd, pid int) {
- cmd.SysProcAttr = &s.SysProcAttr{Setpgid: true}
- cmd.Cancel = func() error { return s.Kill(-pid, s.SIGKILL) }
- other.Cancel = func() error { return s.Kill(-pid, s.SIGKILL) }
- isolated := &exec.Cmd{SysProcAttr: &s.SysProcAttr{Setpgid: true}}
- isolated.Cancel = func() error { return s.Kill(pid, s.SIGKILL) }
- term := &exec.Cmd{SysProcAttr: &s.SysProcAttr{Setpgid: true}}
- term.Cancel = func() error { return s.Kill(-pid, s.SIGTERM) }
- attrs := &s.SysProcAttr{Setpgid: true}
- a := &exec.Cmd{SysProcAttr: attrs}
- alias := a
- alias.Cancel = func() error { return s.Kill(-pid, s.SIGKILL) }
- _ = &exec.Cmd{SysProcAttr: attrs, Cancel: func() error { return s.Kill(-pid, s.SIGKILL) }}
+func makeAttr() *s.SysProcAttr { return &s.SysProcAttr{Setpgid: true} }
+func setAttr(a *s.SysProcAttr) { a.Setpgid = true }
+func killGroup(pid int) error { return s.Kill(-pid, s.SIGTERM) }
+type worker struct { cmd *exec.Cmd }
+func (w worker) setup(pid int) {
+ w.cmd.SysProcAttr = &s.SysProcAttr{Setpgid: true}
+ w.cmd.Cancel = func() error { return killGroup(pid) }
 }
-func field(cmd, other *exec.Cmd, pid int) {
- cmd.SysProcAttr = new(s.SysProcAttr)
- cmd.SysProcAttr.Setpgid = true
- cmd.Cancel = func() error { return s.Kill(-pid, s.SIGKILL) }
- other.Cancel = func() error { return s.Kill(-pid, s.SIGKILL) }
+func zeroMinus(pid int) { _ = s.Kill(0 - pid, s.SIGKILL) }
+func localTarget(pid int) {
+ const zero = 0
+ target := zero - pid
+ _ = s.Kill(target, s.SIGTERM)
 }
-func local(cmd, other *exec.Cmd, pid int) {
- attr := new(s.SysProcAttr)
- attr.Setpgid = true
- cmd.SysProcAttr = attr
- cmd.Cancel = func() error { return s.Kill(-pid, s.SIGKILL) }
- other.SysProcAttr = new(s.SysProcAttr)
- other.SysProcAttr.Setpgid = false
- other.Cancel = func() error { return s.Kill(-pid, s.SIGKILL) }
+const group = -42
+func constantTarget() { _ = s.Kill(group, s.SIGTERM) }
+type embedded struct { s.SysProcAttr }
+func (e *embedded) setup() { e.Setpgid = true }
+func singlePID(pid int) { _ = s.Kill(pid, s.SIGTERM) }
+func disabled(a *s.SysProcAttr) {
+ a.Setpgid = false
+ _ = s.SysProcAttr{Setpgid: false}
 }
 `
-	assertGuardFixture(t, "pkg/bounded.go", fixture, scanBoundedCmd, 5, 14, 15, 20, 27)
+	assertGuardFixture(t, "pkg/bounded.go", fixture, scanBoundedCmd, 3, 4, 5, 8, 11, 15, 18, 20)
 	assertGuardFixture(t, "util/proc/bounded.go", fixture, scanBoundedCmd)
+
+	const canonical = `package fixture
+import ("context"; "os/exec"; p "` + guardProcPath + `")
+func run(ctx context.Context, cmd *exec.Cmd, pid int, done <-chan struct{}) {
+ _ = p.BoundedCmd(ctx, "helper")
+ _ = p.IsolateCmd(cmd)
+ _ = p.IsolateGracefulCmd(cmd, 0)
+ p.StopGroup(pid, done, 0)
+ p.DrainGroup(pid, 0)
+}
+`
+	got := typedGuardFixture(t, fstest.MapFS{"pkg/shared.go": {Data: []byte(canonical)}}, processFixtureImporter(t), scanBoundedCmd)
+	if len(got) != 0 {
+		t.Fatalf("shared process operations flagged: %v", got)
+	}
+}
+
+func TestTermSignalsSingleOwnerFixture(t *testing.T) {
+	t.Parallel()
+	const fixture = `package fixture
+import ("context"; "os"; sig "os/signal"; s "syscall")
+func numeric(ch chan os.Signal, n int) { sig.Notify(ch, s.Signal(n)) }
+func noSignals(ch chan os.Signal) { sig.Notify(ch) }
+func first() []os.Signal { return []os.Signal{s.SIGHUP, os.Interrupt} }
+func second() []os.Signal { return []os.Signal{s.SIGQUIT, s.SIGTERM} }
+func split(ch chan os.Signal) { sig.Notify(ch, append(first(), second()...)...) }
+func array() [4]os.Signal { return [4]os.Signal{s.SIGQUIT, s.SIGTERM, os.Interrupt, s.SIGHUP} }
+var saved = array()
+func fromArray(ch chan os.Signal) { sig.Notify(ch, saved[:]...) }
+func direct(ctx context.Context) {
+ sig.NotifyContext(ctx, s.SIGQUIT, s.SIGTERM, os.Interrupt, s.SIGHUP)
+}
+func nonstandard(ch chan os.Signal) { sig.Notify(ch, s.SIGWINCH) }
+func duplicateInterrupt() []os.Signal { return []os.Signal{s.SIGHUP, s.SIGINT, os.Interrupt, s.SIGTERM} }
+func numericSet() []os.Signal { return []os.Signal{s.Signal(1), s.Signal(2), s.Signal(3), s.Signal(15)} }
+var indirect = sig.Notify
+`
+	assertGuardFixture(t, "pkg/signals.go", fixture, scanTermSignals, 7, 8, 9, 10, 11, 16, 3, 4, 7, 10, 12, 14, 17)
+	assertGuardFixture(t, "util/proc/signals.go", fixture, scanTermSignals)
+
+	const canonical = `package fixture
+import ("context"; "os"; sig "os/signal"; s "syscall"; p "` + guardProcPath + `")
+func direct(ch chan os.Signal, ctx context.Context) {
+ sig.Notify(ch, p.TermSignals()...)
+ sig.NotifyContext(ctx, p.TermSignals()...)
+}
+type uiTheme struct{}
+func (uiTheme) pickKeys(ch chan os.Signal) { sig.Notify(ch, s.SIGWINCH) }
+`
+	got := typedGuardFixture(t, fstest.MapFS{"cli/ui/ui.go": {Data: []byte(canonical)}}, processFixtureImporter(t), scanTermSignals)
+	if len(got) != 0 {
+		t.Fatalf("shared termination signals or picker resize flagged: %v", got)
+	}
 }

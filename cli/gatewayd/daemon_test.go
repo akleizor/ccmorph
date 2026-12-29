@@ -81,7 +81,7 @@ func TestDaemonSharesInstanceAcrossLeasesAndTracksOnlySessions(t *testing.T) {
 	writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://gw.test\napi_key=k\n")
 
 	var starts atomic.Int32
-	ds := NewServer(ServerConfig{StateDir: state, ProfileDirs: profiles, Supervised: true, StartInst: func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+	ds := NewServer(ServerConfig{StateDir: state, ProfileDirs: profiles, Supervised: true, StartInst: func(_ context.Context, o adapter.InstanceOptions) (*adapter.Instance, error) {
 		starts.Add(1)
 		return &adapter.Instance{Profile: o.Profile, Port: 41234}, nil
 	}})
@@ -141,7 +141,7 @@ func TestDaemonConfChangeStartsFreshInstanceAndDrainsOld(t *testing.T) {
 
 	var nextPort atomic.Int32
 	nextPort.Store(42000)
-	ds := NewServer(ServerConfig{StateDir: state, ProfileDirs: profiles, Supervised: true, StartInst: func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+	ds := NewServer(ServerConfig{StateDir: state, ProfileDirs: profiles, Supervised: true, StartInst: func(_ context.Context, o adapter.InstanceOptions) (*adapter.Instance, error) {
 		p := int(nextPort.Add(1))
 		return &adapter.Instance{Profile: o.Profile, Port: p}, nil
 	}})
@@ -174,7 +174,7 @@ func TestDaemonDrainHandsOverSocketWhileKeepingActiveLease(t *testing.T) {
 	_ = os.MkdirAll(profiles, 0o700)
 	writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://gw.test\napi_key=k\n")
 
-	ds1 := NewServer(ServerConfig{StateDir: state, ProfileDirs: profiles, StartInst: func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+	ds1 := NewServer(ServerConfig{StateDir: state, ProfileDirs: profiles, StartInst: func(_ context.Context, o adapter.InstanceOptions) (*adapter.Instance, error) {
 		return &adapter.Instance{Profile: o.Profile, Port: 43001}, nil
 	}})
 	ds1.control.idleDaemon = 0
@@ -197,7 +197,7 @@ func TestDaemonDrainHandsOverSocketWhileKeepingActiveLease(t *testing.T) {
 	case <-time.After(60 * time.Millisecond):
 	}
 
-	ds2 := NewServer(ServerConfig{StateDir: state, ProfileDirs: profiles, StartInst: func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+	ds2 := NewServer(ServerConfig{StateDir: state, ProfileDirs: profiles, StartInst: func(_ context.Context, o adapter.InstanceOptions) (*adapter.Instance, error) {
 		return &adapter.Instance{Profile: o.Profile, Port: 43002}, nil
 	}})
 	ds2.control.idleDaemon = 0
@@ -233,7 +233,7 @@ func TestDaemonHandoverDoesNotUnlinkReplacementSocket(t *testing.T) {
 			}
 			writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://gw.test\napi_key=k\n")
 
-			ds1 := NewServer(ServerConfig{StateDir: state, ProfileDirs: profiles, StartInst: func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+			ds1 := NewServer(ServerConfig{StateDir: state, ProfileDirs: profiles, StartInst: func(_ context.Context, o adapter.InstanceOptions) (*adapter.Instance, error) {
 				return &adapter.Instance{Profile: o.Profile, Port: 43001}, nil
 			}})
 			ds1.control.idleDaemon = 0
@@ -256,7 +256,7 @@ func TestDaemonHandoverDoesNotUnlinkReplacementSocket(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			ds2 := NewServer(ServerConfig{StateDir: state, ProfileDirs: profiles, StartInst: func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+			ds2 := NewServer(ServerConfig{StateDir: state, ProfileDirs: profiles, StartInst: func(_ context.Context, o adapter.InstanceOptions) (*adapter.Instance, error) {
 				return &adapter.Instance{Profile: o.Profile, Port: 43002}, nil
 			}})
 			ds2.control.idleDaemon = 0
@@ -304,7 +304,7 @@ func TestDaemonAutoIdleExitsWhenZeroLeases(t *testing.T) {
 	_ = os.MkdirAll(profiles, 0o700)
 	writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://gw.test\napi_key=k\n")
 
-	ds := NewServer(ServerConfig{StateDir: state, ProfileDirs: profiles, StartInst: func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+	ds := NewServer(ServerConfig{StateDir: state, ProfileDirs: profiles, StartInst: func(_ context.Context, o adapter.InstanceOptions) (*adapter.Instance, error) {
 		return &adapter.Instance{Profile: o.Profile, Port: 44001}, nil
 	}})
 	ds.control.idleDaemon = 200 * time.Millisecond
@@ -514,7 +514,7 @@ func TestDaemonAcquireProfileRetriesDifferentModelAfterFailure(t *testing.T) {
 	_ = os.MkdirAll(profiles, 0o700)
 	writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://gw.example\n"+"api_"+"key=k1\n")
 
-	ds := NewServer(ServerConfig{StateDir: state, ProfileDirs: profiles, Supervised: true, StartInst: func(opts adapter.InstanceOptions) (*adapter.Instance, error) {
+	ds := NewServer(ServerConfig{StateDir: state, ProfileDirs: profiles, Supervised: true, StartInst: func(_ context.Context, opts adapter.InstanceOptions) (*adapter.Instance, error) {
 		if opts.Model == "bad-model" {
 			return nil, errors.New("model 'bad-model' is unusable")
 		}
@@ -522,10 +522,10 @@ func TestDaemonAcquireProfileRetriesDifferentModelAfterFailure(t *testing.T) {
 	}})
 	defer ds.Close()
 
-	if _, _, err := ds.AcquireProfile("gw", "bad-model", "session", 1); err == nil {
+	if _, _, err := ds.AcquireProfile(t.Context(), "gw", "bad-model", "session", 1); err == nil {
 		t.Fatal("expected bad-model acquire to fail")
 	}
-	id, port, err := ds.AcquireProfile("gw", "good-model", "session", 2)
+	id, port, err := ds.AcquireProfile(t.Context(), "gw", "good-model", "session", 2)
 	if err != nil || port != "43210" {
 		t.Fatalf("good-model retry = (%d, %q, %v), want port 43210", id, port, err)
 	}
@@ -873,7 +873,7 @@ func runDaemonTestHelper() int {
 	profileDirs := fs.String("profile-dirs", "", "")
 	_ = fs.Parse(args[1:])
 
-	ds := NewServer(ServerConfig{StateDir: *stateDir, ProfileDirs: *profileDirs, StartInst: func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+	ds := NewServer(ServerConfig{StateDir: *stateDir, ProfileDirs: *profileDirs, StartInst: func(_ context.Context, o adapter.InstanceOptions) (*adapter.Instance, error) {
 		return &adapter.Instance{Profile: o.Profile, Port: 44302}, nil
 	}})
 	if id := os.Getenv("CCMORPH_TEST_DAEMON_BIN_ID"); id != "" {
@@ -957,7 +957,7 @@ func TestConcurrentAcquireVsIdleExpire(t *testing.T) {
 			}
 			writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://gw.test\napi_"+"key=k\n")
 
-			ds := NewServer(ServerConfig{StateDir: state, ProfileDirs: profiles, StartInst: func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+			ds := NewServer(ServerConfig{StateDir: state, ProfileDirs: profiles, StartInst: func(_ context.Context, o adapter.InstanceOptions) (*adapter.Instance, error) {
 				time.Sleep(5 * time.Millisecond)
 				return &adapter.Instance{Profile: o.Profile, Port: 44301}, nil
 			}})
@@ -1073,7 +1073,7 @@ func TestConcurrentAcquireVsIdleExpire(t *testing.T) {
 			_ = daemonclient.SendDaemonDrain(daemonclient.DaemonSocketPath(state))
 		})
 
-		ds1 := NewServer(ServerConfig{StateDir: state, ProfileDirs: profiles, StartInst: func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+		ds1 := NewServer(ServerConfig{StateDir: state, ProfileDirs: profiles, StartInst: func(_ context.Context, o adapter.InstanceOptions) (*adapter.Instance, error) {
 			return &adapter.Instance{Profile: o.Profile, Port: 44301}, nil
 		}})
 		ds1.control.binID = binID
@@ -1267,7 +1267,7 @@ func TestDaemonCloseGracefulShutdownAndTimeoutFallback(t *testing.T) {
 
 		entered := make(chan struct{})
 		release := make(chan struct{})
-		ds := NewServer(ServerConfig{StateDir: state, ProfileDirs: profiles, Supervised: true, StartInst: func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+		ds := NewServer(ServerConfig{StateDir: state, ProfileDirs: profiles, Supervised: true, StartInst: func(_ context.Context, o adapter.InstanceOptions) (*adapter.Instance, error) {
 			close(entered)
 			<-release
 			return &adapter.Instance{Profile: o.Profile, Port: 44401}, nil
@@ -1345,7 +1345,7 @@ func TestDaemonCloseGracefulShutdownAndTimeoutFallback(t *testing.T) {
 		unblock := make(chan struct{})
 		defer close(unblock)
 
-		ds := NewServer(ServerConfig{StateDir: state, ProfileDirs: profiles, Supervised: true, StartInst: func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+		ds := NewServer(ServerConfig{StateDir: state, ProfileDirs: profiles, Supervised: true, StartInst: func(_ context.Context, o adapter.InstanceOptions) (*adapter.Instance, error) {
 			close(entered)
 			<-unblock
 			return &adapter.Instance{Profile: o.Profile, Port: 44402}, nil
@@ -1477,7 +1477,7 @@ func TestDaemonHandlersValidationAndEvict(t *testing.T) {
 	_ = os.MkdirAll(profiles, 0o700)
 	writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://gw.test\napi_key=k\n")
 
-	ds := NewServer(ServerConfig{StateDir: state, ProfileDirs: "", Supervised: true, StartInst: func(o adapter.InstanceOptions) (*adapter.Instance, error) {
+	ds := NewServer(ServerConfig{StateDir: state, ProfileDirs: "", Supervised: true, StartInst: func(_ context.Context, o adapter.InstanceOptions) (*adapter.Instance, error) {
 		switch o.Model {
 		case "refused-model":
 			return nil, &adapter.RefusalError{Refused: true, Message: "refused by test"}
@@ -1526,7 +1526,7 @@ func TestDaemonHandlersValidationAndEvict(t *testing.T) {
 	}
 
 	// Acquire + evict via client endpoint.
-	id, port, err := ds.AcquireProfile("gw", "m1", "session", 1234)
+	id, port, err := ds.AcquireProfile(t.Context(), "gw", "m1", "session", 1234)
 	if err != nil || port != "41111" {
 		t.Fatalf("AcquireProfile: (%d, %q, %v)", id, port, err)
 	}
@@ -1535,7 +1535,7 @@ func TestDaemonHandlersValidationAndEvict(t *testing.T) {
 	ds.ReleaseLease(99999) // releasing unknown id is a no-op
 
 	// Invalid profile name rejected.
-	if _, _, err := ds.AcquireProfile("../bad", "m", "session", 1); err == nil {
+	if _, _, err := ds.AcquireProfile(t.Context(), "../bad", "m", "session", 1); err == nil {
 		t.Fatal("expected invalid profile name error")
 	}
 	// Refusal error surfaces refused=true in /lease NDJSON.
@@ -1544,7 +1544,7 @@ func TestDaemonHandlersValidationAndEvict(t *testing.T) {
 		t.Fatalf("expected refused lease, got ok=%v refused=%v", ok, lease.Refused)
 	}
 	// Zero port from startInst returns error.
-	if _, _, err := ds.AcquireProfile("gw", "m2", "session", 556); err == nil || !strings.Contains(err.Error(), "named no port") {
+	if _, _, err := ds.AcquireProfile(t.Context(), "gw", "m2", "session", 556); err == nil || !strings.Contains(err.Error(), "named no port") {
 		t.Fatalf("expected named no port error, got %v", err)
 	}
 }

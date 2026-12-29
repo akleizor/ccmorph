@@ -63,7 +63,7 @@ type daemonProfile struct {
 	name    string
 	model   string
 	stamp   ConfStamp
-	once    sync.Once
+	started chan struct{}
 	inst    *adapter.Instance
 	err     error
 	at      time.Time
@@ -89,7 +89,7 @@ type Server struct {
 	profileDirs string
 	supervised  bool
 	logf        func(format string, args ...any)
-	startInst   func(adapter.InstanceOptions) (*adapter.Instance, error)
+	startInst   func(context.Context, adapter.InstanceOptions) (*adapter.Instance, error)
 
 	mu          sync.Mutex
 	control     controlState
@@ -226,7 +226,7 @@ type ServerConfig struct {
 	ProfileDirs   string
 	Supervised    bool
 	Logf          func(string, ...any)
-	StartInst     func(adapter.InstanceOptions) (*adapter.Instance, error)
+	StartInst     func(context.Context, adapter.InstanceOptions) (*adapter.Instance, error)
 	coreID        string
 }
 
@@ -274,8 +274,9 @@ func NewServer(cfg ServerConfig) *Server {
 	}
 	d.routes = NewTargetCache(TargetCacheConfig{
 		StateDir: cfg.StateDir, ProfileDirs: cfg.ProfileDirs, Core: cfg.Core, CoreVersion: cfg.CoreVersion,
-		AnthropicBase: cfg.AnthropicBase, Gateway: d.resolveGatewayPick,
+		AnthropicBase: cfg.AnthropicBase,
 	})
+	d.routes.gateway = d.resolveGatewayPick
 	d.routes.onZeroInFlight = d.routesIdle
 	return d
 }
@@ -569,7 +570,8 @@ func profileNeedsRestart(dp *daemonProfile, model string, stamp ConfStamp) bool 
 	if dp == nil || dp.stamp != stamp {
 		return true
 	}
-	if dp.err != nil && (dp.model != model || time.Since(dp.at) > FailureKept) {
+	if dp.err != nil && (dp.model != model || time.Since(dp.at) > FailureKept ||
+		errors.Is(dp.err, context.Canceled) || errors.Is(dp.err, context.DeadlineExceeded)) {
 		return true
 	}
 	return dp.inst != nil && !dp.inst.Alive()
@@ -607,31 +609,46 @@ func (d *Server) checkoutProfileLocked(name, model, role string, launcherPID int
 	return dp, id, closeOld, nil
 }
 
-func (d *Server) ensureProfileStarted(dp *daemonProfile, name, model string) {
-	dp.once.Do(func() {
-		inst, startErr := d.startInst(adapter.InstanceOptions{
-			Profile:     name,
-			Model:       model,
-			StateDir:    d.stateDir,
-			ProfileDirs: d.profileDirs,
-			Logf:        d.logf,
-		})
-		d.mu.Lock()
-		if d.control.closed {
-			d.mu.Unlock()
-			if inst != nil {
-				inst.Close()
-			}
-			return
-		}
-		dp.inst, dp.err, dp.at = inst, startErr, time.Now()
+func (d *Server) ensureProfileStarted(ctx context.Context, dp *daemonProfile) {
+	d.mu.Lock()
+	if done := dp.started; done != nil {
 		d.mu.Unlock()
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+		return
+	}
+	done := make(chan struct{})
+	dp.started = done
+	d.mu.Unlock()
+	defer close(done)
+
+	inst, startErr := d.startInst(ctx, adapter.InstanceOptions{
+		Profile:     dp.name,
+		Model:       dp.model,
+		StateDir:    d.stateDir,
+		ProfileDirs: d.profileDirs,
+		Logf:        d.logf,
 	})
+	d.mu.Lock()
+	if d.control.closed {
+		d.mu.Unlock()
+		if inst != nil {
+			inst.Close()
+		}
+		return
+	}
+	dp.inst, dp.err, dp.at = inst, startErr, time.Now()
+	d.mu.Unlock()
 }
 
 // AcquireProfile obtains a lease on an in-process adapter instance for name,
 // starting or restarting it when the profile conf changed or died.
-func (d *Server) AcquireProfile(name, model, role string, launcherPID int) (uint64, string, error) {
+func (d *Server) AcquireProfile(ctx context.Context, name, model, role string, launcherPID int) (uint64, string, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, "", err
+	}
 	stamp, err := d.statProfileStamp(name)
 	if err != nil {
 		return 0, "", err
@@ -647,7 +664,7 @@ func (d *Server) AcquireProfile(name, model, role string, launcherPID int) (uint
 		closeOld.Close()
 	}
 
-	d.ensureProfileStarted(dp, name, model)
+	d.ensureProfileStarted(ctx, dp)
 
 	d.mu.Lock()
 	closed := d.control.closed
@@ -656,6 +673,10 @@ func (d *Server) AcquireProfile(name, model, role string, launcherPID int) (uint
 	if closed {
 		d.ReleaseLease(id)
 		return 0, "", errDaemonDraining
+	}
+	if err := ctx.Err(); err != nil {
+		d.ReleaseLease(id)
+		return 0, "", err
 	}
 	if startErr != nil {
 		d.ReleaseLease(id)

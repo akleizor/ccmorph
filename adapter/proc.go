@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -33,6 +34,8 @@ func logf(format string, a ...any) {
 // adapterRun owns the exit status and the resources of one standalone launch.
 type adapterRun struct {
 	exitCh    chan int
+	signalCtx context.Context
+	stopping  atomic.Bool
 	exiting   atomic.Bool
 	cleanupMu sync.Mutex
 	cleanups  []func()
@@ -74,6 +77,25 @@ func (run *adapterRun) exit(code int) {
 		run.exitCh <- code
 	}
 	runtime.Goexit()
+}
+
+func (run *adapterRun) signalContext() context.Context {
+	if run.signalCtx != nil {
+		return run.signalCtx
+	}
+	return context.Background()
+}
+
+func (run *adapterRun) shutdown(cleanup func()) func(int) {
+	var once sync.Once
+	return func(code int) {
+		once.Do(func() {
+			run.stopping.Store(true)
+			cleanup()
+			run.exit(code)
+		})
+		runtime.Goexit()
+	}
 }
 
 func (run *adapterRun) die(format string, a ...any) {
@@ -381,14 +403,27 @@ func startShim(o shim.Options, env map[string]string) (*proc, error) {
 	// The stock adapter never enters shim.Main, so closed-day compaction starts
 	// here too; its lock serializes this start against a report's (#513).
 	shim.MoveFlatRowsAsync()
-	p := &proc{done: make(chan struct{}), stop: func() { shutdownServer(srv, defaultInstanceShutdownTimeout); _ = ln.Close() }}
+	return serveShim(srv, ln, func() time.Duration { return defaultInstanceShutdownTimeout }, func(err error) {
+		logf("shim serve failed: %v", err)
+	}), nil
+}
+
+// serveShim publishes exit only once both Serve and the drain have finished.
+func serveShim(srv *http.Server, ln net.Listener, timeout func() time.Duration, logErr func(error)) *proc {
+	p := &proc{done: make(chan struct{})}
+	drain := sync.OnceFunc(func() { _ = shim.Shutdown(srv, ln, timeout()) })
+	p.stop = func() {
+		drain()
+		<-p.done
+	}
 	go func() {
 		defer close(p.done)
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logf("shim serve failed: %v", err)
+			logErr(err)
 		}
+		drain()
 	}()
-	return p, nil
+	return p
 }
 
 // Tether is the `ccmorph-core tether <adapter-pid> <state-dir>` body. Its stdin

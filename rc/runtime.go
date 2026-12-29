@@ -6,12 +6,7 @@ import (
 	"time"
 )
 
-// Runtime is the per-invocation dependency surface for the optional RC
-// extension. One Runtime is built per RC invocation: it snapshots the logical
-// install paths and state/config/edges/logs roots, and carries the output
-// writers, clock and environment lookup future RC code uses instead of
-// process globals. The package has no init or mutable package state, so
-// ordinary ccmorph commands are unaffected.
+// runtimeInstall holds the executable and installation paths for one RC invocation.
 type runtimeInstall struct {
 	Executable   string
 	Here         string
@@ -20,6 +15,12 @@ type runtimeInstall struct {
 	ResolvedCore string
 }
 
+// Runtime is the per-invocation dependency surface for the optional RC
+// extension. One Runtime is built per RC invocation: it snapshots the logical
+// install paths and state/config/edges/logs roots, and carries the output
+// writers, clock and environment lookup future RC code uses instead of
+// process globals. The package has no init or mutable package state, so
+// ordinary ccmorph commands are unaffected.
 type Runtime struct {
 	Stdout io.Writer
 	Stderr io.Writer

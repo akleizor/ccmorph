@@ -888,7 +888,7 @@ func (u *unmaskStream) readline() ([]byte, error) {
 	return line, nil
 }
 
-// delta is the event's text delta: its index, field and text.
+// deltaOf is the event's text delta: its index, field and text.
 func deltaOf(ev [][]byte) (line int, d *doc, index int, field, text string, ok bool) {
 	for i, l := range ev {
 		_, payload, _, isData := dataPayload(l)

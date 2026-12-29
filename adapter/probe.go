@@ -705,7 +705,7 @@ func (p *prober) outputCapImpl(ctx context.Context, base, key, model, dialect st
 	return &n
 }
 
-// reasons is true only when unrequested thinking can also be disabled
+// reasonsImpl is true only when unrequested thinking can also be disabled
 // safely (kimi-k3 pathology, 2026-08-16): always-thinking models reject the
 // control and must retain native behavior. Any probe failure answers false.
 func (p *prober) reasonsImpl(ctx context.Context, base, key, model string) bool {
@@ -730,7 +730,7 @@ func (p *prober) reasonsImpl(ctx context.Context, base, key, model string) bool 
 	return postJSONContext(ctx, ctxwindow.APIURL(base, "/v1/messages"), request, headers) != nil
 }
 
-// recycles is true when the upstream mints deterministic tool_use ids (the
+// recyclesImpl is true when the upstream mints deterministic tool_use ids (the
 // same id on two independent responses). Any probe failure answers false, and
 // an id that is not a string is a shaky reading too: comparing two decoded
 // JSON objects with == panics.

@@ -758,11 +758,11 @@ func TestOldDefaultChatCacheRowIsReclassified(t *testing.T) { // test_old_defaul
 
 func TestWatchSignalsHandlesSIGQUIT(t *testing.T) {
 	if os.Getenv("ADAPTER_WATCH_SIGQUIT_HELPER") == "1" {
-		done := make(chan int, 1)
-		stop := watchSignals(func(code int) { done <- code })
+		ctx, stop := watchAdapterSignals()
 		defer stop()
 		fmt.Println("READY")
-		os.Exit(<-done)
+		<-ctx.Done()
+		os.Exit(0)
 	}
 	cmd := exec.Command(os.Args[0], "-test.run=^TestWatchSignalsHandlesSIGQUIT$")
 	cmd.Env = append(os.Environ(), "ADAPTER_WATCH_SIGQUIT_HELPER=1")
@@ -1473,7 +1473,7 @@ func TestShimEnvAssemblesRouteQuirksAndInbound(t *testing.T) {
 func TestWaitReadyEndsOnTheProbeTheChildOrTheDeadline(t *testing.T) {
 	// An answer on the first probe ends the wait: no failure, no shutdown.
 	probes := 0
-	waitReady(&cliArgs{}, func(int) { t.Error("an answered endpoint must not shut the launch down") },
+	waitReady(context.Background(), &cliArgs{}, func(int) { t.Error("an answered endpoint must not shut the launch down") },
 		&proc{}, func() bool { probes++; return true },
 		func(bool) { t.Error("an answered endpoint is not a failure") })
 	if probes != 1 {
@@ -1486,7 +1486,7 @@ func TestWaitReadyEndsOnTheProbeTheChildOrTheDeadline(t *testing.T) {
 	close(dead)
 	var reported = true
 	code, did := exits(t, func(run *adapterRun) {
-		waitReady(&cliArgs{}, run.exit, &proc{done: dead},
+		waitReady(context.Background(), &cliArgs{}, run.exit, &proc{done: dead},
 			func() bool { t.Error("the probe ran after the child had exited"); return true },
 			func(exited bool) { reported = exited })
 	})
@@ -1499,7 +1499,7 @@ func TestWaitReadyEndsOnTheProbeTheChildOrTheDeadline(t *testing.T) {
 	swap(t, &readyTimeout, time.Duration(0)) // the deadline is born passed; no clock is waited on
 	reported = true
 	code, did = exits(t, func(run *adapterRun) {
-		waitReady(&cliArgs{}, run.exit, &proc{},
+		waitReady(context.Background(), &cliArgs{}, run.exit, &proc{},
 			func() bool { return false },
 			func(exited bool) { reported = exited })
 	})
@@ -1550,7 +1550,7 @@ func TestLaunchShimOwnsTheOrderAndTheEnv(t *testing.T) {
 	stdio := captureStdio(t)
 	var shimSlot atomic.Pointer[proc]
 	code, did := exits(t, func(run *adapterRun) {
-		launchShim(a, shimLaunch{
+		run.launchShim(a, shimLaunch{
 			opts:   shim.Options{Port: port},
 			route:  map[string]any{"profile": "demo"},
 			extras: map[string]string{"CCMORPH_USER_AGENT": "ua"},

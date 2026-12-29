@@ -13,12 +13,12 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 	"unicode"
 
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // ExternalDriverSpec is the versioned, external process contract.
@@ -260,11 +260,13 @@ func (s *ExternalDriverSpec) verifyLogin(ctx context.Context, bin string) bool {
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(s.CheckTimeoutSec)*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, s.VerifyLoginArgs...)
-	// Give the driver a chance to reap helpers in separate process groups.
-	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
-	cmd.WaitDelay = 5 * time.Second
+	proc.IsolateGracefulCmd(cmd, 5*time.Second)
 	cmd.Env = profile.ChildEnv(os.Environ(), nil, s.launch.EnvPrefixes)
-	return cmd.Run() == nil
+	err := cmd.Run()
+	if cmd.Process != nil {
+		proc.DrainGroup(cmd.Process.Pid, 0)
+	}
+	return err == nil
 }
 
 // Match the executable and static argv before using the scratch operand as

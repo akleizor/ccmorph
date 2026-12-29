@@ -159,7 +159,7 @@ func TestOrphanedShimStopsEvenWithActiveRequest(t *testing.T) {
 	case err := <-request:
 		t.Fatalf("request did not reach handler: %v", err)
 	}
-	if err := shutdownShim(srv); !errors.Is(err, context.DeadlineExceeded) {
+	if err := Shutdown(srv, ln, shimShutdownTimeout); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected stalled request to force close, got %v", err)
 	}
 	select {

@@ -40,17 +40,19 @@ re-export it.
   `Unknown`: a process watching its parent, or a reaper of disposable files,
   as gone; a check that would delete or tear down state a live session may
   still use as alive. The same package defines shared termination signals
-  (`TermSignals`), process-group teardown (`StopGroup`, `DrainGroup`), and
-  bounded, cancellation-isolated commands. `IsolateCmd` puts an already-built
-  `exec.Cmd` in its own process group, kills that group on cancellation, and
-  caps post-exit output pipe drains at 500 ms. `BoundedCmd` builds a
-  context-bound command through it, and `Run`, `RunOutput`, and
-  `RunCombinedOutput` use `BoundedCmd`. Long-lived supervised commands set
-  `Setpgid` directly. `quota/refresh` and `translator/bridge` use
-  `proc.StopGroup`, which calls `proc.DrainGroup` to clear surviving group
-  members. `router/dispatch` sets `Setpgid` directly and handles group teardown
-  itself: it sends SIGTERM on cancellation and SIGKILL after the command returns
-  if the context was cancelled.
+  (`TermSignals`), process-group teardown (`StopGroup`, `DrainGroup`,
+  `WaitGroupGone`), and bounded, cancellation-isolated commands. `IsolateCmd`
+  puts an already-built `exec.Cmd` in its own process group, kills that group
+  on cancellation, and caps post-exit output pipe drains at 500 ms.
+  `IsolateGracefulCmd` sends SIGTERM to the group on cancellation and gives
+  the child a bounded grace period. Callers follow it with `proc.DrainGroup`
+  after the command returns to clear surviving group members. `BoundedCmd`
+  builds a context-bound command through `IsolateCmd`; `Run`, `RunOutput`, and
+  `RunCombinedOutput` use `BoundedCmd` and drain surviving group members.
+  Callers that manage teardown explicitly set `Setpgid` directly for both
+  short-lived and long-lived supervised commands. Examples include
+  `util/agymodel`, `adapter/adapter`, `quota/refresh`, `translator/bridge`, and
+  `shim/catalogue`, which use `proc.StopGroup` or `proc.DrainGroup`.
 - `profile.ParseConf` (not a leaf: `profile` imports only leaves, and every
   conf reader can reach it): the one line syntax of a profile conf. A line is
   empty, a `#` comment, or `key=value` with no CR, a key with no whitespace,
@@ -77,8 +79,11 @@ reach each other's copy. It must take those callers in the same change.
 - Go AST single-owner guards in `cmd/ccmorph-core/arch_guards_test.go`
   (`TestLivenessProbeSingleOwner`, `TestFlockSingleOwner`,
   `TestShellQuoteSingleOwner`, `TestClaudeHomeSingleOwner`,
-  `TestSettingsFileNamesSingleOwner`, `TestWindowMarkerSingleOwner`) prevent
-  duplicate leaf rules outside their owning packages. Where a rule depends
+  `TestSettingsFileNamesSingleOwner`, `TestWindowMarkerSingleOwner`) and
+  `cmd/ccmorph-core/process_guards_test.go` (`TestTermSignalsSingleOwner`,
+  `TestBoundedCmdSingleOwner`) prevent duplicate leaf rules outside their owning
+  packages. `TestNoPureForwardingWrappers` in `arch_guards_test.go` prevents
+  wrappers that merely forward to the owning function. Where a rule depends
   on what a name denotes, use `go/types` to resolve it rather than relying
   on its spelling. The separate `TestPsGraceIsDecidedOnlyInPsOutput` guard in
   `util/psgrace_guard_test.go` checks ownership of pipe grace.

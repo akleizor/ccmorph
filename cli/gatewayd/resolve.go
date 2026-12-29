@@ -265,8 +265,8 @@ func resolveNonGatewayTarget(ctx context.Context, typ string, env []string, t ag
 	}
 }
 
-func (d *Server) resolveGatewayPick(t agentproxy.Target, pick agentproxy.Pick) (agentproxy.Target, func() bool, error) {
-	leaseID, port, err := d.AcquireProfile(pick.Word, AdapterModelHint(t, pick), daemonclient.RoleSubagent, 0)
+func (d *Server) resolveGatewayPick(ctx context.Context, t agentproxy.Target, pick agentproxy.Pick) (agentproxy.Target, func() bool, error) {
+	leaseID, port, err := d.AcquireProfile(ctx, pick.Word, AdapterModelHint(t, pick), daemonclient.RoleSubagent, 0)
 	if err != nil {
 		return agentproxy.Target{}, nil, err
 	}

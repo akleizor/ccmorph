@@ -151,6 +151,13 @@ func TestBoundedHelpersReapDescendantsAndBoundWaits(t *testing.T) {
 	if err := cmd.Cancel(); err != nil {
 		t.Fatalf("Cancel before Start: %v", err)
 	}
+	gcmd := IsolateGracefulCmd(exec.CommandContext(context.Background(), "true"), time.Second)
+	if err := gcmd.Cancel(); err != nil {
+		t.Fatalf("IsolateGracefulCmd Cancel before Start: %v", err)
+	}
+	if gcmd.WaitDelay != time.Second || gcmd.SysProcAttr == nil || !gcmd.SysProcAttr.Setpgid {
+		t.Fatalf("IsolateGracefulCmd did not set Setpgid and grace WaitDelay")
+	}
 	if out, err := RunOutput(context.Background(), "/bin/sh", "-c", "printf ok"); err != nil || string(out) != "ok" {
 		t.Fatalf("RunOutput = (%q, %v), want (ok, nil)", out, err)
 	}

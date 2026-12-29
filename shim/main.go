@@ -230,11 +230,6 @@ func runShim(h Hooks, argv []string) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), proc.TermSignals()...)
 	defer stop()
-	routes := serverRoutes(srv)
-	if routes != nil {
-		routes.life.ctx, routes.life.cancel = context.WithCancel(ctx)
-		defer routes.life.cancel()
-	}
 	parentGone := watchShimParent(ctx, args.parentPID)
 	// Every shim start runs closed-day compaction in the background, so it
 	// never waits on a manual report (#513).
@@ -244,11 +239,11 @@ func runShim(h Hooks, argv []string) int {
 	go func() { result <- srv.Serve(ln) }()
 	select {
 	case err := <-result:
-		return fail(errors.Join(err, shutdownShim(srv)).Error())
+		return fail(errors.Join(err, Shutdown(srv, ln, shimShutdownTimeout)).Error())
 	case <-ctx.Done():
 	case <-parentGone:
 	}
-	stopErr := shutdownShim(srv)
+	stopErr := Shutdown(srv, ln, shimShutdownTimeout)
 	if err := <-result; !errors.Is(err, http.ErrServerClosed) {
 		return fail(errors.Join(err, stopErr).Error())
 	}
@@ -261,25 +256,24 @@ func runShim(h Hooks, argv []string) int {
 // An orphan must exit promptly even if a stream is still open.
 const shimShutdownTimeout = 500 * time.Millisecond
 
-func serverRoutes(srv *http.Server) *ModelRoutes {
-	if s, ok := srv.Handler.(*Server); ok {
-		return s.Routes
+// Shutdown cancels model preparation, drains active HTTP requests, and joins
+// any preparation still stopping its process group after a forced close.
+func Shutdown(srv *http.Server, ln net.Listener, timeout time.Duration) error {
+	s, _ := srv.Handler.(*Server)
+	if s != nil && s.Routes != nil {
+		s.Routes.life.cancel()
 	}
-	return nil
-}
-
-func shutdownShim(srv *http.Server) error {
-	routes := serverRoutes(srv)
-	if routes != nil && routes.life.cancel != nil {
-		routes.life.cancel()
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), shimShutdownTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	err := srv.Shutdown(ctx)
 	if err != nil {
 		err = errors.Join(err, srv.Close())
 	}
-	routes.waitForPreparation()
+	_ = ln.Close()
+	if s != nil {
+		s.Routes.Close()
+		s.CloseIdleConnections()
+	}
 	return err
 }
 

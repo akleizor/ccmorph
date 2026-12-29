@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -83,18 +84,18 @@ func newDaemonServer(stateDir, profileDirs string, supervised bool, logf func(st
 	d := &daemonServer{}
 	d.Server = gatewayd.NewServer(gatewayd.ServerConfig{
 		StateDir: stateDir, ProfileDirs: profileDirs, Supervised: supervised, Logf: logf,
-		StartInst: func(opts adapter.InstanceOptions) (*adapter.Instance, error) {
+		StartInst: func(ctx context.Context, opts adapter.InstanceOptions) (*adapter.Instance, error) {
 			if d.startInst != nil {
 				return d.startInst(opts)
 			}
-			return adapter.StartInstance(opts)
+			return adapter.StartInstance(ctx, opts)
 		},
 	})
 	return d
 }
 
 func (d *daemonServer) acquireProfile(name, model, role string, launcherPID int) (uint64, string, error) {
-	return d.Server.AcquireProfile(name, model, role, launcherPID)
+	return d.Server.AcquireProfile(context.Background(), name, model, role, launcherPID)
 }
 
 func (d *daemonServer) releaseLease(id uint64) {

@@ -90,7 +90,7 @@ func TestStartInstanceTranslatedInProcessAndDynamicEnsureModel(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	inst, err := StartInstance(InstanceOptions{
+	inst, err := StartInstance(t.Context(), InstanceOptions{
 		Profile:     "gw",
 		Model:       "model-a",
 		StateDir:    state,
@@ -183,7 +183,7 @@ func TestStartInstanceConcurrentMultiProfile(t *testing.T) {
 		wg.Add(1)
 		go func(idx int, prof, model string) {
 			defer wg.Done()
-			inst, err := StartInstance(InstanceOptions{
+			inst, err := StartInstance(t.Context(), InstanceOptions{
 				Profile:     prof,
 				Model:       model,
 				StateDir:    state,
@@ -237,7 +237,7 @@ func TestInstanceAliveDoesNotBlockDuringEnsureModel(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(state, "gw.conf"), []byte(conf), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	inst, err := StartInstance(InstanceOptions{Profile: "gw", Model: "m-old", StateDir: state, ProfileDirs: profiles})
+	inst, err := StartInstance(t.Context(), InstanceOptions{Profile: "gw", Model: "m-old", StateDir: state, ProfileDirs: profiles})
 	if err != nil {
 		t.Fatalf("StartInstance: %v", err)
 	}
@@ -297,13 +297,13 @@ func TestInstanceClassificationFailureIsolation(t *testing.T) {
 					writeFile(t, filepath.Join(state, p.name+".conf"), "type=apikey\nbase_url="+p.base+"\napi_key="+p.key+"\n", 0o600)
 				}
 				opts := InstanceOptions{Profile: "p1", Model: "good", StateDir: state, ProfileDirs: profiles}
-				a, err := StartInstance(opts)
+				a, err := StartInstance(t.Context(), opts)
 				if err != nil {
 					t.Fatal(err)
 				}
 				defer a.Close()
 				opts.Profile = "p2"
-				b, err := StartInstance(opts)
+				b, err := StartInstance(t.Context(), opts)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -415,7 +415,7 @@ func TestEnsureModelCancellation(t *testing.T) {
 			defer initial.Close()
 			state := t.TempDir()
 			writeFile(t, filepath.Join(state, "gw.conf"), "type=apikey\nbase_url="+initial.URL+"\napi_key=key\n", 0o600)
-			inst, err := StartInstance(InstanceOptions{Profile: "gw", Model: "old", StateDir: state, ProfileDirs: filepath.Join(state, "profiles")})
+			inst, err := StartInstance(t.Context(), InstanceOptions{Profile: "gw", Model: "old", StateDir: state, ProfileDirs: filepath.Join(state, "profiles")})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -516,7 +516,7 @@ func TestStartInstanceTurnKeepsUsageRowsOutOfHomeState(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	inst, err := StartInstance(InstanceOptions{Profile: "gw", Model: "model-a", StateDir: state, ProfileDirs: profiles})
+	inst, err := StartInstance(t.Context(), InstanceOptions{Profile: "gw", Model: "model-a", StateDir: state, ProfileDirs: profiles})
 	if err != nil {
 		t.Fatalf("StartInstance: %v", err)
 	}
@@ -580,7 +580,7 @@ func TestInstanceTranslatorServeErrorLoggedAndMarksDead(t *testing.T) {
 
 	var mu sync.Mutex
 	var logs []string
-	inst, err := StartInstance(InstanceOptions{
+	inst, err := StartInstance(t.Context(), InstanceOptions{
 		Profile:     "gw",
 		Model:       "model-a",
 		StateDir:    state,
@@ -644,7 +644,7 @@ func TestInstanceCloseGracefulShutdownAndBoundedFallback(t *testing.T) {
 		_ = os.MkdirAll(profiles, 0o700)
 		writeFile(t, filepath.Join(state, "gw.conf"), "type=apikey\nbase_url="+gw.URL+"\napi_"+"key=sk-drain\n", 0o600)
 
-		inst, err := StartInstance(InstanceOptions{Profile: "gw", Model: "m1", StateDir: state, ProfileDirs: profiles})
+		inst, err := StartInstance(t.Context(), InstanceOptions{Profile: "gw", Model: "m1", StateDir: state, ProfileDirs: profiles})
 		if err != nil {
 			t.Fatalf("StartInstance: %v", err)
 		}
@@ -721,7 +721,7 @@ func TestInstanceCloseGracefulShutdownAndBoundedFallback(t *testing.T) {
 		_ = os.MkdirAll(profiles, 0o700)
 		writeFile(t, filepath.Join(state, "gw.conf"), "type=apikey\nbase_url="+gw.URL+"\napi_"+"key=sk-bound\n", 0o600)
 
-		inst, err := StartInstance(InstanceOptions{Profile: "gw", Model: "m1", StateDir: state, ProfileDirs: profiles})
+		inst, err := StartInstance(t.Context(), InstanceOptions{Profile: "gw", Model: "m1", StateDir: state, ProfileDirs: profiles})
 		if err != nil {
 			t.Fatalf("StartInstance: %v", err)
 		}
@@ -762,4 +762,111 @@ func TestInstanceCloseGracefulShutdownAndBoundedFallback(t *testing.T) {
 		}
 		<-reqDone
 	})
+}
+
+func audit18InstanceOptions(t *testing.T, upstream string) InstanceOptions {
+	t.Helper()
+	state := t.TempDir()
+	writeFile(t, filepath.Join(state, "gw.conf"), "type="+"apikey\nbase_url="+upstream+"\napi_"+"key=k\n", 0o600)
+	return InstanceOptions{Profile: "gw", Model: "known", StateDir: state}
+}
+
+func TestInstanceAudit18CloseCancelsAndJoinsEnsureProbe(t *testing.T) {
+	gw := fakeChatGateway(t, []string{"known"}, "k")
+	defer gw.Close()
+	inst, err := StartInstance(t.Context(), audit18InstanceOptions(t, gw.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inst.Close()
+	entered, canceled, returned := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	ctx, cancel := context.WithTimeout(t.Context(), ensureSignalTimeout)
+	defer cancel()
+	inst.translation.prober.inventory = func(probeCtx context.Context, _, _ string, _ *http.Client) ([]any, []string, error) {
+		defer close(returned)
+		close(entered)
+		select {
+		case <-probeCtx.Done():
+			close(canceled)
+			return nil, nil, probeCtx.Err()
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		}
+	}
+	ensured := make(chan error, 1)
+	go func() { ensured <- inst.ensureModel(t.Context(), "new") }()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("ensure probe did not start")
+	}
+	closed := make(chan struct{})
+	go func() { inst.Close(); close(closed) }()
+	select {
+	case <-closed:
+	case <-ctx.Done():
+		t.Fatal("Close did not cancel and join the probe")
+	}
+	select {
+	case <-returned:
+	default:
+		t.Fatal("Close returned before the probe finished")
+	}
+	select {
+	case <-canceled:
+	default:
+		t.Fatal("Close did not cancel the probe context")
+	}
+	if !inst.ensureMu.TryLock() {
+		t.Fatal("Close returned before ensureModel released the probe lock")
+	}
+	inst.ensureMu.Unlock()
+	if err := <-ensured; !errors.Is(err, context.Canceled) {
+		t.Fatalf("ensureModel returned %v, want cancellation", err)
+	}
+}
+
+func TestInstanceAudit18StartupContextCancelsProbe(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), ensureSignalTimeout)
+	defer cancel()
+	probeCtx, cancelProbe := context.WithCancel(ctx)
+	defer cancelProbe()
+	entered, canceled := make(chan struct{}), make(chan struct{})
+	gw := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		close(entered)
+		select {
+		case <-r.Context().Done():
+			close(canceled)
+		case <-ctx.Done():
+		}
+	}))
+	defer gw.Close()
+	opts := audit18InstanceOptions(t, gw.URL)
+	started := make(chan error, 1)
+	go func() {
+		inst, err := StartInstance(probeCtx, opts)
+		inst.Close()
+		started <- err
+	}()
+	select {
+	case <-entered:
+	case err := <-started:
+		t.Fatalf("StartInstance returned before probing: %v", err)
+	case <-ctx.Done():
+		t.Fatal("startup probe did not reach the upstream")
+	}
+	cancelProbe()
+	select {
+	case err := <-started:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("StartInstance returned %v, want cancellation", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("StartInstance did not return after cancellation")
+	}
+	select {
+	case <-canceled:
+	case <-ctx.Done():
+		t.Fatal("startup probe was not canceled upstream")
+	}
 }

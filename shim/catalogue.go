@@ -364,12 +364,13 @@ func newModelRoutes(raw string, client *http.Client) (*ModelRoutes, error) {
 	default:
 		return nil, fmt.Errorf("CCMORPH_MODEL_ROUTE: timeout missing")
 	}
+	lifeCtx, lifeCancel := context.WithCancel(context.Background())
 	r := &ModelRoutes{
 		guarded: spec.Guarded, known: map[string]bool{}, modelMap: spec.ModelMap, keySHA256: spec.Key,
 		timeout:   time.Duration((seconds + 5) * float64(time.Second)),
 		catalogue: newCatalogue(spec.Upstream, spec.ModelsURL, client),
 		upstream:  spec.Upstream,
-		life:      ensureLifecycle{lock: make(chan struct{}, 1)},
+		life:      ensureLifecycle{lock: make(chan struct{}, 1), ctx: lifeCtx, cancel: lifeCancel},
 	}
 	for _, m := range spec.Models {
 		r.known[m] = true
@@ -550,9 +551,6 @@ func (r *ModelRoutes) ensure(d *doc, key string, requested *string, path string)
 
 func (r *ModelRoutes) prepareModel(model string) string {
 	parent := r.life.ctx
-	if parent == nil {
-		parent = context.Background()
-	}
 	select {
 	case r.life.lock <- struct{}{}:
 	case <-parent.Done():
@@ -576,12 +574,13 @@ func (r *ModelRoutes) prepareModel(model string) string {
 	return r.runAdapter(ctx, model)
 }
 
-// waitForPreparation joins the current preparation after lifecycle cancellation.
+// Close cancels the route and joins the current preparation.
 // The slot is held until runAdapter has reaped its process group.
-func (r *ModelRoutes) waitForPreparation() {
-	if r == nil || r.life.lock == nil {
+func (r *ModelRoutes) Close() {
+	if r == nil {
 		return
 	}
+	r.life.cancel()
 	r.life.lock <- struct{}{}
 	<-r.life.lock
 }

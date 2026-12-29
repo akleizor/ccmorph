@@ -2914,6 +2914,13 @@ func (g *httpServerFlow) recordCall(call *ast.CallExpr, scope, parent ast.Node, 
 		g.recordServerCall(call, fn.Name(), scope, parent)
 		return
 	}
+	// shim.Shutdown is checked directly when walkTypedPackages scans package shim
+	// (bounded context.WithTimeout + Close fallback); recognize calls passing an
+	// *http.Server into it across package boundaries.
+	if fn.Pkg() != nil && fn.Pkg().Path() == "github.com/akleizor/ccmorph/shim" && fn.Name() == "Shutdown" && len(call.Args) > 0 && isHTTPServer(g.info.TypeOf(call.Args[0])) {
+		g.addEdge(g.nodeOf(call.Args[0]), httpShutdownSink, call.Pos(), nil)
+		return
+	}
 	params, ok := g.params[fn]
 	if !ok {
 		return
