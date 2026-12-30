@@ -52,8 +52,12 @@ type usageTapReader struct {
 	pending                         func(string, int64, int64, int64, int64)
 	receipt                         *TapReceipt
 	sse, gz, refused, invalid, done bool
+	cr                              bool // last read ended on a bare CR: drop a leading LF
 	left                            int64
 	buf                             []byte
+	eventName                       []byte
+	dataBuf                         []byte
+	hasData                         bool
 	once                            sync.Once
 	seen                            wireObserved
 }
@@ -115,35 +119,118 @@ func (u *usageTapReader) Read(p []byte) (int, error) {
 }
 
 func (u *usageTapReader) Close() error {
+	if u.sse && !u.done && !u.invalid {
+		u.flushEvent()
+	}
 	// Partial counters still count against a monthly cap, never as a refund.
 	u.report(false)
 	return u.ReadCloser.Close()
 }
 
+// sseEventField returns the event type carried by an SSE "event:" line.
+func sseEventField(line []byte) ([]byte, bool) {
+	line = bytes.TrimRight(line, "\r\n")
+	if !bytes.HasPrefix(line, []byte("event:")) {
+		return nil, bytes.Equal(line, []byte("event"))
+	}
+	return bytes.TrimSpace(line[len("event:"):]), true
+}
+
+func failClosedSSEEvent(name []byte) bool {
+	return bytes.Equal(name, []byte("error")) || bytes.Equal(name, []byte("response.failed")) || bytes.Equal(name, []byte("response.incomplete"))
+}
+
+func (u *usageTapReader) scanLine(line []byte) {
+	if len(bytes.TrimRight(line, "\r\n")) == 0 {
+		u.flushEvent()
+		return
+	}
+	if name, ok := sseEventField(line); ok {
+		u.eventName = append(u.eventName[:0], name...)
+		return
+	}
+	_, payload, _, ok := dataPayload(line)
+	if !ok {
+		return
+	}
+	if !u.hasData {
+		u.dataBuf = append(u.dataBuf[:0], payload...)
+		u.hasData = true
+		return
+	}
+	if len(u.dataBuf)+1+len(payload) > maxJSONCapture {
+		u.invalid = true
+		return
+	}
+	u.dataBuf = append(u.dataBuf, '\n')
+	u.dataBuf = append(u.dataBuf, payload...)
+}
+
+func (u *usageTapReader) flushEvent() {
+	name, data, hasData := u.eventName, u.dataBuf, u.hasData
+	u.eventName, u.dataBuf, u.hasData = u.eventName[:0], u.dataBuf[:0], false
+	if failClosedSSEEvent(name) {
+		u.invalid = true
+		return
+	}
+	if hasData {
+		u.event(bytes.TrimSpace(data))
+	}
+}
+
+// scan frames SSE lines the way the relay's parser does: a line ends at
+// CRLF, LF or a bare CR. A CR ending a read is a line end at once; a leading
+// LF on the next read is the second half of that CRLF and is dropped, never
+// read as a blank line ending the event early.
 func (u *usageTapReader) scan(chunk []byte) {
 	for len(chunk) > 0 && !u.done && !u.invalid {
-		line, rest, whole := bytes.Cut(chunk, []byte{'\n'})
-		if len(u.buf)+len(line) > maxJSONCapture {
-			u.invalid = true
+		if u.cr {
+			u.cr = false
+			if chunk[0] == '\n' {
+				chunk = chunk[1:]
+				continue
+			}
+		}
+		i := bytes.IndexAny(chunk, "\r\n")
+		if i < 0 {
+			if len(u.buf)+len(chunk) > maxJSONCapture {
+				u.invalid = true
+				return
+			}
+			u.buf = append(u.buf, chunk...)
 			return
 		}
-		if !whole {
-			u.buf = append(u.buf, line...)
+		line := chunk[:i]
+		if len(u.buf)+len(line) > maxJSONCapture {
+			u.invalid = true
 			return
 		}
 		if len(u.buf) > 0 {
 			line = append(u.buf, line...)
 			u.buf = nil
 		}
-		_, payload, _, ok := dataPayload(line)
-		if ok {
-			u.event(bytes.TrimSpace(payload))
+		if chunk[i] == '\r' {
+			if i == len(chunk)-1 {
+				u.scanLine(line)
+				u.cr = true
+				return
+			}
+			if chunk[i+1] == '\n' {
+				chunk = chunk[i+2:]
+			} else {
+				chunk = chunk[i+1:]
+			}
+		} else {
+			chunk = chunk[i+1:]
 		}
-		chunk = rest
+		u.scanLine(line)
 	}
 }
 
 func (u *usageTapReader) event(data []byte) {
+	if len(data) == 0 {
+		return // empty-data SSE keepalive, not a malformed event
+	}
 	if bytes.Equal(data, []byte("[DONE]")) {
 		u.report(true)
 		return
@@ -199,9 +286,13 @@ func (u *usageTapReader) finish() {
 		return
 	}
 	if u.sse {
-		// A final data line need not end in a newline, but must be terminal.
-		if _, payload, _, ok := dataPayload(u.buf); ok {
-			u.event(bytes.TrimSpace(payload))
+		// A final line need not end in a newline, but must be terminal.
+		if len(u.buf) > 0 {
+			u.scanLine(u.buf)
+			u.buf = nil
+		}
+		if !u.invalid {
+			u.flushEvent()
 		}
 		return
 	}
