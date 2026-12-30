@@ -7,33 +7,13 @@ import (
 	"testing"
 )
 
-func TestRCVerbsKeepOnlyProcStarted(t *testing.T) {
-	verbs := RCVerbs()
-	if verbs["rc-proc-started"] == nil {
-		t.Error("RCVerbs must register rc-proc-started")
-	}
-	delete(verbs, "rc-proc-started")
-	if RCVerbs()["rc-proc-started"] == nil {
-		t.Fatal("mutating a returned map changed the next registration")
-	}
-	for verb := range RCVerbs() {
-		if verb != "rc-proc-started" {
-			t.Errorf("RCVerbs registers retired verb %q", verb)
-		}
-	}
-}
-
 // TestRCProcStartedSaysWhetherItKnows: the route watcher reads an exit of 1 as
 // "no start I can name", the one answer its caller expects when ProcStarted
 // cannot read a process start.
 func TestRCProcStartedSaysWhetherItKnows(t *testing.T) {
-	verb := RCVerbs()["rc-proc-started"]
-	if verb == nil {
-		t.Fatal("RCVerbs has no rc-proc-started")
-	}
 	call := func(args ...string) (int, string) {
 		var out, errw strings.Builder
-		rc := verb(args, strings.NewReader(""), &out, &errw)
+		rc := RCProcStarted(args, strings.NewReader(""), &out, &errw)
 		return rc, out.String()
 	}
 	own := os.Getpid()

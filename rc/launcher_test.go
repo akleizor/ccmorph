@@ -117,8 +117,6 @@ func TestNativeEdgePublishesAndTakesSwitch(t *testing.T) {
 		switch args[0] {
 		case "_route_env":
 			return CoreResult{Stdout: "ANTHROPIC_API_KEY=" + launcherEndpointKey + "\nANTHROPIC_BASE_URL=http://" + upstream.Addr().String() + "\nANTHROPIC_DEFAULT_SONNET_MODEL=test-sonnet\n"}, nil
-		case "_backend_env":
-			return CoreResult{Stdout: "ANTHROPIC_API_KEY\nANTHROPIC_BASE_URL\n"}, nil
 		case "cli":
 			if len(args) == 4 && args[1] == "get" {
 				return CoreResult{Stdout: `{"tiers":{"sonnet":"test-sonnet"}}`}, nil
@@ -384,8 +382,6 @@ func TestNativeRCChild(t *testing.T) {
 			switch args[0] {
 			case "_env":
 				return CoreResult{Stdout: "CLAUDE_CONFIG_DIR=" + os.Getenv("CCMORPH_NATIVE_TEST_ACCOUNT") + "\n"}, nil
-			case "_backend_env":
-				return CoreResult{Stdout: "ANTHROPIC_API_KEY\n"}, nil
 			case "cli":
 				if slices.Equal(args, []string{"cli", "_plugin_dirs"}) {
 					return CoreResult{Stdout: "/test/plugins\n"}, nil

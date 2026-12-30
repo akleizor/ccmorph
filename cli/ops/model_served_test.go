@@ -188,7 +188,7 @@ func TestContextServedGivesUpOnARouteThatDoesNotAnswer(t *testing.T) {
 		srv := listingServer(t, `{"data":[{"id":"served-target"}]}`, 200, func(r *http.Request) {
 			seen = append(seen, r.Clone(r.Context()))
 		})
-		if body, ok := modelsListing(srv, "k", io.Discard); !ok || !strings.Contains(body, "served-target") {
+		if body, ok := modelsListing(srv, "k"); !ok || !strings.Contains(body, "served-target") {
 			t.Fatalf("modelsListing = %q %v", body, ok)
 		}
 		if got := ContextServed("served-target", "apikey", srv, "", "k"); got != ServedYes {
@@ -262,7 +262,7 @@ func TestModelsListingRequestShape(t *testing.T) {
 		return stubReply{status: 200, body: `{"has_more":true,"data":[{"id":"alpha-chat"}]}`}
 	})
 	useProxyEnv(t, p.URL)
-	body, ok := modelsListing("http://proxy.invalid", "test-key", io.Discard)
+	body, ok := modelsListing("http://proxy.invalid", "test-key")
 	if !ok || !strings.Contains(body, "alpha-chat") {
 		t.Fatalf("the first catalogue page must stay usable: %q %v", body, ok)
 	}
@@ -337,7 +337,10 @@ func TestModelsAnswerReadsTheRefusedStatus(t *testing.T) {
 			} else {
 				base = listingServer(t, catalogue, c.status, nil)
 			}
-			body, status, _, ok := modelsAnswer(base, "test-key", false)
+			body, status, why, ok := ModelsAnswerWhy(base, "test-key")
+			if want := "connection refused"; c.closed && !strings.Contains(why, want) {
+				t.Errorf("why = %q, want %q", why, want)
+			}
 			if ok != c.wantOK || status != c.wantStatus {
 				t.Fatalf("got ok=%v status=%d, want ok=%v status=%d", ok, status, c.wantOK, c.wantStatus)
 			}

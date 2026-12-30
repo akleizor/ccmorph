@@ -947,10 +947,15 @@ func TestMain(m *testing.M) {
 			}
 		}
 	}
-	if os.Getenv("CCMORPH_TEST_HOLD_USERS") != "" && len(os.Args) > 1 && os.Args[1] == "util" {
-		os.Exit(util.MainWithVerbs(os.Args[2:], os.Stdin, os.Stdout, io.Discard, map[string]util.Verb{
-			"bridge-start": bridge.NewBridgeStartVerb(adapter.GatewayHooks()),
-		}))
+	if os.Getenv("CCMORPH_TEST_HOLD_USERS") != "" && len(os.Args) > 2 && os.Args[1] == "util" {
+		switch os.Args[2] {
+		case "route-hold":
+			os.Exit(util.RouteHold(os.Args[3:], os.Stdin, os.Stdout, io.Discard))
+		case "bridge-start":
+			os.Exit(bridge.NewBridgeStartVerb(adapter.GatewayHooks())(os.Args[3:], os.Stdin, os.Stdout, io.Discard))
+		default:
+			os.Exit(2)
+		}
 	}
 	// Resolve bundled manifests exactly as an installed binary does.
 	lib, err := filepath.Abs("../lib")

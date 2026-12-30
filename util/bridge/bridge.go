@@ -35,7 +35,7 @@ import (
 // NewBridgeStartVerb builds `util bridge-start <profile> <cliproxyapi> <auth dir> <log>`:
 // run a provider profile's bridge on a loopback port with a fresh inbound key
 // and print PID=, PORT=, KEY= and TMPDIR= once it serves. The bridge is left
-// running; bridge-stop retires it.
+// running; ownership passes to the caller.
 func NewBridgeStartVerb(hooks GatewayHooks) util.Verb {
 	return func(args []string, _ io.Reader, out, errw io.Writer) int {
 		return bridgeStart(args, out, errw, hooks)

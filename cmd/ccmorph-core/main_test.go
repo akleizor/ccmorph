@@ -15,7 +15,6 @@ import (
 
 	"github.com/akleizor/ccmorph/adapter"
 	"github.com/akleizor/ccmorph/cli"
-	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/paths"
 )
@@ -145,20 +144,22 @@ func TestBridgeIdentityAndLookup(t *testing.T) {
 	}
 }
 
-func TestExtraUtilVerbs(t *testing.T) {
+func TestUtilVerbs(t *testing.T) {
 	isolateCoreEnvironment(t)
-	verbs := extraUtilVerbs()
 	for _, tc := range []struct{ name, errw string }{
+		{"", "usage: ccmorph-core util <verb> ...\n"},
+		{"route-hold", "usage: ccmorph-core util route-hold <users-file> [--exit-on-stdin-eof [--subagent]]\n"},
 		{"bridge-start", ""},
 		{"claude-session", ""},
 		{"rc-proc-started", "usage: ccmorph-core util rc-proc-started <pid>\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var errw bytes.Buffer
-			if verbs[tc.name] == nil {
-				t.Fatalf("missing extra handler %q", tc.name)
+			var args []string
+			if tc.name != "" {
+				args = []string{tc.name}
 			}
-			if got := util.MainWithVerbs([]string{tc.name}, nil, io.Discard, &errw, verbs); got != 2 || errw.String() != tc.errw {
+			if got := utilMain(args, nil, io.Discard, &errw); got != 2 || errw.String() != tc.errw {
 				t.Errorf("%s with missing arguments = (%d, %q), want (2, %q)", tc.name, got, &errw, tc.errw)
 			}
 		})
@@ -226,9 +227,48 @@ func TestRetiredRCVerbsAreRejected(t *testing.T) {
 	} {
 		t.Run(tc.verb, func(t *testing.T) {
 			argv := append([]string{tc.verb}, tc.args...)
-			if got := util.MainWithVerbs(argv, strings.NewReader(tc.in), io.Discard, io.Discard, extraUtilVerbs()); got != 2 {
-				t.Errorf("util.MainWithVerbs(%q) = %d, want 2 (retired verb)", argv, got)
+			if got := utilMain(argv, strings.NewReader(tc.in), io.Discard, io.Discard); got != 2 {
+				t.Errorf("utilMain(%q) = %d, want 2 (retired verb)", argv, got)
 			}
 		})
+	}
+}
+
+// SLIM-03: `util profile-read` and `util profile-env` left with the zsh launch
+// that read them (SLIM-02). The words answer like any other unknown verb:
+// usage on stderr, exit 2, stdout silent — even in a v0.4.3 launcher's
+// 5-operand form (#137).
+func TestLegacyProfileVerbsAnswerUsage(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	for _, verb := range []string{"profile-read", "profile-env"} {
+		for _, args := range [][]string{
+			{verb, dir, "gone", "0", "PL", "ML"},
+			{verb, dir, "gone", "0"},
+			{verb, dir, "gone"},
+		} {
+			var out, errw bytes.Buffer
+			if got := utilMain(args, nil, &out, &errw); got != 2 {
+				t.Errorf("%v = %d, want 2", args, got)
+			}
+			if !strings.HasPrefix(errw.String(), "usage: ccmorph-core util") {
+				t.Errorf("%v answered stderr %q, want the usage line", args, errw.String())
+			}
+			if out.Len() != 0 {
+				t.Errorf("%v wrote %q to stdout, want nothing", args, out.String())
+			}
+		}
+	}
+}
+
+// TestRetiredInstallerUtilVerbsAreRejected ensures the shell-era installer
+// verbs removed in SLIM-13 stay off the `util` dispatch table now that the
+// installer calls Go helpers in-process.
+func TestRetiredInstallerUtilVerbsAreRejected(t *testing.T) {
+	t.Parallel()
+	for _, verb := range []string{"normalize-plugin-index", "compinit-runs", "fpath-bound"} {
+		if got := utilMain([]string{verb}, nil, io.Discard, io.Discard); got != 2 {
+			t.Errorf("utilMain(%q) = %d, want 2 (retired verb)", verb, got)
+		}
 	}
 }

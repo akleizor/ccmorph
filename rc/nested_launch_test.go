@@ -115,15 +115,11 @@ func TestNestedBridgeLaunch(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			home, state, base := nestedHome(t, library, proxy, ca)
-			rc := nestedEnvSession(t, binary, base)
 			routeEnv := tc.routeEnv
 			if routeEnv == nil {
 				routeEnv = gatewayEnv
 			}
-			env, err := rc.SessionEnv(ctx, base, routeEnv, false, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
+			env := BuildSessionEnv(base, routeEnv, false, nil)
 			maps.Copy(env, map[string]string{
 				"HTTPS_PROXY": nestedProxy, "NO_PROXY": "localhost,127.0.0.1,::1", "NODE_EXTRA_CA_CERTS": "/edge/mitm-ca.pem",
 			})

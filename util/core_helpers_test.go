@@ -1,9 +1,7 @@
 package util
 
 import (
-	"bytes"
 	"context"
-	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -12,7 +10,7 @@ import (
 	"testing"
 )
 
-func TestLaunchAndMainHelpers(t *testing.T) {
+func TestLaunchHelpers(t *testing.T) {
 	for _, base := range []string{"", "https://api.anthropic.com", "https://api.anthropic.com/"} {
 		if !NativeBase(base) {
 			t.Errorf("NativeBase(%q) = false, want true", base)
@@ -34,26 +32,6 @@ func TestLaunchAndMainHelpers(t *testing.T) {
 			t.Fatalf("HTTPS_PROXY=%q https_proxy=%q: got %d, %v, want %q", c.upper, c.lower, p, ok, c.want)
 		}
 	}
-	var out, errw bytes.Buffer
-	if rc := MainWithVerbs(nil, nil, &out, &errw, nil); rc != 2 {
-		t.Fatalf("empty args rc=%d", rc)
-	}
-	hello := map[string]Verb{"hello": func(args []string, _ io.Reader, out, _ io.Writer) int {
-		_, _ = io.WriteString(out, strings.Join(args, ","))
-		return 0
-	}}
-	if rc := MainWithVerbs([]string{"hello", "a", "b"}, nil, &out, &errw, hello); rc != 0 || out.String() != "a,b" {
-		t.Fatalf("extra verb rc=%d out=%q", rc, out.String())
-	}
-	func() { // the duplicate-verb panic must not unwind past the rest of the test
-		defer func() {
-			if r := recover(); r == nil {
-				t.Fatal("duplicate verb did not panic")
-			}
-		}()
-		noop := func([]string, io.Reader, io.Writer, io.Writer) int { return 0 }
-		MainWithVerbs([]string{"route-hold"}, nil, io.Discard, io.Discard, map[string]Verb{"route-hold": noop})
-	}()
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)

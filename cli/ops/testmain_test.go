@@ -16,7 +16,7 @@ import (
 
 func TestMain(m *testing.M) {
 	if users := os.Getenv("CCMORPH_TEST_HOLD_USERS"); users != "" {
-		os.Exit(util.MainWithVerbs([]string{"route-hold", users}, nil, os.Stdout, io.Discard, nil))
+		os.Exit(util.RouteHold([]string{users}, nil, os.Stdout, io.Discard))
 	}
 	lib, err := filepath.Abs("../../lib")
 	if err != nil {

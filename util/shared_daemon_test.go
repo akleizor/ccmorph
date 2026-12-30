@@ -100,7 +100,7 @@ func TestSharedDaemonReleaseContextDropsHoldOnMutexDeadlineAudit21(t *testing.T)
 
 func TestRouteHoldSIGQUITExitsCleanlyAndReleasesLock(t *testing.T) {
 	if p := os.Getenv("CCMORPH_ROUTE_HOLD_HELPER"); p != "" {
-		os.Exit(routeHold([]string{p}, nil, os.Stdout, os.Stderr))
+		os.Exit(RouteHold([]string{p}, nil, os.Stdout, os.Stderr))
 	}
 	usersPath := filepath.Join(t.TempDir(), "prov.users")
 	cmd := exec.Command(os.Args[0], "-test.run=^TestRouteHoldSIGQUITExitsCleanlyAndReleasesLock$")

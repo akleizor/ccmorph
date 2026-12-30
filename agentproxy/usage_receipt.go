@@ -101,19 +101,13 @@ func (p *Proxy) wireReceipt(d *decision) *shim.TapReceipt {
 		if !d.edge.inference || d.edge.account || (d.target != nil && d.target.RecordsUsage) {
 			return nil
 		}
-		reqModel := d.receipt.requestedModel
-		if reqModel == "" {
-			reqModel = d.edge.served.model
+		tags := d.receipt.tags
+		tags.session = firstNonEmpty(tags.session, d.edge.session)
+		model := d.receipt.requestedModel
+		if model == "" {
+			model = d.edge.served.model
 		}
-		return &shim.TapReceipt{
-			Profile:        d.billedProfile,
-			Pricing:        receiptPricing(d.target, d.origin),
-			RequestedModel: reqModel,
-			Session:        firstNonEmpty(d.receipt.tags.session, d.edge.session),
-			Task:           d.receipt.tags.task,
-			Parent:         d.receipt.tags.parent,
-			Attempt:        d.receipt.tags.attempt,
-		}
+		return tapReceipt(d.billedProfile, receiptPricing(d.target, d.origin), model, tags)
 	}
 	if !d.receipt.inference {
 		return nil
@@ -125,28 +119,24 @@ func (p *Proxy) wireReceipt(d *decision) *shim.TapReceipt {
 	} else if p.opts.OriginRecordsUsage {
 		return nil
 	}
-	return &shim.TapReceipt{
-		Profile:        d.billedProfile,
-		Pricing:        receiptPricing(d.target, d.origin),
-		RequestedModel: d.receipt.requestedModel,
-		Session:        d.receipt.tags.session,
-		Task:           d.receipt.tags.task,
-		Parent:         d.receipt.tags.parent,
-		Attempt:        d.receipt.tags.attempt,
-	}
+	return tapReceipt(d.billedProfile, receiptPricing(d.target, d.origin), d.receipt.requestedModel, d.receipt.tags)
 }
 
 func gatewayReceipt(d *gatewayDecision) *shim.TapReceipt {
 	if !d.inference || d.target.RecordsUsage || d.profile == "" {
 		return nil
 	}
+	return tapReceipt(d.profile, receiptPricing(&d.target, nil), d.requestedModel, d.tags)
+}
+
+func tapReceipt(profile, pricing, model string, tags receiptTags) *shim.TapReceipt {
 	return &shim.TapReceipt{
-		Profile:        d.profile,
-		Pricing:        receiptPricing(&d.target, nil),
-		RequestedModel: d.requestedModel,
-		Session:        d.tags.session,
-		Task:           d.tags.task,
-		Parent:         d.tags.parent,
-		Attempt:        d.tags.attempt,
+		Profile:        profile,
+		Pricing:        pricing,
+		RequestedModel: model,
+		Session:        tags.session,
+		Task:           tags.task,
+		Parent:         tags.parent,
+		Attempt:        tags.attempt,
 	}
 }

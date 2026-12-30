@@ -14,7 +14,6 @@ import (
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/proc"
-	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // RouteEnvKeys returns the behavioral endpoint flags carried from a route
@@ -52,10 +51,6 @@ func isModelEnvKey(key string) bool {
 
 func isRouteEnvKey(key string) bool {
 	return slices.Contains(RouteEnvKeys(), key)
-}
-
-func isProxyEnvKey(key string) bool {
-	return slices.Contains(profile.ProxyEnv(), key)
 }
 
 // CoreResult holds the captured output of one ccmorph-core invocation.
@@ -115,16 +110,13 @@ type profileJSONEntry struct {
 }
 
 // EnvSession is the per-invocation environment and profile-tier state for RC.
-// It owns scoped caches (strip-env keys, profile JSON snapshots, and route
-// tier memos) with no package-level mutable globals.
+// It owns profile JSON snapshots and route tier memos.
 type EnvSession struct {
 	CorePath string
 	BaseEnv  []string
 	Runner   CoreRunner
 	Log      func(string)
 
-	stripKeys      []string
-	stripLoaded    bool
 	profileJSON    map[string]profileJSONEntry
 	routeTiers     map[string]map[string]string
 	routeModelMaps map[string]map[string]string
@@ -175,33 +167,6 @@ func (s *EnvSession) runCore(ctx context.Context, timeout time.Duration, argv0 s
 	return s.runner()(ctx, s.CorePath, argv0, args, env)
 }
 
-// StripEnv returns ccmorph's backend/credential key list (read once per
-// EnvSession from `ccmorph _backend_env` with CCMORPH_DOCTOR_READONLY=1 so
-// profile/envkeys.go remains the sole owner) plus the proxy URL keys.
-func (s *EnvSession) StripEnv(ctx context.Context) ([]string, error) {
-	if s.stripLoaded {
-		return slices.Clone(s.stripKeys), nil
-	}
-	env := wire.WithEnvVar(s.baseEnvSlice(), "CCMORPH_DOCTOR_READONLY", "1")
-	res, err := s.runCore(ctx, 90*time.Second, "ccmorph", []string{"_backend_env", ""}, env)
-	if err != nil {
-		return nil, fmt.Errorf("ccmorph _backend_env failed: %w", err)
-	}
-	var names []string
-	for _, tok := range strings.Fields(res.Stdout) {
-		if wire.IsEnvName(tok) {
-			names = append(names, tok)
-		}
-	}
-	if res.ExitCode != 0 || len(names) == 0 {
-		return nil, fmt.Errorf("ccmorph _backend_env failed: %s", strings.TrimSpace(res.Stderr))
-	}
-	names = append(names, profile.ProxyEnv()...)
-	s.stripKeys = names
-	s.stripLoaded = true
-	return slices.Clone(names), nil
-}
-
 // ProfileEnv invokes `ccmorph <cmd> <profile>` (defaulting cmd to "_env", with
 // a 180s timeout for "_route_env" and 90s otherwise) and parses its KEY=VALUE
 // output lines using Python splitlines semantics.
@@ -235,26 +200,17 @@ func (s *EnvSession) ResolveRoute(ctx context.Context, profileName string) (map[
 	return s.ProfileEnv(ctx, profileName, "_route_env")
 }
 
-// AdapterEnv filters base by removing backend/credential keys from StripEnv
-// while preserving proxy URL keys so the adapter dials through the caller's proxy.
-func (s *EnvSession) AdapterEnv(ctx context.Context, base map[string]string) (map[string]string, error) {
-	strip, err := s.StripEnv(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return BuildAdapterEnv(base, strip), nil
-}
-
-// BuildAdapterEnv is the pure filter behind AdapterEnv: removes keys in
-// stripKeys unless the key is a proxy URL key.
-func BuildAdapterEnv(base map[string]string, stripKeys []string) map[string]string {
+// BuildAdapterEnv removes backend and credential keys but keeps the caller's
+// proxy URLs so the adapter can dial through them.
+func BuildAdapterEnv(base map[string]string) map[string]string {
+	stripKeys := profile.BackendEnv()
 	stripSet := make(map[string]struct{}, len(stripKeys))
 	for _, k := range stripKeys {
 		stripSet[k] = struct{}{}
 	}
 	out := make(map[string]string, len(base))
 	for k, v := range base {
-		if _, stripped := stripSet[k]; !stripped || isProxyEnvKey(k) {
+		if _, stripped := stripSet[k]; !stripped {
 			out[k] = v
 		}
 	}
@@ -283,17 +239,8 @@ func (s *EnvSession) PluginDirs(ctx context.Context, env map[string]string) (str
 	return trimmed, nil
 }
 
-// SessionEnv builds the RC session environment via StripEnv and BuildSessionEnv.
-func (s *EnvSession) SessionEnv(ctx context.Context, base, routeEnv map[string]string, routeModels bool, tierOverrides map[string]string) (map[string]string, error) {
-	strip, err := s.StripEnv(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return BuildSessionEnv(base, strip, routeEnv, routeModels, tierOverrides), nil
-}
-
 // BuildSessionEnv assembles a session's environment:
-//   - strips inherited backend/credential/proxy keys in stripKeys
+//   - strips inherited backend/credential/proxy keys
 //   - carries ROUTE_ENV behavioral flags from routeEnv
 //   - disables live tether (CLAUDE_CODE_TETHER_LIVE=0) and sets adapter defaults
 //     only when the key is absent (matching Python dict.setdefault)
@@ -301,7 +248,8 @@ func (s *EnvSession) SessionEnv(ctx context.Context, base, routeEnv map[string]s
 //   - applies explicit tierOverrides for valid modelid tier aliases
 //   - exports the effective ROUTE_ENV entries in CCMORPH_EDGE_ROUTE_ENV so
 //     nested launches under the loopback edge proxy inherit them.
-func BuildSessionEnv(base map[string]string, stripKeys []string, routeEnv map[string]string, routeModels bool, tierOverrides map[string]string) map[string]string {
+func BuildSessionEnv(base, routeEnv map[string]string, routeModels bool, tierOverrides map[string]string) map[string]string {
+	stripKeys := append(profile.BackendEnv(), profile.ProxyEnv()...)
 	stripSet := make(map[string]struct{}, len(stripKeys))
 	for _, k := range stripKeys {
 		stripSet[k] = struct{}{}

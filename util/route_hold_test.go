@@ -34,10 +34,10 @@ func waitGone(pid int, d time.Duration) bool {
 // "security" on PATH (GH-830); either variable alone runs no test differently.
 func TestMain(m *testing.M) {
 	if users := os.Getenv("CCMORPH_TEST_HOLD_USERS"); users != "" {
-		os.Exit(routeHold([]string{users}, nil, os.Stdout, io.Discard))
+		os.Exit(RouteHold([]string{users}, nil, os.Stdout, io.Discard))
 	}
 	if len(os.Args) > 2 && os.Args[1] == "util" && os.Args[2] == "route-hold" {
-		os.Exit(routeHold(os.Args[3:], os.Stdin, os.Stdout, os.Stderr))
+		os.Exit(RouteHold(os.Args[3:], os.Stdin, os.Stdout, os.Stderr))
 	}
 	lib, err := filepath.Abs("../lib") // resolve bundled manifests as an installed binary does
 	if err != nil {

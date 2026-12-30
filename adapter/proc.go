@@ -182,12 +182,10 @@ func (run *adapterRun) readInboundToken(path string) string {
 	return token
 }
 
-// proc is a child process, or (cmd nil) the shim served inside this process, with
-// its exit observable from several goroutines.
+// proc owns the in-process shim's shutdown and completion signal.
 type proc struct {
-	cmd  *exec.Cmd
 	done chan struct{}
-	stop func() // in-process only: ends the server
+	stop func()
 }
 
 func (p *proc) exited() bool {
@@ -199,72 +197,14 @@ func (p *proc) exited() bool {
 	}
 }
 
-func (p *proc) code() int {
-	if p.cmd == nil {
-		return 1 // a server that stopped serving on its own is a failure
-	}
-	return p.cmd.ProcessState.ExitCode()
-}
-
-func (p *proc) terminate() {
-	if p.cmd == nil {
+func (p *proc) shutdown() {
+	if p != nil && !p.exited() {
 		p.stop()
-		return
-	}
-	p.cmd.Process.Signal(syscall.SIGTERM)
-}
-
-func (p *proc) kill() {
-	if p.cmd == nil {
-		p.stop()
-		return
-	}
-	p.cmd.Process.Kill()
-}
-
-// stopGrace is each process's own SIGTERM-to-SIGKILL budget.
-var stopGrace = 10 * time.Second
-
-// stopProcesses terminates every live process and gives each its OWN grace
-// budget: a shared deadline let an early process that ignores SIGTERM consume
-// the whole window, so a later one was SIGKILLed with zero grace mid-token-refresh.
-// The waits overlap in wall-clock because all were already terminated.
-func stopProcesses(procs ...*proc) {
-	type entry struct {
-		p        *proc
-		deadline time.Time
-	}
-	var live []entry
-	for _, p := range procs {
-		if p != nil && !p.exited() {
-			p.terminate()
-			live = append(live, entry{p: p, deadline: time.Now().Add(stopGrace)})
-		}
-	}
-	var survivors []*proc
-	for _, e := range live {
-		rem := time.Until(e.deadline)
-		if rem <= 0 {
-			if !e.p.exited() {
-				survivors = append(survivors, e.p)
-			}
-			continue
-		}
-		timer := time.NewTimer(rem)
-		select {
-		case <-e.p.done:
-			timer.Stop()
-		case <-timer.C:
-			survivors = append(survivors, e.p)
-		}
-	}
-	for _, p := range survivors {
-		p.kill()
-	}
-	for _, p := range survivors {
-		<-p.done
 	}
 }
+
+// stopGrace is each bridge child's own SIGTERM-to-SIGKILL budget.
+const stopGrace = 10 * time.Second
 
 var (
 	tetherMu sync.Mutex
