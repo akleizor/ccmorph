@@ -52,9 +52,7 @@ func (l *runtimeEnv) exists(name string) bool {
 }
 
 // caseTwin is the profile whose name differs from name only by letter case, or
-// "" when there is none. An exact match always wins. A candidate may carry the
-// legacy length too — a conf that long can still be on disk, and rm still
-// addresses it (#449, #551).
+// "" when there is none. Used to prevent aliases on case-insensitive volumes.
 func (l *profileStore) caseTwin(name string) string {
 	entries, err := os.ReadDir(l.env.dir)
 	if err != nil {
@@ -65,30 +63,11 @@ func (l *profileStore) caseTwin(name string) string {
 		if !ok || stem == name || !strings.EqualFold(stem, name) {
 			continue
 		}
-		if e.Type().IsRegular() && profile.RemovableName(stem) {
+		if e.Type().IsRegular() && profile.OwnStateName(stem) {
 			return stem
 		}
 	}
 	return ""
-}
-
-// resolveActiveName recovers a legacy case spelling when it identifies a live profile.
-func (l *profileStore) resolveActiveName(name string) (string, bool) {
-	// An older ccmorph wrote the spelling the person typed; read it as the
-	// profile that is really there. The file is only rewritten by use or mv.
-	// Only a spelling that is itself a name is rescued: case folding maps
-	// invalid ones (the Kelvin sign, U+212A, folds to k) onto valid names, and
-	// each reader refuses an invalid spelling as written.
-	if !profile.ValidName(name) {
-		return name, false
-	}
-	if l.env.exists(name) {
-		return name, true
-	}
-	if twin := l.caseTwin(name); twin != "" {
-		return twin, true
-	}
-	return name, false
 }
 
 // readActiveFile reads the default pointer without changing it. Only an
@@ -123,8 +102,7 @@ func (l *profileStore) readActiveSpelling() (string, bool, error) {
 	if !profile.ValidName(name) {
 		return "", false, errors.New("invalid active profile '" + name + "'")
 	}
-	name, found := l.resolveActiveName(name)
-	return name, found, nil
+	return name, l.env.exists(name), nil
 }
 
 func (l *profileStore) readActive() (string, bool) {

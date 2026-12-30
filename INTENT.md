@@ -32,7 +32,7 @@ The suites use isolated test homes. Never run a Check against your real `~/.conf
 
 6. Claude Code stays Claude Code: `claude` is never replaced, wrapped or renamed, native arguments pass through untouched, and installing, updating or removing ccmorph never overwrites your profiles, credentials or shell startup files.
 
-   **Check:** Run `zsh tests/install_test.zsh`, `zsh tests/cli_configure_test.zsh`, and `CCMORPH_LIB_DIR="$PWD/lib" uv run python -m pytest tests/doctor_test.py tests/cli_installed_test.py tests/profile_directory_test.py -q`. Require zero failures, fixture profiles and credentials unchanged after install, update and uninstall, no `claude` shim on `PATH`, and no edit to shell startup files. The boundary is written down in `docs/ARCHITECTURE.md#scope-and-ownership`.
+   **Check:** Run `zsh tests/cli_configure_test.zsh` and `CCMORPH_LIB_DIR="$PWD/lib" uv run python -m pytest tests/doctor_test.py tests/cli_messages_test.py tests/profile_directory_test.py -q`. Require zero failures: the package instructions leave fixture profiles, credentials and shell startup files unchanged, and ccmorph ships no `claude` command. See `docs/ARCHITECTURE.md#scope-and-ownership`.
 
 7. A session starts without a pile of helper processes: the core is one compiled binary and needs no Python, including for the optional Remote Control add-on.
 

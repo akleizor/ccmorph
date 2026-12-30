@@ -609,16 +609,12 @@ func TestProfileLockPassesThroughALockHeldUnderAnotherSpelling(t *testing.T) {
 	}
 }
 
-// GH-551 and GH-915: removal can address old long names and skipped
-// confs. A comma in a skipped name belongs to that one lock.
+// GH-915: removal can address skipped confs. A comma in a skipped name belongs to that one lock.
 func TestRemovalLockNames(t *testing.T) {
 	e := setup(t)
 	valid := []string{"my[proj]", "team,west["}
 	for _, name := range valid {
 		write(t, filepath.Join(e.state, name+".conf"), "type=apikey\n")
-	}
-	for _, length := range []int{profile.MaxNameLen + 1, 240, 241, 245, profile.LegacyMaxNameLen} {
-		valid = append(valid, strings.Repeat("n", length))
 	}
 	for _, name := range valid {
 		_, release, err := AcquireProfileLocks([]string{name})
@@ -631,7 +627,7 @@ func TestRemovalLockNames(t *testing.T) {
 		}
 	}
 	write(t, filepath.Join(e.state, ".rc-bridge.conf"), "type=apikey\n")
-	for _, word := range []string{strings.Repeat("n", profile.LegacyMaxNameLen+1), "nothere[", "my[proj]x", "../escape", "a/b", "", ".", "..", ".rc-bridge"} {
+	for _, word := range []string{strings.Repeat("n", profile.MaxNameLen+1), "nothere[", "my[proj]x", "../escape", "a/b", "", ".", "..", ".rc-bridge"} {
 		if _, release, err := AcquireProfileLocks([]string{word}); err == nil {
 			release()
 			t.Fatalf("locked invalid name %q", word)

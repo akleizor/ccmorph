@@ -16,20 +16,17 @@ and mostly wait on process spawns, so one after another is about three minutes
 while at once it is about a minute on a quiet host, and one minute is the
 ceiling. Never chain the suites sequentially. One suite at a time:
 `zsh tests/ccmorph_test.zsh` (shards across the cores that help; about 40 s),
-`zsh tests/install_test.zsh` (shards 8 ways; `CCMORPH_INSTALL_JOBS=1` for serial),
 `zsh tests/cli_configure_test.zsh`, or
 `CCMORPH_LIB_DIR="$PWD/lib" uv run python -m pytest tests/ -q`
 (parallel by default: the pytest packages ride in pyproject.toml's default test
 group, and conftest.py turns xdist on once it is installed; about 35 s). These
 are light and run bare.
-Use isolated test homes; do not run the installer against the operator's home as
-a smoke test.
+Use isolated test homes.
 
 ## Rules
 
 - Every patch ships with a regression test in `tests/` that fails before the
   fix; an untested change does not merge.
-- Never run `install.sh` against a real home; tests use isolated homes.
 - `source tests/harness/ccmorph.sh && _ccm_launch -a <profile> <args>` is a stable entry
   point that other tools call. The `_ccm_launch -a` cases in
   `tests/ccmorph_test.zsh` guard it and must keep passing unchanged.

@@ -6,77 +6,37 @@ reasoning behind each behavior, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Install details
 
-With Homebrew: `brew install akleizor/tap/ccmorph` (the full name, so Homebrew
-trusts the third-party tap). Homebrew owns the command and runtime under its
-prefix; profiles still live in `~/.config/ccmorph`. Prebuilt bottles cover Apple
-silicon on the newest macOS and Linux x86_64; elsewhere Homebrew builds from
-source with Go. The rest of this section is about the clone and one-liner.
+With Homebrew: `brew install akleizor/tap/ccmorph`. Use the full formula name so
+Homebrew trusts the third-party tap. Prebuilt bottles cover Apple silicon on the
+newest macOS and Linux x86_64; elsewhere Homebrew builds from source with Go.
 
-From a clone: `git clone https://github.com/akleizor/ccmorph && cd ccmorph && make shim && ./install.sh`.
-
-Or the one-liner:
+From source, with Git, Make and the Go version in `go.mod`:
 
 ```sh
-sh -c "$(curl -fsSL https://github.com/akleizor/ccmorph/releases/latest/download/install.sh)"
+git clone https://github.com/akleizor/ccmorph
+cd ccmorph
+make shim
+./bin/ccmorph doctor
 ```
 
-Run outside a source tree, `install.sh` downloads the latest release's tarball
-(`releases/latest/download/ccmorph.tar.gz`), unpacks it in a temporary directory
-and runs the installer from there, which then takes the same path as a clone.
-`CCMORPH_REF` (a branch or tag) selects the GitHub archive of that ref instead
-— `CCMORPH_REF=main` for unreleased code — but a ref archive contains no
-ccmorph-core binary, so the installer refuses the download before anything
-changes: nothing was changed. To run unreleased code, clone and build
-(`make shim`). `CCMORPH_INSTALL_URL` replaces the whole tarball URL, for a
-mirror or a local file. It needs `curl` or `wget`,
-and `tar`. The `sh -c "$(curl ...)"` form keeps
-the terminal attached, so the optional installs below can ask. Piping
-(`curl -fsSL ... | sh`) works too, but there is no terminal to ask on: the
-installer skips those offers and prints the commands to run yourself.
+Add the checkout's `bin` directory to `PATH` if you want to run `ccmorph` by name.
+The source build does not edit shell startup files.
 
-That is the whole install. ccmorph installs only its own command and runtime.
-It never edits shell startup files, including obsolete integration blocks:
-it reports those for the user to remove.
+**Platforms:** macOS and Linux. On Windows, use WSL.
 
-**Platforms:** macOS and Linux. Windows shells (Git Bash, MSYS, Cygwin) are
-refused with a pointer to WSL; install inside a WSL distribution instead.
+**Required:** Install the `claude` CLI separately. Neither Python nor zsh is
+required to run ccmorph, including the optional Remote Control add-on.
 
-**Required:** the `claude` CLI. ccmorph is one Go binary, and `install.sh` is
-POSIX sh, so no zsh is needed to install it. No Python is needed, including for
-the optional Remote Control add-on. The installer refuses without `claude` and
-never installs it. For missing tools, the installer names the command for the
-first package manager it finds (`brew`, `apt-get`, `dnf`, `apk`, `pacman`, or
-`zypper`) and stops. For Claude Code, it links to the setup page instead.
+| Optional tool | What it enables |
+|---|---|
+| `fzf` | Searchable profile and model pickers; without it, use numbered choices or type a name. |
+| `cliproxyapi` | Browser sign-in and managed bridges for supported providers; custom OpenAI-compatible API-key endpoints use the built-in translator. |
 
-**Optional** (the installer explains what each one unlocks and installs on
-confirm — never silently, and never without a terminal):
-
-| | Needed for | Without it | Installer |
-|---|---|---|---|
-| `fzf` | searchable profile and model pickers | numbered choices that also take a typed name; explicit arguments in scripts | offered through the detected package manager |
-| `cliproxyapi` | browser sign-in and managed bridges for providers that use CLIProxyAPI | `ccmorph add` points to installation for those sign-ins; custom OpenAI-compatible API-key endpoints still use ccmorph's built-in translator | offered through `brew` only; elsewhere it points to the project page |
-
-The installer copies the runtime (`lib/`, `libexec/`, `share/`) into `~/.config/ccmorph` and the `ccmorph`
-command into `~/.local/bin`. It does not edit your shell config; if
-`~/.local/bin` is not already on your `PATH` it says so and prints the one line
-to add, for your login shell:
-
-| Shell | File | Line |
-|---|---|---|
-| zsh | `~/.zshrc` | `export PATH="$HOME/.local/bin:$PATH"` |
-| bash | `~/.bashrc` (Linux), `~/.bash_profile` (macOS) | `export PATH="$HOME/.local/bin:$PATH"` |
-| fish | `~/.config/fish/config.fish` | `fish_add_path $HOME/.local/bin` |
-
-Tab completion for zsh is one file, `_ccmorph`, installed with the runtime in
-`~/.config/ccmorph/share/zsh/site-functions`. Stock zsh searches no such
-directory and starts no completion system by itself — a Mac's `/etc/zshrc`
-never runs `compinit` — so a new zsh completes ccmorph only when the directory
-is on `fpath` and something has run `compinit` (Oh My Zsh runs it). The
-installer prints both lines, as it does for `PATH`; it never reads or writes
-`~/.zshrc`:
+For zsh completion from a source checkout, add its `share/zsh/site-functions`
+directory to `fpath` before running `compinit`:
 
 ```zsh
-fpath=(~/.config/ccmorph/share/zsh/site-functions $fpath)
+fpath=(/path/to/ccmorph/share/zsh/site-functions $fpath)
 autoload -Uz compinit && compinit
 ```
 
@@ -96,64 +56,21 @@ a shell that cannot answer gets the same advice, never a verdict of working —
 and the whole hint is two short lines: the fpath line, quoted when a path has a
 space, and the compinit line.
 
-Every install ends with `Check:  ccmorph doctor`; a fresh install adds
-`Next:   ccmorph add <name>`. While `~/.local/bin` is off your `PATH` the check
-keeps the full path, so it runs in the terminal you are already in; the next
-step keeps its bare spelling and is shown after the instruction to open a new
-terminal, where the bare command works.
-
+Run `ccmorph doctor` to check your setup and `ccmorph add <name>` to create a profile.
 
 ## Updating
 
-A Homebrew install updates with `brew upgrade ccmorph` and is removed with
-`brew uninstall ccmorph`; `ccmorph update` and `ccmorph uninstall` refuse it and
-print those commands. For a clone or one-liner install, run `ccmorph update` (the latest release); a branch or tag
-may be named (`ccmorph update main`), but that archive contains no ccmorph-core
-binary, so it is refused before anything changes: nothing was changed; the way to
-unreleased code is a clone built with `make shim`. You can also run the
-one-line install again, or run `./install.sh` from a clone that has run
-`make shim`. A git checkout is
-updated with git; `ccmorph update` refuses it. **It is an
-update, not a reinstall** — it replaces the runtime scripts and never touches
-your profiles' settings or credentials, or `local.sh`.
-It reports the version it moved you from and names what it preserved, so you can
-see that nothing was lost. There is no shell to re-source: the
-new code is live on the next run. `ccmorph uninstall` removes the command
-and leaves your profiles alone: it lists what stays, wherever one of these
-exists — the state root with its profiles and credentials (unless
-`CCMORPH_STATE_DIR` moved it, that is also the install directory, so its line
-names ccmorph's own program files beside the profiles); when
-`CCMORPH_STATE_DIR` moved that root, the install directory with the
-installed code (and any profiles that were already in it); the shared
-session history under `~/.claude` (transcripts, prompt history and pasted
-text); the usage receipts; and on macOS the keychain items your profiles
-reference — with the commands that remove them. Where one of these is a
-symlink, the list says where it leads and whether the printed `rm -rf`
-removes that target or only the link. A session-history link is followed
-only to a file or directory of its own name outside `~/.claude`; any other
-target is named and left alone. An entry whose removal would reach what
-native `claude` reads stays on the list but off the command, with a line that
-says so: the home, `~/.claude`, `~/.claude.json`, anything inside `~/.claude`
-but the session history, what a symlink there leads to (link after link), or
-any link or directory on the way to one of them. When `~/.claude` itself, or
-a symlink in it or in what one leads to (a session-history store aside),
-leads to the home or a directory above it, nothing bounds what native
-`claude` reads there, so every entry stays off the command and no `rm -rf`
-line is printed. The command never reaches native `claude`'s settings or
-plugins. It first repairs the plugin
-index paths a profile session left in `~/.claude/plugins`, so a plugin installed
-from a profile keeps loading in native `claude` after the state root is gone;
-if a plugin index cannot be read, parsed, or updated, uninstall aborts without
-removing anything and names the directory to fix.
+Use `brew upgrade ccmorph` to update a Homebrew install and
+`brew uninstall ccmorph` to remove it. In a source checkout, run `git pull` and
+`make shim` from the checkout root. Remove the checkout's `bin` directory from
+`PATH` if you no longer want to use it.
 
-Profile runtime state lives under `~/.config/ccmorph/profiles` by default, so
-everything ccmorph stores sits under one root that honours `CCMORPH_STATE_DIR`,
-`CCMORPH_HOME`, and `XDG_CONFIG_HOME` — see *Where state lives* below. Under
-`CCMORPH_HOME`, uninstall keeps an outside host config root and native
-`~/.claude` off the `rm`, listing the sandbox's own `config/` (or
-`CCMORPH_STATE_DIR` when also set), `state/`, and `claude/` history, and repairs
-any plugin index whose paths point into a listed root (aborting before removal
-if any index repair fails).
+`ccmorph update` and `ccmorph uninstall` print instructions and exit with status
+1; they do not run the commands. Removing the program does not delete profiles,
+credentials, usage receipts or shared Claude Code session history. See
+[Where state lives](#where-state-lives) before removing any state manually.
+
+## Quick start
 
 Confirm it:
 
@@ -221,8 +138,7 @@ and a shaped one is offered to Anthropic — Bearer-only, like the launch that
 will spend it — before it is saved. Adding a profile also seeds the shared
 Claude Code home `~/.claude`: the harness layer and session history every
 profile links into, one set for the whole machine (see *What is isolated,
-and what is shared* below). `ccmorph uninstall` removes the command, keeps
-that home in place and names the shared session history it retains.
+and what is shared* below). `brew uninstall ccmorph` leaves that home and its session history in place.
 
 A fresh install has **no profiles** — like a newly installed app. Nothing is
 carried over from the machine it was built on.
@@ -323,8 +239,8 @@ settings sections, effort levels, and yes/no confirmations use one native
 selector: warm orange headings, a lavender `❯` selection marker, blank-line
 separation, and aligned gray descriptions, matching Claude Code’s dark palette. Profile and **all model lists** use `fzf` for search,
 including Claude aliases and the keep/custom fallback when discovery fails.
-Both renderers share the same theme. Routine status messages, resume banners,
-installer output, and successful doctor checks use the same orange—not green.
+Both renderers share the same theme. Routine status messages, resume banners
+and successful doctor checks use the same orange—not green.
 Confirmation defaults to **No**.
 Text and secret prompts show **Enter Submit · Esc Cancel**. Escape immediately
 cancels without saving partial input; Ctrl+C also exits cleanly without a traceback.
@@ -443,8 +359,8 @@ writes as configured defaults on the next launch.
 
 The profile's `~/.config/ccmorph/<profile>.conf` owns model defaults and mappings,
 alongside connection settings. The keys a profile may carry are fixed by its type,
-and `profile.conf.example` is the template: copy it, or read it in full. A clone or
-one-liner install keeps it at `~/.config/ccmorph/profile.conf.example`, a Homebrew
+and `profile.conf.example` is the template: copy it, or read it in full. A
+source checkout keeps it at `share/profile.conf.example`, a Homebrew
 install at `"$(brew --prefix ccmorph)/libexec/share/profile.conf.example"`, and
 `ccmorph help config` prints where this install keeps it. In brief:
 
@@ -1042,9 +958,8 @@ derived state (usage receipts, quota cache, mask key, router state) lives in
 `XDG_CONFIG_HOME`, `XDG_STATE_HOME` and `~/.claude` so nothing writes to
 `$HOME`. Each profile keeps its own secure storage, so a Claude account login made in one
 profile is never visible to another; MCP credentials are shared through MCP
-capsules instead. `./install.sh --uninstall` still leaves your
-profile state and credentials in place — removing the state root remains a
-deliberate, manual step, and the uninstall prints the command for it.
+capsules instead. `brew uninstall ccmorph` leaves profile state and credentials in place.
+Removing the state root is a separate, manual step.
 
 ### Context windows behind a gateway
 
@@ -1172,7 +1087,6 @@ changing behavior — most of its sections exist because something was once a bu
 ```sh
 make test                        # every suite, at once
 zsh tests/ccmorph_test.zsh      # profiles, launch, routing, model choosers
-zsh tests/install_test.zsh       # the installer against a throwaway $HOME
 go test ./...                   # Go units: adapter, shim, helpers
 CCMORPH_LIB_DIR="$PWD/lib" uv run python -m pytest tests/ -q  # black-box suite against the built binaries
 ```

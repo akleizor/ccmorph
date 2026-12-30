@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -175,15 +174,6 @@ func readClaudeSessionFile(configDir string, pid int) (claudeSessionFile, bool) 
 	return cs, true
 }
 
-var cellarVersionRe = regexp.MustCompile(`/Cellar/ccmorph/([^/]+)/`)
-
-func versionFromCommand(args string) string {
-	if m := cellarVersionRe.FindStringSubmatch(args); len(m) == 2 {
-		return m[1]
-	}
-	return ""
-}
-
 func (flow *liveSessions) currentCorePath() string {
 	if flow.env.libexec != "" {
 		core := filepath.Join(flow.env.libexec, "ccmorph-core")
@@ -214,15 +204,11 @@ func (flow *liveSessions) discoverSessions() (SessionsReport, error) {
 		}
 	}
 	table := ops.ProcessTable()
-	seenClaude := map[int]bool{}
-
-	// Registry records take precedence over legacy session files.
-	registered, err := flow.registeredSessions(table, seenClaude, curBin)
+	registered, err := flow.registeredSessions(table, curBin)
 	if err != nil {
 		return SessionsReport{}, err
 	}
 	report.Sessions = append(report.Sessions, registered...)
-	report.Sessions = flow.appendLegacy(report.Sessions, table, seenClaude)
 
 	sort.Slice(report.Sessions, func(i, j int) bool {
 		if report.Sessions[i].StartedAt != report.Sessions[j].StartedAt {
@@ -233,7 +219,7 @@ func (flow *liveSessions) discoverSessions() (SessionsReport, error) {
 	return report, nil
 }
 
-func (flow *liveSessions) registeredSessions(table ops.ProcTable, seenClaude map[int]bool, curBin string) ([]LiveSession, error) {
+func (flow *liveSessions) registeredSessions(table ops.ProcTable, curBin string) ([]LiveSession, error) {
 	dir := flow.sessionsDir()
 	f, err := paths.OpenDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -259,7 +245,6 @@ func (flow *liveSessions) registeredSessions(table ops.ProcTable, seenClaude map
 		if sess.ClaudePID == 0 {
 			continue
 		}
-		seenClaude[sess.ClaudePID] = true
 		sessions = append(sessions, sess)
 	}
 	return sessions, nil
@@ -305,7 +290,7 @@ func (flow *liveSessions) readRegistered(path string, table ops.ProcTable, curBi
 	if cs, ok := readClaudeSessionFile(cfgDir, rec.ClaudePID); ok {
 		applyClaudeSessionDetails(&sess, cs)
 	}
-	sess.Outdated = isSessionOutdated(sess.Version, sess.Binary, l.version, curBin, sess.CanReload)
+	sess.Outdated = isSessionOutdated(sess.Version, sess.Binary, l.version, curBin)
 	return sess, nil
 }
 
@@ -325,82 +310,7 @@ func applyClaudeSessionDetails(sess *LiveSession, cs claudeSessionFile) {
 	}
 }
 
-type sessionCfgRoot struct {
-	profile string
-	dir     string
-}
-
-func (flow *liveSessions) appendLegacy(sessions []LiveSession, table ops.ProcTable, seenClaude map[int]bool) []LiveSession {
-	l := flow.env
-	var daemonSessions map[string]string
-	var fetched bool
-	roots := []sessionCfgRoot{{profile: "", dir: paths.ClaudeHome()}}
-	if dirs, err := os.ReadDir(l.profileDirs); err == nil {
-		for _, d := range dirs {
-			if d.IsDir() {
-				roots = append(roots, sessionCfgRoot{
-					profile: d.Name(),
-					dir:     filepath.Join(l.profileDirs, d.Name()),
-				})
-			}
-		}
-	}
-	for _, root := range roots {
-		entries, err := os.ReadDir(filepath.Join(root.dir, "sessions"))
-		if err != nil {
-			continue
-		}
-		for _, e := range entries {
-			if !strings.HasSuffix(e.Name(), ".json") {
-				continue
-			}
-			pid, err := strconv.Atoi(strings.TrimSuffix(e.Name(), ".json"))
-			if err != nil || pid <= 0 || seenClaude[pid] {
-				continue
-			}
-			relayPID, relayArgs := ops.RelayAncestor(table, pid)
-			if relayPID <= 0 {
-				continue
-			}
-			cs, ok := readClaudeSessionFile(root.dir, pid)
-			if !ok {
-				continue
-			}
-			seenClaude[pid] = true
-			prof := root.profile
-			if prof == "" {
-				if !fetched {
-					daemonSessions = daemonclient.DaemonSessions(l.dir)
-					fetched = true
-				}
-				prof = daemonSessions[strconv.Itoa(relayPID)]
-			}
-			if prof == "" {
-				prof = ops.SessionAdapter(table, relayPID)
-			}
-			sess := LiveSession{
-				SessionID: cs.SessionID,
-				RelayPID:  relayPID,
-				ClaudePID: pid,
-				Profile:   prof,
-				Version:   versionFromCommand(relayArgs),
-				Outdated:  true,
-				CanReload: false,
-				Private:   privateViewProfile(root.dir) != "",
-				CWD:       cs.CWD,
-				Details:   SessionDetails{Name: cs.Name, Status: cs.Status, StatusUpdatedAt: cs.StatusUpdatedAt, ClaudeVersion: cs.Version},
-				StartedAt: cs.StartedAt / 1000,
-			}
-			sessions = append(sessions, sess)
-		}
-	}
-	return sessions
-}
-
-func isSessionOutdated(ver, bin, curVer, curBin string, canReload bool) bool {
-	if !canReload {
-		return true
-	}
+func isSessionOutdated(ver, bin, curVer, curBin string) bool {
 	if ver != "" && curVer != "" && ver != curVer {
 		return true
 	}
@@ -573,7 +483,7 @@ func (flow *liveSessions) reloadTarget(routes *adapterSession, target string, if
 		flow.env.err("cannot reload private session '" + target + "' (conversation is deleted on exit)")
 		return nil
 	}
-	if !match.CanReload || match.RelayID == "" {
+	if match.RelayID == "" {
 		flow.env.err("session '" + target + "' was launched by an older ccmorph binary without in-place reload support; relaunch it manually")
 		return nil
 	}

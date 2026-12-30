@@ -21,18 +21,8 @@ func ShellSingleQuote(s string) string {
 }
 
 var (
-	shellSafePath = regexp.MustCompile(`^[A-Za-z0-9_./:@%+=-]+$`)
-	shellSafeArg  = regexp.MustCompile(`^[A-Za-z0-9_@%+=:,./-]+$`)
+	shellSafeArg = regexp.MustCompile(`^[A-Za-z0-9_@%+=:,./-]+$`)
 )
-
-// ShellQuotePath preserves the completion and uninstall hint spelling. It
-// leaves : @ % + = bare as well as the characters ShellQuote leaves bare.
-func ShellQuotePath(s string) string {
-	if shellSafePath.MatchString(s) {
-		return s
-	}
-	return ShellSingleQuote(s)
-}
 
 // ShellQuoteWord uses the same bare characters as ShlexQuote, with a
 // backslash escape for embedded apostrophes instead of double quotes.

@@ -14,10 +14,10 @@ import (
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
-// lockProfilePath also accepts legacy removable names and exact on-disk names
-// that the normal profile gate rejects, so they remain removable.
+// lockProfilePath also accepts on-disk confs skipped by listing, so they can
+// be renamed or removed.
 func lockProfilePath(name string) (string, error) {
-	if profile.RemovableName(name) || stateConfExists(name) {
+	if profile.ValidName(name) || stateConfExists(name) {
 		return profilePath(name), nil
 	}
 	return "", errors.New("invalid profile name")

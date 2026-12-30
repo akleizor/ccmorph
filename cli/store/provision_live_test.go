@@ -263,9 +263,8 @@ func TestProvisionProfileHoldsTheLiveLockAcrossReadAndRename(t *testing.T) {
 }
 
 // GH-938: SetupProfile's own exclusive live lock (#185) covers the shared
-// history merge that runs after provisioning. A provisioning window nested
-// inside it must leave the descriptor exclusive, or the merge runs under a
-// lock another launch can share.
+// history link setup that follows provisioning. Nested provisioning must
+// not downgrade that lock.
 func TestSetupProfileKeepsExclusiveLiveLockAcrossProvisioning(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -278,7 +277,7 @@ func TestSetupProfileKeepsExclusiveLiveLockAcrossProvisioning(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A real profile-local CLAUDE.md is an override, logged in the shared-store
-	// loop after provisioning: a seam the test opens across the merge.
+	// loop after provisioning: a seam the test opens during link setup.
 	if err := os.WriteFile(filepath.Join(home, ".claude", "CLAUDE.md"), []byte("canonical\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -304,12 +303,12 @@ func TestSetupProfileKeepsExclusiveLiveLockAcrossProvisioning(t *testing.T) {
 			checked = true
 			probe, err := os.OpenFile(paths.LiveLockPath(profiles, "p"), os.O_RDWR, 0)
 			if err != nil {
-				t.Fatalf("the live lock must exist before the merge: %v", err)
+				t.Fatalf("the live lock must exist before shared link setup: %v", err)
 			}
 			defer probe.Close()
 			if syscall.Flock(int(probe.Fd()), syscall.LOCK_SH|syscall.LOCK_NB) == nil {
 				syscall.Flock(int(probe.Fd()), syscall.LOCK_UN)
-				t.Fatal("provisioning downgraded SetupProfile's exclusive live lock before the history merge")
+				t.Fatal("provisioning downgraded SetupProfile's exclusive live lock before shared link setup")
 			}
 		},
 		func(s string) { t.Fatalf("setup refused: %s", s) }) {

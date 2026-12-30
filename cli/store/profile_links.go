@@ -11,7 +11,7 @@ import (
 
 // The shared harness layer (skills, plugins, hooks, memory, keybindings...) belongs
 // to the machine: every profile links these to ~/.claude, so behaviour cannot fork
-// per profile. Dirs are linked even while empty; a real profile-local file is a
+// per profile. Dirs are linked even while empty; a real profile-local file or directory is a
 // deliberate override. Session history is shared the same way (#177): projects/,
 // the paste cache and history.jsonl link into ~/.claude too, so /resume, the
 // prompt history and pasted text see every profile's sessions.
@@ -20,9 +20,11 @@ var (
 	sharedFiles = []string{settingscompose.LocalFile, "keybindings.json", "CLAUDE.md", ".i-have-adhd-always"}
 )
 
-// mergeable stores hold content the profile owns, so a profile-local copy merges
-// into the shared store; any other collision belongs to its owning tool.
-var mergeable = map[string]bool{"rules": true, "agents": true, "projects": true, "session-env": true, "file-history": true, "paste-cache": true}
+// A real profile-local file or directory takes precedence over the shared layer.
+func realSharedOverride(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && (info.Mode().IsRegular() || info.IsDir())
+}
 
 // historyShares are the shared stores a live session writes through; they are
 // linked only while no session of the profile runs (#177).

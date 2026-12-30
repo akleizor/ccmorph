@@ -59,17 +59,14 @@ func writeClaudeLiveJSON(t *testing.T, cfgDir string, pid int, cs claudeSessionF
 
 func TestIsSessionOutdated(t *testing.T) {
 	t.Parallel()
-	if isSessionOutdated("0.6.64", "/bin/a", "0.6.64", "/bin/a", true) {
+	if isSessionOutdated("0.6.64", "/bin/a", "0.6.64", "/bin/a") {
 		t.Error("matching version/binary should not be outdated")
 	}
-	if !isSessionOutdated("0.6.63", "/bin/a", "0.6.64", "/bin/a", true) {
+	if !isSessionOutdated("0.6.63", "/bin/a", "0.6.64", "/bin/a") {
 		t.Error("older version should be outdated")
 	}
-	if !isSessionOutdated("0.6.64", "/Cellar/0.6.63/bin", "0.6.64", "/Cellar/0.6.64/bin", true) {
+	if !isSessionOutdated("0.6.64", "/Cellar/0.6.63/bin", "0.6.64", "/Cellar/0.6.64/bin") {
 		t.Error("different binary path should be outdated")
-	}
-	if !isSessionOutdated("0.6.64", "/bin/a", "0.6.64", "/bin/a", false) {
-		t.Error("non-reloadable legacy session should be outdated")
 	}
 
 	// Hardlinked binaries (same inode, different path) are the same build.
@@ -82,7 +79,7 @@ func TestIsSessionOutdated(t *testing.T) {
 	if err := os.Link(binA, binB); err != nil {
 		t.Fatal(err)
 	}
-	if isSessionOutdated("0.6.64", binA, "0.6.64", binB, true) {
+	if isSessionOutdated("0.6.64", binA, "0.6.64", binB) {
 		t.Error("hardlinked ccmorph and ccmorph-core should not be outdated")
 	}
 }

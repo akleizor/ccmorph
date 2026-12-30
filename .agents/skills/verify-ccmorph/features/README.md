@@ -42,10 +42,10 @@ This is the maintained source for driving the CLI: read the index, then the feat
 | hop | `ccmorph hop <p>` | no | `SKILL.md` | needs a **running** Claude Code session to move |
 | adapter | translated endpoints | no | `SKILL.md` | needs a real non-Anthropic gateway (`tests/adapter_test.py`) |
 
-## Relation to the four suites
+## Relation to the test suites
 
-This skill does not replace `make gate`. The four suites (`tests/ccmorph_test.zsh`,
-`tests/install_test.zsh`, `tests/cli_configure_test.zsh`, `pytest tests/`) are the repo's verification
+This skill does not replace `make gate`. The test suites (`tests/ccmorph_test.zsh`,
+`tests/cli_configure_test.zsh`, `pytest tests/`) are the repo's verification
 and own every regression: CONTRIBUTING requires a regression test in `tests/` with every patch. This
 skill sits on top, proving the **user-facing commands end to end** so a review can cite a run rather
 than read a diff. Where a feature here is `gate: no`, the suite file that covers it is named above.

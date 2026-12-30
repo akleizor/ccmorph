@@ -132,10 +132,8 @@ func (l *launchController) dispatch(args []string) int {
 		return rc
 	}
 	switch first {
-	case "update":
-		return l.runInstaller("update", args[1:])
-	case "uninstall":
-		return l.runInstaller("uninstall", nil)
+	case "update", "uninstall":
+		return l.packageInstructions(first)
 	case "doctor":
 		return (&doctorRunner{env: l.env}).doctorVerb(args[1:])
 	}
@@ -168,7 +166,7 @@ func (l *launchController) dispatch(args []string) int {
 
 func dispatchInternal(l *launchController, first string, args []string) int {
 	switch first {
-	case "_secure": // install.sh: the state dirs secured and migrated, nothing else
+	case "_secure": // Secure the state directories without launching.
 		return 0
 	case "_route_env":
 		return l.routeEnv(args[1:])
@@ -389,7 +387,6 @@ func (d cliDispatcher) secureDirs(allowInvalidActive bool) bool {
 	for _, c := range confs {
 		os.Chmod(c, 0o600)
 	}
-	d.migrateCredentials(confs)
 	return true
 }
 

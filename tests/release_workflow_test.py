@@ -1,12 +1,4 @@
-"""The release workflow's publish step must hand `gh` every asset the README one-liner fetches.
-
-The one-liner at README.md:85 downloads install.sh from releases/latest before it
-can download either tarball, so a release published without the installer asset
-is not installable by the documented command (GH-2248, first seen on 96ef5308,
-which handed `gh` only the two tarballs). These tests run the extracted publish
-step with a stub `gh` — the same seam ci_workflow_test.py uses for ci.yml — and
-also pin the shared asset list the branches cannot drift apart from.
-"""
+"""Keep the release assets identical across all publish branches."""
 import os
 import re
 import shlex
@@ -26,9 +18,8 @@ TAG = "v9.9.9"
 # the two archive names 96ef5308 shipped; the criterion says they stay unchanged
 VERSIONED = f"dist/ccmorph-{TAG}.tar.gz"
 STABLE = "dist/ccmorph.tar.gz"
-INSTALLER = "install.sh"
 # how the assets read inside the step body, before the shell expands the tag
-EXPECTED_LITERALS = [f"dist/ccmorph-${{TAG}}.tar.gz", STABLE, INSTALLER]
+EXPECTED_LITERALS = [f"dist/ccmorph-${{TAG}}.tar.gz", STABLE]
 
 # stand-in for gh: records each invocation on one line, and decides `release
 # view` from the scenario so the three publish branches are all reachable.
@@ -75,7 +66,7 @@ def publish_body():
 
 def run_publish_step(tmp_path, *, with_notes=True, release_exists=False):
     """Run the extracted publish step under GitHub's default shell in a stand-in
-    tag checkout: dist/ tarballs, a tracked install.sh, and a CHANGELOG.md."""
+    tag checkout: dist/ tarballs, and a CHANGELOG.md."""
     root = Path(tmp_path)
     (root / "bin").mkdir()
     stub = root / "bin" / "gh"
@@ -84,7 +75,6 @@ def run_publish_step(tmp_path, *, with_notes=True, release_exists=False):
     (root / "dist").mkdir()
     (root / VERSIONED).write_text("versioned tarball\n")
     (root / STABLE).write_text("stable tarball\n")
-    (root / INSTALLER).write_text("#!/bin/sh\necho installer\n")
     sections = [f"## {TAG}\n\n- shipped\n"] if with_notes else []
     sections.append("## v0.1.0\n\n- older\n")
     (root / "CHANGELOG.md").write_text("# Changelog\n\n" + "\n".join(sections))
@@ -147,20 +137,16 @@ def test_publish_step_ignores_the_operators_shell_controls(tmp_path, monkeypatch
     pytest.param(False, False, id="new-release-generate-notes"),
     pytest.param(True, True, id="existing-release-upload"),
 ])
-def test_publish_branches_hand_gh_the_three_assets(tmp_path, with_notes, release_exists):
-    """Every publish branch must pass gh the same three assets: the versioned
-    tarball, the stable tarball, and the installer the one-liner fetches first.
-    Red on 96ef5308, whose step passed only the two tarballs."""
+def test_publish_branches_hand_gh_both_tarballs(tmp_path, with_notes, release_exists):
+    """Every publish branch must attach both tarball names."""
     proc, log = run_publish_step(tmp_path, with_notes=with_notes, release_exists=release_exists)
     out = proc.stdout + proc.stderr
     assert proc.returncode == 0, f"publish step failed: rc={proc.returncode}\n{out}\ngh calls:\n{log}"
     calls = publish_calls(log)
     assert len(calls) == 1, f"expected exactly one publish call, got:\n{log}"
     call = calls[0]
-    assert asset_args(call) == [VERSIONED, STABLE, INSTALLER], (
-        f"the {call[1]} branch must pass the same three tag-derived assets "
-        f"(versioned tarball, {STABLE}, {INSTALLER}); the README one-liner cannot "
-        f"install without each:\n{' '.join(call)}")
+    assert asset_args(call) == [VERSIONED, STABLE], (
+        f"the {call[1]} branch must attach both tarballs:\n{' '.join(call)}")
     if release_exists:
         assert call[-1] == "--clobber", f"updates must clobber the old assets: {' '.join(call)}"
     elif with_notes:
@@ -190,8 +176,7 @@ def test_publish_uses_one_shared_asset_list():
     code = "\n".join(l.split("#", 1)[0] for l in body.splitlines())
     name, entries = shared_asset_array(body)
     assert entries == EXPECTED_LITERALS, (
-        f"the shared array must hold exactly the versioned tarball, the stable "
-        f"tarball, and the installer; the one-liner cannot install without each:\n{entries}")
+        f"the shared array must hold both tarball names: {entries}")
     for literal in EXPECTED_LITERALS:
         assert code.count(literal) == 1, (
             f"{literal!r} must appear exactly once in the publish step (defined in "
@@ -211,29 +196,10 @@ def test_publish_uses_one_shared_asset_list():
         f"all three publish lines must expand the one shared array {name}, got {expansions}")
 
 
-def test_installer_asset_comes_from_the_checked_out_tag():
-    """The installer must be the copy the tag itself carries: it sits in the
-    shared list as a plain path in the workspace the Resolve step detached onto
-    refs/tags/<tag>, and publish never fetches or checks out a moving branch."""
+def test_publish_uses_the_resolved_tag():
     body = publish_body()
-    _, entries = shared_asset_array(body)
-    installer = [e for e in entries if os.path.basename(e) == INSTALLER]
-    assert installer == [INSTALLER], (
-        f"the installer asset must be the checked-out tag's own ./install.sh, "
-        f"not a path pulled from elsewhere; array holds {entries}")
-    assert not re.search(r"\bgit (show|checkout|fetch)\b", body), (
-        f"publish must take the installer from the checked-out tag, not pull it from a ref:\n{body}")
-    assert not re.search(r"origin/|refs/heads/", body), (
-        f"publish names a branch, so the installer could move after tagging:\n{body}")
-    resolve = step_run_body(RESOLVE_STEP)
-    assert 'git checkout --detach "refs/tags/${tag}"' in resolve, (
-        "the workspace publish runs in must be the tag itself")
-    tracked = subprocess.run(["git", "ls-files", "--error-unmatch", INSTALLER],
-                             cwd=ROOT, capture_output=True, text=True, timeout=HANG_TIMEOUT,
-                             env=step_subprocess_env())
-    assert tracked.returncode == 0, (
-        f"{INSTALLER} must be tracked so every tag's tree carries the installer the "
-        f"one-liner downloads:\n{tracked.stderr}")
+    assert not re.search(r"\bgit (show|checkout|fetch)\b|origin/|refs/heads/", body)
+    assert 'git checkout --detach "refs/tags/${tag}"' in step_run_body(RESOLVE_STEP)
 
 
 def test_existing_archive_names_stay_unchanged():
@@ -241,5 +207,4 @@ def test_existing_archive_names_stay_unchanged():
     96ef5308 shipped; installs already point at releases/latest/download/ccmorph.tar.gz."""
     _, entries = shared_asset_array(publish_body())
     assert entries[:2] == EXPECTED_LITERALS[:2], (
-        "the versioned and stable archive names are how existing installs and the "
-        f"one-liner address the release; the shared list renamed them: {entries}")
+        "the versioned and stable archive names are how existing installs address the release; the shared list renamed them: {entries}")

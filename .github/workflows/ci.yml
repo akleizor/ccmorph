@@ -37,7 +37,6 @@ jobs:
       run_go: ${{ steps.scope.outputs.run_go || 'true' }}
       run_shell: ${{ steps.scope.outputs.run_shell || 'true' }}
       run_python: ${{ steps.scope.outputs.run_python || 'true' }}
-      run_install: ${{ steps.scope.outputs.run_install || 'true' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -50,7 +49,7 @@ jobs:
         if: steps.dedupe.outputs.skip != 'true'
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            printf 'run_go=true\nrun_shell=true\nrun_python=true\nrun_install=true\n' >> "$GITHUB_OUTPUT"
+            printf 'run_go=true\nrun_shell=true\nrun_python=true\n' >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if [ "${{ github.event_name }}" = "pull_request" ]; then
@@ -62,30 +61,30 @@ jobs:
             git fetch -q --no-tags --depth=1 origin "$base" 2>/dev/null || true
           fi
           if [ -z "$base" ] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
-            printf 'run_go=true\nrun_shell=true\nrun_python=true\nrun_install=true\n' >> "$GITHUB_OUTPUT"
+            printf 'run_go=true\nrun_shell=true\nrun_python=true\n' >> "$GITHUB_OUTPUT"
             exit 0
           fi
           # Include both sides of renames: the old path may need other suites.
           files=$(git diff --no-renames --name-only "$base" HEAD)
           echo "changed files:"
           printf '%s\n' "$files"
-          run_go=false; run_shell=false; run_python=false; run_install=false
+          run_go=false; run_shell=false; run_python=false
           while IFS= read -r path; do
             # The launch suite scans the whole tracked tree for shipped host strings.
             run_shell=true
             case "$path" in
-              *.go|cmd/*|internal/*|router/*|Makefile|go.mod|go.sum|.github/*|scripts/ci/*|install.sh|bin/*|libexec/*|lib/*|share/*|docs/guide.md|tests/install_test.zsh)
-                run_go=true; run_python=true; run_install=true ;;
+              *.go|cmd/*|internal/*|router/*|Makefile|go.mod|go.sum|.github/*|scripts/ci/*|bin/*|libexec/*|lib/*|share/*|docs/guide.md)
+                run_go=true; run_python=true ;;
               .go-arch-lint.yml|docs/*|INTENT.md|addons/*|tests/*.py|tests/*.zsh)
                 run_go=true; run_python=true ;;
               tests/*.sh|tests/harness/*)
                 run_python=true ;;
               *) # An empty diff or unknown path must not publish an unchecked stamp.
-                run_go=true; run_python=true; run_install=true ;;
+                run_go=true; run_python=true ;;
             esac
           done <<< "$files"
-          printf 'run_go=%s\nrun_shell=%s\nrun_python=%s\nrun_install=%s\n' \
-            "$run_go" "$run_shell" "$run_python" "$run_install" >> "$GITHUB_OUTPUT"
+          printf 'run_go=%s\nrun_shell=%s\nrun_python=%s\n' \
+            "$run_go" "$run_shell" "$run_python" >> "$GITHUB_OUTPUT"
       - name: guard against silent test-def deletions (#1275)
         if: steps.dedupe.outputs.skip != 'true'
         run: |
@@ -104,7 +103,7 @@ jobs:
       - name: run static syntax checks
         if: steps.dedupe.outputs.skip != 'true'
         run: |
-          for script in install.sh addons/remote-control/ccmorph-rc addons/remote-control/ccmorph-rc-hosts; do
+          for script in addons/remote-control/ccmorph-rc addons/remote-control/ccmorph-rc-hosts; do
             sh -n "$script"
             head -1 "$script" | grep -qx '#!/bin/sh' \
               || { echo "$script: shebang must be '#!/bin/sh'"; exit 1; }
@@ -157,7 +156,7 @@ jobs:
   build-core-linux-main:
     name: build-core-main (ubuntu-24.04)
     needs: plan
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.skip != 'true' && (needs.plan.outputs.run_shell == 'true' || needs.plan.outputs.run_python == 'true' || needs.plan.outputs.run_install == 'true') }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.skip != 'true' && (needs.plan.outputs.run_shell == 'true' || needs.plan.outputs.run_python == 'true') }}
     timeout-minutes: 15
     runs-on: ubuntu-24.04
     steps:
@@ -282,7 +281,7 @@ jobs:
   test-macos:
     name: test (macos-latest)
     needs: plan
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.skip != 'true' && (needs.plan.outputs.run_go == 'true' || needs.plan.outputs.run_shell == 'true' || needs.plan.outputs.run_python == 'true' || needs.plan.outputs.run_install == 'true') }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.skip != 'true' && (needs.plan.outputs.run_go == 'true' || needs.plan.outputs.run_shell == 'true' || needs.plan.outputs.run_python == 'true') }}
     timeout-minutes: 30
     runs-on: macos-latest
     steps:
@@ -372,17 +371,16 @@ jobs:
       # concurrency or worker-count change needs a successful run of the
       # combined load on the same runner class before landing (REVIEW.md
       # kind 72).
-      - name: zsh suites (launch and install)
+      - name: zsh suites (launch and configure)
         if: needs.plan.outputs.run_shell == 'true'
         timeout-minutes: 10
         run: |
           for f in tests/harness/ccmorph.sh tests/harness/ccmorph-launch.zsh \
-                   tests/ccmorph_test.zsh tests/install_test.zsh; do
+                   tests/ccmorph_test.zsh tests/cli_configure_test.zsh; do
             zsh -n "$f"
           done
           CCMORPH_TEST_JOBS=8 zsh tests/ccmorph_test.zsh
           zsh tests/cli_configure_test.zsh
-          CCMORPH_INSTALL_JOBS=8 zsh tests/install_test.zsh
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         if: needs.plan.outputs.run_python == 'true'
         with:
@@ -395,12 +393,8 @@ jobs:
         run: |
           python -m pip install -q -r scripts/ci/requirements-test.txt
           CCMORPH_LIB_DIR="$PWD/lib" python -m pytest -n 4 --dist worksteal -q --durations=10 tests/
-      - name: macOS install-check
-        if: needs.plan.outputs.run_install == 'true'
-        timeout-minutes: 5
-        run: sh scripts/ci/install-check
 
-  # Full PR budget: 10 Go + 2 Python + 2 Shell + 3 lint-go + plan + build + gate = 20 VMs.
+  # Full PR budget: 10 Go + 2 Python + 1 Shell + 3 lint-go + plan + build + gate = 19 VMs.
   # Go Linux starts immediately after `plan`, with no prebuild hop or artifact transfer.
   test:
     name: test (ubuntu-24.04, ${{ matrix.variant }}, ${{ matrix.slice }})
@@ -459,20 +453,15 @@ jobs:
         run: make test-go-legacyhome
 
   test-shell-linux:
-    name: test-shell (ubuntu-24.04, ${{ matrix.suite }})
+    name: test-shell (ubuntu-24.04, launch)
     needs: [plan, build-core-linux, build-core-linux-main]
     if: ${{ !cancelled() && needs.plan.outputs.skip != 'true' && needs.plan.outputs.run_shell == 'true' && (needs.build-core-linux.result == 'success' || needs.build-core-linux-main.result == 'success') }}
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: [launch, install]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-          fetch-depth: ${{ matrix.suite == 'install' && '0' || '1' }}
       - name: cache zsh debs
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -489,38 +478,19 @@ jobs:
             sudo rm -rf /tmp/zsh-debs/lock /tmp/zsh-debs/partial
             sudo dpkg --force-unsafe-io --no-triggers -i /tmp/zsh-debs/*.deb >/dev/null
           fi
-      - name: setup go (install runs make dist)
-        if: matrix.suite == 'install'
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        with:
-          go-version-file: go.mod
-          cache: false
-      - name: cache cross-compiled Go build cache for make dist
-        if: matrix.suite == 'install'
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.cache/go-build
-            ~/go/pkg/mod
-          key: go-dist-linux-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}
       - name: fetch built libexec/ccmorph-core
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: ccmorph-core-ubuntu-24.04
           path: libexec
       - run: chmod +x libexec/ccmorph-core
-      - name: zsh suite (${{ matrix.suite }})
+      - name: zsh suite (launch)
         run: |
-          case "${{ matrix.suite }}" in
-            launch)
-              for f in tests/harness/ccmorph.sh tests/harness/ccmorph-launch.zsh \
-                       tests/ccmorph_test.zsh tests/install_test.zsh; do
-                zsh -n "$f"
-              done
-              CCMORPH_TEST_JOBS=12 zsh tests/ccmorph_test.zsh && zsh tests/cli_configure_test.zsh
-              ;;
-            install) CCMORPH_INSTALL_JOBS=12 zsh tests/install_test.zsh ;;
-          esac
+          for f in tests/harness/ccmorph.sh tests/harness/ccmorph-launch.zsh \
+                   tests/ccmorph_test.zsh tests/cli_configure_test.zsh; do
+            zsh -n "$f"
+          done
+          CCMORPH_TEST_JOBS=12 zsh tests/ccmorph_test.zsh && zsh tests/cli_configure_test.zsh
 
   test-python-linux:
     name: test-python (ubuntu-24.04, ${{ matrix.shard }}/2)
@@ -631,39 +601,8 @@ jobs:
           sh -n addons/remote-control/ccmorph-rc-hosts
           CCMORPH_LIB_DIR="$PWD/lib" "$venv/bin/python" -m pytest -n 8 --dist worksteal -q tests/
 
-  install-check:
-    needs: [plan, build-core-linux, build-core-linux-main]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.plan.outputs.skip != 'true' && needs.plan.outputs.run_install == 'true' && needs.build-core-linux-main.result == 'success' }}
-    timeout-minutes: 20
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - run: |
-          command -v python3 >/dev/null && command -v curl >/dev/null || {
-            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources" -o Dir::Etc::sourceparts="-" update
-            sudo apt-get install -y --no-install-recommends python3 curl
-          }
-      - name: fetch built libexec/ccmorph-core
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: ccmorph-core-ubuntu-24.04
-          path: libexec
-      - run: chmod +x libexec/ccmorph-core
-      - name: prove the installer needs no zsh, by taking it away
-        run: |
-          sudo apt-get remove -y zsh >/dev/null 2>&1 || true
-          if command -v zsh >/dev/null 2>&1; then
-            echo "zsh is still present; the install below would not prove anything"
-            exit 1
-          fi
-          echo "no zsh on this machine"
-      - name: verify install, tarball install, and uninstall
-        run: sh scripts/ci/install-check
-
   ci-gate:
-    needs: [plan, build-core-linux, build-core-linux-main, lint-go, test, test-shell-linux, test-python-linux, python-floor, install-check, test-macos]
+    needs: [plan, build-core-linux, build-core-linux-main, lint-go, test, test-shell-linux, test-python-linux, python-floor, test-macos]
     if: always() && needs.plan.outputs.inline_done != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5

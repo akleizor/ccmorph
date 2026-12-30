@@ -147,7 +147,7 @@ func (flow *doctorRunner) diagnoseProfile(name string, verbose bool) int {
 			printStatus("FAIL", err.Error())
 			return 1
 		}
-		name, _ = flow.env.profiles.resolveActiveName(read)
+		name = read
 	}
 	if name == "" {
 		if len(flow.env.profiles.confNames()) == 0 {

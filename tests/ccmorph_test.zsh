@@ -1414,7 +1414,7 @@ PY
 # macOS, and a scratch HOME does not isolate the login keychain: the
 # security(1) on PATH would add-or-update the fixture's keys there. A
 # home-local stub that fails every call makes "no login keychain" the
-# fixture's own state, as tests/rm_legacy_name_test.py's stub does.
+# fixture's own state.
 stub_security_in_home() {
   printf '%s\n' '#!/bin/sh' 'exit 1' > "$HOME/bin/security"
   chmod 700 "$HOME/bin/security"
@@ -5646,7 +5646,7 @@ test_no_context_window_is_written_into_the_source() {
 
 test_no_reader_instruction_carries_an_authors_placeholder() {
   local rc=0 f hits
-  for f in README.md install.sh; do
+  for f in README.md; do
     [[ -f "$REPO_ROOT/$f" ]] || continue
     # The shapes a reader cannot act on. Needles are assembled so this test file
     # does not trip its own rule.
@@ -5686,51 +5686,6 @@ test_onboarding_documents_no_wiring_step_at_all() {
 
 
 
-
-test_installers_are_portable_and_leak_nothing() {
-  # 1. The installer is POSIX sh and must never need zsh: /bin/sh exists on
-  # every supported machine, and a zsh shebang (or an exec into zsh) would make
-  # a zsh-less install impossible — which is what the installer promises not to
-  # be. zsh ships only for the completion file.
-  local rc=0 f
-  for f in "$REPO_ROOT/install.sh"; do
-    [[ -r "$f" ]] || continue
-    local shebang
-    shebang=$(head -1 "$f")
-    [[ "$shebang" == '#!/bin/sh' ]] || {
-      print -u2 -- "FAIL: ${f:t} must run under /bin/sh, got: $shebang"
-      rc=1
-    }
-    grep -qE '^[^#]*\bexec[^#]*\bzsh\b' "$f" && {
-      print -u2 -- "FAIL: ${f:t} still execs into zsh"
-      rc=1
-    }
-  done
-
-  # 2. The rc rewrite must clean up its temp files on EVERY exit path. cp -p and
-  # mv are unguarded under `set -e`, so a read-only rc directory aborted the
-  # script between the mktemps and the final rm, littering temps beside the rc.
-  local d
-  d=$(mktemp -d)
-  printf '%s\n' 'export KEEP_BEFORE=1' '# >>> ccmorph >>>' 'OLD' \
-    '# <<< ccmorph <<<' 'export KEEP_AFTER=2' > "$d/.zshrc"
-  chmod 500 "$d"
-  env -i HOME="$d" ZDOTDIR="$d" PATH=/usr/bin:/bin \
-    sh "$REPO_ROOT/install.sh" >/dev/null 2>&1
-  chmod 700 "$d"
-  local leaked
-  leaked=$(ls -a "$d" | grep -c 'ccmorph-\(repl\|tmp\)')
-  (( leaked == 0 )) || {
-    print -u2 -- "FAIL: an aborted rc rewrite leaked $leaked temp file(s)"
-    rc=1
-  }
-  grep -q KEEP_AFTER "$d/.zshrc" || {
-    print -u2 -- 'FAIL: an aborted rewrite must leave the rc intact'
-    rc=1
-  }
-  rm -rf "$d"
-  return $rc
-}
 
 test_every_state_file_is_gitignored() {
   # The 2026-08-24 data loss: v1.4.0 renamed model-registry.conf to
@@ -5779,9 +5734,9 @@ test_every_state_file_is_gitignored() {
 
   # And the inverse: a tracked component must NOT be ignored, or an installer
   # change could silently stop shipping it. The modules are derived from the same
-  # glob install.sh enumerates — a name listed here by hand is a name a later
+  # runtime layout enumerates — a name listed here by hand is a name a later
   # module can be forgotten from, which is the drift this whole split is about.
-  local -a shipped=(bin/ccmorph install.sh tests/harness/ccmorph.sh cli/version.go)
+  local -a shipped=(bin/ccmorph tests/harness/ccmorph.sh cli/version.go)
   for f in "${shipped[@]}"; do
     if git -C "$REPO_ROOT" check-ignore -q --no-index "$f"; then
       print -u2 -- "FAIL: shipped component '$f' is gitignored"
@@ -9921,52 +9876,8 @@ test_setup_dir_shares_output_styles_with_canonical() {
   return $rc
 }
 
-test_setup_dir_removes_a_stale_ccmorph_statusline() {
-  # v1.7.x auto-wired a ccmorph statusline into every profile's settings.json.
-  # The engine-level window mechanism replaced it, and the script no longer
-  # ships -- a leftover entry would spawn a missing command on every render.
-  # Provisioning is the chokepoint every profile passes through, so the same
-  # place that wired it cleans it up.
-  local test_home
-  test_home=$(mktemp -d)
-  setup_home "$test_home"
-  export _CCMORPH_PROFILE_DIRS="$HOME/.config/ccmorph/profiles"
-  printf '%s\n' 'type=sub' 'email=test@example.invalid' \
-    > "$HOME/.config/ccmorph/gw.conf"
-  mkdir -p "$HOME/.config/ccmorph/profiles/gw"
-  printf '%s\n' \
-    "{\"statusLine\":{\"type\":\"command\",\"command\":\"$HOME/.config/ccmorph/statusline\"},\"model\":\"kept\"}" \
-    > "$HOME/.config/ccmorph/profiles/gw/settings.json"
-
-  source "$CCMORPH_SOURCE"
-  typeset -gA _ccm=(type sub)
-  _ccm_setup_dir_unlocked gw || {
-    unset _ccm
-    print -u2 -- 'setup_dir must provision the profile'
-    rm -rf "$test_home"; return 1
-  }
-  unset _ccm
-
-  local rc=0 state
-  state=$(python3 -c '
-import json, sys
-with open(sys.argv[1], encoding="utf-8") as fh:
-    doc = json.load(fh)
-print((doc.get("statusLine") or {}).get("command") or "none", doc.get("model"))
-' "$HOME/.config/ccmorph/profiles/gw/settings.json")
-
-  if [[ "$state" != "none kept" ]]; then
-    print -u2 -- "a stale ccmorph statusline must be unwired, other keys kept (got: $state)"
-    rc=1
-  fi
-  rm -rf "$test_home"
-  return $rc
-}
-
 test_setup_dir_never_touches_a_users_own_statusline() {
   # Someone with their own bar (a themed one, a different tool's) must keep it.
-  # The cleanup removes only what ccmorph itself wired -- never a deliberate
-  # user choice.
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
@@ -10122,10 +10033,9 @@ test_late_harness_files_heal_on_next_setup() {
 }
 
 test_profile_local_harness_content_survives_an_upgrade() {
-  # A v1.0 profile may hold a REAL skills dir with content. Skills belong to
-  # their owning tool, so provisioning refuses and moves nothing rather than
-  # merging (see tests/shared_recovery_test.py) — and never loses a file. A real
-  # profile-local FILE (CLAUDE.md) is a deliberate override: respected.
+  # Real profile-local dirs (skills) and files (CLAUDE.md) are deliberate
+  # overrides: provisioning leaves them untouched and never merges or moves
+  # files into the shared store.
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
@@ -10138,13 +10048,12 @@ test_profile_local_harness_content_survives_an_upgrade() {
   print 'canonical memory' > "$HOME/.claude/CLAUDE.md"
   source "$CCMORPH_SOURCE"
   typeset -gA _ccm=(type sub)
-  local rc=0 err
-  err=$(_ccm_setup_dir_unlocked gw 2>&1) \
-    && { print -u2 -- 'a skills collision must refuse, not merge'; rc=1 }
+  local rc=0
+  _ccm_setup_dir_unlocked gw \
+    || { print -u2 -- 'profile-local skills override must succeed without merging'; rc=1 }
   unset _ccm
-  [[ $err == *'nothing moved'* ]] \
-    || { print -u2 -- "refusal must say nothing moved: $err"; rc=1 }
-  [[ "$(<"$HOME/.config/ccmorph/profiles/gw/skills/my-skill/SKILL.md")" == 'local skill' ]] \
+  [[ ! -L "$HOME/.config/ccmorph/profiles/gw/skills" && \
+     "$(<"$HOME/.config/ccmorph/profiles/gw/skills/my-skill/SKILL.md")" == 'local skill' ]] \
     || { print -u2 -- 'profile-local skill content must stay in place'; rc=1 }
   [[ ! -e "$HOME/.claude/skills/my-skill" ]] \
     || { print -u2 -- 'nothing may move into the shared store'; rc=1 }
@@ -11759,51 +11668,6 @@ test_proxy_gateway_credentials_reach_claude_only_through_the_environment() {
 
 
 
-test_the_installer_wires_no_shell_and_installs_managed_commands() {
-  # ccmorph installs only its own command. Anthropic's native `claude` command
-  # remains entirely user-owned and is never copied, renamed, or shadowed.
-  local installer="$(<"$REPO_ROOT/install.sh")"
-  local rc=0 test_home
-
-  assert_contains "$installer" 'exec "$_ccm_core" install' \
-    'installer must delegate installation to ccmorph-core' || rc=1
-  assert_not_contains "$installer" 'cp "$SRC/claude" "$BIN_DIR/claude"' \
-    'installer must not install a claude wrapper' || rc=1
-  assert_not_contains "$installer" 'source \"$CONFIG_DIR/lib/ccmorph.sh\"' \
-    'installer must not wire a shell startup file' || rc=1
-  assert_not_contains "$installer" 'claude() { _ccm_launch' \
-    'installer must not define a shell function for claude' || rc=1
-  assert_not_contains "$installer" 'claudex' \
-    'installer must not resurrect the retired per-operator launcher' || rc=1
-  assert_not_contains "$installer" 'source "$RC"' \
-    'installer must not source or edit startup files' || rc=1
-
-  test_home=$(mktemp -d)
-  mkdir -p "$test_home/stub"
-  printf '#!/bin/sh\nexit 0\n' > "$test_home/stub/claude"
-  chmod +x "$test_home/stub/claude"
-  if ! env -i HOME="$test_home" ZDOTDIR="$test_home" PATH="$test_home/stub:/usr/bin:/bin" \
-    sh "$REPO_ROOT/install.sh" >/dev/null 2>&1 </dev/null; then
-    print -u2 -- 'install.sh failed in isolated home'
-    rc=1
-  fi
-  if [[ ! -L "$test_home/.local/bin/ccmorph" ]] || [[ "$(readlink "$test_home/.local/bin/ccmorph")" != "$test_home/.config/ccmorph/bin/ccmorph" ]]; then
-    print -u2 -- 'installer must link ~/.local/bin/ccmorph to ~/.config/ccmorph/bin/ccmorph'
-    rc=1
-  fi
-  if [[ -e "$test_home/.local/bin/claude" || -L "$test_home/.local/bin/claude" ]]; then
-    print -u2 -- 'installer must not place a claude wrapper on PATH'
-    rc=1
-  fi
-  if [[ -e "$test_home/.zshrc" || -e "$test_home/.bashrc" ]]; then
-    print -u2 -- 'installer must not create or edit shell startup files'
-    rc=1
-  fi
-  rm -rf "$test_home"
-  return $rc
-}
-
-
 test_the_command_resolves_its_library_and_forwards_every_argument() {
   # bin/ccmorph is the core under the name `ccmorph`: argv reaches the verb
   # untouched, and the library directory it resolved is exported so a child
@@ -13356,7 +13220,6 @@ test_the_advisory_is_valid_json() {
   return $rc
 }
 run_test test_the_advisory_is_valid_json
-run_test test_the_installer_wires_no_shell_and_installs_managed_commands
 run_test test_the_command_resolves_its_library_and_forwards_every_argument
 run_test test_the_command_reports_a_library_it_cannot_load
 run_test test_a_bare_invocation_prints_usage_and_launches_nothing
@@ -13364,7 +13227,6 @@ run_test test_run_keeps_native_command_delimiters
 run_test test_the_launcher_adds_nothing_unrequested
 run_test test_source_names_no_operator_profile
 run_test test_setup_dir_shares_output_styles_with_canonical
-run_test test_setup_dir_removes_a_stale_ccmorph_statusline
 run_test test_setup_dir_never_touches_a_users_own_statusline
 run_test test_setup_dir_is_idempotent_on_settings
 run_test test_no_statusline_machinery_ships
@@ -13654,7 +13516,6 @@ run_test test_shipped_surface_never_names_the_transport_product
 run_test test_no_context_window_is_written_into_the_source
 run_test test_no_reader_instruction_carries_an_authors_placeholder
 run_test test_onboarding_documents_no_wiring_step_at_all
-run_test test_installers_are_portable_and_leak_nothing
 run_test test_every_state_file_is_gitignored
 run_test test_runtime_data_never_looks_like_a_profile
 run_test test_one_models_listing_per_launch_is_shared
@@ -15608,7 +15469,7 @@ run_test test_a_leftover_that_leaves_after_the_old_grace_does_not_fail_its_test
 run_test test_leak_canary
 run_test test_a_test_that_leaks_a_child_is_failed_and_reaped
 
-test_profile_history_is_shared_and_a_real_dir_merges() {
+test_profile_keeps_its_local_projects_override() {
   local test_home; test_home=$(mktemp -d); setup_home "$test_home"
   source "$CCMORPH_SOURCE"
   local rc=0 dir="$HOME/.config/ccmorph/profiles/proxy"
@@ -15616,11 +15477,11 @@ test_profile_history_is_shared_and_a_real_dir_merges() {
   print -r -- old > "$HOME/.claude/projects/p/native.jsonl"
   print -r -- mine > "$dir/projects/p/own.jsonl"
   _ccm_setup_dir proxy || rc=1
-  # The profile's own history merges into the shared store; nothing is lost.
-  [[ -L "$dir/projects" ]] || { print -u2 'profile history must link to the shared store'; rc=1; }
+  # A real profile directory is a local override.
+  [[ -d "$dir/projects" && ! -L "$dir/projects" ]] || { print -u2 'local projects must remain a real directory'; rc=1; }
   [[ "$(<"$HOME/.claude/projects/p/native.jsonl")" == old ]] || { print -u2 'native history must survive'; rc=1; }
-  [[ "$(<"$HOME/.claude/projects/p/own.jsonl")" == mine ]] || { print -u2 'profile history must merge into the store'; rc=1; }
-  _ccm_dir_ok proxy || { print -u2 'a merged profile must pass the fast path'; rc=1; }
+  [[ "$(<"$dir/projects/p/own.jsonl")" == mine && ! -e "$HOME/.claude/projects/p/own.jsonl" ]] || { print -u2 'profile history must stay local'; rc=1; }
+  _ccm_dir_ok proxy || { print -u2 'a local override must pass the fast path'; rc=1; }
   rm -rf "$test_home"
   return $rc
 }
@@ -15670,40 +15531,7 @@ test_removing_profiles_never_loses_a_carried_transcript() {
   mkdir -p "$P/c/projects/p" && print -r -- other > "$P/c/projects/p/S.jsonl"
   _ccm_remove_profile_dir c 2>/dev/null && { print -u2 'a colliding history must keep the profile'; rc=1; }
   [[ "$(<"$P/c/projects/p/S.jsonl")" == other ]] || rc=1
-  # #177: transcripts parked beside projects — the merge kept them because the
-  # store already held a divergent same-name file — exist nowhere else, so rm
-  # must move them to native history like any other, and a colliding park
-  # keeps the profile the same way.
-  mkdir -p "$P/e/projects.premigration.1.1/p"
-  print -r -- park-free > "$P/e/projects.premigration.1.1/p/S2.jsonl"
-  _ccm_remove_profile_dir e || rc=1
-  [[ "$(<"$HOME/.claude/projects/p/S2.jsonl")" == park-free ]] ||
-    { print -u2 'a parked transcript must move to native history, not be deleted'; rc=1; }
-  mkdir -p "$P/f/projects.premigration.1.1/p"
-  print -r -- park-collide > "$P/f/projects.premigration.1.1/p/S.jsonl"
-  _ccm_remove_profile_dir f 2>/dev/null && { print -u2 'a colliding park must keep the profile'; rc=1; }
-  [[ "$(<"$P/f/projects.premigration.1.1/p/S.jsonl")" == park-collide ]] ||
-    { print -u2 'the colliding park must survive the refused rm'; rc=1; }
   rm -rf "$test_home"
-  return $rc
-}
-
-test_removing_a_profile_under_a_glob_named_home_keeps_parked_transcripts() {
-  # #185: the park rescue globbed the unquoted profile path. A state or home
-  # path holding `[` made the pattern malformed, the error was dropped, and
-  # os.RemoveAll then deleted the parked transcripts that exist nowhere else.
-  local base; base=$(mktemp -d)
-  local test_home="$base/h[x"; mkdir -p "$test_home"; setup_home "$test_home"
-  source "$CCMORPH_SOURCE"
-  local rc=0 P="$HOME/.config/ccmorph/profiles"
-  mkdir -p "$P/e/projects.premigration.1.1/p"
-  print -r -- park-free > "$P/e/projects.premigration.1.1/p/S2.jsonl"
-  _ccm_remove_profile_dir e || rc=1
-  [[ "$(<"$HOME/.claude/projects/p/S2.jsonl")" == park-free ]] ||
-    { print -u2 'a parked transcript under a glob-named home must move to native history, not vanish'; rc=1; }
-  [[ ! -e "$P/e" ]] ||
-    { print -u2 'a rescued profile must still be removed'; rc=1; }
-  rm -rf "$base"
   return $rc
 }
 
@@ -15784,10 +15612,9 @@ test_resume_by_id_reaches_another_profiles_session() {
   rm -rf "$test_home"
   return $rc
 }
-run_test test_profile_history_is_shared_and_a_real_dir_merges
+run_test test_profile_keeps_its_local_projects_override
 run_test test_removing_a_profile_keeps_its_history_resumable
 run_test test_removing_profiles_never_loses_a_carried_transcript
-run_test test_removing_a_profile_under_a_glob_named_home_keeps_parked_transcripts
 run_test test_native_resume_carries_into_native_history_even_inside_a_profile
 run_test test_hop_carries_the_one_session_into_the_target_history
 run_test test_resume_by_id_reaches_another_profiles_session

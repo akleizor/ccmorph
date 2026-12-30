@@ -68,9 +68,8 @@ var commands = map[string]func(args []string) int{
 	"ccmorph": func(a []string) int { return cli.Entry(a, os.Stderr) },
 	// the `ccmorph` verbs that run in the core
 	"cli": func(a []string) int { return cli.Verb(a) },
-	// internal: install.sh's local path hands the installer source root and platform here
-	"install": func(a []string) int { return cli.InstallMain(a, os.Stdin, os.Stdout, os.Stderr) },
-	"util":    func(a []string) int { return util.MainWithVerbs(a, os.Stdin, os.Stdout, os.Stderr, extraUtilVerbs()) },
+
+	"util": func(a []string) int { return util.MainWithVerbs(a, os.Stdin, os.Stdout, os.Stderr, extraUtilVerbs()) },
 	// the Stop hook: rows from the client's own transcript
 	"usage-row":     func(a []string) int { return shim.UsageRowMain(a, os.Stdin) },
 	"usage-compact": func(a []string) int { return shim.UsageCompactMain(a, os.Stdout, os.Stderr) },
@@ -124,7 +123,7 @@ func dispatchMain(argv []string, out, errw io.Writer, cmds map[string]func([]str
 			return cmds["rc-hosts"](argv[1:])
 		}
 	}
-	// The installer queries the core directly, before the public links exist.
+	// The core also answers version queries without a public link.
 	if len(argv) == 2 {
 		switch argv[1] {
 		case "--version", "-v", "-V", "version":

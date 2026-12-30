@@ -104,7 +104,7 @@ func CcmorphHome() string {
 }
 
 // CcmorphHomeSpelling is the raw trimmed $CCMORPH_HOME without lexical cleaning,
-// matching ProfileRootSpelling and StateDirSpelling so a `..` after a symlink
+// matching StateDirSpelling so a `..` after a symlink
 // reaches physical leaf resolution intact.
 func CcmorphHomeSpelling() string {
 	return strings.TrimSpace(os.Getenv("CCMORPH_HOME"))
@@ -299,21 +299,6 @@ func InstallerSpelling(rel string) string {
 		root = home + "/.config"
 	}
 	return root + "/ccmorph/" + rel
-}
-
-// ProfileRootSpelling is the profile/state root as install.sh spells it:
-// $CCMORPH_STATE_DIR, else $CCMORPH_HOME/config, else
-// "${XDG_CONFIG_HOME:-$HOME/.config}/ccmorph", never lexically cleaned so a
-// `..` after a symlink reaches physical leaf resolution intact.
-func ProfileRootSpelling() string {
-	base, rel, err := selectProfileRoot(os.Getenv, HomeErr)
-	if err != nil {
-		panic(err)
-	}
-	if rel == "" {
-		return base
-	}
-	return base + "/" + rel
 }
 
 // StateDirSpelling is the usage-receipts root as install.sh spells it:

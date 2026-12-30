@@ -202,20 +202,6 @@ func TestStoreExplicitConfValuesWinOnFirstSeed(t *testing.T) {
 	}
 }
 
-func TestStoreMigrateNativeIsAnAliasForSeed(t *testing.T) {
-	t.Parallel() // test_migrate_native_is_an_alias_for_seed_model_defaults
-	s := newStoreEnv(t)
-	s.write(s.settings, `{"model":"nm","effortLevel":"high"}`)
-	native := s.read(s.settings)
-	s.ok("migrate-native", "", StoreChange{})
-	migrated := s.read(s.conf)
-	s.write(s.conf, storeConf)
-	s.ok("seed-model-defaults", "", StoreChange{})
-	if s.read(s.settings) != native || s.read(s.conf) != migrated {
-		t.Fatal("the two spellings seeded different confs")
-	}
-}
-
 func TestStoreUnsupportedOperationIsRefusedWithoutWriting(t *testing.T) {
 	t.Parallel() // test_unsupported_operation_is_refused_without_writing
 	s := newStoreEnv(t)

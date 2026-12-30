@@ -92,7 +92,7 @@ const fzfProjectPage = "https://github.com/junegunn/fzf"
 
 // fzfSteps is the installer's package-manager hint table for fzf, now owned
 // solely by Go: the first manager on PATH, in this probe order, names the
-// command it takes. install.sh is a thin bootstrapper and carries no copy.
+// command it takes.
 var fzfSteps = []struct{ probe, step string }{
 	{"brew", "brew install fzf"},
 	{"apt-get", "sudo apt-get install -y fzf"},

@@ -14,7 +14,7 @@ make test
 `make test` runs `make gate`, which builds `ccmorph-core` and `ccmorph-driver-agy` once,
 checks `TestPsGraceIsDecidedOnlyInPsOutput`, and then runs the independent suites concurrently in disjoint
 scratch homes (`boundaries`, `deadcode`, `check-coverage`, `gate-launch`,
-`gate-install`, `gate-configure`, `gate-py`, `test-go`). CI and local checks run
+`gate-configure`, `gate-py`, `test-go`). CI and local checks run
 `make test-go-race` separately.
 
 Individual suites when iterating on one area:
@@ -26,7 +26,6 @@ Individual suites when iterating on one area:
 | `make test-go-race` | Race detector for the default Go suite (`go test -race -count=1 ./...`) and CLI harness (`go test -race -tags ccmorph_test_harness -count=1 ./cli`) | Go package parallelism |
 | `CCMORPH_LIB_DIR="$PWD/lib" uv run python -m pytest tests/ -q` | Black-box Python suites against built binaries | `pytest-xdist` (`-n auto --dist worksteal`, configured in `tests/conftest.py`) |
 | `zsh tests/ccmorph_test.zsh` | End-to-end launch and CLI zsh suite | Sharded across cores (`scripts/ci/shard-tests`) |
-| `zsh tests/install_test.zsh` | Installer suite in isolated scratch `$HOME` | 8 shards (`CCMORPH_INSTALL_JOBS=1` for serial) |
 | `zsh tests/cli_configure_test.zsh` | Interactive configure flow | Single runner |
 | `make boundaries` | Go import-tier linter (`.go-arch-lint.yml`) | Single pass |
 | `make deadcode` | Unreachable functions in test binaries (`deadcode -test ./...`) and production entry points (`deadcode ./cmd/...`) | Two passes |

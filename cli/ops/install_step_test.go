@@ -3,7 +3,6 @@ package ops
 import (
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
@@ -68,11 +67,8 @@ func TestFzfInstallStep(t *testing.T) {
 	}
 }
 
-// fzfSteps is the installer's package-manager hint table, owned solely by Go
-// (#452): the shell copy is gone, so pin the exact ordered probes and commands
-// here and assert install.sh carries no second table that
-// could drift from this one (#369).
-func TestFzfStepsOwnTheInstallerTable(t *testing.T) {
+// TestFzfPackageManagerHints pins the ordered probes and package commands.
+func TestFzfPackageManagerHints(t *testing.T) {
 	t.Parallel()
 	want := []struct{ probe, step string }{
 		{"brew", "brew install fzf"},
@@ -91,17 +87,5 @@ func TestFzfStepsOwnTheInstallerTable(t *testing.T) {
 				i, fzfSteps[i].probe, fzfSteps[i].step, w.probe, w.step)
 		}
 	}
-	installer, err := os.ReadFile("../../install.sh")
-	if err != nil {
-		t.Fatal(err)
-	}
-	text := string(installer)
-	for _, forbidden := range []string{
-		"_ccm_pkg_hint", "brew install", "sudo apt-get install",
-		"sudo dnf install", "sudo apk add", "sudo pacman -S", "sudo zypper install",
-	} {
-		if strings.Contains(text, forbidden) {
-			t.Errorf("install.sh still carries the shell package-hint table (%q)", forbidden)
-		}
-	}
+
 }

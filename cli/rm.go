@@ -55,17 +55,9 @@ func (flow *verbCLI) rm(args []string) int {
 	if len(args) > 0 {
 		name = args[0]
 	}
-	// rm is the one verb that accepts the pre-#373 length: a profile made before
-	// the limit can still be addressed and so must still be removable (#449).
-	// Its refusal names its own, wider bound, not ValidName's (#551). And a
-	// word that is exactly a conf on disk names the skipped profile every
-	// listing prints a delete hint for: the hint runs here, whatever the name
-	// rule makes of it (GH-915) — every other verb still answers it with the
-	// one refusal. A stem with no private state of its own ("" from .conf, "."
-	// from ..conf) is never one of them: rm must not reach the profiles
-	// directory, and an empty operand stays the usage fault it always was.
-	if !profile.RemovableName(name) && !(profile.OwnStateName(name) && flow.env.profiles.hasConfName(name)) {
-		return (profileGuard{env: flow.env}).rmBadName("rm", name)
+	// Exact on-disk confs skipped by listing remain removable (GH-915).
+	if !profile.ValidName(name) && !(profile.OwnStateName(name) && flow.env.profiles.hasConfName(name)) {
+		return flow.env.badName("rm", name)
 	}
 	// A name that differs only by case is refused before the leftover branch:
 	// on a volume that ignores letter case, profiles/GW2 is the real gw2.
@@ -129,11 +121,7 @@ func (r rmFlow) cleanupRemoved(name, live string, rawConf map[string]string) {
 
 func (r rmFlow) finishRemoval(name string) int {
 	l := r.env
-	// The clear reads the active file's own content, not l.profiles.active(): that read
-	// refuses the legacy-length name a pre-#373 default can spell, and a refused
-	// read is an active file left naming a profile that no longer exists (#551).
 	active, _ := l.profiles.readActiveFile()
-	active, _ = l.profiles.resolveActiveName(active)
 	clearedDefault := active == name
 	if clearedDefault {
 		if err := os.Remove(filepath.Join(l.dir, "active")); err != nil && !os.IsNotExist(err) {
@@ -228,30 +216,6 @@ func (flow *verbCLI) removeProfileDir(name string) bool {
 			return false
 		}
 	}
-	// Transcripts parked beside projects — the divergent duplicates the shared
-	// merge kept (#177) and v0.5.0's backups share the premigration name — exist nowhere
-	// else; they move to native history like any other, and a collision keeps
-	// the profile the same way.
-	parked := []string{}
-	for _, pat := range []string{"projects.premigration.*"} {
-		// #185: a state or home path holding a glob metacharacter made the
-		// pattern malformed; the dropped error skipped the rescue and the
-		// RemoveAll below deleted the parked transcripts.
-		hits, err := filepath.Glob(filepath.Join(paths.GlobQuote(p), pat))
-		if err != nil {
-			flow.env.err("kept '" + name + "': could not look for its parked transcripts: " + err.Error())
-			return false
-		}
-		parked = append(parked, hits...)
-	}
-	for _, d := range parked {
-		if fi, err := os.Lstat(d); err == nil && fi.IsDir() {
-			if !keepHistory(d, filepath.Join(paths.ClaudeHome(), "projects")) {
-				flow.env.err("kept '" + name + "': a session in its history collides with native history")
-				return false
-			}
-		}
-	}
 	if paths.Lexists(p) && os.RemoveAll(p) != nil {
 		return false
 	}
@@ -312,11 +276,7 @@ func (flow *verbCLI) mv(args []string) int {
 	if !r.moveState(from, to) {
 		return 1
 	}
-	if store.KeychainRename(flow.env.dir, from, to) != nil {
-		flow.env.err("renamed, but '" + to + "' still reads its credential from the keychain item of '" + from + "'")
-	}
-	// The rename moved the conf and the keychain move may have rewritten it:
-	// a read of either name must see what mv left (GH-561).
+	// Invalidate both cached names after the conf moves.
 	delete(flow.env.profiles.cache.confReads, from)
 	delete(flow.env.profiles.cache.confReads, to)
 	fmt.Println(flow.env.colors.accent + "Renamed" + flow.env.colors.reset + " " + flow.env.colors.bold + from + flow.env.colors.reset + " → " + flow.env.colors.bold + to + flow.env.colors.reset)

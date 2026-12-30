@@ -122,18 +122,12 @@ class ReadmeInstallTest(unittest.TestCase):
             stub = stubs / tool
             stub.write_text(STUB)
             stub.chmod(0o755)
-        # The installer must find `claude` and may offer `fzf`; stdin closed, so
-        # an offer declines instead of blocking. XDG_CONFIG_HOME matches the
-        # README's `~/.config/ccmorph` spelling of the install root.
         cls.env = {"HOME": str(home), "ZDOTDIR": str(home),
                    "XDG_CONFIG_HOME": str(home / ".config"),
                    "PATH": f"{stubs}:/usr/bin:/bin"}
-        installed = subprocess.run(["sh", str(ROOT / "install.sh")], env=cls.env,
-                                   input="", text=True, capture_output=True,
-                                   timeout=HANG_TIMEOUT)
-        assert installed.returncode == 0, installed.stdout + installed.stderr
-        cls.config = home / ".config/ccmorph"
-        cls.cli = str(home / ".local/bin/ccmorph")
+        (home / ".local/bin").mkdir(parents=True)
+        cls.config = ROOT
+        cls.cli = str(ROOT / "bin/ccmorph")
 
     @classmethod
     def _run_cli(cls, argv):
@@ -304,11 +298,11 @@ class ReadmeInstallTest(unittest.TestCase):
         the monthly_budget_usd line; the final check pins the neutral wording
         in both trees the installers ship from."""
         flat = re.sub(r"\s+", " ", README.read_text(encoding="utf-8"))
-        for named in ("~/.config/ccmorph/profile.conf.example",
+        for named in ("share/profile.conf.example",
                       f"{BREW_LIBEXEC}share/profile.conf.example",
                       "ccmorph help config"):
             self.assertIn(named, flat, f"the README never names {named}")
-        installed = self.config / "profile.conf.example"
+        installed = self.config / "share/profile.conf.example"
         self.assertTrue(installed.is_file(), f"a fresh install has no {installed}")
         # A Homebrew package's libexec holds the repository's own tree.
         self.assertTrue((ROOT / "share/profile.conf.example").is_file())

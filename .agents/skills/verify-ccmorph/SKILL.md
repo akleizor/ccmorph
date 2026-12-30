@@ -40,7 +40,7 @@ Nothing of the operator's session is inherited: the env is built from scratch, n
 is never set, so no host is exempted back into reaching the network.
 
 Consequently this skill **never**: reads or writes `~/.config/ccmorph`, the operator's profiles,
-credentials, keychain refs or settings; runs `install.sh` (CONTRIBUTING: never against a real home);
+credentials, keychain refs or settings;
 launches the real `claude`; reaches a gateway; or needs a credential. The stub `claude` records the
 `CLAUDE_CONFIG_DIR` and argv it was handed, which is how a launch is proven.
 
@@ -121,5 +121,5 @@ make shim
 
 Exit 1 refuses the landing; `<dir>/<feature>.json` joins the reviewer's evidence. Every gate-safe
 feature is offline, credential-free and operator-isolated, and the whole `--changed` run is about 2 s,
-far under the 120 s budget. This does not replace `make gate`: the four suites are the repo's own
+far under the 120 s budget. This does not replace `make gate`: the test suites are the repo's own
 verification, and this skill proves the user-facing commands on top of them.

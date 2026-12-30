@@ -131,9 +131,7 @@ func (flow *verbCLI) confDirSpelling() string {
 
 // profileTemplate is the profile.conf.example this install holds, spelled for a
 // help page, or "" when there is none (#392). The code root is lib/'s parent:
-// install.sh copies the template to that root on a clone or one-line install;
-// a Homebrew package and a source checkout keep the repository's tree, so it
-// is in share/ there.
+// Homebrew and source checkouts carry it in share/. Older installs used the root.
 func (flow *verbCLI) profileTemplate() string {
 	if flow.env.libDir == "" {
 		return ""
@@ -276,8 +274,8 @@ func (flow *verbCLI) printHelpIndex(all bool, width int) {
 		help(usageLine("profile"), "Name the profile a session runs on")
 		help(usageLine("sessions"), "List live ccmorph sessions and their binary versions")
 		help(usageLine("reload"), "Reload one running session in place onto the installed binary")
-		help(usageLine("update"), "Update to the latest version, or to a branch or tag")
-		help(usageLine("uninstall"), "Remove the command; profiles stay")
+		help(usageLine("update"), "Show how to update ccmorph")
+		help(usageLine("uninstall"), "Show how to remove the command")
 		head("Options:")
 		help("--home <dir>", "Use one self-contained root (config, state, claude); same as CCMORPH_HOME")
 	}
@@ -499,24 +497,13 @@ The launcher stops its helpers and execs the installed ccmorph binary with
 --resume and the session's original launch flags, keeping the terminal pane.
 --if-idle refuses unless Claude Code currently reports idle.
 Private sessions and sessions started by an older ccmorph build are refused.`},
-	"update": {"ccmorph update [ref]", `Download the latest release and run its installer, which updates this install
-in place. A branch or tag may be named instead (ccmorph update main), but that
-archive contains no ccmorph-core binary, so a plain branch update is refused
-before anything changes: ccmorph update with no name installs the latest
-release, which ships the binary for your platform.
-Profiles, credentials and local.sh are kept, and the installer names what it kept.
-A git checkout is refused: update it with git.
-A Homebrew install is refused: update it with Homebrew instead:
+	"update": {"ccmorph update", `Print the update command without running it. For Homebrew, run:
   brew upgrade ccmorph
-Needs the install.sh that sits beside the library; without it, run the one-line
-install from the README once.`},
-	"uninstall": {"ccmorph uninstall", `Remove the ccmorph command from ~/.local/bin. Your profiles and credentials stay
-in ~/.config/ccmorph; it lists what it left (state, usage receipts, keychain
-items) with the commands that remove them, if you want them gone.
-A Homebrew install is not removed by this command: it lives under Homebrew's
-prefix, not in ~/.local/bin. Remove it with Homebrew instead:
+For a source checkout, run git pull and make shim from the checkout root.`},
+	"uninstall": {"ccmorph uninstall", `Print removal instructions without changing files. For Homebrew, run:
   brew uninstall ccmorph
-Needs the install.sh that sits beside the library.`},
+For a source checkout, remove its bin directory from PATH if you added it.
+Profiles and credentials stay in place.`},
 	"models probe": {"ccmorph models probe [profile] [options]", `Look up each model's context window size, the most tokens one session can hold,
 in what the gateway publishes and in the model catalogue, and save the sizes for
 new sessions. Omit the profile to look up every API-key, proxy and provider

@@ -194,58 +194,50 @@ func TestProfileOKReadlinkFastPathAndEdgeCases(t *testing.T) {
 	if ProfileOK(profiles, "demo") {
 		t.Fatal("dangling history.jsonl symlink must fail ProfileOK")
 	}
+
+	if !SetupProfile(profiles, "demo", "apikey", func(string) {}, func(msg string) { t.Error(msg) }) || !ProfileOK(profiles, "demo") {
+		t.Fatal("setup must recreate shared history behind its dangling link")
+	}
+	if err := os.Remove(filepath.Join(native, "history.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+
+	// An existing profile-owned history file is a local override.
+	localHistory := filepath.Join(profiles, "demo", "history.jsonl")
+	if err := os.Remove(localHistory); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, localHistory, "local history\n")
+	if !SetupProfile(profiles, "demo", "apikey", func(string) {}, func(msg string) { t.Error(msg) }) || !ProfileOK(profiles, "demo") {
+		t.Fatal("profile-local history must pass setup and the fast path")
+	}
+	if b, err := os.ReadFile(localHistory); err != nil || string(b) != "local history\n" || !paths.IsRegular(localHistory) {
+		t.Fatalf("local history was changed: %q, %v", b, err)
+	}
+	if paths.Lexists(filepath.Join(native, "history.jsonl")) {
+		t.Error("local history must not be moved to the shared store")
+	}
+
 }
 
-// secondFS returns a fresh directory on a filesystem other than base's, so a
-// test can put the shared store behind a volume boundary the way #177's
-// machine does (~/.claude/projects is a link at another disk). It tries
-// $CCMORPH_TEST_SECOND_FS, then /dev/shm and the mounted volumes. A machine
-// with no second filesystem the test may write returns "" and the store stays
-// on base's filesystem: the copy path is the same either way, only a rename
-// would notice the boundary.
-func secondFS(t *testing.T, base string) string {
+func mustWrite(t *testing.T, path, body string) {
 	t.Helper()
-	dev := func(p string) uint64 {
-		fi, err := os.Stat(p)
-		if err != nil {
-			return 0
-		}
-		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-			return uint64(st.Dev)
-		}
-		return 0
+	if err := os.MkdirAll(filepath.Dir(path), 0o777); err != nil {
+		t.Fatal(err)
 	}
-	try := func(dir string) string {
-		if dir == "" || dev(dir) == 0 || dev(dir) == dev(base) {
-			return ""
-		}
-		d, err := os.MkdirTemp(dir, "ccmorph-second-fs.")
-		if err != nil {
-			return ""
-		}
-		t.Cleanup(func() { os.RemoveAll(d) })
-		return d
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	if v := os.Getenv("CCMORPH_TEST_SECOND_FS"); v != "" {
-		if d := try(v); d != "" {
-			return d
-		}
+}
+
+func mustLink(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(link), 0o777); err != nil {
+		t.Fatal(err)
 	}
-	cands := []string{"/dev/shm"}
-	if vols, err := os.ReadDir("/Volumes"); err == nil {
-		for _, v := range vols {
-			cands = append(cands, filepath.Join("/Volumes", v.Name(), "cache"), filepath.Join("/Volumes", v.Name()))
-		}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
 	}
-	for _, c := range cands {
-		if d := try(c); d != "" {
-			return d
-		}
-	}
-	if os.Getenv("CI") != "" {
-		t.Fatal("CI must give this test a second filesystem, or the cross-volume path goes untested")
-	}
-	return ""
 }
 
 func inodeOf(t *testing.T, p string) uint64 {
@@ -267,93 +259,8 @@ func hrec(ms int64, display string) string {
 	return fmt.Sprintf("{\"display\":%q,\"pastedContents\":{},\"project\":\"/w\",\"timestamp\":%d}\n", display, ms)
 }
 
-// #177: a profile's own projects merges into the shared store by copying, so a
-// store on another filesystem — reached through a link, the shape of the
-// incident machine — takes every file; the profile then links at the store and
-// its paste cache shares the same way.
-func TestSetupMergesProfileHistoryIntoTheSharedStore(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	profiles := filepath.Join(home, ".config/ccmorph/profiles")
-	store := filepath.Join(home, ".claude", "projects")
-	if second := secondFS(t, home); second != "" {
-		t.Logf("store on a second filesystem: %s", second)
-		real := filepath.Join(second, "store")
-		if err := os.MkdirAll(real, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(filepath.Dir(store), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(real, store); err != nil {
-			t.Fatal(err)
-		}
-	}
-	mustWrite(t, filepath.Join(profiles, "p/projects/slug/s1.jsonl"), "session one\n")
-	mustWrite(t, filepath.Join(profiles, "p/paste-cache/abc"), "pasted\n")
-	mustWrite(t, filepath.Join(home, ".claude/projects/slug/native.jsonl"), "native\n")
-	var errs []string
-	if !SetupProfile(profiles, "p", "proxy", func(string) {}, func(m string) { errs = append(errs, m) }) {
-		t.Fatalf("setup failed: %v", errs)
-	}
-	dir := filepath.Join(profiles, "p")
-	link := filepath.Join(dir, "projects")
-	if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
-		t.Fatalf("profile history must link at the shared store: %v", err)
-	}
-	for p, want := range map[string]string{
-		filepath.Join(link, "slug/s1.jsonl"):           "session one\n",
-		filepath.Join(link, "slug/native.jsonl"):       "native\n",
-		filepath.Join(store, "slug/s1.jsonl"):          "session one\n",
-		filepath.Join(home, ".claude/paste-cache/abc"): "pasted\n",
-	} {
-		if b, err := os.ReadFile(p); err != nil || string(b) != want {
-			t.Errorf("%s = %q (%v), want %q", p, b, err, want)
-		}
-	}
-	if fi, err := os.Lstat(filepath.Join(dir, "paste-cache")); err != nil || fi.Mode()&os.ModeSymlink == 0 {
-		t.Errorf("the paste cache must link at the shared store: %v", err)
-	}
-	if left, _ := filepath.Glob(filepath.Join(dir, "projects.*")); len(left) != 0 {
-		t.Errorf("no backup may remain: %v", left)
-	}
-	if !ProfileOK(profiles, "p") {
-		t.Error("a shared profile must pass the fast path")
-	}
-}
-
-// #177: prompt history is shared without losing a record — the shared file
-// keeps its own records and gains the profile's missing ones, appended in
-// their timestamp order (an identical record collapses, a line no reader can
-// order keeps its place at the end), and the profile links at the shared file.
-func TestSetupSharesPromptHistoryWithoutLosingARecord(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	profiles := filepath.Join(home, ".config/ccmorph/profiles")
-	mustWrite(t, filepath.Join(home, ".claude/history.jsonl"), hrec(200, "b")+hrec(400, "d"))
-	mustWrite(t, filepath.Join(profiles, "p/history.jsonl"), hrec(100, "a")+hrec(300, "c")+hrec(200, "b")+"not json\n")
-	var errs []string
-	if !SetupProfile(profiles, "p", "proxy", func(string) {}, func(m string) { errs = append(errs, m) }) {
-		t.Fatalf("setup failed: %v", errs)
-	}
-	merged, err := os.ReadFile(filepath.Join(home, ".claude/history.jsonl"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := hrec(200, "b") + hrec(400, "d") + hrec(100, "a") + hrec(300, "c") + "not json\n"
-	if string(merged) != want {
-		t.Errorf("shared history =\n%q\nwant\n%q", merged, want)
-	}
-	if fi, err := os.Lstat(filepath.Join(profiles, "p/history.jsonl")); err != nil || fi.Mode()&os.ModeSymlink == 0 {
-		t.Errorf("profile history must link at the shared file: %v", err)
-	}
-	if !ProfileOK(profiles, "p") {
-		t.Error("a shared profile must pass the fast path")
-	}
-}
-
-// #177: a profile with a live session is left unchanged at launch — no swap,
-// no failure — and merges once the session has ended. Claude Code records each
+// #177: a profile with a live session is left unchanged at launch — no swap
+// and no failure. Claude Code records each
 // session as sessions/<pid>.json under the config dir it runs with.
 func TestSetupLeavesABusyProfileOnItsOwnHistory(t *testing.T) {
 	home := t.TempDir()
@@ -401,91 +308,6 @@ func TestSetupLeavesABusyProfileOnItsOwnHistory(t *testing.T) {
 	if !deferred {
 		t.Errorf("the deferral must be reported: %v", notes)
 	}
-	// The session ends; the next launch merges.
-	if err := sess.Process.Kill(); err != nil {
-		t.Fatal(err)
-	}
-	_ = sess.Wait() // killed by the test; its exit status is not under test
-	notes, errs = nil, nil
-	if !SetupProfile(profiles, "p", "proxy", log, errf) {
-		t.Fatalf("setup after the session ended failed: %v", errs)
-	}
-	if fi, err := os.Lstat(projects); err != nil || fi.Mode()&os.ModeSymlink == 0 {
-		t.Fatalf("an idle profile's history must link at the store: %v", err)
-	}
-	if b, err := os.ReadFile(filepath.Join(projects, "slug/s1.jsonl")); err != nil || string(b) != "session one\n" {
-		t.Errorf("the merged transcript must be readable through the link: %q %v", b, err)
-	}
-}
-
-// #177: a profile whose projects links at the user's own store on another disk
-// merges too; the disk keeps every file and only the profile's link is
-// re-pointed at the shared store.
-func TestSetupMigratesAProfileWhoseHistoryLinksToAnotherDisk(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	profiles := filepath.Join(home, ".config/ccmorph/profiles")
-	elsewhere := filepath.Join(home, "disk/p/projects")
-	mustWrite(t, filepath.Join(elsewhere, "slug/s1.jsonl"), "own store\n")
-	mustLink(t, elsewhere, filepath.Join(profiles, "p/projects"))
-	var errs []string
-	if !SetupProfile(profiles, "p", "proxy", func(string) {}, func(m string) { errs = append(errs, m) }) {
-		t.Fatalf("setup failed: %v", errs)
-	}
-	if b, err := os.ReadFile(filepath.Join(elsewhere, "slug/s1.jsonl")); err != nil || string(b) != "own store\n" {
-		t.Errorf("the other disk must be left intact: %q %v", b, err)
-	}
-	if b, err := os.ReadFile(filepath.Join(home, ".claude/projects/slug/s1.jsonl")); err != nil || string(b) != "own store\n" {
-		t.Errorf("the shared store must hold the transcript: %q %v", b, err)
-	}
-	link := filepath.Join(profiles, "p/projects")
-	if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
-		t.Fatalf("the profile must link at the shared store: %v", err)
-	}
-	if resolved(link) != resolved(filepath.Join(home, ".claude/projects")) {
-		t.Error("the profile's link must point at the shared store")
-	}
-	if !ProfileOK(profiles, "p") {
-		t.Error("a migrated profile must pass the fast path")
-	}
-}
-
-// #177: a store that refuses writes must not fail the launch — the profile
-// keeps its own history, whole, and the deferral is reported.
-func TestSetupKeepsTheProfileLaunchableWhenTheStoreRefuses(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	profiles := filepath.Join(home, ".config/ccmorph/profiles")
-	slug := filepath.Join(home, ".claude/projects/slug")
-	mustWrite(t, filepath.Join(slug, "native.jsonl"), "native\n")
-	mustWrite(t, filepath.Join(profiles, "p/projects/slug/s1.jsonl"), "session one\n")
-	if err := os.Chmod(slug, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	defer os.Chmod(slug, 0o755)
-	var notes, errs []string
-	if !SetupProfile(profiles, "p", "proxy", func(s string) { notes = append(notes, s) }, func(m string) { errs = append(errs, m) }) {
-		t.Fatalf("a refusing store must not fail the launch: %v", errs)
-	}
-	projects := filepath.Join(profiles, "p/projects")
-	if fi, err := os.Lstat(projects); err != nil || fi.Mode()&os.ModeSymlink != 0 {
-		t.Fatalf("the profile must keep its own history: %v", err)
-	}
-	if b, err := os.ReadFile(filepath.Join(projects, "slug/s1.jsonl")); err != nil || string(b) != "session one\n" {
-		t.Errorf("every transcript must survive: %q %v", b, err)
-	}
-	if b, err := os.ReadFile(filepath.Join(slug, "native.jsonl")); err != nil || string(b) != "native\n" {
-		t.Errorf("the store must be untouched: %q %v", b, err)
-	}
-	deferred := false
-	for _, n := range notes {
-		if strings.Contains(n, "the merge into the shared store did not complete") {
-			deferred = true
-		}
-	}
-	if !deferred {
-		t.Errorf("the failed merge must be reported: %v", notes)
-	}
 }
 
 // #185: with ~/.claude/projects a link to an unmounted volume, MkdirAll on it
@@ -531,35 +353,7 @@ func TestSetupKeepsTheProfileOnItsOwnHistoryWhenTheStoreIsUnmounted(t *testing.T
 	}
 }
 
-// #185: a profile-local paste-cache that links at the user's own dir elsewhere
-// is content to merge, like projects — not a refusal. The dir it points at is
-// left intact and the profile ends up on the shared store.
-func TestSetupMergesAPasteCacheThatLinksElsewhere(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	profiles := filepath.Join(home, ".config/ccmorph/profiles")
-	disk := filepath.Join(home, "disk/paste-cache")
-	mustWrite(t, disk+"/a.txt", "pasted\n")
-	mustLink(t, disk, filepath.Join(profiles, "p/paste-cache"))
-	var errs []string
-	if !SetupProfile(profiles, "p", "proxy", func(string) {}, func(m string) { errs = append(errs, m) }) {
-		t.Fatalf("a paste-cache link elsewhere must not fail provisioning: %v", errs)
-	}
-	if fi, err := os.Lstat(filepath.Join(profiles, "p/paste-cache")); err != nil || fi.Mode()&os.ModeSymlink == 0 {
-		t.Fatalf("the profile must link at the shared paste cache: %v %v", fi, err)
-	}
-	if b, err := os.ReadFile(filepath.Join(home, ".claude/paste-cache/a.txt")); err != nil || string(b) != "pasted\n" {
-		t.Errorf("the pasted text must reach the shared store: %q %v", b, err)
-	}
-	if b, err := os.ReadFile(disk + "/a.txt"); err != nil || string(b) != "pasted\n" {
-		t.Errorf("the user's own dir must keep every file: %q %v", b, err)
-	}
-}
-
-// #185: a launch that holds the profile's live lock (its claude is running, or
-// about to) must never have its shared dirs swapped under it, even though it
-// has not written sessions/<pid>.json yet. The merge waits for the next idle
-// launch. When that live launch ends, the next launch merges.
+// #185: a launch with a shared live lock still holds it after a failed upgrade.
 func TestSetupNeverSwapsUnderALaunchThatLostTheLock(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -593,7 +387,7 @@ func TestSetupNeverSwapsUnderALaunchThatLostTheLock(t *testing.T) {
 	if !strings.Contains(strings.Join(notes, "\n"), "another launch") {
 		t.Errorf("the wait must be reported: %v", notes)
 	}
-	// That launch ends; the next one merges.
+	// End the other launch before probing our lock.
 	other.Close()
 	// #205: Linux flock(2) removes the existing shared lock before it tries a
 	// conversion, so the failed upgrade above must leave this launch holding its
@@ -608,18 +402,11 @@ func TestSetupNeverSwapsUnderALaunchThatLostTheLock(t *testing.T) {
 		t.Fatal("a failed upgrade must leave the launch holding its live lock")
 	}
 	probe.Close()
-	notes, errs = nil, nil
-	if !SetupProfile(profiles, "p", "proxy", log, errf) {
-		t.Fatalf("setup after the live launch ended failed: %v", errs)
-	}
-	if fi, err := os.Lstat(projects); err != nil || fi.Mode()&os.ModeSymlink == 0 {
-		t.Fatalf("an idle profile's history must link at the store: %v %v", fi, err)
-	}
 }
 
 // #185: a launch that loses the setup lock (another launch holds it) still
 // marks itself live, so the winner — which sampled the pid list before this
-// session registered — never merges under it.
+// session registered — never replaces links under it.
 func TestSetupMarksTheLaunchLiveEvenWhenTheSetupLockIsHeld(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -1198,114 +985,6 @@ func TestALaunchHoldsThePathsLockWhenAnRmRemovesItMidTake(t *testing.T) {
 // exist nowhere else and are merged into the shared store at the next idle
 // launch, so their sessions return to /resume; a file the store already holds
 // differently stays in its park and is reported.
-func TestSetupMergesParkedTranscriptsIntoTheStore(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	profiles := filepath.Join(home, ".config/ccmorph/profiles")
-	park := filepath.Join(profiles, "p/projects.premigration.1.1")
-	mustWrite(t, park+"/p/S2.jsonl", "park-free\n")
-	// A colliding park: the store already holds a different file of this name.
-	mustWrite(t, park+"/p/S.jsonl", "park-collide\n")
-	mustWrite(t, filepath.Join(home, ".claude/projects/p/S.jsonl"), "shared\n")
-	var notes, errs []string
-	if !SetupProfile(profiles, "p", "proxy", func(s string) { notes = append(notes, s) }, func(m string) { errs = append(errs, m) }) {
-		t.Fatalf("setup failed: %v", errs)
-	}
-	if b, err := os.ReadFile(filepath.Join(home, ".claude/projects/p/S2.jsonl")); err != nil || string(b) != "park-free\n" {
-		t.Fatalf("a parked transcript must return to the shared store: %q %v", b, err)
-	}
-	if b, _ := os.ReadFile(filepath.Join(home, ".claude/projects/p/S.jsonl")); string(b) != "shared\n" {
-		t.Fatalf("the store's own file must never be overwritten: %q", b)
-	}
-	if b, err := os.ReadFile(park + "/p/S.jsonl"); err != nil || string(b) != "park-collide\n" {
-		t.Fatalf("a colliding park file must stay in its park: %q %v", b, err)
-	}
-	if _, err := os.Lstat(park + "/p/S2.jsonl"); !os.IsNotExist(err) {
-		t.Errorf("a merged park file must leave the park: %v", err)
-	}
-	sawReport := false
-	for _, n := range notes {
-		if strings.Contains(n, "already holds a different copy") {
-			sawReport = true
-		}
-	}
-	if !sawReport {
-		t.Errorf("the kept park file must be reported: %v", notes)
-	}
-}
-
-// #185: the shared history is a link at the profile's own real history file —
-// the reverse of the shape setup makes. Merging then deleted the link's target
-// and left the store pointing at itself, so every later append failed ELOOP.
-// The store path becomes the real file and the profile links at it.
-// #205: the repair must never unlink the shared file before its replacement is
-// there — a failed copy leaves both where they were, logged, never a failed
-// launch — or every profile linking at the store is left with no history.
-func TestSetupKeepsHistoryWhoseStoreLinksAtIt(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	profiles := filepath.Join(home, ".config/ccmorph/profiles")
-	own := filepath.Join(profiles, "p/history.jsonl")
-	mustWrite(t, own, hrec(100, "kept"))
-	shared := filepath.Join(home, ".claude/history.jsonl")
-	mustLink(t, own, shared)
-	// The copy into the store fails before anything is published.
-	linkFile = func(a, b string) error { return &os.LinkError{Op: "link", Old: a, New: b, Err: syscall.EEXIST} }
-	t.Cleanup(func() { linkFile = os.Link })
-	var notes, errs []string
-	if !SetupProfile(profiles, "p", "proxy", func(s string) { notes = append(notes, s) }, func(m string) { errs = append(errs, m) }) {
-		t.Fatalf("a repair whose copy failed must not fail the launch: %v", errs)
-	}
-	if fi, err := os.Lstat(shared); err != nil {
-		t.Fatalf("a failed repair must leave the shared history in place: %v", err)
-	} else if fi.Mode()&os.ModeSymlink == 0 {
-		t.Errorf("a failed repair must not touch the shared path: %v", fi)
-	}
-	if fi, err := os.Lstat(own); err != nil || fi.Mode()&os.ModeSymlink != 0 {
-		t.Fatalf("a failed repair must leave the profile on its own copy: %v %v", fi, err)
-	}
-	if b, err := os.ReadFile(own); err != nil || !strings.Contains(string(b), "kept") {
-		t.Fatalf("the records must survive a failed repair: %q %v", b, err)
-	}
-	if !strings.Contains(strings.Join(notes, "\n"), "kept profile-local 'history.jsonl'") {
-		t.Errorf("a failed repair must be logged: %v", notes)
-	}
-	for _, pat := range []string{home + "/.claude/history.jsonl.ccm-repair*", home + "/.claude/.ccm-copy-*"} {
-		if left, _ := filepath.Glob(pat); len(left) != 0 {
-			t.Errorf("a failed repair must leave no temp behind: %v", left)
-		}
-	}
-	// The next launch, with the copy working, completes the repair.
-	linkFile = os.Link
-	var errs2 []string
-	if !SetupProfile(profiles, "p", "proxy", func(string) {}, func(m string) { errs2 = append(errs2, m) }) {
-		t.Fatalf("setup failed: %v", errs2)
-	}
-	if fi, err := os.Lstat(shared); err != nil || fi.Mode()&os.ModeSymlink != 0 {
-		t.Fatalf("the shared history must become a real file: %v %v", fi, err)
-	}
-	if b, err := os.ReadFile(shared); err != nil || !strings.Contains(string(b), "kept") {
-		t.Fatalf("the records must survive: %q %v", b, err)
-	}
-	if fi, err := os.Lstat(own); err != nil || fi.Mode()&os.ModeSymlink == 0 {
-		t.Fatalf("the profile must link at the shared file: %v %v", fi, err)
-	}
-	f, err := os.OpenFile(own, os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		t.Fatalf("appending through the profile link must work: %v", err)
-	}
-	if _, err := f.WriteString(hrec(200, "later")); err != nil {
-		t.Fatalf("appending through the profile link must work: %v", err)
-	}
-	f.Close()
-	if b, _ := os.ReadFile(shared); !strings.Contains(string(b), "later") {
-		t.Fatalf("an append through the profile link must reach the shared file: %q", b)
-	}
-	if !ProfileOK(profiles, "p") {
-		t.Error("a profile sharing its prompt history must pass the fast path")
-	}
-}
-
 func TestSetupRefusesUnusableWriterLockAudit57(t *testing.T) {
 	for _, kind := range []string{"directory", "fifo", "mode-000", "dangling-link", "blocked-parent"} {
 		t.Run(kind, func(t *testing.T) {
