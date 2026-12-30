@@ -3183,9 +3183,10 @@ fi
             if not wait_until(refused, min(deadline - time.monotonic(), 30), interval=0.02):
                 raise AssertionError('the platform never refused the exited leader its group')
 
+        env = self.env()
         with patch(__name__ + '._drain', side_effect=drain_until_the_leader_is_a_zombie), \
                 patch.object(subprocess.Popen, 'wait', _wait_that_times_out_once()):
-            rc, out, missed = run_pty('exit 7', self.env())
+            rc, out, missed = run_pty('exit 7', env)
         self.assertEqual(missed, b'process did not exit', out)
         self.assertEqual(rc, 7, out)
 
