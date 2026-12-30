@@ -477,7 +477,7 @@ func TestCatalogueFetchedAtMostOncePerRun(t *testing.T) {
 	t.Setenv("CCMORPH_MODELSDEV_OFFLINE", "")
 	fetchCatalogue, fetchJSONDict = apiFetch, flatFetch
 	f := &fake{reply: func(r Request) ([]byte, error) {
-		if r.Method != http.MethodGet || (r.URL != modelsdev.URL && r.URL != canonicalCatalogueURL) {
+		if r.Method != http.MethodGet || !slices.Contains([]string{modelsdev.URL, canonicalCatalogueURL, openRouterModelsURL}, r.URL) {
 			t.Fatalf("unexpected catalogue request: %s %s", r.Method, r.URL)
 		}
 		return []byte(`{}`), nil
@@ -490,7 +490,7 @@ func TestCatalogueFetchedAtMostOncePerRun(t *testing.T) {
 			t.Fatalf("empty catalogues returned a limit for %s: %+v", m, got)
 		}
 	}
-	want := []string{modelsdev.URL, canonicalCatalogueURL}
+	want := []string{modelsdev.URL, canonicalCatalogueURL, openRouterModelsURL}
 	var got []string
 	for _, req := range f.seen {
 		got = append(got, req.URL)

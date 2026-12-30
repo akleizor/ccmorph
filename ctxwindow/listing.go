@@ -342,35 +342,53 @@ func numOrNil(p *int64) val {
 	return *p
 }
 
-// CatalogueLookup is the models.dev window for one id; cache memoizes each
-// catalogue for the caller's run.
+// CatalogueLookup tries models.dev first, then public catalogues; cache
+// memoizes fetches for the caller's run.
 func CatalogueLookup(ctx context.Context, model, ownedBy string, cache *Cache, timeout time.Duration) *Limit {
 	cache.mu.Lock()
-	defer cache.mu.Unlock()
 	if cache.api == nil {
 		cache.api = fetchCatalogue(ctx, timeout)
 	}
-	found := CatalogueWindow(cache.api, model, ownedBy)
-	if found == nil {
-		// api.json's per-provider nesting was ambiguous or empty (a common shape
-		// for reselling gateways); try the flat, provider-independent catalogue.
-		if cache.flat == nil {
-			cache.flat = fetchCanonicalCatalogue(ctx, timeout, cache.log)
-		}
-		found = CanonicalCatalogueWindow(cache.flat, model, ownedBy)
+	if found := CatalogueWindow(cache.api, model, ownedBy); found != nil {
+		cache.mu.Unlock()
+		return found
 	}
-	return found
+	if cache.flat == nil {
+		cache.flat = fetchCanonicalCatalogue(ctx, timeout, cache.log)
+	}
+	if found := CanonicalCatalogueWindow(cache.flat, model, ownedBy); found != nil {
+		cache.mu.Unlock()
+		return found
+	}
+	if modelsdev.Offline() {
+		cache.mu.Unlock()
+		return nil
+	}
+	n := cache.openRouterWindow(ctx, model, ownedBy, timeout)
+	cache.mu.Unlock()
+	if n == 0 {
+		// Per-model repo lookups run outside cache.mu so concurrent launch
+		// sizing workers do not serialize behind one repo's network timeout.
+		n = cache.repoWindow(ctx, model, timeout)
+	}
+	if n > 0 {
+		return &Limit{Value: n, Context: &n}
+	}
+	return nil
 }
 
 // Cache holds what one run fetched once: the catalogues and window sources.
 type Cache struct {
-	log           io.Writer
-	mu            sync.Mutex // the launch sizes models concurrently (#603); one lazy fetch per run still
-	api, flat     obj
-	sources       []val
-	sourcesLoaded bool
-	tables        map[string]map[string][2]int64 // url -> model -> {default (-1 = none), window}
-	launch        bool
+	log            io.Writer
+	mu             sync.Mutex // the launch sizes models concurrently (#603); one lazy fetch per run still
+	api, flat      obj
+	openrouter     map[string]int64
+	openrouterLeaf map[string]int64
+	repoConfig     map[string]int64
+	sources        []val
+	sourcesLoaded  bool
+	tables         map[string]map[string][2]int64 // url -> model -> {default (-1 = none), window}
+	launch         bool
 }
 
 // NewCache returns an empty run cache; launch marks the launch path, which
