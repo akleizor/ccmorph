@@ -159,7 +159,7 @@ func TestConfigKeepingTheModelKeepsItsImportedSourceIssue862(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("CCMORPH_CONTEXT_LOCKED", "gw")
 	l := &launcher{dir: state, profileDirs: profiles}
-	if rc := l.config([]string{"gw"}); rc != 0 {
+	if rc := l.verbs().config([]string{"gw"}); rc != 0 {
 		t.Fatalf("config rc %d, want 0", rc)
 	}
 	after, err := os.ReadFile(conf)
@@ -213,7 +213,7 @@ func TestConfigAnExplicitModelAnswerDropsTheImportedSourceIssue862(t *testing.T)
 			t.Setenv("HOME", home)
 			t.Setenv("CCMORPH_CONTEXT_LOCKED", "gw")
 			l := &launcher{dir: state, profileDirs: profiles}
-			if rc := l.config([]string{"gw"}); rc != 0 {
+			if rc := l.verbs().config([]string{"gw"}); rc != 0 {
 				t.Fatalf("config rc %d, want 0", rc)
 			}
 			after := readBack(t, conf)
@@ -242,7 +242,7 @@ func TestConfigKeepsTheStoredKeychainReference(t *testing.T) {
 	}
 	t.Setenv("CCMORPH_CONTEXT_LOCKED", "demo")
 	pipeAddAnswers(t, "", "n", "", "")
-	if _, rc := readerOutput(t, func() int { return f.l.config([]string{"demo"}) }); rc != 0 {
+	if _, rc := readerOutput(t, func() int { return f.l.verbs().config([]string{"demo"}) }); rc != 0 {
 		t.Fatalf("config rc = %d", rc)
 	}
 	saved, err := os.ReadFile(f.l.conf("demo"))
@@ -271,12 +271,45 @@ func TestGetJSONIncludesModelMapWhenSet(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := &launcher{dir: state, profileDirs: profiles}
-	out, rc := captureStdout(t, func() int { return l.getSet("get", []string{"gw", "--json"}) })
+	out, rc := captureStdout(t, func() int { return l.verbs().getSet("get", []string{"gw", "--json"}) })
 	if rc != 0 || !strings.Contains(out, `"model_map":{"claude-opus-4-8":"gpt-6-astra"}`) {
 		t.Fatalf("gw get --json rc=%d out=%s", rc, out)
 	}
-	out, rc = captureStdout(t, func() int { return l.getSet("get", []string{"plain", "--json"}) })
+	out, rc = captureStdout(t, func() int { return l.verbs().getSet("get", []string{"plain", "--json"}) })
 	if rc != 0 || strings.Contains(out, `"model_map"`) {
 		t.Fatalf("plain get --json rc=%d out=%s", rc, out)
+	}
+}
+
+func TestMalformedProfileLayerNamesFileAudit56(t *testing.T) {
+	for _, args := range [][]string{
+		{"get", "demo", "--json"},
+		{"inspect", "demo"},
+		{"set", "demo", "model", "opus"},
+		{"run", "demo"},
+	} {
+		t.Run(args[0], func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			bin := t.TempDir()
+			extraWrite(t, filepath.Join(bin, "claude"), "#!/bin/sh\nexit 0\n", 0o700)
+			t.Setenv("PATH", bin)
+			l := testLauncher(t)
+			extraWrite(t, l.conf("demo"), "type=sub\nemail=fixture@example.invalid\nmodel=opus\n", 0o600)
+			layer := filepath.Join(l.profileDirs, "demo", "settings.profile.json")
+			extraWrite(t, layer, "{", 0o600)
+			out, stderr, rc := capturePrepareOutput(t, func() int {
+				if args[0] == "run" {
+					_, rc := l.controller().resolveLaunch(args[1], false, true, nil)
+					return rc
+				}
+				return l.dispatch(args)
+			})
+			if rc == 0 || !strings.Contains(stderr, layer) {
+				t.Fatalf("should fail and name %s: rc=%d stdout=%q stderr=%q", layer, rc, out, stderr)
+			}
+			if args[0] == "get" && out != "" {
+				t.Fatalf("get --json must not print a partial result: %q", out)
+			}
+		})
 	}
 }

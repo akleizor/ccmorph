@@ -17,6 +17,7 @@ package shim
 import (
 	"bytes"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base32"
 	"errors"
@@ -299,7 +300,7 @@ func maskKey() ([]byte, error) {
 		return nil, err
 	}
 	path := filepath.Join(dir, "mask.key")
-	key, err := os.ReadFile(path)
+	key, err := paths.ReadRegularFile(path)
 	if err == nil && len(key) == 0 {
 		// An empty file holds no key: a crash or a racing first launch left
 		// it. Replace it rather than refuse every launch after it.
@@ -328,7 +329,7 @@ func newMaskKey(dir, path string) ([]byte, error) {
 	tmp := f.Name()
 	defer os.Remove(tmp)
 	key := make([]byte, 32)
-	randRead(key)
+	rand.Read(key)
 	_, werr := f.Write(key)
 	if cerr := f.Close(); werr == nil {
 		werr = cerr
@@ -341,7 +342,7 @@ func newMaskKey(dir, path string) ([]byte, error) {
 		return key, nil
 	case errors.Is(err, os.ErrExist):
 		// Another launch won the race: its key is the install's.
-		return os.ReadFile(path)
+		return paths.ReadRegularFile(path)
 	default:
 		// A filesystem without hard links: rename is atomic too.
 		if rerr := os.Rename(tmp, path); rerr != nil {
@@ -510,12 +511,12 @@ func (t *requestTargets) leaves(sp Span, depth int) {
 	case '"':
 		t.addString(sp, false)
 	case '{':
-		ms, _ := Object(t.b, sp.Start)
+		ms := Object(t.b, sp.Start)
 		for _, mb := range ms {
 			t.leaves(mb.Value, depth+1)
 		}
 	case '[':
-		es, _ := Array(t.b, sp.Start)
+		es := Array(t.b, sp.Start)
 		for _, e := range es {
 			t.leaves(e, depth+1)
 		}
@@ -532,7 +533,7 @@ func (t *requestTargets) content(sp Span, fetched bool, depth int) {
 	case '"':
 		t.addString(sp, fetched)
 	case '[':
-		es, _ := Array(t.b, sp.Start)
+		es := Array(t.b, sp.Start)
 		for _, e := range es {
 			if t.b[e.Start] == '{' {
 				t.block(e, fetched, depth+1)
@@ -542,7 +543,7 @@ func (t *requestTargets) content(sp Span, fetched bool, depth int) {
 }
 
 func (t *requestTargets) block(sp Span, fetched bool, depth int) {
-	ms, _ := Object(t.b, sp.Start)
+	ms := Object(t.b, sp.Start)
 	typ := ""
 	if v, ok := lastMember(ms, "type"); ok {
 		typ, _ = str(t.b, v)
@@ -576,7 +577,7 @@ func (t *requestTargets) block(sp Span, fetched bool, depth int) {
 
 // commandOf is a tool_use block's input.command, if it has one.
 func commandOf(b []byte, sp Span) (id, command string) {
-	ms, _ := Object(b, sp.Start)
+	ms := Object(b, sp.Start)
 	if v, ok := lastMember(ms, "type"); !ok {
 		return "", ""
 	} else if typ, _ := str(b, v); typ != "tool_use" {
@@ -589,7 +590,7 @@ func commandOf(b []byte, sp Span) (id, command string) {
 	if !ok || b[in.Start] != '{' {
 		return id, ""
 	}
-	ims, _ := Object(b, in.Start)
+	ims := Object(b, in.Start)
 	if v, ok := lastMember(ims, "command"); ok {
 		command, _ = str(b, v)
 	}
@@ -598,6 +599,53 @@ func commandOf(b []byte, sp Span) (id, command string) {
 
 func (m *masker) fetches(command string) bool {
 	return fetchRE.MatchString(command) || (m.commands != nil && m.commands.MatchString(command))
+}
+
+func (t *requestTargets) collectFetches(turns []Span) {
+	body := t.b
+	for _, turn := range turns {
+		if body[turn.Start] != '{' {
+			continue
+		}
+		tms := Object(body, turn.Start)
+		c, ok := lastMember(tms, "content")
+		if !ok || body[c.Start] != '[' {
+			continue
+		}
+		blocks := Array(body, c.Start)
+		for _, bl := range blocks {
+			if body[bl.Start] != '{' {
+				continue
+			}
+			if id, cmd := commandOf(body, bl); id != "" && cmd != "" && t.m.fetches(cmd) {
+				t.fetches[id] = true
+			}
+		}
+	}
+}
+
+func (m *masker) maskEdits(targets []target) ([]Edit, map[string]int) {
+	p := m.pass()
+	var edits []Edit
+	seen := map[string]string{}
+	for _, tg := range targets {
+		ns := p.replace(tg.s)
+		if ns == tg.s {
+			continue
+		}
+		edits = append(edits, Edit{Start: tg.sp.Start, End: tg.sp.End, IsText: true, Text: []byte(ns)})
+		for _, g := range placeholderRE.FindAllStringSubmatch(ns, -1) {
+			seen[g[0]] = g[1]
+		}
+	}
+	if len(edits) == 0 {
+		return nil, nil
+	}
+	masked := map[string]int{}
+	for _, kind := range seen {
+		masked[kind]++
+	}
+	return edits, masked
 }
 
 // maskRequest is body with every secret in it replaced by its placeholder, and
@@ -610,34 +658,17 @@ func (m *masker) maskRequest(d *doc) (out []byte, masked map[string]int, ok bool
 	}
 	body := d.b
 	t := &requestTargets{b: body, m: m, fetches: map[string]bool{}}
-	msgs, hasMsgs := d.last("messages")
 	var turns []Span
-	if hasMsgs && body[msgs.Start] == '[' {
-		turns, _ = Array(body, msgs.Start)
+	if msgs, hasMsgs := d.last("messages"); hasMsgs && body[msgs.Start] == '[' {
+		turns = Array(body, msgs.Start)
 	}
-	for _, turn := range turns {
-		if body[turn.Start] != '{' {
-			continue
-		}
-		tms, _ := Object(body, turn.Start)
-		if c, ok := lastMember(tms, "content"); ok && body[c.Start] == '[' {
-			blocks, _ := Array(body, c.Start)
-			for _, bl := range blocks {
-				if body[bl.Start] != '{' {
-					continue
-				}
-				if id, cmd := commandOf(body, bl); id != "" && cmd != "" && m.fetches(cmd) {
-					t.fetches[id] = true
-				}
-			}
-		}
-	}
+	t.collectFetches(turns)
 	if sys, ok := d.last("system"); ok {
 		t.content(sys, false, 1)
 	}
 	for _, turn := range turns {
 		if body[turn.Start] == '{' {
-			tms, _ := Object(body, turn.Start)
+			tms := Object(body, turn.Start)
 			if c, ok := lastMember(tms, "content"); ok {
 				t.content(c, false, 2)
 			}
@@ -652,30 +683,14 @@ func (m *masker) maskRequest(d *doc) (out []byte, masked map[string]int, ok bool
 		}
 		m.find(tg.s)
 	}
-	p := m.pass()
-	var edits []Edit
-	seen := map[string]string{}
-	for _, tg := range t.out {
-		ns := p.replace(tg.s)
-		if ns == tg.s {
-			continue
-		}
-		edits = append(edits, Edit{Start: tg.sp.Start, End: tg.sp.End, IsText: true, Text: []byte(ns)})
-		for _, g := range placeholderRE.FindAllStringSubmatch(ns, -1) {
-			seen[g[0]] = g[1]
-		}
-	}
+	edits, masked := m.maskEdits(t.out)
 	if len(edits) == 0 {
 		return body, nil, true
 	}
 	sort.Slice(edits, func(i, j int) bool { return edits[i].Start < edits[j].Start })
-	out, ok = encodeBody(body, edits, false)
+	out, ok = encodeBody(body, edits)
 	if !ok {
 		return nil, nil, false
-	}
-	masked = map[string]int{}
-	for _, kind := range seen {
-		masked[kind]++
 	}
 	return out, masked, true
 }
@@ -707,43 +722,7 @@ func (m *masker) restoreBody(b []byte, spaced bool) []byte {
 		return b
 	}
 	var edits []Edit
-	var walk func(i, depth int, input bool)
-	walk = func(i, depth int, input bool) {
-		if depth > maxDepth {
-			return
-		}
-		switch b[i] {
-		case '"':
-			end := scanString(b, i)
-			if s, _ := str(b, Span{i, end}); strings.Contains(s, "{{") {
-				if ns := m.restore(s, false); ns != s {
-					edits = append(edits, Edit{Start: i, End: end, IsText: true, Text: []byte(ns)})
-				}
-			}
-		case '{':
-			ms, _ := Object(b, i)
-			typ := ""
-			if v, ok := lastMember(ms, "type"); ok {
-				typ, _ = str(b, v)
-			}
-			// Outside tool input a thinking block keeps its placeholders, so
-			// a replayed block still matches its signature. Inside tool input
-			// the masking side reaches every leaf, so the restorer does too.
-			if !input && (typ == "thinking" || typ == "redacted_thinking") {
-				return
-			}
-			tool := typ == "tool_use" || typ == "server_tool_use"
-			for _, mb := range ms {
-				walk(mb.Value.Start, depth+1, input || (tool && mb.Key == "input"))
-			}
-		case '[':
-			es, _ := Array(b, i)
-			for _, e := range es {
-				walk(e.Start, depth+1, input)
-			}
-		}
-	}
-	walk(skipWS(b, 0), 0, false)
+	m.collectRestoreEdits(b, skipWS(b, 0), 0, false, &edits)
 	if len(edits) == 0 {
 		return b
 	}
@@ -752,6 +731,46 @@ func (m *masker) restoreBody(b []byte, spaced bool) []byte {
 		return b
 	}
 	return out
+}
+
+func (m *masker) collectRestoreEdits(b []byte, i, depth int, input bool, edits *[]Edit) {
+	if depth > maxDepth {
+		return
+	}
+	switch b[i] {
+	case '"':
+		end := paths.ScanJSONString(b, i)
+		if s, _ := str(b, Span{i, end}); strings.Contains(s, "{{") {
+			if ns := m.restore(s, false); ns != s {
+				*edits = append(*edits, Edit{Start: i, End: end, IsText: true, Text: []byte(ns)})
+			}
+		}
+	case '{':
+		m.collectRestoreObjectEdits(b, i, depth, input, edits)
+	case '[':
+		es := Array(b, i)
+		for _, e := range es {
+			m.collectRestoreEdits(b, e.Start, depth+1, input, edits)
+		}
+	}
+}
+
+func (m *masker) collectRestoreObjectEdits(b []byte, i, depth int, input bool, edits *[]Edit) {
+	ms := Object(b, i)
+	typ := ""
+	if v, ok := lastMember(ms, "type"); ok {
+		typ, _ = str(b, v)
+	}
+	// Outside tool input a thinking block keeps its placeholders, so a replayed
+	// block still matches its signature. Inside tool input the masking side
+	// reaches every leaf, so the restorer does too.
+	if !input && (typ == "thinking" || typ == "redacted_thinking") {
+		return
+	}
+	tool := typ == "tool_use" || typ == "server_tool_use"
+	for _, mb := range ms {
+		m.collectRestoreEdits(b, mb.Value.Start, depth+1, input || (tool && mb.Key == "input"), edits)
+	}
 }
 
 // maskedJSON is the usage row's "masked" member: distinct values by kind.
@@ -869,7 +888,7 @@ func (u *unmaskStream) readline() ([]byte, error) {
 	return line, nil
 }
 
-// delta is the event's text delta: its index, field and text.
+// deltaOf is the event's text delta: its index, field and text.
 func deltaOf(ev [][]byte) (line int, d *doc, index int, field, text string, ok bool) {
 	for i, l := range ev {
 		_, payload, _, isData := dataPayload(l)
@@ -883,12 +902,12 @@ func deltaOf(ev [][]byte) (line int, d *doc, index int, field, text string, ok b
 		if typ, _ := d.str("type"); typ != "content_block_delta" {
 			return 0, nil, 0, "", "", false
 		}
-		index, ok = intField(d, "index")
+		index, ok = blockIndex(d)
 		ds, has := d.last("delta")
 		if !ok || !has || d.b[ds.Start] != '{' {
 			return 0, nil, 0, "", "", false
 		}
-		dms, _ := Object(d.b, ds.Start)
+		dms := Object(d.b, ds.Start)
 		for _, f := range []string{"text", "partial_json"} {
 			if v, has := lastMember(dms, f); has {
 				if s, isStr := str(d.b, v); isStr {
@@ -965,7 +984,7 @@ func (u *unmaskStream) emit(ev [][]byte, text, field string, quoted bool, at int
 		at, d, _, _, _, _ = deltaOf(ev)
 	}
 	ds, _ := d.last("delta")
-	dms, _ := Object(d.b, ds.Start)
+	dms := Object(d.b, ds.Start)
 	sp, _ := lastMember(dms, field)
 	orig, _ := str(d.b, sp)
 	text = u.m.restore(text, quoted)

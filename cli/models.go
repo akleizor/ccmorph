@@ -2,7 +2,8 @@ package cli
 
 import (
 	"fmt"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/cli/gatewayd"
+	"github.com/akleizor/ccmorph/cli/ops"
 	"strings"
 
 	"github.com/akleizor/ccmorph/profile"
@@ -10,19 +11,46 @@ import (
 
 // models is `ccmorph models [profile] [--filtered|--filtered-json]` plus its
 // model-metadata subcommands: `price`, `context`, and `probe`.
-func (l *launcher) models(args []string) int {
-	if len(args) > 0 {
-		switch args[0] {
-		case "price":
-			return l.price(args[1:])
-		case "context":
-			return l.context(args[1:])
-		case "probe":
-			return l.probeVerb(args[1:])
-		}
+func (flow *contextProjector) models(args []string) int {
+	if code, handled := modelsSubcommand(flow, args); handled {
+		return code
 	}
+	cli := modelsCLI{env: flow.env}
+	name, mode, code, ok := cli.resolveArgs(args)
+	if !ok {
+		return code
+	}
+	if !flow.env.judgeProfile(name, "models") {
+		return 1
+	}
+	if flow.noModelList(name) {
+		return 1
+	}
+	return cli.list(name, mode)
+}
+
+// modelsCLI parses and renders `ccmorph models`.
+type modelsCLI struct{ env *runtimeEnv }
+
+func modelsSubcommand(flow *contextProjector, args []string) (int, bool) {
+	if len(args) == 0 {
+		return 0, false
+	}
+	switch args[0] {
+	case "price":
+		return (&verbCLI{env: flow.env}).price(args[1:]), true
+	case "context":
+		return flow.context(args[1:]), true
+	case "probe":
+		return flow.probeVerb(args[1:]), true
+	}
+	return 0, false
+}
+
+func (m modelsCLI) resolveArgs(args []string) (name, mode string, code int, ok bool) {
+	l := m.env
 	if len(args) > 2 {
-		return l.extraArg("models", args[2])
+		return "", "", (profileGuard{env: l}).extraArg("models", args[2]), false
 	}
 	// A mode flag with no profile leaves the profile out, not wrong: the
 	// picker still chooses one, as it does when the word is absent.
@@ -30,45 +58,44 @@ func (l *launcher) models(args []string) int {
 		args = []string{"-i", args[0]}
 	}
 	if len(args) == 0 || args[0] == "-i" || args[0] == "--interactive" {
-		picked, ok := l.menuProfile("apikey", "provider")
+		picked, ok := (&configFlow{env: l}).menuProfile("apikey", "provider")
 		if !ok {
-			return 1
+			return "", "", 1, false
 		}
 		args = append([]string{picked}, args[min(1, len(args)):]...)
 	}
-	mode := ""
 	if len(args) > 1 {
 		mode = args[1]
 	}
 	if mode != "" && mode != "--filtered" && mode != "--filtered-json" {
-		return l.extraArg("models", mode)
+		return "", "", (profileGuard{env: l}).extraArg("models", mode), false
 	}
-	name := args[0]
-	if !l.judgeProfile(name, "models") {
-		return 1
-	}
-	if l.noModelList(name) {
-		return 1
-	}
+	return args[0], mode, 0, true
+}
+
+func (m modelsCLI) list(name, mode string) int {
+	l := m.env
 	// A provider profile has no key of its own: its listing is the bridge's,
 	// joined if one is up and started for this command alone otherwise, the
 	// same lifetime check gives a route.
 	var listing string
 	var ok bool
-	if f, read := l.readQuiet(name); read && f["type"] == "provider" {
-		if !l.providerStart(name) {
+	if f, read := l.profiles.readQuiet(name); read && f["type"] == "provider" {
+		session := newAdapterSession(l)
+		if !session.providerStart(name) {
 			return 1
 		}
-		defer l.providerStop()
-		listing, ok = l.modelsBridge(l.providerPort, l.providerKey)
+		defer session.providerStop()
+		provider := session.providerSnapshot()
+		listing, ok = (&contextProjector{env: l}).modelsBridge(provider.port, provider.key)
 	} else {
-		listing, ok = l.modelsJSON(name)
+		listing, ok = (&contextProjector{env: l}).modelsJSON(name)
 	}
 	if !ok {
 		return 1
 	}
 	if mode == "--filtered-json" {
-		out, ok := util.ModelsFilteredJSON(l.conf(name), listing)
+		out, ok := ops.ModelsFilteredJSON(l.conf(name), listing)
 		if !ok {
 			return 1
 		}
@@ -79,7 +106,7 @@ func (l *launcher) models(args []string) int {
 	if mode == "--filtered" {
 		style = "picker"
 	}
-	rows, ok := util.GwModels(l.conf(name), style == "picker", listing)
+	rows, ok := ops.GwModels(l.conf(name), style == "picker", listing)
 	if !ok {
 		l.err("'" + name + "' endpoint returned no usable model list")
 		return 1
@@ -100,20 +127,20 @@ func printNonEmpty(s string) {
 // conf that does not read, goes on to the command's own checks and refusal.
 // The command its advice names is listingAdvice's — the one policy for which
 // command answers what a route carries (#562).
-func (l *launcher) noModelList(name string) bool {
-	f, ok := l.readQuiet(name)
+func (flow *contextProjector) noModelList(name string) bool {
+	f, ok := flow.env.profiles.readQuiet(name)
 	if !ok || (f["type"] != "sub" && f["type"] != "token") {
 		return false
 	}
-	l.err("'" + name + "' is " + profile.KindPhrase(f["type"], f["provider"]) + " profile and has no model list from an endpoint")
-	l.err("choose its model: " + listingAdvice(name, f["type"]))
+	flow.env.err("'" + name + "' is " + profile.KindPhrase(f["type"], f["provider"]) + " profile and has no model list from an endpoint")
+	flow.env.err("choose its model: " + listingAdvice(name, f["type"]))
 	return true
 }
 
-// modelsJSON is _ccm_gw_models_json. preview is an unsaved base and key that
-// configure is trying: never the old endpoint with the new credential.
-func (l *launcher) modelsJSON(name string, preview ...string) (string, bool) {
-	f, ok := l.read(name)
+// modelsJSON fetches the gateway's model list as JSON. A configuration preview
+// uses the unsaved endpoint and key together.
+func (flow *contextProjector) modelsJSON(name string, preview ...string) (string, bool) {
+	f, ok := flow.env.profiles.read(name)
 	if !ok {
 		return "", false
 	}
@@ -123,15 +150,15 @@ func (l *launcher) modelsJSON(name string, preview ...string) (string, bool) {
 	if len(preview) > 1 {
 		f["api_key"] = preview[1]
 	}
-	base, _ := nativeBase(f["base_url"])
+	base, _ := gatewayd.NativeBase(f["base_url"])
 	if f["api_key"] == "" {
-		l.err("'" + name + "' has no api_key — model discovery needs one")
+		flow.env.err("'" + name + "' has no api_key — model discovery needs one")
 		return "", false
 	}
-	out, status, why, ok := util.ModelsAnswerWhy(base, f["api_key"])
+	out, status, why, ok := ops.ModelsAnswerWhy(base, f["api_key"])
 	out = strings.TrimRight(out, "\n")
 	if !ok {
-		l.err(listingFailureWhy(name, profile.RedactURL(base), status, why))
+		flow.env.err(listingFailureWhy(name, profile.RedactURL(base), status, why))
 		return "", false
 	}
 	return out, true
@@ -139,12 +166,12 @@ func (l *launcher) modelsJSON(name string, preview ...string) (string, bool) {
 
 // modelsBridge is a provider profile's /v1/models, read from the bridge the
 // launch itself would use: the caller starts it and stops it after.
-func (l *launcher) modelsBridge(port, key string) (string, bool) {
+func (flow *contextProjector) modelsBridge(port, key string) (string, bool) {
 	base := "http://127.0.0.1:" + port
-	out, status, why, ok := util.ModelsAnswerWhy(base, key)
+	out, status, why, ok := ops.ModelsAnswerWhy(base, key)
 	out = strings.TrimRight(out, "\n")
 	if !ok {
-		l.err(listingFailureWhy("bridge", base, status, why))
+		flow.env.err(listingFailureWhy("bridge", base, status, why))
 		return "", false
 	}
 	return out, true
@@ -156,7 +183,7 @@ func listingFailure(name, endpoint string, status int) string {
 	return listingFailureWhy(name, endpoint, status, "")
 }
 
-// listingFailureWhy is listingFailure with why, util.WhyUnreachable's cause for
+// listingFailureWhy is listingFailure with why, ops.WhyUnreachable's cause for
 // a request nothing answered (status 0): which of the four causes it was, with
 // the host and port, and the private-network advice only when nothing answered
 // at all. With no cause to name, the sentence says only that no list came back

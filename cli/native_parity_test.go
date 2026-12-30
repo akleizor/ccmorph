@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // sampleClaude21349Help captures the native Options and Commands sections of
@@ -258,7 +260,7 @@ func TestNativeIsolationAndAutoCompactFlags(t *testing.T) {
 	}
 	l := &launcher{}
 	args := []string{"--resume", "sess-1", "--restricted"}
-	got, _ := l.inheritResumePermission(args, "sess-1", f, true, map[string]string{
+	got, _ := l.runner().inheritResumePermission(args, "sess-1", f, true, map[string]string{
 		"--dangerously-skip-permissions": "flag",
 		"--permission-mode":              "value",
 	})
@@ -310,12 +312,12 @@ func TestMinimalModeStripsCcmorphPluginsInResolveLaunch(t *testing.T) {
 
 	l := &launcher{dir: dir, profileDirs: profiles, libDir: libDir, libexec: filepath.Join(root, "libexec")}
 	for _, flag := range []string{"--bare", "--safe-mode"} {
-		plan, rc := l.resolveLaunch("tok", false, false, []string{flag, "-p", "hi"})
+		plan, rc := l.controller().resolveLaunch("tok", false, false, []string{flag, "-p", "hi"})
 		if rc != 0 || plan == nil {
 			t.Fatalf("resolveLaunch(%s) rc=%d plan=%v", flag, rc, plan)
 		}
 		os.Remove(plan.relayFile)
-		got, ok := envGet(plan.common, "CLAUDE_CODE_PLUGIN_DIRS")
+		got, ok := wire.EnvGet(plan.common, "CLAUDE_CODE_PLUGIN_DIRS")
 		if !ok || got != "/custom/plug" {
 			t.Fatalf("%s CLAUDE_CODE_PLUGIN_DIRS = %q (ok=%v), want /custom/plug", flag, got, ok)
 		}
@@ -353,7 +355,7 @@ func TestBackgroundFlagGuardsHelperBoundProfiles(t *testing.T) {
 		{"tok", "--background"},
 		{"subp", "--bg"},
 	} {
-		plan, rc := l.resolveLaunch(tc.prof, false, false, []string{tc.flag, "hello"})
+		plan, rc := l.controller().resolveLaunch(tc.prof, false, false, []string{tc.flag, "hello"})
 		if rc != 0 || plan == nil {
 			t.Fatalf("resolveLaunch(%s, %s) = rc %d, want 0", tc.prof, tc.flag, rc)
 		}
@@ -361,13 +363,13 @@ func TestBackgroundFlagGuardsHelperBoundProfiles(t *testing.T) {
 		if !plan.flags.Background {
 			t.Fatalf("resolveLaunch(%s, %s): Background=false, want true", tc.prof, tc.flag)
 		}
-		if proxy, ok := envGet(plan.common, "HTTPS_PROXY"); ok && proxy != "" {
+		if proxy, ok := wire.EnvGet(plan.common, "HTTPS_PROXY"); ok && proxy != "" {
 			t.Fatalf("resolveLaunch(%s, %s): started ephemeral proxy %q under --bg", tc.prof, tc.flag, proxy)
 		}
 	}
 
 	// Non-session invocations (--help) are never blocked even on helper-bound profiles.
-	if plan, rc := l.resolveLaunch("gw", false, false, []string{"--bg", "--help"}); rc != 0 || plan == nil {
+	if plan, rc := l.controller().resolveLaunch("gw", false, false, []string{"--bg", "--help"}); rc != 0 || plan == nil {
 		t.Fatalf("resolveLaunch(gw, --bg --help) = rc %d, want 0", rc)
 	} else {
 		os.Remove(plan.relayFile)
@@ -375,7 +377,7 @@ func TestBackgroundFlagGuardsHelperBoundProfiles(t *testing.T) {
 
 	// Adapter, provider-bridge, and monthly_budget_usd profiles refuse --bg cleanly.
 	for _, prof := range []string{"gw", "prov", "capped"} {
-		plan, rc := l.resolveLaunch(prof, false, false, []string{"--bg", "hello"})
+		plan, rc := l.controller().resolveLaunch(prof, false, false, []string{"--bg", "hello"})
 		if rc == 0 || plan != nil {
 			if plan != nil {
 				os.Remove(plan.relayFile)
@@ -385,7 +387,7 @@ func TestBackgroundFlagGuardsHelperBoundProfiles(t *testing.T) {
 	}
 
 	// Non-session printouts (--bg --version) still pass through untouched.
-	plan, rc := l.resolveLaunch("gw", false, false, []string{"--bg", "--version"})
+	plan, rc := l.controller().resolveLaunch("gw", false, false, []string{"--bg", "--version"})
 	if rc != 0 || plan == nil {
 		t.Fatalf("resolveLaunch(gw, --bg --version) = rc %d, want 0", rc)
 	}
@@ -400,12 +402,12 @@ func TestFallbackModelParityAndValidation(t *testing.T) {
 		t.Fatalf("parseLaunchFlags: %v", err)
 	}
 	want := []string{"sonnet", "haiku", "model-b"}
-	if len(flags.FallbackModels) != len(want) {
-		t.Fatalf("FallbackModels = %v, want %v", flags.FallbackModels, want)
+	if len(flags.model.Fallbacks) != len(want) {
+		t.Fatalf("FallbackModels = %v, want %v", flags.model.Fallbacks, want)
 	}
 	for i := range want {
-		if flags.FallbackModels[i] != want[i] {
-			t.Fatalf("FallbackModels[%d] = %q, want %q", i, flags.FallbackModels[i], want[i])
+		if flags.model.Fallbacks[i] != want[i] {
+			t.Fatalf("FallbackModels[%d] = %q, want %q", i, flags.model.Fallbacks[i], want[i])
 		}
 	}
 	if opensNoSession([]string{"--fallback-model", "--version"}, nil) {
@@ -430,7 +432,7 @@ func TestFallbackModelParityAndValidation(t *testing.T) {
 	l := &launcher{
 		dir:         dir,
 		profileDirs: profiles,
-		memo:        map[string]string{base + "\x1f" + key: `{"data":[{"id":"model-a"},{"id":"model-b"}]}`},
+		adapter:     adapterState{listings: map[string]string{listingKey(base, key): `{"data":[{"id":"model-a"},{"id":"model-b"}]}`}},
 	}
 	penv := []string{
 		"ANTHROPIC_BASE_URL=" + base,
@@ -438,13 +440,13 @@ func TestFallbackModelParityAndValidation(t *testing.T) {
 		"ANTHROPIC_DEFAULT_SONNET_MODEL=model-a",
 	}
 
-	if !l.validateFallbackModels("gw", penv, []string{"sonnet", "alias-x", "model-b"}, base, key) {
+	if !l.runner().validateFallbackModels("gw", penv, []string{"sonnet", "alias-x", "model-b"}, base, key) {
 		t.Fatalf("expected mapped tier, model_map alias, and served model to validate")
 	}
-	if l.validateFallbackModels("gw", penv, []string{"haiku"}, base, key) {
+	if l.runner().validateFallbackModels("gw", penv, []string{"haiku"}, base, key) {
 		t.Fatalf("expected unmapped tier 'haiku' to be refused")
 	}
-	if l.validateFallbackModels("gw", penv, []string{"sonnet", "model-missing"}, base, key) {
+	if l.runner().validateFallbackModels("gw", penv, []string{"sonnet", "model-missing"}, base, key) {
 		t.Fatalf("expected unserved model 'model-missing' to be refused")
 	}
 }

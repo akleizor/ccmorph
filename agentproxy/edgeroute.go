@@ -11,22 +11,23 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/profile"
-	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // The Remote Control edge's routing rules that need no request: which words
 // name a target, which file names a session's, which edge a handoff is for.
-// ccmorph-rc (the launcher and the --switch command, Python) writes every file
-// read here; its edge_name, proc_started and edge records are the contract.
+// The rc launcher publishes edge records and switch words; agentproxy writes
+// held.<pid>.json as proof of a handoff. EdgeName and ProcStarted define the
+// record naming and process identity shared with rc.
 
 var (
 	// A switch word: "account", "route" or a profile name.
@@ -62,6 +63,68 @@ func truncate(s string, n int) string {
 	return s
 }
 
+const bridgeDirName = ".rc-bridge"
+
+// BridgeDir returns the shared Remote Control bridge directory under stateRoot.
+func BridgeDir(stateRoot string) string {
+	return filepath.Join(stateRoot, "profiles", bridgeDirName)
+}
+
+// IsBridgePath reports whether path lies inside a Remote Control bridge directory.
+func IsBridgePath(path string) bool {
+	return slices.Contains(strings.Split(filepath.ToSlash(path), "/"), bridgeDirName)
+}
+
+// EdgesDir returns the directory containing edge records.
+func EdgesDir(bridge string) string { return filepath.Join(bridge, "edges") }
+
+// EdgeRecordPath returns the route's record within edges.
+func EdgeRecordPath(edges, route string) string {
+	return filepath.Join(edges, EdgeName(route)+".json")
+}
+
+// HostedPath returns the supervisor's published state file.
+func HostedPath(bridge string) string { return filepath.Join(bridge, "hosted.json") }
+
+// SessionsDir returns the directory containing per-session switch words.
+func SessionsDir(bridge string) string { return filepath.Join(bridge, "sessions") }
+
+// InferencePath returns the shared switch-word file, resolving symlink parents
+// before collapsing any ".." components in bridge.
+func InferencePath(bridge string) string {
+	return filepath.Join(paths.AnchorPath(bridge), "inference")
+}
+
+// BridgeCAPath returns the CA certificate used by the shared edge.
+func BridgeCAPath(bridge string) string { return filepath.Join(bridge, "edge-ca", "ca.pem") }
+
+// AccountTiersPath returns the account's tier map for its own turns.
+func AccountTiersPath(bridge string) string { return filepath.Join(bridge, "account-tiers.json") }
+
+const (
+	switchPrefix = "switch-"
+	switchSuffix = ".json"
+)
+
+// SwitchPath returns the pending handoff path for profile.
+func SwitchPath(bridge, profile string) string {
+	return filepath.Join(bridge, switchPrefix+profile+switchSuffix)
+}
+
+// SwitchProfile extracts the profile from a pending handoff filename.
+func SwitchProfile(name string) (string, bool) {
+	profile, ok := strings.CutPrefix(name, switchPrefix)
+	if !ok {
+		return "", false
+	}
+	return strings.CutSuffix(profile, switchSuffix)
+}
+
+// IsSwitchTempFile reports whether name is an orphaned temporary switch handoff file.
+func IsSwitchTempFile(name string) bool {
+	return strings.HasPrefix(name, switchPrefix) && strings.HasSuffix(name, ".tmp")
+}
+
 // ProcStarted is when the process at pid started, exactly enough that no later
 // process the OS gives the same number can share it, spelled as the Remote
 // Control add-on spells it ("darwin:<sec>.<usec>", "<boot id>:<ticks>").
@@ -74,10 +137,7 @@ func truncate(s string, n int) string {
 // copy of this rule refused pid <= 0 and the Go rule did not; the refusal is
 // the right one and is now the only one (#595: identity is pid and start).
 func ProcStarted(pid int) (string, bool) {
-	if pid <= 0 {
-		return "", false
-	}
-	tok, ok := util.ProcStartToken(pid)
+	tok, ok := proc.StartToken(pid)
 	if !ok {
 		return "", false
 	}
@@ -87,6 +147,54 @@ func ProcStarted(pid int) (string, bool) {
 	return tok, true
 }
 
+const (
+	heldArtifact       = "held"
+	servedArtifact     = "served"
+	takenArtifact      = "taken"
+	routeKeyArtifact   = "route-key"
+	proxyReadyArtifact = "proxy-ready"
+	startTagLength     = 16
+)
+
+// RouteKeyTempPattern names the temporary key for a proxy launch.
+func RouteKeyTempPattern(pid int, tag string) string {
+	return fmt.Sprintf("%s.%d.%s.*", routeKeyArtifact, pid, tag)
+}
+
+// ProxyReadyTempPattern names the temporary readiness file for a proxy launch.
+func ProxyReadyTempPattern(pid int, tag string) string {
+	return fmt.Sprintf("%s.%d.%s.*", proxyReadyArtifact, pid, tag)
+}
+
+// ParsePIDArtifact returns the owner PID and optional process-start tag of a
+// bridge artifact. A zero PID means the name is not a PID artifact.
+func ParsePIDArtifact(name string) (int, string) {
+	parts := strings.SplitN(name, ".", 4)
+	if len(parts) < 3 {
+		return 0, ""
+	}
+	tagged := len(parts) == 4
+	switch parts[0] {
+	case heldArtifact, servedArtifact:
+		tagged = false
+	case takenArtifact:
+		tagged = tagged && len(parts[2]) == startTagLength && strings.HasSuffix(parts[3], ".json")
+	case routeKeyArtifact, proxyReadyArtifact:
+	default:
+		return 0, ""
+	}
+	pid, err := strconv.Atoi(parts[1])
+	if err != nil || pid <= 0 {
+		return 0, ""
+	}
+	if tagged {
+		if _, err := hex.DecodeString(parts[2]); err == nil {
+			return pid, parts[2]
+		}
+	}
+	return pid, ""
+}
+
 // StartTag is a process start as one file-name part: the first 16 hex digits
 // of its sha256, or "unknown" when the start could not be read.
 func StartTag(started string) string {
@@ -94,7 +202,7 @@ func StartTag(started string) string {
 		return "unknown"
 	}
 	sum := sha256.Sum256([]byte(started))
-	return hex.EncodeToString(sum[:])[:16]
+	return hex.EncodeToString(sum[:])[:startTagLength]
 }
 
 // edgeServes is the shared edge a record describes if it can serve right now:
@@ -103,7 +211,7 @@ func StartTag(started string) string {
 // route is a case twin's, and one naming none counts only when its directory
 // lists it spelled exactly as the record's name.
 func edgeServes(record, route string) map[string]any {
-	b, err := os.ReadFile(record)
+	b, err := paths.ReadRegularFile(record)
 	if err != nil {
 		return nil
 	}
@@ -111,22 +219,8 @@ func edgeServes(record, route string) map[string]any {
 	if json.Unmarshal(b, &edge) != nil || edge == nil {
 		return nil
 	}
-	if r, ok := edge["route"]; ok {
-		if r != route {
-			return nil
-		}
-	} else {
-		names, err := os.ReadDir(filepath.Dir(record))
-		if err != nil {
-			return nil
-		}
-		found := false
-		for _, n := range names {
-			found = found || n.Name() == filepath.Base(record)
-		}
-		if !found {
-			return nil
-		}
+	if !edgeRecordMatches(edge, record, route) {
+		return nil
 	}
 	pid, ok1 := edge["pid"].(float64)
 	port, ok2 := edge["port"].(float64)
@@ -145,9 +239,25 @@ func edgeServes(record, route string) map[string]any {
 	return edge
 }
 
+func edgeRecordMatches(edge map[string]any, record, route string) bool {
+	if r, ok := edge["route"]; ok {
+		return r == route
+	}
+	names, err := os.ReadDir(filepath.Dir(record))
+	if err != nil {
+		return false
+	}
+	for _, n := range names {
+		if n.Name() == filepath.Base(record) {
+			return true
+		}
+	}
+	return false
+}
+
 // RouteEdge is route's shared edge under edges if it can serve now.
 func RouteEdge(edges, route string) map[string]any {
-	return edgeServes(filepath.Join(edges, EdgeName(route)+".json"), route)
+	return edgeServes(EdgeRecordPath(edges, route), route)
 }
 
 // SwitchEdge is the shared edge `ccmorph-rc <profile> --switch` hands a profile
@@ -181,7 +291,7 @@ func SwitchEdge(edges string) (int, map[string]any) {
 // other case says why nothing can be handed here, never a repair that cannot
 // fix it.
 func lostEndpointNote(target, bridgeDir string, parent int, session, parentStarted string) string {
-	edges := filepath.Join(bridgeDir, "edges")
+	edges := EdgesDir(bridgeDir)
 	how := "ccmorph-rc " + target + " --switch"
 	if session != "" {
 		how += " --session " + session
@@ -276,11 +386,11 @@ func inferenceChain(switchFile string) []string {
 
 // Claude Code stamps every request with the session it belongs to, the same
 // for its subagents. A Remote Control session child is started with
-// `--sdk-url https://api.anthropic.com/v1/code/sessions/<cse_...>`, and Claude
+// `--sdk-url` pointing to the Anthropic session URL below, and Claude
 // Code names its transcript, and so this header, by a UUIDv5 of that URL in
 // its own namespace; the header is never the cse_ id the phone and
 // `--switch --session` know.
-const sdkSessionURL = "https://api.anthropic.com/v1/code/sessions/"
+const sdkSessionURL = wire.AnthropicBaseURL + "/v1/code/sessions/"
 
 var transcriptNamespace = []byte{0x3a, 0xb1, 0x9d, 0x7e, 0x9f, 0x35, 0x45, 0xc2, 0x92, 0x6e, 0x75, 0xe2, 0x71, 0xcc, 0x60, 0xb3}
 
@@ -319,16 +429,13 @@ func sessionChain(sessions, session string) []string {
 	return nil
 }
 
-// IsFirstPartyHost reports whether host names Anthropic's own API endpoint.
-func IsFirstPartyHost(host string) bool { return netroute.IsFirstPartyHost(host) }
-
 // sessionsBeside is the per-session words' folder beside a switch file; ""
 // when there is no switch file to be beside.
 func sessionsBeside(switchFile string) string {
 	if switchFile == "" {
 		return ""
 	}
-	return filepath.Join(filepath.Dir(switchFile), "sessions")
+	return SessionsDir(filepath.Dir(switchFile))
 }
 
 // switchChain is the ordered preference chain on disk: this session's own chain
@@ -340,15 +447,7 @@ func switchChain(switchFile, session string) (chain []string, via string) {
 	return inferenceChain(switchFile), ""
 }
 
-// edgeAtPort is the edge whose record holds this proxy port, named as the
-// record names itself: its route and its pid. A record declaring a route
-// counts only when that name is a valid profile name and the record's own
-// file base — one naming another route is a case twin's, not this edge's —
-// and a legacy record with no route counts only under a valid file base.
-// Naming the port's edge is not proof of life: no pid check or dial is asked
-// here, because a route's name is all a reader needs to name it, while proof
-// a named profile was brought up beside it is edgeHolds' question, asked of a
-// pid that must be readable. Two usable rows claiming the port name no route.
+// edgePortRec holds the route and metadata from one record claiming a proxy port.
 type edgePortRec struct {
 	route    string
 	pid      int
@@ -357,8 +456,11 @@ type edgePortRec struct {
 	hasTiers bool
 }
 
+// edgeRecordAtPort finds the single usable record claiming the proxy port.
+// A record must have a valid filename base; any explicit route must match it.
+// This identifies the route without checking whether its process is alive.
 func edgeRecordAtPort(bridge string, port int) (edgePortRec, bool) {
-	files, _ := filepath.Glob(filepath.Join(paths.GlobQuote(bridge), "edges", "*.json"))
+	files, _ := filepath.Glob(filepath.Join(paths.GlobQuote(EdgesDir(bridge)), "*.json"))
 	sort.Strings(files)
 	var out edgePortRec
 	claim := 0
@@ -432,7 +534,7 @@ func EdgeRouteTiers(bridge string, port int) (tiers, modelMap map[string]string,
 // serving or never started. A pending handoff (switch-<profile>.json) is not
 // proof either — no proxy has said it took one — and is never read here.
 func edgeHolds(bridge, word string, pid int, started string) bool {
-	b, err := paths.ReadRegularFile(filepath.Join(bridge, "held."+strconv.Itoa(pid)+".json"))
+	b, err := paths.ReadRegularFile(HeldPath(bridge, pid))
 	if err != nil {
 		return false
 	}
@@ -461,7 +563,7 @@ func edgeHolds(bridge, word string, pid int, started string) bool {
 // or a pin inside a running loop stays the proxy's to honour on the request,
 // as it is today.
 func EdgeSessionProfile(bridge, session, account string, port int) string {
-	chain, _ := switchChain(filepath.Join(bridge, "inference"), session)
+	chain, _ := switchChain(InferencePath(bridge), session)
 	if len(chain) == 1 && chain[0] == "account" {
 		return account
 	}

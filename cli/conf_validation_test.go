@@ -62,16 +62,16 @@ func TestEveryReaderNamesTheSameConfFault(t *testing.T) {
 				name string
 				run  func() int
 			}{
-				{"list", func() int { return l.list(nil) }},
-				{"get model", func() int { return l.getSet("get", []string{"vp", "model"}) }},
-				{"get base_url", func() int { return l.getSet("get", []string{"vp", "base_url"}) }},
-				{"get --json", func() int { return l.getSet("get", []string{"vp", "--json"}) }},
-				{"get api_key", func() int { return l.getSet("get", []string{"vp", "api_key"}) }},
-				{"config", func() int { return l.config([]string{"vp"}) }},
-				{"inspect", func() int { return l.inspect([]string{"vp"}) }},
-				{"get effort", func() int { return l.getSet("get", []string{"vp", "effort"}) }},
-				{"set model", func() int { return l.getSet("set", []string{"vp", "model", "new"}) }},
-				{"doctor", func() int { return l.doctor("vp", false) }},
+				{"list", func() int { return l.verbs().list(nil) }},
+				{"get model", func() int { return l.verbs().getSet("get", []string{"vp", "model"}) }},
+				{"get base_url", func() int { return l.verbs().getSet("get", []string{"vp", "base_url"}) }},
+				{"get --json", func() int { return l.verbs().getSet("get", []string{"vp", "--json"}) }},
+				{"get api_key", func() int { return l.verbs().getSet("get", []string{"vp", "api_key"}) }},
+				{"config", func() int { return l.verbs().config([]string{"vp"}) }},
+				{"inspect", func() int { return l.verbs().inspect([]string{"vp"}) }},
+				{"get effort", func() int { return l.verbs().getSet("get", []string{"vp", "effort"}) }},
+				{"set model", func() int { return l.verbs().getSet("set", []string{"vp", "model", "new"}) }},
+				{"doctor", func() int { return l.doctor().diagnose("vp", false) }},
 			} {
 				out, rc := readerOutput(t, reader.run)
 				if !strings.Contains(out, tc.want) {
@@ -102,7 +102,7 @@ func TestListSkipNamesTheRepairAndNeverClaimsAnEmptyHome(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			l := storeTestLauncher(t, "vp", tc.conf, `{"env":{}}`)
-			out, rc := readerOutput(t, func() int { return l.list(nil) })
+			out, rc := readerOutput(t, func() int { return l.verbs().list(nil) })
 			if rc != 0 {
 				t.Fatalf("list refused the home: rc %d out %q", rc, out)
 			}
@@ -126,7 +126,7 @@ func TestListSkipNamesTheRepairAndNeverClaimsAnEmptyHome(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(l.dir, "ok.conf"), []byte("type=sub\nemail=a@b\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	out, rc := readerOutput(t, func() int { return l.list(nil) })
+	out, rc := readerOutput(t, func() int { return l.verbs().list(nil) })
 	if rc != 0 || !strings.Contains(out, "ok (Claude account: a@b)") {
 		t.Fatalf("list lost the valid profile: rc %d out %q", rc, out)
 	}
@@ -140,7 +140,7 @@ func TestListSkipNamesTheRepairAndNeverClaimsAnEmptyHome(t *testing.T) {
 func TestSetEffortOverwritesAnInvalidSavedEffort(t *testing.T) {
 	t.Setenv("CCMORPH_CONTEXT_LOCKED", "vp")
 	l := storeTestLauncher(t, "vp", invalidEffortConf, `{"env":{}}`)
-	out, rc := captureStdout(t, func() int { return l.getSet("set", []string{"vp", "effort", "high"}) })
+	out, rc := captureStdout(t, func() int { return l.verbs().getSet("set", []string{"vp", "effort", "high"}) })
 	if rc != 0 || strings.TrimSpace(out) != "high" {
 		t.Fatalf("set effort high: rc %d out %q", rc, out)
 	}
@@ -149,7 +149,7 @@ func TestSetEffortOverwritesAnInvalidSavedEffort(t *testing.T) {
 	}
 	// A model save does not repair the effort: the same refusal, and no write.
 	l = storeTestLauncher(t, "vp", invalidEffortConf, `{"env":{}}`)
-	out, rc = readerOutput(t, func() int { return l.getSet("set", []string{"vp", "model", "new"}) })
+	out, rc = readerOutput(t, func() int { return l.verbs().getSet("set", []string{"vp", "model", "new"}) })
 	if rc == 0 || !strings.Contains(out, "invalid effort 'ultra' in 'vp'") || !strings.Contains(out, "low, medium, high, xhigh or max") {
 		t.Fatalf("set model with a bad saved effort: rc %d out %q", rc, out)
 	}
@@ -159,7 +159,7 @@ func TestSetEffortOverwritesAnInvalidSavedEffort(t *testing.T) {
 	// Nor does naming the refused level again repair it, so that set refuses
 	// with the conf's own sentence and writes nothing.
 	l = storeTestLauncher(t, "vp", invalidEffortConf, `{"env":{}}`)
-	out, rc = readerOutput(t, func() int { return l.getSet("set", []string{"vp", "effort", "ultra"}) })
+	out, rc = readerOutput(t, func() int { return l.verbs().getSet("set", []string{"vp", "effort", "ultra"}) })
 	if rc == 0 || !strings.Contains(out, "invalid effort 'ultra' in 'vp'") || !strings.Contains(out, "low, medium, high, xhigh or max") {
 		t.Fatalf("set effort ultra over a bad saved effort: rc %d out %q", rc, out)
 	}
@@ -180,7 +180,7 @@ func TestDoctorNamesTheConfFaultAndTheSameRepair(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			l := storeTestLauncher(t, "vp", tc.conf, `{"env":{}}`)
-			out, rc := readerOutput(t, func() int { return l.doctor("vp", false) })
+			out, rc := readerOutput(t, func() int { return l.doctor().diagnose("vp", false) })
 			if rc == 0 || !strings.Contains(out, tc.fault) || !strings.Contains(out, tc.repair) {
 				t.Fatalf("doctor: rc %d out %q", rc, out)
 			}
@@ -195,7 +195,7 @@ func TestSetEffortNamesTheFaultItLeavesBehind(t *testing.T) {
 	t.Setenv("CCMORPH_CONTEXT_LOCKED", "vp")
 	conf := "type=apikey\neffort=ultra\nbogus_key=1\n"
 	l := storeTestLauncher(t, "vp", conf, `{"env":{}}`)
-	out, rc := readerOutput(t, func() int { return l.getSet("set", []string{"vp", "effort", "high"}) })
+	out, rc := readerOutput(t, func() int { return l.verbs().getSet("set", []string{"vp", "effort", "high"}) })
 	if rc == 0 || !strings.Contains(out, "unknown key 'bogus_key' in 'vp'") {
 		t.Fatalf("set effort high beside an unknown key: rc %d out %q", rc, out)
 	}
@@ -210,7 +210,7 @@ func TestListStillCallsAHomeWithNoConfEmpty(t *testing.T) {
 	if err := os.Remove(filepath.Join(l.dir, "vp.conf")); err != nil {
 		t.Fatal(err)
 	}
-	out, rc := readerOutput(t, func() int { return l.list(nil) })
+	out, rc := readerOutput(t, func() int { return l.verbs().list(nil) })
 	if rc != 0 || !strings.Contains(out, "No profiles yet") || strings.Contains(out, "skipping") {
 		t.Fatalf("list on an empty home: rc %d out %q", rc, out)
 	}

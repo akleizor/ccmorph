@@ -11,18 +11,22 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
-	"syscall"
 	"unicode"
 
+	"github.com/akleizor/ccmorph/cli/gatewayd"
+	"github.com/akleizor/ccmorph/cli/ops"
+	"github.com/akleizor/ccmorph/cli/store"
+	"github.com/akleizor/ccmorph/cli/ui"
 	"github.com/akleizor/ccmorph/ctxwindow"
+	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/profile"
-	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // cleanCredential strips what a paste picks up: whitespace around the value,
@@ -42,26 +46,18 @@ func credentialSpace(s string) bool {
 	return strings.IndexFunc(s, unicode.IsSpace) >= 0
 }
 
-// addInputEnded reports the statuses that mean the input itself ended rather
-// than a deliberate leave: the closed-terminal result, and SIGHUP — the hangup
-// a terminal sends when it closes while our output still reaches a reader
-// (#1612). SIGINT and SIGTERM stay the deliberate ends they were.
-func addInputEnded(rc int) bool {
-	return rc == uiInputEnded || rc == sigRC(syscall.SIGHUP)
-}
-
 // addAsk is one add-wizard prompt whose answer a stdin that ended cannot give:
 // the ended input is named with the config sentence, never a bare prompt
 // (#1069, #1612). On a pipe every cancel is an ended stdin; at a terminal only
 // a closed input or SIGHUP is — Esc keeps the picker's own line and nothing
 // more, because configInputEnded only speaks when no terminal will answer.
-func (l *launcher) addAsk(prompt string, secret bool, shown func(string) string) (string, bool) {
-	answer, rc := uiInputShown(prompt, secret, shown)
+func (flow *addWizard) addAsk(prompt string, secret bool, shown func(string) string) (string, bool) {
+	answer, rc := ui.InputShown(prompt, secret, shown)
 	if rc != 0 {
-		if addInputEnded(rc) {
-			l.err(configNeedsTerminal)
+		if ui.InputClosed(rc) {
+			flow.env.err(configNeedsTerminal)
 		} else {
-			l.configInputEnded()
+			(&configFlow{env: flow.env}).configInputEnded()
 		}
 		return "", false
 	}
@@ -71,18 +67,18 @@ func (l *launcher) addAsk(prompt string, secret bool, shown func(string) string)
 // askCredential reads one credential at prompt, cleaning paste artifacts and
 // refusing what cannot be cleaned at the prompt itself — never after later
 // questions. An empty answer or EOF cancels the whole add.
-func (l *launcher) askCredential(prompt, what string) (string, bool) {
+func (flow *addWizard) askCredential(prompt, what string) (string, bool) {
 	for {
-		v, ok := l.addAsk(prompt, true, nil)
+		v, ok := flow.addAsk(prompt, true, nil)
 		if !ok {
 			return "", false
 		}
 		if v = cleanCredential(v); v == "" {
-			l.err("empty " + what)
+			flow.env.err("empty " + what)
 			return "", false
 		}
 		if credentialSpace(v) {
-			l.err(what + " contains whitespace — copy it again as one piece")
+			flow.env.err(what + " contains whitespace — copy it again as one piece")
 			continue
 		}
 		return v, true
@@ -90,8 +86,8 @@ func (l *launcher) askCredential(prompt, what string) (string, bool) {
 }
 
 // presets reads share/provider-presets.tsv: id, label, base URL, three tier models.
-func (l *launcher) presets() [][]string {
-	f, err := os.Open(filepath.Join(filepath.Dir(l.libDir), "share", "provider-presets.tsv"))
+func (flow *addWizard) presets() [][]string {
+	f, _, err := paths.OpenRegular(filepath.Join(filepath.Dir(flow.env.libDir), "share", "provider-presets.tsv"))
 	if err != nil {
 		return nil
 	}
@@ -114,7 +110,7 @@ func (l *launcher) presets() [][]string {
 // silently point a column at another tier (#449).
 func tierColumns(tiers []string) []string {
 	var lines []string
-	for i, tier := range modelid.TierWords[1:] {
+	for i, tier := range modelid.TierWords()[1:] {
 		if i >= len(tiers) {
 			break
 		}
@@ -125,7 +121,7 @@ func tierColumns(tiers []string) []string {
 
 // credentialLocation says where a profile's credential is kept, read from the
 // raw conf: the keychain account when the conf carries only its
-// "keychain:" reference, no account with known for a plaintext value, and
+// keychain reference, no account with known for a plaintext value, and
 // not-known when the conf cannot be read or the field is absent or empty. The
 // reference is the conf's own spelling — the caller's resolved fields hold the
 // value, never this answer — and the value itself never appears (INTENT
@@ -139,11 +135,8 @@ func credentialLocation(conf, field string) (account string, known bool) {
 	switch {
 	case value == "":
 		return "", false
-	case strings.HasPrefix(value, "keychain:"):
-		if account = strings.TrimPrefix(value, "keychain:"); account == "" {
-			return "", false
-		}
-		return account, true
+	case profile.IsKeychainRef(value):
+		return profile.CutKeychainRef(value)
 	}
 	return "", true
 }
@@ -159,7 +152,7 @@ func apiKeyStorageSuffix(conf, field string) string {
 		return " — could not confirm where the API key is stored"
 	case account != "":
 		location := "a keychain"
-		if profile.IsLoginKeychainRef("keychain:" + account) {
+		if profile.IsLoginKeychainAccount(account) {
 			location = "the login keychain"
 		}
 		return " — API key stored in " + location + " (service " + profile.KeychainService + ", account " + account + ")"
@@ -214,8 +207,95 @@ func endpointUsable(endpoint string) bool {
 	return true
 }
 
-func (l *launcher) addAPIKey(name string) int {
-	presets := l.presets()
+// apiKeyWizard guides the API-key profile sign-in steps.
+type apiKeyWizard struct{ add *addWizard }
+
+func (flow *addWizard) addAPIKey(name string) int {
+	w := apiKeyWizard{add: flow}
+	presets := flow.presets()
+	pick, ok := w.pickProvider(name, presets)
+	if !ok {
+		return 1
+	}
+	service, url, tiers, ok := w.selectEndpoint(pick, presets)
+	if !ok {
+		return 1
+	}
+	key, ok := w.askCheckedKey(name, service, url)
+	if !ok {
+		return 1
+	}
+	conf := "type=apikey\napi_key=" + key + "\n"
+	if url != "" {
+		conf += "base_url=" + url + "\n"
+	}
+	// The presets' three tier columns are written as the env keys the store
+	// reads back through tierColumns. A word the list gains beyond the columns
+	// stays unwritten here rather than hand-spelled (#539).
+	if len(tiers) == 3 && tiers[0] != "" {
+		for _, line := range tierColumns(tiers) {
+			conf += line + "\n"
+		}
+	}
+	if flow.env.profiles.writeConf(name, conf) != nil {
+		flow.env.err("could not save profile '" + name + "'")
+		return 1
+	}
+	if _, ok := flow.env.profiles.read(name); !ok || !(profileSetup{env: flow.env}).setupProfileDir(name, "apikey", liveNote) {
+		flow.rollback(name)
+		return 1
+	}
+	// GH-1085: secureDirs ran its state-wide migration before this profile
+	// existed, so a new plain key would wait for the next launch to move it and
+	// the success line could not say where the key rests. Try the login keychain
+	// now, on the one profile just written — never the walk: a sibling is not
+	// this add's to rewrite. A failed attempt is best effort: the command's
+	// error is not printed (it can carry the key), the add does not fail, and
+	// the classification below reads what the conf actually holds.
+	if isDarwin() {
+		_ = store.KeychainMigrateProfile(flow.env.conf(name), name)
+	}
+	delete(flow.env.profiles.cache.confReads, name)
+	delete(flow.env.profiles.cache.storeReads, name)
+	w.printAdded(name, url)
+	w.approveAdded(name, key)
+	return 0
+}
+
+func (w apiKeyWizard) printAdded(name, url string) {
+	l := w.add.env
+	receipt := l.colors.accent + "Added" + l.colors.reset + " " + name + " (API key → " + shownEndpoint(url) + ")"
+	receipt += apiKeyStorageSuffix(l.conf(name), "api_key")
+	fmt.Println(receipt)
+	if url != "" {
+		(&contextProjector{env: l}).probeNudge(name)
+	}
+	// A gateway is asked which model at every launch until a default is saved;
+	// the command that ends the question is named here, while the person is
+	// still reading (#360). Custom can also name Anthropic's own endpoint,
+	// which launches native — nothing asks there — so the line is gated on the
+	// same predicate inspect's model row uses, not on a non-empty URL alone.
+	if ops.Maskable("apikey", url) {
+		fmt.Println(l.colors.dim + "Each launch asks which model until one is saved:  ccmorph set " + name + " model <model-id>" + l.colors.reset)
+	}
+}
+
+func (w apiKeyWizard) approveAdded(name, key string) {
+	l := w.add.env
+	// Claude Code asks whether to use a profile's key on its first launch, and
+	// highlights No. The answer it would store is recorded here instead, so the
+	// question never appears. A file ccmorph cannot safely rewrite leaves the
+	// question in place, and the person is told which answer to give.
+	if err := store.ApproveKey(l.profileDirs, name, key); err != nil {
+		if errors.Is(err, store.ErrProfileInUse) && store.SaveApproval(l.profileDirs, name, key) == nil {
+			fmt.Println(l.colors.dim + "A session or launch of '" + name + "' is still open, so your answer to Claude Code's API key question is saved; the next launch records it." + l.colors.reset)
+		} else {
+			fmt.Println(l.colors.dim + keyQuestionHint + l.colors.reset)
+		}
+	}
+}
+
+func (w apiKeyWizard) pickProvider(name string, presets [][]string) (string, bool) {
 	// Anthropic's own API leads the list: the sign-in menu promises "Anthropic or
 	// a gateway", and a blank base_url is Claude Code's default endpoint, so the
 	// row needs no address and no tier mapping (#278).
@@ -229,10 +309,10 @@ func (l *launcher) addAPIKey(name string) int {
 	// "" for inputEnded: whoever reaches this second menu answered the first
 	// menu's numbers, so a stream ending now is a short pipe, not a terminal
 	// that was never there (#1246).
-	pick, ok := l.menu("search", "Provider — "+name, strings.Join(rows, "\n"), "", "", func(v string) (string, string, bool) {
+	return w.add.menu("search", "Provider — "+name, strings.Join(rows, "\n"), "", "", func(v string) (string, string, bool) {
 		p := v
 		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= len(rows) {
-			p = rowID(rows[n-1])
+			p = ui.RowID(rows[n-1])
 		}
 		if p == "anthropic" || p == "custom" {
 			return p, "", true
@@ -250,11 +330,9 @@ func (l *launcher) addAPIKey(name string) int {
 		}
 		return "", hint, false
 	})
-	if !ok {
-		return 1
-	}
-	service, url := "", ""
-	var tiers []string
+}
+
+func (w apiKeyWizard) selectEndpoint(pick string, presets [][]string) (service, url string, tiers []string, ok bool) {
 	switch pick {
 	case "anthropic":
 		service = "Anthropic"
@@ -280,18 +358,22 @@ func (l *launcher) addAPIKey(name string) int {
 		// when the answer is neither blank nor an http(s) URL with a host, so
 		// no key is ever asked for or sent to an address that cannot be one.
 		for {
-			v, ok := l.addAsk(endpointQuestion, false, shownEndpoint)
+			v, ok := w.add.addAsk(endpointQuestion, false, shownEndpoint)
 			if !ok {
-				return 1
+				return "", "", nil, false
 			}
 			url = cleanCredential(v)
 			if endpointUsable(url) {
 				break
 			}
-			l.err(endpointRefusal)
+			w.add.env.err(endpointRefusal)
 		}
 		service = shownEndpoint(url)
 	}
+	return service, url, tiers, true
+}
+
+func (w apiKeyWizard) askCheckedKey(name, service, url string) (string, bool) {
 	// The expected format and the hidden state lead the one-line heading the
 	// input fits; the service follows, and the profile name is last, so a long
 	// name can be the only thing a narrow terminal cuts (#1210 review).
@@ -300,80 +382,19 @@ func (l *launcher) addAPIKey(name string) int {
 	// key it refuses is named here and asked for again, not saved as Added and
 	// discovered at launch. The endpoint was answered once, before the key; a
 	// re-entered key is checked against the same endpoint.
-	var key string
 	for {
-		var ok bool
-		key, ok = l.askCredential(keyPrompt, "api key")
+		key, ok := w.add.askCredential(keyPrompt, "api key")
 		if !ok {
-			return 1
+			return "", false
 		}
 		if strings.ContainsAny(key+url, "\r\n") {
-			l.err("apikey values cannot contain CR/LF")
-			return 1
+			w.add.env.err("apikey values cannot contain CR/LF")
+			return "", false
 		}
-		if !l.checkKey(url, key) {
-			continue
-		}
-		break
-	}
-	conf := "type=apikey\napi_key=" + key + "\n"
-	if url != "" {
-		conf += "base_url=" + url + "\n"
-	}
-	// The presets' three tier columns are written as the env keys the store
-	// reads back through tierColumns. A word the list gains beyond the columns
-	// stays unwritten here rather than hand-spelled (#539).
-	if len(tiers) == 3 && tiers[0] != "" {
-		for _, line := range tierColumns(tiers) {
-			conf += line + "\n"
+		if w.add.checkKey(url, key) {
+			return key, true
 		}
 	}
-	if l.writeConf(name, conf) != nil {
-		l.err("could not save profile '" + name + "'")
-		return 1
-	}
-	if _, ok := l.read(name); !ok || !l.setupDir(name, "apikey", liveNote) {
-		l.rollback(name)
-		return 1
-	}
-	// GH-1085: secureDirs ran its state-wide migration before this profile
-	// existed, so a new plain key would wait for the next launch to move it and
-	// the success line could not say where the key rests. Try the login keychain
-	// now, on the one profile just written — never the walk: a sibling is not
-	// this add's to rewrite. A failed attempt is best effort: the command's
-	// error is not printed (it can carry the key), the add does not fail, and
-	// the classification below reads what the conf actually holds.
-	if isDarwin() {
-		_ = util.KeychainMigrateProfile(l.conf(name), name)
-	}
-	delete(l.confReads, name)
-	delete(l.storeReads, name)
-	receipt := l.accent + "Added" + l.reset + " " + name + " (API key → " + shownEndpoint(url) + ")"
-	receipt += apiKeyStorageSuffix(l.conf(name), "api_key")
-	fmt.Println(receipt)
-	if url != "" {
-		l.probeNudge(name)
-	}
-	// A gateway is asked which model at every launch until a default is saved;
-	// the command that ends the question is named here, while the person is
-	// still reading (#360). Custom can also name Anthropic's own endpoint,
-	// which launches native — nothing asks there — so the line is gated on the
-	// same predicate inspect's model row uses, not on a non-empty URL alone.
-	if util.Maskable("apikey", url) {
-		fmt.Println(l.dim + "Each launch asks which model until one is saved:  ccmorph set " + name + " model <model-id>" + l.reset)
-	}
-	// Claude Code asks whether to use a profile's key on its first launch, and
-	// highlights No. The answer it would store is recorded here instead, so the
-	// question never appears. A file ccmorph cannot safely rewrite leaves the
-	// question in place, and the person is told which answer to give.
-	if err := util.ApproveKey(l.profileDirs, name, key); err != nil {
-		if errors.Is(err, util.ErrProfileInUse) && util.SaveApproval(l.profileDirs, name, key) == nil {
-			fmt.Println(l.dim + "A session or launch of '" + name + "' is still open, so your answer to Claude Code's API key question is saved; the next launch records it." + l.reset)
-		} else {
-			fmt.Println(l.dim + keyQuestionHint + l.reset)
-		}
-	}
-	return 0
 }
 
 // shownEndpoint is an endpoint as every human-facing line prints it — add's
@@ -386,7 +407,7 @@ func (l *launcher) addAPIKey(name string) int {
 func shownEndpoint(url string) string {
 	switch {
 	case url == "":
-		return "api.anthropic.com"
+		return netroute.AnthropicHost
 	case !strings.ContainsAny(url, "@?#"):
 		return url
 	case strings.Contains(url, "://"):
@@ -409,31 +430,31 @@ func shownEndpoint(url string) string {
 // URL can carry a login or a key in its query, and a note that echoes it back
 // is a credential in the output (INTENT promise 5). The key reaches curl
 // through its stdin config, never a command line.
-func (l *launcher) checkKey(url, key string) bool {
-	base, native := nativeBase(url)
+func (flow *addWizard) checkKey(url, key string) bool {
+	base, native := gatewayd.NativeBase(url)
 	shown := shownEndpoint(url)
 	var headers []string
 	if native {
-		headers = []string{"anthropic-version: 2023-06-01"}
+		headers = []string{wire.AnthropicVersionHeader}
 	}
-	_, code := util.ProbeListing(base, key, headers...)
+	_, code := ops.ProbeListing(base, key, headers...)
 	switch code {
 	case "403", "404", "405":
 		// The listing itself was refused, by rule or by absence: no word
 		// here is a verdict on the key, so the save proceeds unchecked.
-		fmt.Println(l.dim + shown + ": listing not allowed (HTTP " + code + ") — the key was not checked" + l.reset)
+		fmt.Println(flow.env.colors.dim + shown + ": listing not allowed (HTTP " + code + ") — the key was not checked" + flow.env.colors.reset)
 		return true
 	}
-	switch probeVerdict(code) {
+	switch ops.ProbeVerdict(code) {
 	case probeAccepted:
-		fmt.Println(l.dim + shown + " accepted the API key (HTTP " + code + ")" + l.reset)
+		fmt.Println(flow.env.colors.dim + shown + " accepted the API key (HTTP " + code + ")" + flow.env.colors.reset)
 	case probeRejected:
-		l.err(shown + " rejected the API key (HTTP " + code + ") — paste it again")
+		flow.env.err(shown + " rejected the API key (HTTP " + code + ") — paste it again")
 		return false
 	case probeSilent:
-		fmt.Println(l.dim + shown + " did not answer, so the API key was not checked" + l.reset)
+		fmt.Println(flow.env.colors.dim + shown + " did not answer, so the API key was not checked" + flow.env.colors.reset)
 	default:
-		fmt.Println(l.dim + shown + " answered HTTP " + code + ", so the API key was not checked" + l.reset)
+		fmt.Println(flow.env.colors.dim + shown + " answered HTTP " + code + ", so the API key was not checked" + flow.env.colors.reset)
 	}
 	return true
 }

@@ -12,7 +12,7 @@ import (
 // DeepSeek, Qwen, ...) have no 5m-vs-1h write tier and must receive portable
 // markers so 5m forks and 1h main turns do not split the cache prefix (#1961).
 func isAnthropicCacheTierModel(model string) bool {
-	base := strings.ToLower(modelid.TrimWindowMarker(strings.TrimSpace(model)))
+	base := modelid.TierWord(strings.TrimSpace(model))
 	if i := strings.LastIndex(base, "/"); i >= 0 {
 		base = base[i+1:]
 	}
@@ -32,7 +32,7 @@ func isAnthropicCacheTierModel(model string) bool {
 // original bytes. A body with no markers, or markers with nothing to drop,
 // keeps its exact bytes and its parse count, as the server-tool rewrite does:
 // the walk reads only the parse the caller already holds.
-func (s *Server) portableCacheMarkers(body []byte, d *doc) ([]byte, *doc) {
+func portableCacheMarkers(body []byte, d *doc) ([]byte, *doc) {
 	if d == nil {
 		return body, d
 	}
@@ -43,7 +43,7 @@ func (s *Server) portableCacheMarkers(body []byte, d *doc) ([]byte, *doc) {
 	if len(ed) == 0 {
 		return body, d
 	}
-	out, ok := encodeBody(body, ed, false)
+	out, ok := encodeBody(body, ed)
 	if !ok {
 		return body, d
 	}
@@ -67,12 +67,12 @@ func cacheMarkerEdits(d *doc) []Edit {
 		if sp.End <= sp.Start || d.b[sp.Start] != '[' {
 			return
 		}
-		elems, _ := Array(d.b, sp.Start)
+		elems := Array(d.b, sp.Start)
 		for _, el := range elems {
 			if el.End <= el.Start || d.b[el.Start] != '{' {
 				continue
 			}
-			ms, _ := Object(d.b, el.Start)
+			ms := Object(d.b, el.Start)
 			for _, m := range ms {
 				switch m.Key {
 				case "cache_control":
@@ -104,7 +104,7 @@ func appendPortableMarker(ed *[]Edit, b []byte, sp Span) {
 	if sp.End <= sp.Start || b[sp.Start] != '{' {
 		return
 	}
-	ms, _ := Object(b, sp.Start)
+	ms := Object(b, sp.Start)
 	drop := false
 	for _, m := range ms {
 		if m.Key == "ttl" || m.Key == "scope" {

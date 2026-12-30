@@ -39,7 +39,7 @@ const (
 // Unresolved is the reason for a completed metadata-only lookup with no size.
 const Unresolved = "no size published by the gateway, and no catalogue entry for this model id"
 
-// probeShareDir follows CCMORPH_LIB_DIR, unlike the resolver's executable-relative ShareDir.
+// probeShareDir follows CCMORPH_LIB_DIR, unlike the resolver's executable-relative shareDir.
 var probeShareDir = func() string { return filepath.Join(paths.LibDir(), "..", "share") }
 
 func asObj(v val) obj { o, _ := v.(map[string]any); return o }
@@ -273,18 +273,20 @@ var fetchJSONDict = func(ctx context.Context, url string, timeout time.Duration)
 	return dictOrEmpty(openURL(ctx, url, [][2]string{{"User-Agent", modelsdev.UserAgent}}, timeout))
 }
 
-// FetchCatalogue reads the live models.dev provider catalogue, or {} on failure.
-var FetchCatalogue = func(ctx context.Context, timeout time.Duration) obj {
+// fetchCatalogue reads the live models.dev provider catalogue, or {} on failure.
+var fetchCatalogue = func(ctx context.Context, timeout time.Duration) obj {
 	return dictOrEmpty(modelsdev.Get(ctx, timeout, openURL))
 }
 
-// FetchCanonicalCatalogue is the flat canonical-id catalogue; offline it falls
+// fetchCanonicalCatalogue is the flat canonical-id catalogue; offline it falls
 // back to the bundled snapshot and says so.
-var FetchCanonicalCatalogue = func(ctx context.Context, timeout time.Duration, log io.Writer) obj {
-	if live := fetchJSONDict(ctx, canonicalCatalogueURL, timeout); len(live) > 0 {
-		return live
+var fetchCanonicalCatalogue = func(ctx context.Context, timeout time.Duration, log io.Writer) obj {
+	if !modelsdev.Offline() {
+		if live := fetchJSONDict(ctx, canonicalCatalogueURL, timeout); len(live) > 0 {
+			return live
+		}
 	}
-	b, err := os.ReadFile(filepath.Join(probeShareDir(), "model-catalogue.json"))
+	b, err := paths.ReadRegularFile(filepath.Join(probeShareDir(), "model-catalogue.json"))
 	if err != nil {
 		return obj{}
 	}
@@ -302,28 +304,10 @@ var FetchCanonicalCatalogue = func(ctx context.Context, timeout time.Duration, l
 	}
 	retrieved := "unknown date"
 	if r, ok := snapshot["retrieved"]; ok {
-		retrieved = pyStr(r)
+		retrieved = ordjson.PyStr(r)
 	}
 	fmt.Fprintf(log, "Catalogue unavailable; using bundled snapshot from %s (models.dev).\n", retrieved)
 	return models
-}
-
-// pyStr is asStr(v) for a JSON value.
-func pyStr(v val) string {
-	switch t := v.(type) {
-	case nil:
-		return "None"
-	case bool:
-		if t {
-			return "True"
-		}
-		return "False"
-	case string:
-		return t
-	case json.Number:
-		return string(t)
-	}
-	return jsonString(v)
 }
 
 // stderr is where progress goes; tests swap it.
@@ -370,16 +354,14 @@ func CatalogueLookup(ctx context.Context, model, ownedBy string, cache *Cache, t
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	if cache.api == nil {
-		cache.api = FetchCatalogue(ctx, timeout)
-		cache.apiFetches++
+		cache.api = fetchCatalogue(ctx, timeout)
 	}
 	found := CatalogueWindow(cache.api, model, ownedBy)
 	if found == nil {
 		// api.json's per-provider nesting was ambiguous or empty (a common shape
 		// for reselling gateways); try the flat, provider-independent catalogue.
 		if cache.flat == nil {
-			cache.flat = FetchCanonicalCatalogue(ctx, timeout, cache.log)
-			cache.flatFetches++
+			cache.flat = fetchCanonicalCatalogue(ctx, timeout, cache.log)
 		}
 		found = CanonicalCatalogueWindow(cache.flat, model, ownedBy)
 	}
@@ -388,14 +370,13 @@ func CatalogueLookup(ctx context.Context, model, ownedBy string, cache *Cache, t
 
 // Cache holds what one run fetched once: the catalogues and window sources.
 type Cache struct {
-	log                     io.Writer
-	mu                      sync.Mutex // the launch sizes models concurrently (#603); one lazy fetch per run still
-	api, flat               obj
-	apiFetches, flatFetches int
-	sources                 []val
-	sourcesLoaded           bool
-	tables                  map[string]map[string][2]int64 // url -> model -> {default (-1 = none), window}
-	launch                  bool
+	log           io.Writer
+	mu            sync.Mutex // the launch sizes models concurrently (#603); one lazy fetch per run still
+	api, flat     obj
+	sources       []val
+	sourcesLoaded bool
+	tables        map[string]map[string][2]int64 // url -> model -> {default (-1 = none), window}
+	launch        bool
 }
 
 // NewCache returns an empty run cache; launch marks the launch path, which
@@ -411,9 +392,9 @@ func (c *Cache) sourceTable(ctx context.Context, source obj, timeout time.Durati
 	}
 	name := "unnamed"
 	if raw, ok := source["name"]; ok {
-		name = pyStr(raw)
+		name = ordjson.PyStr(raw)
 	}
-	down := filepath.Join(StateDir(), "cache", "window-source-"+name+".unreachable")
+	down := filepath.Join(paths.ProfileRoot(), "cache", "window-source-"+name+".unreachable")
 	table := map[string][2]int64{}
 	c.tables[u] = table
 	if c.launch {
@@ -422,35 +403,76 @@ func (c *Cache) sourceTable(ctx context.Context, source obj, timeout time.Durati
 		}
 	}
 	if hasURL {
-		rowsKey, _ := source["rows"].(string)
-		idKey, _ := source["id"].(string)
-		windowKey, _ := source["window"].(string)
-		defaultKey, _ := source["default"].(string)
-		rows, _ := fetchJSONDict(ctx, u, timeout)[rowsKey].([]any)
-		for _, raw := range rows {
-			row := asObj(raw)
-			model, hasModel := row[idKey].(string)
-			window, hasWindow := asPosInt(row[windowKey])
-			if !hasModel || !hasWindow {
-				continue
-			}
-			def := int64(-1)
-			if n, ok := anyInt(row[defaultKey]); defaultKey != "" && ok {
-				def = n
-			}
-			table[model] = [2]int64{def, window}
-		}
+		loadSourceRows(table, source, ctx, u, timeout)
 	}
 	if len(table) > 0 {
 		os.Remove(down)
 	} else if c.launch && os.MkdirAll(filepath.Dir(down), 0o777) == nil {
-		if f, err := os.OpenFile(down, os.O_CREATE|os.O_WRONLY, 0o666); err == nil {
+		if f, err := paths.OpenRegularFile(down, os.O_CREATE|os.O_WRONLY, 0o666); err == nil {
 			f.Close()
 			now := time.Now()
 			os.Chtimes(down, now, now)
 		}
 	}
 	return table
+}
+
+func loadSourceRows(table map[string][2]int64, source obj, ctx context.Context, u string, timeout time.Duration) {
+	rowsKey, _ := source["rows"].(string)
+	idKey, _ := source["id"].(string)
+	windowKey, _ := source["window"].(string)
+	defaultKey, _ := source["default"].(string)
+	rows, _ := fetchJSONDict(ctx, u, timeout)[rowsKey].([]any)
+	for _, raw := range rows {
+		row := asObj(raw)
+		model, hasModel := row[idKey].(string)
+		window, hasWindow := asPosInt(row[windowKey])
+		if !hasModel || !hasWindow {
+			continue
+		}
+		def := int64(-1)
+		if n, ok := anyInt(row[defaultKey]); defaultKey != "" && ok {
+			def = n
+		}
+		table[model] = [2]int64{def, window}
+	}
+}
+
+func sourceOwnedModels(rows []obj, out map[string]int64, ownedBy []any) map[string]bool {
+	models := map[string]bool{}
+	for _, row := range rows {
+		owner := row["owned_by"]
+		if id, _ := row["id"].(string); out[id] != 0 && slices.ContainsFunc(ownedBy, func(o any) bool {
+			return reflect.DeepEqual(owner, o)
+		}) {
+			models[id] = true
+		}
+	}
+	return models
+}
+
+func applyWindowSource(ctx context.Context, source obj, wanted map[string]bool, rows []obj, out map[string]int64, pending map[string]bool, timeout time.Duration, cache *Cache) {
+	if source == nil {
+		return
+	}
+	name, _ := asStr(source["name"])
+	ownedBy, isList := source["owned_by"].([]any)
+	if !wanted[name] || !isList {
+		return
+	}
+	models := sourceOwnedModels(rows, out, ownedBy)
+	if len(models) == 0 {
+		return // nothing this source speaks for: no fetch
+	}
+	table := cache.sourceTable(ctx, source, timeout)
+	for model := range models {
+		switch entry, ok := table[model]; {
+		case len(table) == 0:
+			pending[model] = true
+		case ok && entry[0] != -1 && out[model] == entry[0] && entry[1] > entry[0]:
+			out[model] = entry[1]
+		}
+	}
 }
 
 // ProviderWindows raises declarations through configured window sources.
@@ -468,42 +490,13 @@ func ProviderWindows(ctx context.Context, declared map[string]int64, rows []obj,
 	}
 	if !cache.sourcesLoaded {
 		cache.sourcesLoaded = true
-		if b, err := os.ReadFile(filepath.Join(probeShareDir(), "window-sources.json")); err == nil {
+		if b, err := paths.ReadRegularFile(filepath.Join(probeShareDir(), "window-sources.json")); err == nil {
 			cache.sources, _ = parseDict(b)["sources"].([]any)
 		}
 	}
 	out := maps.Clone(declared)
 	for _, s := range cache.sources {
-		source := asObj(s)
-		if source == nil {
-			continue
-		}
-		name, _ := asStr(source["name"])
-		ownedBy, isList := source["owned_by"].([]any)
-		if !wanted[name] || !isList {
-			continue
-		}
-		models := map[string]bool{}
-		for _, row := range rows {
-			owner := row["owned_by"]
-			if id, _ := row["id"].(string); out[id] != 0 && slices.ContainsFunc(ownedBy, func(o any) bool {
-				return reflect.DeepEqual(owner, o)
-			}) {
-				models[id] = true
-			}
-		}
-		if len(models) == 0 {
-			continue // nothing this source speaks for: no fetch
-		}
-		table := cache.sourceTable(ctx, source, timeout)
-		for model := range models {
-			switch entry, ok := table[model]; {
-			case len(table) == 0:
-				pending[model] = true
-			case ok && entry[0] != -1 && out[model] == entry[0] && entry[1] > entry[0]:
-				out[model] = entry[1]
-			}
-		}
+		applyWindowSource(ctx, asObj(s), wanted, rows, out, pending, timeout, cache)
 	}
 	return out, pending
 }

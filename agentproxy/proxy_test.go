@@ -1,11 +1,14 @@
 package agentproxy
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -14,13 +17,16 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/akleizor/ccmorph/netroute"
-	"github.com/akleizor/ccmorph/shim"
 )
+
+// Keep the default-port regression in review_fix_test.go on the shared resolver.
+var hop = netroute.ConnectProxyAddress
 
 func TestMain(m *testing.M) {
 	if gorace := os.Getenv("GORACE"); !strings.Contains(gorace, "atexit_sleep_ms") {
@@ -29,7 +35,11 @@ func TestMain(m *testing.M) {
 		}
 		os.Setenv("GORACE", gorace+"atexit_sleep_ms=0")
 	}
-	shim.FetchPrices = func() ([]byte, error) { return nil, errors.New("test price fetch disabled") }
+	os.Setenv("CCMORPH_MODELSDEV_OFFLINE", "1")
+	// Process fixtures inherit the parent suite’s isolated home and may call os.Exit.
+	if os.Getenv("EDGE_PROXY_HELPER") == "1" || os.Getenv("EDGE_PROXY_UPSTREAM_HELPER") == "1" || os.Getenv("EDGE_DIRECT_NO_LEASE_PROCESS") == "1" {
+		os.Exit(m.Run())
+	}
 	home, err := os.MkdirTemp("", "ccmorph-agentproxy-home-")
 	if err != nil {
 		panic(err)
@@ -105,6 +115,32 @@ func harness(t *testing.T) (*Proxy, *http.Client, chan seen, chan seen, *httptes
 	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{
 		Proxy: http.ProxyURL(proxyURL), TLSClientConfig: &tls.Config{RootCAs: pool}}}
 	return p, client, firstGot, gwGot, first
+}
+
+func TestProxyLogsListenerFailure(t *testing.T) {
+	ca, err := LoadCA(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs := make(chan string, 1)
+	p, err := Start(ca, Options{Logf: func(format string, args ...any) {
+		logs <- fmt.Sprintf(format, args...)
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	if err := p.ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case line := <-logs:
+		if !strings.Contains(line, "agent proxy: serve failed:") {
+			t.Fatalf("unexpected log: %q", line)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("proxy did not report the listener failure")
+	}
 }
 
 func itoa(n int) string { b, _ := json.Marshal(n); return string(b) }
@@ -575,7 +611,7 @@ func TestProxyForkStripsInheritedParentThinkingAcrossTurnsAndKeepsOwn(t *testing
 	}
 	defer p.Close()
 
-	marked := stagePick(t, dir, "s1", "Review auth.go", Pick{Word: "kathy", Model: "claude-fable-5-2", Strict: true})
+	marked := stagePick(t, dir, "s1", "Review auth.go", Pick{Word: "personal", Model: "claude-fable-5-2", Strict: true})
 	post := func(body string, want int) {
 		req, _ := http.NewRequest("POST", "http://127.0.0.1:"+itoa(p.Port())+"/v1/messages", strings.NewReader(body))
 		req.Header.Set(AgentHeader, "fork-a1")
@@ -627,7 +663,7 @@ func TestRewriteBodyForPickAppliesProfileTiersAndRejectsBareTierOnStrict(t *test
 	}
 
 	tAccount := Target{Base: &url.URL{Scheme: "https", Host: anthropicHost}}
-	if _, err := rewriteBodyForPick(body, mustObj(t, string(body)), &Pick{Word: "kathy", Model: "sonnet", Strict: true}, tAccount, false, "", ""); err == nil {
+	if _, err := rewriteBodyForPick(body, mustObj(t, string(body)), &Pick{Word: "personal", Model: "sonnet", Strict: true}, tAccount, false, "", ""); err == nil {
 		t.Fatal("strict bare tier alias with no concrete model should fail closed instead of sending bare 'sonnet'")
 	}
 }
@@ -1012,4 +1048,826 @@ func TestOriginRetryRefreshesRoutedLoopbackSubagentTarget(t *testing.T) {
 	if up2Hits.Load() != 1 {
 		t.Fatalf("up2 hits = %d, want 1", up2Hits.Load())
 	}
+}
+
+func TestProxyCloseStopsKeptAliveCONNECT(t *testing.T) {
+	p, client, _, _, _ := harness(t)
+	addr := net.JoinHostPort("127.0.0.1", itoa(p.Port()))
+	raw, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if err := raw.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fmt.Fprintf(raw, "CONNECT %[1]s:443 HTTP/1.1\r\nHost: %[1]s:443\r\n\r\n", anthropicHost); err != nil {
+		t.Fatal(err)
+	}
+	connectResp, err := http.ReadResponse(bufio.NewReader(raw), &http.Request{Method: http.MethodConnect})
+	if err != nil || connectResp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT response = %v, %v", connectResp, err)
+	}
+	cfg := client.Transport.(*http.Transport).TLSClientConfig.Clone()
+	cfg.ServerName = anthropicHost
+	tunnel := tls.Client(raw, cfg)
+	reader := bufio.NewReader(tunnel)
+	request := func() (*http.Response, error) {
+		if _, err := fmt.Fprintf(tunnel, "GET /test HTTP/1.1\r\nHost: %s\r\n\r\n", anthropicHost); err != nil {
+			return nil, err
+		}
+		return http.ReadResponse(reader, nil)
+	}
+	resp, err := request()
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK || resp.Close || !strings.Contains(string(body), "message_stop") {
+		t.Fatalf("first request did not leave an open tunnel: status=%d close=%t body=%q err=%v", resp.StatusCode, resp.Close, body, err)
+	}
+	p.Close()
+	if err := raw.SetDeadline(time.Now().Add(250 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	resp, err = request()
+	if err == nil {
+		resp.Body.Close()
+		t.Fatalf("closed proxy served another request: %s", resp.Status)
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		t.Fatalf("tunnel remained open after Close: %v", err)
+	}
+}
+
+func TestProxyCloseStopsUpgradeAudit26(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		open func(*testing.T, *httptest.Server) (net.Conn, string, func())
+	}{
+		{"plain HTTP", openPlainUpgradeAudit26},
+		{"decrypted CONNECT", openConnectUpgradeAudit26},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testUpgradeShutdownAudit26(t, func(t *testing.T, upstream *httptest.Server) (net.Conn, string, func() error) {
+				conn, path, closeProxy := tc.open(t, upstream)
+				return conn, path, func() error { closeProxy(); return nil }
+			})
+		})
+	}
+}
+
+func openPlainUpgradeAudit26(t *testing.T, upstream *httptest.Server) (net.Conn, string, func()) {
+	t.Helper()
+	upstream.Start()
+	p := audit25Proxy(t, Options{Dir: t.TempDir()})
+	return dialUpgradeAudit26(t, p.ln.Addr().String()), upstream.URL + "/v1/models", p.Close
+}
+
+func openConnectUpgradeAudit26(t *testing.T, upstream *httptest.Server) (net.Conn, string, func()) {
+	t.Helper()
+	upstream.StartTLS()
+	old := firstParty
+	firstParty, _ = url.Parse(upstream.URL)
+	t.Cleanup(func() { firstParty = old })
+	upstreamRoots := x509.NewCertPool()
+	upstreamRoots.AddCert(upstream.Certificate())
+	p := audit25Proxy(t, Options{Dir: t.TempDir(), TLS: &tls.Config{RootCAs: upstreamRoots}})
+	raw := dialUpgradeAudit26(t, p.ln.Addr().String())
+	if _, err := fmt.Fprintf(raw, "CONNECT %[1]s:443 HTTP/1.1\r\nHost: %[1]s:443\r\n\r\n", anthropicHost); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(raw), &http.Request{Method: http.MethodConnect})
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT response = %v, %v", resp, err)
+	}
+	roots := x509.NewCertPool()
+	roots.AppendCertsFromPEM(p.ca.PEM)
+	return tls.Client(raw, &tls.Config{RootCAs: roots, ServerName: anthropicHost}), "/v1/models", p.Close
+}
+
+const upgradeShutdownBound = 2 * time.Second
+
+func dialUpgradeAudit26(t *testing.T, addr string) net.Conn {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", addr, upgradeShutdownBound)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	if err := conn.SetDeadline(time.Now().Add(upgradeShutdownBound)); err != nil {
+		t.Fatal(err)
+	}
+	return conn
+}
+
+func testUpgradeShutdownAudit26(t *testing.T, open func(*testing.T, *httptest.Server) (net.Conn, string, func() error)) {
+	t.Helper()
+	for _, tc := range []struct{ name, reply string }{
+		{"switched", "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"},
+		{"awaiting 101", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			peer := make(chan net.Conn, 1)
+			finished := make(chan struct{})
+			defer close(finished)
+			upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				conn, _, err := http.NewResponseController(w).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer conn.Close()
+				if _, err := io.WriteString(conn, tc.reply); err != nil {
+					t.Error(err)
+					return
+				}
+				peer <- conn
+				<-finished
+			}))
+			t.Cleanup(upstream.Close)
+			client, path, closeServer := open(t, upstream)
+			if _, err := fmt.Fprintf(client, "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n", path, anthropicHost); err != nil {
+				t.Fatal(err)
+			}
+			var upstreamConn net.Conn
+			select {
+			case upstreamConn = <-peer:
+			case <-time.After(upgradeShutdownBound):
+				t.Fatal("upgrade request did not reach upstream")
+			}
+			if tc.reply != "" {
+				resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+				if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
+					t.Fatalf("upgrade response = %v, %v", resp, err)
+				}
+			}
+			assertUpgradeShutdownAudit26(t, closeServer, upstreamConn)
+		})
+	}
+}
+
+func assertUpgradeShutdownAudit26(t *testing.T, closeServer func() error, peer net.Conn) {
+	t.Helper()
+	deadline := time.Now().Add(upgradeShutdownBound)
+	if err := peer.SetReadDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- closeServer() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(time.Until(deadline)):
+		t.Fatal("Close did not finish within 2s with the client still connected")
+	}
+	if _, err := peer.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("upstream read after Close = %v, want EOF", err)
+	}
+}
+
+func TestProxyCloseStopsOpaqueCONNECT(t *testing.T) {
+	p, _, _, _, _ := harness(t)
+	upstream, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstream.Close()
+	echoDone := make(chan error, 1)
+	go func() {
+		conn, err := upstream.Accept()
+		if err != nil {
+			echoDone <- err
+			return
+		}
+		defer conn.Close()
+		_, err = io.Copy(conn, conn)
+		echoDone <- err
+	}()
+
+	addr := net.JoinHostPort("127.0.0.1", itoa(p.Port()))
+	conn, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(conn)
+	if _, err := fmt.Fprintf(conn, "CONNECT %[1]s HTTP/1.1\r\nHost: %[1]s\r\n\r\n", upstream.Addr()); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(reader, &http.Request{Method: http.MethodConnect})
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT response = %v, %v", resp, err)
+	}
+	const payload = "opaque ping"
+	if _, err := io.WriteString(conn, payload); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(reader, got); err != nil || string(got) != payload {
+		t.Fatalf("echo before Close = %q, %v", got, err)
+	}
+
+	p.Close()
+	if err := conn.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	// A first TCP write can succeed after the peer closes; the read must fail.
+	_, _ = io.WriteString(conn, payload)
+	if _, err := reader.ReadByte(); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("client connection survived Close: read error = %v", err)
+	}
+	select {
+	case err := <-echoDone:
+		if err != nil {
+			t.Errorf("echo server did not receive EOF: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Error("upstream connection survived Close")
+	}
+}
+
+func TestHungUpstreamCONNECTAudit24(t *testing.T) {
+	for _, closeProxy := range []bool{false, true} {
+		name := "client disconnect"
+		if closeProxy {
+			name = "proxy shutdown"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("NO_PROXY", "")
+			t.Setenv("no_proxy", "")
+			const target = "example.test:443"
+			type incoming struct {
+				request *http.Request
+				socket  net.Conn
+			}
+			accepted := make(chan incoming, 1)
+			peerRead := make(chan error, 1)
+			upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				c, _, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					peerRead <- err
+					return
+				}
+				defer c.Close()
+				raw := c.(*tls.Conn).NetConn()
+				accepted <- incoming{r, raw}
+				// Never answer CONNECT; wait for the proxy to close its TCP socket.
+				_, err = raw.Read(make([]byte, 1))
+				peerRead <- err
+			}))
+			defer upstream.Close()
+			via, err := url.Parse(upstream.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ca, err := LoadCA(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, err := Start(ca, Options{Upstream: via, TLS: upstream.Client().Transport.(*http.Transport).TLSClientConfig})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(p.Close)
+			client, err := net.DialTimeout("tcp", p.ln.Addr().String(), time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			if _, err := fmt.Fprintf(client, "CONNECT %[1]s HTTP/1.1\r\nHost: %[1]s\r\n\r\n", target); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case in := <-accepted:
+				defer in.socket.Close()
+				r := in.request
+				if r.Method != http.MethodConnect || r.Host != target {
+					t.Fatalf("upstream received %s %s", r.Method, r.Host)
+				}
+			case err := <-peerRead:
+				t.Fatalf("upstream could not accept CONNECT: %v", err)
+			case <-time.After(time.Second):
+				t.Fatal("upstream did not receive CONNECT")
+			}
+
+			done := make(chan struct{})
+			go func() {
+				if closeProxy {
+					p.Close()
+				}
+				p.active.Wait()
+				close(done)
+			}()
+			if !closeProxy {
+				_ = client.Close()
+			}
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("CONNECT handler did not exit promptly")
+			}
+			select {
+			case err := <-peerRead:
+				if !errors.Is(err, io.EOF) {
+					t.Fatalf("upstream read = %v, want EOF", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("upstream socket survived cancellation")
+			}
+		})
+	}
+}
+
+const audit25ConnectOK = "HTTP/1.1 200 Connection Established\r\n\r\n"
+const audit25Target = "example.test:443"
+
+func audit25Proxy(t *testing.T, opts Options) *Proxy {
+	t.Helper()
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+	ca, err := LoadCA(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := Start(ca, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	return p
+}
+
+func audit25Connect(t *testing.T, p *Proxy) (net.Conn, *bufio.Reader) {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", p.ln.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	if err := conn.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fmt.Fprintf(conn, "CONNECT %[1]s HTTP/1.1\r\nHost: %[1]s\r\n\r\n", audit25Target); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(reader, &http.Request{Method: http.MethodConnect})
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT response = %v, %v", resp, err)
+	}
+	return conn, reader
+}
+
+func TestProxyHTTPSHopSharesTLSConfigAudit25(t *testing.T) {
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodConnect {
+			hijacker, ok := w.(http.Hijacker)
+			if !ok {
+				http.Error(w, "CONNECT must use HTTP/1.1", http.StatusHTTPVersionNotSupported)
+				return
+			}
+			conn, _, err := hijacker.Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer conn.Close()
+			io.WriteString(conn, audit25ConnectOK+"tunnel")
+			return
+		}
+		io.WriteString(w, "forwarded")
+	}))
+	upstream.EnableHTTP2 = true
+	upstream.StartTLS()
+	defer upstream.Close()
+	via, _ := url.Parse(upstream.URL)
+	for _, mode := range []string{"forward then CONNECT", "concurrent first use"} {
+		t.Run(mode, func(t *testing.T) {
+			roots := x509.NewCertPool()
+			roots.AddCert(upstream.Certificate())
+			trust := &tls.Config{RootCAs: roots}
+			p := audit25Proxy(t, Options{Upstream: via, TLS: trust})
+			tr := &http.Transport{Proxy: http.ProxyURL(&url.URL{Scheme: "http", Host: p.ln.Addr().String()})}
+			defer tr.CloseIdleConnections()
+			client := &http.Client{Transport: tr, Timeout: time.Second}
+			forwarded := make(chan error, 1)
+			go func() {
+				resp, err := client.Get("http://example.test/v1/messages")
+				if err == nil {
+					defer resp.Body.Close()
+					body, readErr := io.ReadAll(resp.Body)
+					if readErr != nil || resp.StatusCode != http.StatusOK || string(body) != "forwarded" {
+						err = fmt.Errorf("forwarded HTTP: %s, body %q, read error %v", resp.Status, body, readErr)
+					}
+				}
+				forwarded <- err
+			}()
+			checkForwarded := func() {
+				if err := <-forwarded; err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "forward then CONNECT" {
+				checkForwarded()
+			}
+			_, reader := audit25Connect(t, p)
+			got := make([]byte, len("tunnel"))
+			if _, err := io.ReadFull(reader, got); err != nil || string(got) != "tunnel" {
+				t.Fatalf("CONNECT payload = %q, %v", got, err)
+			}
+			if mode == "concurrent first use" {
+				checkForwarded()
+			}
+			if len(trust.NextProtos) != 0 {
+				t.Fatalf("forward transport changed caller ALPN to %v", trust.NextProtos)
+			}
+		})
+	}
+}
+
+func TestProxyCONNECTPeerEOFAudit25(t *testing.T) {
+	for _, tc := range []struct{ name, first, next string }{
+		{"coalesced", audit25ConnectOK + "HELLO", ""},
+		{"separate", audit25ConnectOK, "HELLO"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			peerRead := make(chan error, 1)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, buf, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					peerRead <- err
+					return
+				}
+				defer conn.Close()
+				if err := conn.SetDeadline(time.Now().Add(time.Second)); err != nil {
+					peerRead <- err
+					return
+				}
+				if _, err := io.WriteString(conn, tc.first); err != nil {
+					peerRead <- err
+					return
+				}
+				// The client sends this only after reading the CONNECT response.
+				// Therefore the separate payload cannot arrive in the response read.
+				if _, err := buf.ReadByte(); err != nil {
+					peerRead <- fmt.Errorf("waiting for client byte: %w", err)
+					return
+				}
+				if _, err := io.WriteString(conn, tc.next); err != nil {
+					peerRead <- err
+					return
+				}
+				_, err = buf.ReadByte()
+				peerRead <- err
+			}))
+			t.Cleanup(upstream.Close)
+			via, _ := url.Parse(upstream.URL)
+			p := audit25Proxy(t, Options{Upstream: via})
+			conn, reader := audit25Connect(t, p)
+			if _, err := io.WriteString(conn, "!"); err != nil {
+				t.Fatal(err)
+			}
+			got := make([]byte, len("HELLO"))
+			if _, err := io.ReadFull(reader, got); err != nil || string(got) != "HELLO" {
+				t.Fatalf("CONNECT payload = %q, %v", got, err)
+			}
+			if err := conn.Close(); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-peerRead:
+				if err != io.EOF {
+					t.Fatalf("upstream read = %v, want EOF", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("upstream did not see client disconnect")
+			}
+			done := make(chan struct{})
+			go func() { p.active.Wait(); close(done) }()
+			awaitAudit25(t, done, "CONNECT handler to return")
+			p.tunnels.mu.Lock()
+			defer p.tunnels.mu.Unlock()
+			if n := len(p.tunnels.raw); n != 0 {
+				t.Fatalf("raw tunnel count = %d, want zero", n)
+			}
+		})
+	}
+}
+
+func awaitAudit25(t *testing.T, event <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-event:
+	case <-time.After(time.Second):
+		t.Fatalf("did not observe %s", what)
+	}
+}
+
+func watchUpstreamKeepAlive(srv *httptest.Server) (<-chan struct{}, <-chan struct{}) {
+	i, c := make(chan struct{}, 1), make(chan struct{}, 1)
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		var event chan struct{}
+		switch state {
+		case http.StateIdle:
+			event = i
+		case http.StateClosed:
+			event = c
+		default:
+			return
+		}
+		select {
+		case event <- struct{}{}:
+		default:
+		}
+	}
+	return i, c
+}
+
+func TestProxyCloseDropsIdleUpstreamAudit25(t *testing.T) {
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, "upstream")
+	}))
+	idle, closed := watchUpstreamKeepAlive(upstream)
+	upstream.Start()
+	t.Cleanup(upstream.Close)
+	origin, _ := url.Parse(upstream.URL)
+	p := audit25Proxy(t, Options{OriginFunc: func(*url.URL) (*url.URL, error) { return origin, nil }})
+	client := &http.Client{Timeout: time.Second}
+	resp, err := client.Get("http://" + p.ln.Addr().String() + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK || string(body) != "upstream" {
+		t.Fatalf("upstream response = %s, %q, %v", resp.Status, body, err)
+	}
+	awaitAudit25(t, idle, "upstream keep-alive to become idle")
+	p.Close()
+	awaitAudit25(t, closed, "upstream keep-alive to close after Proxy.Close")
+}
+
+func TestProxyCloseBoundsHungHandler(t *testing.T) {
+	srv, ln, _, resp := hungProxyServer(t)
+	p := &Proxy{srv: srv, ln: ln, shutdownTimeout: 50 * time.Millisecond}
+	assertHungProxyShutdown(t, resp, func() error {
+		p.Close()
+		return nil
+	}, nil)
+}
+
+func TestProxyCloseJoinsTargetReleaseAudit23(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		tunnel, hung bool
+	}{
+		{name: "main HTTP"},
+		{name: "CONNECT", tunnel: true},
+		{name: "hung release", hung: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				io.WriteString(w, "data: started\n\n")
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+			}))
+			defer upstream.Close()
+			base, err := url.Parse(upstream.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ca, err := LoadCA(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			unblock := make(chan struct{})
+			started, released := make(chan struct{}), make(chan struct{})
+			p, err := Start(ca, Options{
+				Dir: t.TempDir(), Origin: base, Logf: t.Logf,
+				Resolve: func(Pick) (Target, error) {
+					return Target{Base: base, Release: func() {
+						close(started)
+						if tc.hung {
+							<-unblock
+						} else {
+							time.Sleep(250 * time.Millisecond)
+						}
+						close(released)
+					}}, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.shutdownTimeout = 100 * time.Millisecond
+			if tc.hung {
+				p.releaseJoinTimeout = 100 * time.Millisecond
+			}
+			defer p.Close()
+			defer close(unblock)
+
+			proxyURL := &url.URL{Scheme: "http", Host: net.JoinHostPort("127.0.0.1", itoa(p.Port()))}
+			transport := &http.Transport{}
+			defer transport.CloseIdleConnections()
+			endpoint := proxyURL.String()
+			if tc.tunnel {
+				roots := x509.NewCertPool()
+				roots.AppendCertsFromPEM(ca.PEM)
+				transport.TLSClientConfig = &tls.Config{RootCAs: roots}
+				transport.Proxy = http.ProxyURL(proxyURL)
+				endpoint = "https://" + anthropicHost
+			}
+			client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+			prompt := stagePick(t, p.Dir, "s1", "keep streaming", Pick{Word: "gw", Strict: true})
+			req, err := http.NewRequest(http.MethodPost, endpoint+"/v1/messages", strings.NewReader(
+				`{"model":"test","messages":[{"role":"user","content":`+quote(prompt)+`}]} `))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set(AgentHeader, "a1")
+			req.Header.Set(SessionHeader, "s1")
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("stream status = %s", resp.Status)
+			}
+
+			closed := make(chan bool, 1)
+			go func() {
+				p.Close()
+				select {
+				case <-released:
+					closed <- true
+				default:
+					closed <- false
+				}
+			}()
+			if _, err := io.Copy(io.Discard, resp.Body); !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("active stream was not force-closed: %v", err)
+			}
+			select {
+			case finished := <-closed:
+				if finished == tc.hung {
+					t.Errorf("release completed when Close returned = %t, want %t", finished, !tc.hung)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("Close did not honor the release-join budget")
+			}
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatal("forward did not call target.Release")
+			}
+		})
+	}
+}
+
+func hungProxyServer(t *testing.T) (*http.Server, net.Listener, <-chan struct{}, *http.Response) {
+	t.Helper()
+	release := make(chan struct{})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-release
+	})}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = srv.Serve(ln)
+	}()
+	t.Cleanup(func() {
+		close(release)
+		_ = srv.Close()
+		<-done
+	})
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get("http://" + ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { resp.Body.Close() })
+	return srv, ln, done, resp
+}
+
+func assertHungProxyShutdown(t *testing.T, resp *http.Response, closeServer func() error, want error) {
+	t.Helper()
+	shutdown := make(chan error, 1)
+	go func() { shutdown <- closeServer() }()
+	deadline := time.NewTimer(250 * time.Millisecond)
+	defer deadline.Stop()
+	select {
+	case err := <-shutdown:
+		if !errors.Is(err, want) {
+			t.Fatalf("shutdown error = %v, want %v", err, want)
+		}
+	case <-deadline.C:
+		t.Fatal("shutdown blocked on the hung handler")
+	}
+	read := make(chan error, 1)
+	go func() { _, err := io.ReadAll(resp.Body); read <- err }()
+	select {
+	case err := <-read:
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("active connection read error = %v, want unexpected EOF", err)
+		}
+	case <-deadline.C:
+		t.Fatal("shutdown returned without force-closing the active connection")
+	}
+}
+
+type blackHoleConn struct {
+	net.Conn
+	drop   *atomic.Bool
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (c *blackHoleConn) Read(p []byte) (int, error) {
+	if c.drop.Load() {
+		<-c.closed
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Read(p)
+}
+
+func (c *blackHoleConn) Write(p []byte) (int, error) {
+	if c.drop.Load() {
+		return len(p), nil
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *blackHoleConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+func TestProxyTransportHTTP2BlackHoleRecovers(t *testing.T) {
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.Proto)
+	}))
+	upstream.EnableHTTP2 = true
+	upstream.StartTLS()
+	defer upstream.Close()
+
+	baseTLS := upstream.Client().Transport.(*http.Transport).TLSClientConfig
+	tr := proxyTransport(nil, &tls.Config{RootCAs: baseTLS.RootCAs, ServerName: "127.0.0.1"})
+	defer tr.CloseIdleConnections()
+	if tr.HTTP2 == nil || tr.HTTP2.SendPingTimeout <= 0 || tr.HTTP2.PingTimeout <= 0 {
+		t.Fatalf("proxyTransport missing HTTP/2 health pings: %+v", tr.HTTP2)
+	}
+	tr.Proxy = nil
+	tr.HTTP2 = &http.HTTP2Config{SendPingTimeout: 100 * time.Millisecond, PingTimeout: 100 * time.Millisecond}
+	var dials atomic.Int32
+	var drop atomic.Bool
+	tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		conn, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, upstream.Listener.Addr().String())
+		if err != nil {
+			return nil, err
+		}
+		if dials.Add(1) == 1 {
+			return &blackHoleConn{Conn: conn, drop: &drop, closed: make(chan struct{})}, nil
+		}
+		return conn, nil
+	}
+	client := &http.Client{Transport: tr, Timeout: 600 * time.Millisecond}
+
+	resp, err := client.Get("https://upstream.test/")
+	if err != nil {
+		t.Fatalf("warmup failed: %v", err)
+	}
+	proto, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(proto) != "HTTP/2.0" {
+		t.Fatalf("warmup proto = %q, want HTTP/2.0", proto)
+	}
+	drop.Store(true)
+	for i := 0; i < 4; i++ {
+		r, err := client.Get("https://upstream.test/")
+		if err != nil {
+			continue
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		r.Body.Close()
+		if r.StatusCode == http.StatusOK && dials.Load() >= 2 {
+			return
+		}
+	}
+	t.Fatalf("proxyTransport did not recover from black-holed HTTP/2 connection (dials=%d)", dials.Load())
 }

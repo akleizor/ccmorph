@@ -1,6 +1,7 @@
 package settingscompose
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
@@ -35,10 +36,10 @@ func TestMaterializeUnderTheLiveLockKeepsThePolicyAndTheLayer(t *testing.T) {
 	if err := syscall.Flock(int(held.Fd()), syscall.LOCK_SH); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(setLockWait(0))
-	code, stderr := f.run("materialize")
+	var stderr bytes.Buffer
+	code := mainWithLiveWait([]string{"materialize", f.profile, "--canonical", f.canonical, "--saved", "{}"}, &stderr, nil, 0)
 	if code != 0 {
-		t.Fatalf("materialize under a live session: %d %s", code, stderr)
+		t.Fatalf("materialize under a live session: %d %s", code, stderr.String())
 	}
 	if got := string(settingsBytes(t, f)); !strings.Contains(got, "denyRead") {
 		t.Fatalf("the generated settings lost the policy under a live session: %s", got)
@@ -49,14 +50,13 @@ func TestMaterializeUnderTheLiveLockKeepsThePolicyAndTheLayer(t *testing.T) {
 }
 
 func TestTakeLiveLockSkipsASecondSharedHolder(t *testing.T) {
-	t.Cleanup(setLockWait(time.Second))
 	profile := filepath.Join(t.TempDir(), "profiles", "p")
 	lock := liveLockFor(profile)
 	held := openSharedLive(t, lock)
 	other := openSharedLive(t, lock)
 
 	start := time.Now()
-	release, err := takeLiveLock(profile, held)
+	release, err := takeLiveLock(profile, held, time.Second)
 	elapsed := time.Since(start)
 	if release != nil {
 		release()
@@ -65,7 +65,7 @@ func TestTakeLiveLockSkipsASecondSharedHolder(t *testing.T) {
 		t.Fatalf("upgrade = %v, want errLiveBusy", err)
 	}
 	if elapsed >= 200*time.Millisecond {
-		t.Errorf("upgrade took %v with LockWait %v; want under 200ms", elapsed, paths.LockWait)
+		t.Errorf("upgrade took %v with LockWait %v; want under 200ms", elapsed, time.Second)
 	}
 	if err := syscall.Flock(int(other.Fd()), syscall.LOCK_UN); err != nil {
 		t.Fatal(err)
@@ -81,13 +81,12 @@ func TestTakeLiveLockSkipsASecondSharedHolder(t *testing.T) {
 }
 
 func TestTakeLiveLockWithoutAHolderWaits(t *testing.T) {
-	t.Cleanup(setLockWait(time.Second))
 	profile := filepath.Join(t.TempDir(), "profiles", "p")
 	other := openSharedLive(t, liveLockFor(profile))
 	fd := int(other.Fd())
 	unlocked := make(chan error, 1)
 	time.AfterFunc(50*time.Millisecond, func() { unlocked <- syscall.Flock(fd, syscall.LOCK_UN) })
-	release, err := takeLiveLock(profile, nil)
+	release, err := takeLiveLock(profile, nil, time.Second)
 	if release != nil {
 		defer release()
 	}

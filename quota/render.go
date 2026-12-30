@@ -131,31 +131,7 @@ func renderEntry(w io.Writer, e Entry, color bool) {
 		}
 		emit(w, windowLine(win, e.Spend), color, style)
 	}
-	if e.Spend != nil {
-		// #1033: a zero over a store that does not exist is not a month used
-		// for free. Two lines, the #726 pair's shape: the cause, then the
-		// command that changes the state — whole, like the receipts folder
-		// of #731, because a cut command launches nothing. The prompt and the
-		// command share a line while they fit the width and the command takes
-		// its own line past it: neither is cut, and a long profile name never
-		// pushes the command off the view.
-		if e.Spend.NoReceiptsYet && e.Spend.MonthTurns == 0 {
-			emit(w, "  no session has written a receipt yet", color, style)
-			const prompt = "  launch one:"
-			cmd := "ccmorph run " + e.Profile
-			if len([]rune(prompt+" "+cmd)) <= maxWidth {
-				emitWhole(w, prompt+" "+cmd, color, style)
-			} else {
-				emit(w, prompt, color, style)
-				emitWhole(w, "  "+cmd, color, style)
-			}
-		} else {
-			emit(w, spendLine(e.Spend), color, style)
-		}
-		if l := unpricedLine(e.Spend); l != "" {
-			emit(w, l, color, style)
-		}
-	}
+	renderSpend(w, e, color, style)
 	if e.Balance != "" {
 		emit(w, "  balance "+e.Balance, color, style)
 	}
@@ -183,6 +159,34 @@ func renderEntry(w io.Writer, e Entry, color bool) {
 	}
 	if reason != "" {
 		emit(w, "  "+reason, color, style)
+	}
+}
+
+func renderSpend(w io.Writer, e Entry, color bool, style string) {
+	if e.Spend != nil {
+		// #1033: a zero over a store that does not exist is not a month used
+		// for free. Two lines, the #726 pair's shape: the cause, then the
+		// command that changes the state — whole, like the receipts folder
+		// of #731, because a cut command launches nothing. The prompt and the
+		// command share a line while they fit the width and the command takes
+		// its own line past it: neither is cut, and a long profile name never
+		// pushes the command off the view.
+		if e.Spend.NoReceiptsYet && e.Spend.MonthTurns == 0 {
+			emit(w, "  no session has written a receipt yet", color, style)
+			const prompt = "  launch one:"
+			cmd := "ccmorph run " + e.Profile
+			if len([]rune(prompt+" "+cmd)) <= maxWidth {
+				emitWhole(w, prompt+" "+cmd, color, style)
+			} else {
+				emit(w, prompt, color, style)
+				emitWhole(w, "  "+cmd, color, style)
+			}
+		} else {
+			emit(w, spendLine(e.Spend), color, style)
+		}
+		if l := unpricedLine(e.Spend); l != "" {
+			emit(w, l, color, style)
+		}
 	}
 }
 

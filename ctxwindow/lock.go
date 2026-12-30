@@ -3,14 +3,15 @@ package ctxwindow
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // lockProfilePath also accepts legacy removable names and exact on-disk names
@@ -27,14 +28,14 @@ func stateConfExists(name string) bool {
 	if !profile.OwnStateName(name) {
 		return false
 	}
-	fi, err := os.Lstat(filepath.Join(StateDir(), name+".conf"))
+	fi, err := os.Lstat(filepath.Join(paths.ProfileRoot(), name+".conf"))
 	return err == nil && !fi.IsDir()
 }
 
 // lockName is the conf's lock file path, kept out of the state root's listing.
 func lockName(conf string) string {
 	dir, name := filepath.Split(conf)
-	return filepath.Join(dir, ".locks", strings.TrimSuffix(name, ".conf")+".lock")
+	return paths.WriterLockPath(dir, strings.TrimSuffix(name, ".conf"))
 }
 
 // lockPath is lockName with the .locks directory made first.
@@ -52,7 +53,7 @@ func openLock(conf string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	return os.OpenFile(lock, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	return paths.OpenRegularFile(lock, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 }
 
 // heldLock recognizes inherited locks by name or inode, including macOS case twins.
@@ -95,11 +96,13 @@ func ProfileLockCtx(ctx context.Context, profile string, fn func() error) (bool,
 		return false, err
 	}
 	defer f.Close()
-	if err := flockCtx(ctx, f); err != nil {
+	wait, cancel := context.WithTimeout(ctx, paths.LockWait)
+	defer cancel()
+	if err := paths.FlockContext(wait, int(f.Fd()), syscall.LOCK_EX); err != nil {
 		if ctx.Err() != nil {
 			return false, nil
 		}
-		return false, err
+		return false, fmt.Errorf("%s: %w", f.Name(), err)
 	}
 	return ran()
 }
@@ -145,34 +148,10 @@ func AcquireProfileLocks(names []string) (heldEnv string, release func(), err er
 		if slices.ContainsFunc(taken, func(prev os.FileInfo) bool { return os.SameFile(fi, prev) }) {
 			continue // same lock inode under a different name
 		}
-		if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
-			return "", nil, err
+		if !paths.FlockWithin(f, syscall.LOCK_EX) {
+			return "", nil, fmt.Errorf("%s: lock busy", f.Name())
 		}
 		taken = append(taken, fi)
 	}
 	return strings.Join(held, ":"), closeAll, nil
-}
-
-// flockCtx takes an exclusive flock, polling only when the caller has a
-// deadline to honour: without one it blocks exactly as before.
-func flockCtx(ctx context.Context, f *os.File) error {
-	if ctx.Done() == nil {
-		return syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
-	}
-	ticker := time.NewTicker(20 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-		if err == nil {
-			return nil
-		}
-		if err != syscall.EWOULDBLOCK {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-		}
-	}
 }

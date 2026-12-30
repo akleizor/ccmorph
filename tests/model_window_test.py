@@ -32,7 +32,7 @@ def run(profile, model, windows=None, manual=None, env=None, model_map=None, bas
              if key not in ("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "MODEL_WINDOW_PROFILE_CONF", "MODEL_WINDOW_ENDPOINT_JSON")}
         e.update(CCMORPH_STATE_DIR=tmp, HOME=tmp)
         e.update(env or {})
-        argv = [str(CORE), "launch", "--model-window", profile, model]
+        argv = [str(ROOT / "libexec/ccmorph-test-core"), "launch", "--model-window", profile, model]
         result = subprocess.run(argv, env=e, capture_output=True, text=True, timeout=HANG_TIMEOUT)
         if with_cli is not None:
             cli_res = subprocess.run([str(ROOT / "bin/ccmorph"), *with_cli], env=e,

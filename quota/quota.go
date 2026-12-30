@@ -28,12 +28,13 @@ import (
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // usageURL and transport are swapped by tests. The transport keeps the tests
 // in-process: quota never needs a listening port to be verified.
 var (
-	usageURL  = "https://api.anthropic.com/api/oauth/usage"
+	usageURL  = wire.AnthropicBaseURL + "/api/oauth/usage"
 	transport http.RoundTripper
 	now       = time.Now
 )
@@ -45,6 +46,10 @@ var (
 // PATH) or "gateway" (arg is the base URL, extra is monthly_budget_usd; either
 // may be empty, and a fifth field carries an API key).
 func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	return defaultSpendReader().main(argv, stdin, stdout, stderr)
+}
+
+func (obs spendReader) main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	jsonOut, color := false, false
 	for _, a := range argv {
 		switch a {
@@ -57,7 +62,7 @@ func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return 2
 		}
 	}
-	entries, unread := ReadEntriesContext(context.Background(), stdin)
+	entries, unread := obs.readEntries(context.Background(), stdin)
 	if len(entries) == 0 {
 		if jsonOut {
 			fmt.Fprintln(stdout, `{"profiles":[]}`)
@@ -94,20 +99,12 @@ func Main(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
 // (nil spend or unreadable receipts). Every endpoint read, gateway probe,
 // balance check, and sign-in refresh stops when ctx ends.
 func ReadEntriesContext(ctx context.Context, stdin io.Reader) ([]Entry, bool) {
+	return defaultSpendReader().readEntries(ctx, stdin)
+}
+
+func (obs spendReader) readEntries(ctx context.Context, stdin io.Reader) ([]Entry, bool) {
 	client := httpClient()
-	sc := bufio.NewScanner(stdin)
-	sc.Buffer(make([]byte, 64<<10), 1<<20)
-	var lines [][]string
-	for sc.Scan() {
-		f := strings.Split(sc.Text(), "\t")
-		if len(f) < 3 || f[0] == "" {
-			continue
-		}
-		for len(f) < 5 {
-			f = append(f, "")
-		}
-		lines = append(lines, f)
-	}
+	lines := readQuotaInput(stdin)
 	// Each profile's read waits on its own endpoint or on the receipts, never on
 	// another's, so they run at once and the call takes as long as the slowest.
 	type indexedEntry struct {
@@ -120,7 +117,7 @@ func ReadEntriesContext(ctx context.Context, stdin io.Reader) ([]Entry, bool) {
 		wg.Add(1)
 		go func(i int, f []string) {
 			defer wg.Done()
-			e := read(ctx, client, f[0], f[1], f[2], f[3])
+			e := obs.read(ctx, client, f[0], f[1], f[2], f[3])
 			if f[1] == "gateway" {
 				// The endpoint is asked whether it answers healthily, so a dead
 				// gateway's receipts stop answering as a healthy zero (#726) and a
@@ -161,11 +158,28 @@ func ReadEntriesContext(ctx context.Context, stdin io.Reader) ([]Entry, bool) {
 	return entries, unread
 }
 
+func readQuotaInput(stdin io.Reader) [][]string {
+	sc := bufio.NewScanner(stdin)
+	sc.Buffer(make([]byte, 64<<10), 1<<20)
+	var lines [][]string
+	for sc.Scan() {
+		f := strings.Split(sc.Text(), "\t")
+		if len(f) < 3 || f[0] == "" {
+			continue
+		}
+		for len(f) < 5 {
+			f = append(f, "")
+		}
+		lines = append(lines, f)
+	}
+	return lines
+}
+
 // read dispatches one stdin line. A gateway line's spend is read from the
 // receipts alone; the endpoint is asked only beside that, in Main, and only
 // whether its listing answers healthily (endpointProbe) or what a balance
 // costs (balance.go).
-func read(ctx context.Context, client *http.Client, name, kind, arg, extra string) Entry {
+func (obs spendReader) read(ctx context.Context, client *http.Client, name, kind, arg, extra string) Entry {
 	switch kind {
 	case "sub":
 		token, plan, err := SubscriptionToken(arg)
@@ -193,7 +207,7 @@ func read(ctx context.Context, client *http.Client, name, kind, arg, extra strin
 	case "agy":
 		return readAgy(ctx, name, arg)
 	default:
-		return spendEntry(name, extra)
+		return obs.spendEntry(name, extra)
 	}
 }
 
@@ -235,7 +249,7 @@ func usageVerdict(e Entry, status int, err error) (Entry, bool) {
 }
 
 // probeWait is the wait a gateway gets for one answer, the 5 seconds doctor's
-// route check gives it (util.ProbeListing's own bound), so quota never hangs
+// route check gives it (ops.ProbeListing's own bound), so quota never hangs
 // longer over a dead endpoint than the command that diagnoses it.
 const probeWait = 5 * time.Second
 

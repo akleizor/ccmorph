@@ -20,11 +20,12 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/akleizor/ccmorph/ordjson"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/budget"
 )
 
 type syncBuf struct {
@@ -768,8 +769,8 @@ func TestARequestNeverTakesAnotherEdgesHandoff(t *testing.T) {
 // fixture expects, and an inherited RC_DAEMON_CORE moves a plain-edge
 // fixture onto the daemon branch entirely.
 var everyEdgeMainEnv = append([]string{
-	util.RemainingBudgetEnv, util.MaxAttemptBudgetEnv,
-	util.MeteredBudgetEnv, util.MeteredReserveEnv,
+	budget.RemainingBudgetEnv, budget.MaxAttemptBudgetEnv,
+	budget.MeteredBudgetEnv, budget.MeteredReserveEnv,
 },
 	"RC_DAEMON_CORE", "RC_DAEMON_STATE", "RC_DAEMON_PROFILES", "RC_DAEMON_LEASE",
 	"RC_UPSTREAM", "RC_KEY_FILE", "RC_PARENT_PID", "RC_PARENT_STARTED",
@@ -808,7 +809,7 @@ func isolateEdgeMainEnv(t *testing.T) {
 // Every EdgeMain fixture's isolation is only as wide as everyEdgeMainEnv, so
 // the list is checked against the source rather than memory: every variable
 // EdgeMain reads by name must be fixture-owned, and the ticket-budget parse
-// (whose keys live behind util.ParseTicketBudget, not in this file) must
+// (whose keys live behind budget.ParseTicketBudget, not in this file) must
 // still be the only LookupEnv read. A new environment read in edgemain.go
 // fails here until a fixture owner registers it — until then the operator's
 // shell would be answering for it.
@@ -818,7 +819,7 @@ func TestEdgeMainFixtureEnvCoversEveryEdgeMainRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(src)
-	if !strings.Contains(text, "util.ParseTicketBudget(") {
+	if !strings.Contains(text, "budget.ParseTicketBudget(") {
 		t.Fatal("edgemain.go no longer parses the ticket budget the way everyEdgeMainEnv assumes — update the list and this test together")
 	}
 	owned := map[string]bool{}
@@ -836,7 +837,7 @@ func TestEdgeMainFixtureEnvCoversEveryEdgeMainRead(t *testing.T) {
 // its edge, says what it holds and takes it back when it ends.
 func TestEdgeProxyAsAProcess(t *testing.T) {
 	if os.Getenv("EDGE_PROXY_HELPER") == "1" {
-		os.Exit(EdgeMain(strings.Split(os.Getenv("EDGE_PROXY_ARGS"), " "), os.Stdout, os.Stderr))
+		os.Exit(EdgeMain(strings.Split(os.Getenv("EDGE_PROXY_ARGS"), " "), "", os.Stdout, os.Stderr))
 	}
 	isolateEdgeMainEnv(t) // the child copies this environment: every EdgeMain read must be fixture-owned
 	state := t.TempDir()
@@ -905,6 +906,57 @@ func TestEdgeProxyAsAProcess(t *testing.T) {
 	}
 }
 
+func TestEdgeProxySIGQUITCleansUpHeldRecord(t *testing.T) {
+	if os.Getenv("EDGE_PROXY_HELPER") == "1" {
+		os.Exit(EdgeMain(strings.Split(os.Getenv("EDGE_PROXY_ARGS"), " "), "", os.Stdout, os.Stderr))
+	}
+	isolateEdgeMainEnv(t)
+	state := t.TempDir()
+	keyFile := filepath.Join(state, "route-key.1.sigquit")
+	write(t, keyFile, []byte("sk-route-key"))
+	edge := exec.Command("sleep", "30")
+	if err := edge.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = edge.Process.Kill(); _ = edge.Wait() }()
+	started, _ := ProcStarted(edge.Process.Pid)
+	cmd := exec.Command(os.Args[0], "-test.run=^TestEdgeProxySIGQUITCleansUpHeldRecord$")
+	cmd.Env = append(os.Environ(), "EDGE_PROXY_HELPER=1",
+		"EDGE_PROXY_ARGS=--listen 127.0.0.1:0 --ca-dir "+filepath.Join(state, "ca"),
+		"RC_UPSTREAM=http://127.0.0.1:9", "RC_KEY_FILE="+keyFile, "RC_PARENT_PID="+itoa(edge.Process.Pid),
+		"RC_PARENT_STARTED="+started, "RC_INFERENCE="+filepath.Join(state, "inference"), "RC_TIERS={}")
+	var errs, out syncBuf
+	cmd.Stderr = &errs
+	cmd.Stdout = &out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+	waitFor(t, "the proxy ready", func() bool {
+		return strings.Contains(out.String(), "READY pid="+itoa(cmd.Process.Pid)+" ")
+	})
+	held := filepath.Join(state, "held."+itoa(edge.Process.Pid)+".json")
+	if _, err := os.Stat(held); err != nil {
+		t.Fatal("ready before held.<edge>.json was published")
+	}
+	if err := cmd.Process.Signal(syscall.SIGQUIT); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-exited:
+		if err != nil {
+			t.Fatalf("EdgeMain exited non-zero on SIGQUIT: %v\n%s", err, errs.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("EdgeMain did not exit on SIGQUIT\n%s", errs.String())
+	}
+	if _, err := os.Stat(held); err == nil {
+		t.Fatal("held.<edge>.json remained after SIGQUIT")
+	}
+}
+
 func waitFor(t *testing.T, what string, ok func() bool) {
 	t.Helper()
 	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(25 * time.Millisecond) {
@@ -925,7 +977,7 @@ func TestEdgeProxyConsumesTheKeyEvenWhenItCannotStart(t *testing.T) {
 	t.Setenv("RC_UPSTREAM", "http://127.0.0.1:9")
 	t.Setenv("RC_KEY_FILE", keyFile)
 	t.Setenv("RC_INFERENCE", filepath.Join(state, "inference"))
-	if code := EdgeMain([]string{"--listen", "127.0.0.1:0"}, io.Discard, io.Discard); code == 0 { // no --ca-dir
+	if code := EdgeMain([]string{"--listen", "127.0.0.1:0"}, "", io.Discard, io.Discard); code == 0 { // no --ca-dir
 		t.Fatal("started without a CA directory")
 	}
 	if _, err := os.Stat(keyFile); err == nil {
@@ -942,8 +994,8 @@ func TestEdgeProxyConsumesTheKeyEvenWhenItCannotStart(t *testing.T) {
 // configuration this fixture leaves incomplete on purpose). The pollution is
 // embedded, so a clean CI proves the isolation too.
 func TestEdgeMainLeaseValidationIgnoresTheCallersTicketBudget(t *testing.T) {
-	t.Setenv(util.RemainingBudgetEnv, "1000000")
-	t.Setenv(util.MaxAttemptBudgetEnv, "500000")
+	t.Setenv(budget.RemainingBudgetEnv, "1000000")
+	t.Setenv(budget.MaxAttemptBudgetEnv, "500000")
 	t.Setenv("RC_TIERS", "not-json")
 	t.Setenv("RC_MODEL_MAP", "not-json")
 	t.Setenv("RC_PARENT_PID", "not-a-pid")
@@ -957,7 +1009,7 @@ func TestEdgeMainLeaseValidationIgnoresTheCallersTicketBudget(t *testing.T) {
 	t.Setenv("RC_DAEMON_PROFILES", "")
 	t.Setenv("RC_KEY_FILE", keyFile) // read and consumed before lease validation, so it must be a real file
 	var errs bytes.Buffer
-	if code := EdgeMain([]string{"--listen", "127.0.0.1:0", "--ca-dir", filepath.Join(state, "ca")}, io.Discard, &errs); code == 0 {
+	if code := EdgeMain([]string{"--listen", "127.0.0.1:0", "--ca-dir", filepath.Join(state, "ca")}, "", io.Discard, &errs); code == 0 {
 		t.Fatal("a daemon edge without its lease configuration started")
 	}
 	if strings.Contains(errs.String(), "ticket") {
@@ -971,7 +1023,7 @@ func TestEdgeMainLeaseValidationIgnoresTheCallersTicketBudget(t *testing.T) {
 // EdgeMain reads HTTPS_PROXY and forwards non-exempt CONNECT tunnels through it.
 func TestEdgeProxyHonorsHTTPSProxy(t *testing.T) {
 	if os.Getenv("EDGE_PROXY_UPSTREAM_HELPER") == "1" {
-		os.Exit(EdgeMain(strings.Split(os.Getenv("EDGE_PROXY_ARGS"), " "), os.Stdout, os.Stderr))
+		os.Exit(EdgeMain(strings.Split(os.Getenv("EDGE_PROXY_ARGS"), " "), "", os.Stdout, os.Stderr))
 	}
 	isolateEdgeMainEnv(t) // the child copies this environment: every EdgeMain read must be fixture-owned
 	var mu sync.Mutex

@@ -5,13 +5,60 @@
 package netroute
 
 import (
+	"context"
+	"errors"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
+	"time"
 
 	"golang.org/x/net/http/httpproxy"
 )
+
+// Transport builds an upstream transport with DefaultTransport tuning and extra CAs.
+func Transport(proxy func(*http.Request) (*url.URL, error)) *http.Transport {
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	tr.Proxy = proxy
+	tr.TLSClientConfig = ExtraCAs()
+	tr.HTTP2 = &http.HTTP2Config{SendPingTimeout: 15 * time.Second, PingTimeout: 15 * time.Second}
+	return tr
+}
+
+// LocalTransport builds a transport that never uses an upstream proxy.
+func LocalTransport() *http.Transport {
+	return &http.Transport{Proxy: nil}
+}
+
+// NewServer builds an HTTP server with a bounded header read.
+func NewServer(handler http.Handler, readHeaderTimeout time.Duration) *http.Server {
+	if readHeaderTimeout <= 0 {
+		readHeaderTimeout = 10 * time.Second
+	}
+	return &http.Server{Handler: handler, ReadHeaderTimeout: readHeaderTimeout}
+}
+
+// Shutdown gives active handlers a bounded time to finish, falling back to Close.
+func Shutdown(srv *http.Server, timeout time.Duration) error {
+	if srv == nil {
+		return nil
+	}
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		return errors.Join(err, srv.Close())
+	}
+	return nil
+}
 
 // AnthropicHost is Anthropic's own API host, the only first-party target.
 const AnthropicHost = "api.anthropic.com"
@@ -131,8 +178,8 @@ func Proxy(via *url.URL, req *http.Request) (*url.URL, error) {
 	return via, nil
 }
 
-// envProxy reads this process's proxy settings without net/http's cache, so a
-// per-request hop sees what the process was given.
+// envProxyConfig reads the current proxy environment settings without using
+// net/http's cache.
 func envProxyConfig() *httpproxy.Config {
 	return &httpproxy.Config{
 		HTTPProxy:  envAny("HTTP_PROXY", "http_proxy"),
@@ -141,19 +188,8 @@ func envProxyConfig() *httpproxy.Config {
 	}
 }
 
-// Env resolves u through the environment's proxy settings alone, honouring
-// NO_PROXY and the loopback exemption the way net/http does, but reading the
-// settings on every call: a caller that decides one request's hop differently
-// from the next cannot share ProxyFromEnvironment's process-wide answer.
-func Env(u *url.URL) (*url.URL, error) {
-	if u == nil {
-		return nil, nil
-	}
-	return envProxyConfig().ProxyFunc()(u)
-}
-
-// EnvProxy calls Env for a request, for a transport whose Proxy field is a
-// func.
+// EnvProxy resolves a request through the current environment, honoring NO_PROXY
+// and loopback without net/http's process-wide proxy settings cache.
 func EnvProxy(req *http.Request) (*url.URL, error) {
 	if req == nil || req.URL == nil {
 		return nil, nil
@@ -177,19 +213,19 @@ func Exempt(u *url.URL) bool { return exempt(u, envAny("NO_PROXY", "no_proxy")) 
 
 // Loopback reports whether u addresses this machine's loopback: the one
 // exemption that stays under an explicit profile route, because a proxy
-// cannot reach this machine's 127.0.0.1. Its rule is net/http's own, with no
-// NO_PROXY list: "localhost" (a trailing dot and any letter case included, as
-// IsLoopbackURL reads it) or a loopback IPv4/IPv6 address, a scoped ::1
-// included.
+// cannot reach this machine's 127.0.0.1.
 func Loopback(u *url.URL) bool {
-	if u == nil {
-		return false
-	}
-	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
-	if host == "localhost" {
+	return u != nil && LoopbackHost(u.Hostname())
+}
+
+// LoopbackHost reports whether a host without a port names localhost or a
+// loopback IP address. It does not resolve DNS or consult proxy settings.
+func LoopbackHost(host string) bool {
+	if strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
 		return true
 	}
-	return exempt(u, "")
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.Unmap().IsLoopback()
 }
 
 // exempt asks httpproxy about u with noProxy as the environment's NO_PROXY:
@@ -237,13 +273,20 @@ func HTTPSProxy(getenv func(string) string) *url.URL {
 	return Parse(getenv("https_proxy"))
 }
 
-// getenvProxy resolves u from a caller-supplied environment getter, honouring
-// NO_PROXY and the loopback exemption net/http gives, and consulting ALL_PROXY
-// when no scheme-specific proxy applies.
-func getenvProxy(u *url.URL, getenv func(string) string) (*url.URL, error) {
-	if u == nil || Loopback(u) {
-		return nil, nil
+// ProxyFromMap resolves requests using a snapshot of the supplied proxy settings,
+// without reading the process environment or net/http's proxy cache.
+func ProxyFromMap(env map[string]string) func(*http.Request) (*url.URL, error) {
+	proxy := proxyFrom(func(key string) string { return env[key] })
+	return func(req *http.Request) (*url.URL, error) {
+		if req == nil {
+			return nil, nil
+		}
+		return proxy(req.URL)
 	}
+}
+
+// proxyFrom builds a proxy resolver from the supplied environment getter.
+func proxyFrom(getenv func(string) string) func(*url.URL) (*url.URL, error) {
 	any := func(names ...string) string {
 		for _, n := range names {
 			if v := getenv(n); v != "" {
@@ -257,15 +300,19 @@ func getenvProxy(u *url.URL, getenv func(string) string) (*url.URL, error) {
 		HTTPSProxy: any("HTTPS_PROXY", "https_proxy"),
 		NoProxy:    any("NO_PROXY", "no_proxy"),
 	}
-	proxy, err := cfg.ProxyFunc()(u)
-	if err != nil || proxy != nil {
-		return proxy, err
+	proxy := cfg.ProxyFunc()
+	all := any("ALL_PROXY", "all_proxy")
+	allProxy := (&httpproxy.Config{HTTPProxy: all, HTTPSProxy: all, NoProxy: cfg.NoProxy}).ProxyFunc()
+	return func(u *url.URL) (*url.URL, error) {
+		if u == nil || Loopback(u) {
+			return nil, nil
+		}
+		via, err := proxy(u)
+		if via != nil || err != nil || all == "" {
+			return via, err
+		}
+		return allProxy(u)
 	}
-	if all := any("ALL_PROXY", "all_proxy"); all != "" {
-		allCfg := &httpproxy.Config{HTTPProxy: all, HTTPSProxy: all, NoProxy: cfg.NoProxy}
-		return allCfg.ProxyFunc()(u)
-	}
-	return nil, nil
 }
 
 // Resolve is the route a call to u takes under the environment getenv reads:
@@ -279,7 +326,7 @@ func Resolve(via *url.URL, getenv func(string) string, u *url.URL) (*url.URL, er
 	if via != nil && !Loopback(u) {
 		return via, nil
 	}
-	return getenvProxy(u, getenv)
+	return proxyFrom(getenv)(u)
 }
 
 // ExemptURL is Exempt for a URL string: the environment's own resolution

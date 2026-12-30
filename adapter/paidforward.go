@@ -1,31 +1,33 @@
 package adapter
 
 import (
+	"errors"
 	"net"
 	"net/http"
 	"net/url"
 
 	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/shim"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/budget"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
-func startPaidForwarder(base, proxy, key string, env map[string]string, budget *util.TicketBudget) (string, error) {
-	addr, stop, err := startPaidForwarderOwned(base, proxy, key, env, budget)
+func (run *adapterRun) startPaidForwarder(base, proxy, key string, env map[string]string, tb *budget.TicketBudget) (string, error) {
+	addr, stop, err := startPaidForwarderOwned(base, proxy, key, env, tb)
 	if err != nil {
 		return "", err
 	}
-	atExit(stop)
+	run.atExit(stop)
 	return addr, nil
 }
 
-func startPaidForwarderOwned(base, proxy, key string, env map[string]string, budget *util.TicketBudget) (string, func(), error) {
-	stall, err := util.EnvSeconds(shimGetenv(env), "CCMORPH_STALL_TIMEOUT", 0)
+func startPaidForwarderOwned(base, proxy, key string, env map[string]string, tb *budget.TicketBudget) (string, func(), error) {
+	stall, err := wire.EnvSeconds(shimGetenv(env), "CCMORPH_STALL_TIMEOUT", 0)
 	if err != nil {
 		return "", nil, err
 	}
 	handler, err := shim.PaidForwarder(base, key, netroute.Parse(proxy), stall,
-		shim.NewLaunchAllowance(budget))
+		shim.NewLaunchAllowance(tb))
 	if err != nil {
 		return "", nil, err
 	}
@@ -33,8 +35,12 @@ func startPaidForwarderOwned(base, proxy, key string, env map[string]string, bud
 	if err != nil {
 		return "", nil, err
 	}
-	server := &http.Server{Handler: handler, ReadHeaderTimeout: shim.ConnectTimeout(stall)}
-	go server.Serve(ln)
+	server := netroute.NewServer(handler, shim.ConnectTimeout(stall))
+	go func() {
+		if err := server.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logf("paid forwarder serve failed: %v", err)
+		}
+	}()
 	target, _ := url.Parse(base)
-	return "http://" + ln.Addr().String() + target.EscapedPath(), func() { server.Close(); ln.Close() }, nil
+	return "http://" + ln.Addr().String() + target.EscapedPath(), func() { _ = netroute.Shutdown(server, defaultInstanceShutdownTimeout); _ = ln.Close() }, nil
 }

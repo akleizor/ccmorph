@@ -18,6 +18,9 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/akleizor/ccmorph/netroute"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 const (
@@ -36,7 +39,7 @@ type Request struct {
 func bearerHeader(key string) [2]string { return [2]string{"Authorization", "Bearer " + key} }
 func apiKeyHeader(key string) [2]string { return [2]string{"x-api-key", key} }
 
-var anthropicVersion = [2]string{"anthropic-version", "2023-06-01"}
+var anthropicVersion = [2]string{"anthropic-version", wire.AnthropicVersion}
 
 func jsonPOST(url string, body obj, headers [][2]string) Request {
 	return Request{Method: "POST", URL: url, Body: []byte(jsonString(body)),
@@ -74,8 +77,7 @@ func origin(u *url.URL) string { return strings.ToLower(u.Scheme) + "://" + stri
 // BuildOpener honors the ambient proxy and refuses cross-origin redirects
 // so the HTTP client does not forward gateway credentials to a different host.
 func BuildOpener() Opener {
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.Proxy = http.ProxyFromEnvironment
+	tr := netroute.Transport(http.ProxyFromEnvironment)
 	return &sameOriginClient{&http.Client{
 		Transport: tr,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {

@@ -21,8 +21,11 @@ func TestResolveLaunchRefusesAnInvalidDefaultPointer(t *testing.T) {
 	t.Setenv("CLAUDE_CODE_PLUGIN_DIRS", "")
 	profileDirs := filepath.Join(t.TempDir(), "profiles")
 	newLauncher := func() *launcher {
-		return &launcher{dir: state, profileDirs: profileDirs, memo: map[string]string{},
-			logPath: filepath.Join(t.TempDir(), "ccmorph.log")}
+		return &launcher{
+			dir:         state,
+			profileDirs: profileDirs,
+			logPath:     filepath.Join(t.TempDir(), "ccmorph.log"),
+		}
 	}
 	if err := os.WriteFile(filepath.Join(state, "active"), []byte("ghost\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -30,7 +33,7 @@ func TestResolveLaunchRefusesAnInvalidDefaultPointer(t *testing.T) {
 	l := newLauncher()
 	var plan *launchPlan
 	var rc int
-	bad := captureStderr(t, func() { plan, rc = l.resolveLaunch("", false, false, nil) })
+	bad := captureStderr(t, func() { plan, rc = l.controller().resolveLaunch("", false, false, nil) })
 	if plan != nil || rc != 1 {
 		t.Fatalf("a stale default must stop the pass: plan=%v rc=%d", plan, rc)
 	}
@@ -44,14 +47,14 @@ func TestResolveLaunchRefusesAnInvalidDefaultPointer(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(state, "active"), []byte("\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if plan, rc = newLauncher().resolveLaunch("", false, false, nil); plan != nil || rc != 1 {
+	if plan, rc = newLauncher().controller().resolveLaunch("", false, false, nil); plan != nil || rc != 1 {
 		t.Fatalf("an invalid default must stop the pass: plan=%v rc=%d", plan, rc)
 	}
 
 	if err := os.Remove(filepath.Join(state, "active")); err != nil {
 		t.Fatal(err)
 	}
-	if plan, rc = newLauncher().resolveLaunch("", false, false, nil); rc != 0 || plan == nil || plan.name != "" {
+	if plan, rc = newLauncher().controller().resolveLaunch("", false, false, nil); rc != 0 || plan == nil || plan.name != "" {
 		t.Fatalf("an absent default keeps the bare launch: plan=%v rc=%d", plan, rc)
 	}
 }
@@ -65,6 +68,7 @@ func TestPluginDirsNeverInheritsTheRouterPlugin(t *testing.T) {
 	t.Setenv("CCMORPH_STATE_DIR", t.TempDir())
 	tmp := t.TempDir()
 	lib := filepath.Join(tmp, "lib")
+	l := runtimeEnv{dir: os.Getenv("CCMORPH_STATE_DIR"), libDir: lib}
 	own := filepath.Join(tmp, "share", "claude-plugin")
 	routerDir := filepath.Join(tmp, "share", "claude-plugin-router")
 	if err := router.SetEnabled(true); err != nil {
@@ -77,16 +81,16 @@ func TestPluginDirsNeverInheritsTheRouterPlugin(t *testing.T) {
 	})
 	t.Setenv("CLAUDE_CODE_PLUGIN_DIRS", "/opt/other/plugin:"+routerDir)
 	t.Setenv(router.WorkerEnv, "1")
-	if got, want := pluginDirs(lib), "/opt/other/plugin:"+own; got != want {
+	if got, want := l.pluginDirs(), "/opt/other/plugin:"+own; got != want {
 		t.Fatalf("a worker must not inherit the router plugin: got %q, want %q", got, want)
 	}
 	t.Setenv(router.WorkerEnv, "")
-	got := pluginDirs(lib)
+	got := l.pluginDirs()
 	if want := "/opt/other/plugin:" + own + ":" + routerDir; got != want {
 		t.Fatalf("a non-worker must name the router plugin exactly once: got %q, want %q", got, want)
 	}
 	t.Setenv("CLAUDE_CODE_PLUGIN_DIRS", got)
-	if again := pluginDirs(lib); strings.Count(again, routerDir) != 1 {
+	if again := l.pluginDirs(); strings.Count(again, routerDir) != 1 {
 		t.Fatalf("a second ccmorph run layer must not duplicate the router plugin: got %q", again)
 	}
 }

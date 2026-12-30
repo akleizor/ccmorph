@@ -7,6 +7,9 @@
 
 ## Unreleased
 
+- Document that bridge teardown kills surviving members of the driver's process group as soon as the driver is confirmed to have exited.
+- Document that `CCMORPH_PRELAUNCH` kills any surviving descendants in its process group when the script exits.
+
 ## v0.6.77 — 2026-12-30
 
 - **Self-contained root (`CCMORPH_HOME` / `--home <dir>`)**: redirect profile config (`<dir>/config`), derived state (`<dir>/state`), and shared Claude harness layer (`<dir>/claude`) into one writable directory so ccmorph works cleanly when `$HOME` is read-only or sandboxed, without writing to `$HOME` (#2250).

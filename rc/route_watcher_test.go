@@ -333,6 +333,59 @@ func TestRouteLifetimeOwnerBinding(t *testing.T) {
 	}
 }
 
+func TestRouteLifetimeOwnerBindingRetriesUnavailableToken(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		missingCore bool
+	}{
+		{"audit-34-r3-missing-core", true},
+		{"audit-34-r3-token-read-failed", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const started = "live-owner"
+			owner := startRouteOwner(t)
+			fx := newRouteWatchFixture(t, "") // The fake core exits 1 until the token appears.
+			core := fx.core
+			if tc.missingCore {
+				core += ".upgrade"
+			}
+			// Observe the sleep after an unsuccessful probe before restoring the
+			// core/token; without this barrier the first probe could win the race.
+			sleeping := newRouteSignal(t, "sleeping")
+			tools := t.TempDir()
+			launcherWriteFile(t, filepath.Join(tools, "sleep"), `#!/bin/sh
+printf 'sleep\n' > "$ROUTE_SLEEP_FILE"
+exec /bin/sleep "$@"
+`, 0o700)
+			watcher := &RouteWatcher{
+				CorePath:     core,
+				OwnerStarted: started,
+				PollInterval: 10 * time.Millisecond,
+				Env: append(fx.env()[1:], "PATH="+tools+":"+routeWatchTestPATH,
+					"ROUTE_SLEEP_FILE="+sleeping.path),
+			}
+			const handle = "provider|4242|/tmp/route|/auth|retry"
+			if err := watcher.Retire(owner.cmd.Process.Pid, handle); err != nil {
+				t.Fatalf("Retire: %v", err)
+			}
+			sleeping.wait(t)
+			fx.stop.none(t)
+			fx.setStartToken(t, started)
+			if tc.missingCore {
+				if err := os.Rename(fx.core, core); err != nil {
+					t.Fatal(err)
+				}
+			}
+			fx.poll.wait(t)
+			fx.stop.none(t)
+			owner.killAndWait(t)
+			if got, want := fx.stop.wait(t), "_route_stop\n"+handle+"\n"; got != want {
+				t.Fatalf("route stop invocation = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 func TestRouteLifetimeOwnerBindingPIDReuse(t *testing.T) {
 	owner := startRouteOwner(t)
 	originalToken := "owner-start-1"
@@ -364,6 +417,9 @@ func TestRouteLifetimeOwnerBindingPIDReuse(t *testing.T) {
 	want := "_route_stop\n" + handle + "\n"
 	if got != want {
 		t.Fatalf("route stop invocation on PID reuse = %q, want %q", got, want)
+	}
+	if err := owner.cmd.Process.Signal(syscall.Signal(0)); err != nil {
+		t.Fatalf("audit-34-r3: cleanup did not occur while the reused PID was live: %v", err)
 	}
 }
 

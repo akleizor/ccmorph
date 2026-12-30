@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/translator"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // CheckResult is one `ccmorph check` answer; its JSON is the --json contract.
@@ -26,7 +28,7 @@ type CheckResult struct {
 
 // Routes is every route a check may try, in dialectOf's order: the one needing
 // no translation first.
-var Routes = []string{"anthropic", "responses", "chat"}
+func Routes() []string { return []string{"anthropic", "responses", "chat"} }
 
 // CachedRoute is the route the classification cache settled for model on base,
 // "" when the cache holds no usable verdict for it.
@@ -52,11 +54,14 @@ func CachedRoute(base, profileDirs, model string) string {
 // no answer at all, so each route is asked at most once. oauth sends a Claude
 // subscription's headers. proxy is the profile's CCMORPH_UPSTREAM_PROXY. The
 // note never carries secret.
-func Check(base, secret, model, proxy string, oauth bool, routes []string) CheckResult {
-	setProbeVia(netroute.Parse(proxy))
+func Check(base, secret, model, proxy string, oauth bool, routes []string, timeout time.Duration) CheckResult {
+	if timeout <= 0 {
+		timeout = defaultProbeTimeout
+	}
+	ctx := withProbeVia(context.Background(), netroute.Parse(proxy))
 	var tried []CheckResult
 	for _, route := range routes {
-		r := checkRoute(base, secret, model, route, oauth)
+		r := checkRoute(ctx, base, secret, model, route, oauth, timeout)
 		if secret != "" { // scrubbed before the cut, so no prefix of it survives
 			r.Note = strings.ReplaceAll(r.Note, secret, "[redacted]")
 		}
@@ -76,7 +81,7 @@ func Check(base, secret, model, proxy string, oauth bool, routes []string) Check
 	return tried[len(tried)-1]
 }
 
-func checkRoute(base, secret, model, route string, oauth bool) CheckResult {
+func checkRoute(ctx context.Context, base, secret, model, route string, oauth bool, timeout time.Duration) CheckResult {
 	path, hdr := "/v1/messages", anthropicHeaders(secret)
 	body := map[string]any{"model": model, "max_tokens": 1, "messages": hi()}
 	switch route {
@@ -92,7 +97,7 @@ func checkRoute(base, secret, model, route string, oauth bool) CheckResult {
 	if oauth {
 		// What Claude Code itself sends with a subscription's token.
 		hdr = bearer(secret)
-		hdr["anthropic-version"], hdr["anthropic-beta"] = "2023-06-01", "oauth-2025-04-20"
+		hdr["anthropic-version"], hdr["anthropic-beta"] = wire.AnthropicVersion, wire.OAuthBeta
 		body["system"] = "You are Claude Code, Anthropic's official CLI for Claude."
 	}
 	r := CheckResult{Route: route}
@@ -101,7 +106,7 @@ func checkRoute(base, secret, model, route string, oauth bool) CheckResult {
 	if route == "gemini" {
 		target = translator.GeminiEndpoint(base, model, false)
 	}
-	resp, err := do(probeClient(), "POST", target, body, hdr, probeTimeout)
+	resp, err := doContext(ctx, probeClient(), "POST", target, body, hdr, timeout)
 	if err != nil {
 		// The URL can carry a base's userinfo: name only the cause.
 		var ue *url.Error

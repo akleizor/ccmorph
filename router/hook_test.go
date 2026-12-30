@@ -2,6 +2,7 @@ package router
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -61,19 +63,16 @@ func hookSetup(t *testing.T, cfg Config, confs map[string]string) hookEnv {
 	t.Setenv("http_proxy", "")
 	t.Setenv(agentproxy.DirEnv, "")
 	t.Setenv(WorkerEnv, "")
-	for _, w := range modelid.TierWords {
+	for _, w := range modelid.TierWords() {
 		t.Setenv(modelid.TierEnvKey(w), "")
 	}
-	prevQuota := QuotaInput
-	QuotaInput = nil
-	t.Cleanup(func() { QuotaInput = prevQuota })
 
 	benchPath := filepath.Join(root, "benchmarks.json")
 	if err := os.WriteFile(benchPath, []byte(`{"models":[]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cfg.BenchmarksFile = benchPath
-	cfg.BenchmarksURL = ""
+	cfg.Benchmarks.BenchmarksFile = benchPath
+	cfg.Benchmarks.BenchmarksURL = ""
 	if cfg.Labels == nil {
 		cfg.Labels = hookDefaultLabels()
 	}
@@ -101,7 +100,7 @@ func hookCall(verb string, ev map[string]any) (int, map[string]any, string, erro
 		return 0, nil, "", err
 	}
 	var out, errBuf bytes.Buffer
-	code := Main([]string{"hook", verb}, bytes.NewReader(b), &out, &errBuf)
+	code := Main([]string{"hook", verb}, bytes.NewReader(b), &out, &errBuf, nil)
 	if strings.TrimSpace(out.String()) == "" {
 		return code, nil, errBuf.String(), nil
 	}
@@ -703,7 +702,7 @@ func TestHookSettlement(t *testing.T) {
 			t.Fatalf("outcomes count = %d, want 1", len(rows))
 		}
 		got := rows[0]
-		if got.ID != "tu-ok" || got.Failure != "" || got.End == 0 || got.usage != (usage{In: 100, Out: 20, Write: 50, Read: 10}) {
+		if got.ID != "tu-ok" || got.Failure != "" || got.End == 0 || got.Usage != (usage{In: 100, Out: 20, Write: 50, Read: 10}) {
 			t.Fatalf("outcome = %+v, unexpected fields", got)
 		}
 	})
@@ -1065,4 +1064,42 @@ func TestHookResumedAgent(t *testing.T) {
 		t.Fatalf("pre exit %d", code)
 	}
 	hookAssertDenied(t, out, "cannot reroute a resumed agent")
+}
+
+func TestEdgeSwitchTimeoutKillsChild(t *testing.T) {
+	bin := t.TempDir()
+	childFile := filepath.Join(bin, "child")
+	t.Setenv("PATH", bin)
+	t.Setenv("CHILD_PID_FILE", childFile)
+	script := `#!/bin/sh
+/bin/sleep 10 &
+child=$!
+printf '%s\n' "$child" > "$CHILD_PID_FILE"
+wait "$child"
+`
+	if err := os.WriteFile(filepath.Join(bin, "ccmorph-rc"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, expire := context.WithCancelCause(context.Background())
+	defer expire(nil)
+	done := make(chan error, 1)
+	go func() {
+		word, err := resolveEdgeTarget(ctx, "other", "acct", "bridge", 1234)
+		if word != "" {
+			err = fmt.Errorf("edge switch returned %q after the deadline", word)
+		}
+		done <- err
+	}()
+	pid := waitForRouterPIDFile(t, childFile, 5*time.Second)
+	// Fire the deadline only after the fake has a child to clean up.
+	expire(context.DeadlineExceeded)
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "edge cannot hold other") {
+			t.Fatalf("edge switch returned %v, want a timeout error", err)
+		}
+	case <-time.After(time.Second):
+		t.Error("edge switch did not stop within 1s of the deadline")
+	}
+	waitForRouterProcessGone(t, pid, "remote control child", syscall.SIGKILL)
 }

@@ -1,26 +1,42 @@
-#!/usr/bin/env python3
-"""Thin wrapper delegating Remote Control supervision to compiled `ccmorph-core rc-hosts`."""
-import errno
-import os
-import sys
-from pathlib import Path
+#!/bin/sh
+set -e
 
+p=$0
+case $p in
+    /*) ;;
+    *) p="$(pwd -L)/$p" ;;
+esac
 
-def _script_dir(file: str) -> Path:
-    """Follow file symlinks without dereferencing Homebrew opt/ ancestor symlinks."""
-    p = Path(os.path.abspath(file))
-    for _ in range(40):
-        if not p.is_symlink():
-            return p.parent
-        target = Path(os.readlink(p))
-        p = Path(os.path.abspath(target if target.is_absolute() else p.parent / target))
-    raise OSError(errno.ELOOP, "too many levels of symbolic links", str(p))
+# Follow file symlinks, keeping Homebrew opt/ ancestors logical.
+hops=0
+while :; do
+    here=$(cd -L "$(dirname "$p")" && pwd -L)
+    p="${here%/}/${p##*/}"
+    [ -L "$p" ] || break
+    if [ "$hops" -eq 40 ]; then
+        printf '%s: too many levels of symbolic links: %s\n' 'ccmorph-rc-hosts' "$p" >&2
+        exit 1
+    fi
+    hops=$((hops + 1))
+    target=$(readlink "$p")
+    case $target in
+        /*) p=$target ;;
+        *) p="$here/$target" ;;
+    esac
+done
 
-
-if __name__ == "__main__":
-    here = _script_dir(__file__)
-    lib_dir = Path(os.environ.get("CCMORPH_LIB_DIR") or here.parent.parent / "lib")
-    core = lib_dir.parent / "libexec" / "ccmorph-core"
-    if not core.exists():
-        sys.exit(f"ccmorph-rc-hosts: {core} not found")
-    os.execv(str(core), [str(core), "rc-hosts", *sys.argv[1:]])
+lib_dir="${CCMORPH_LIB_DIR:-}"
+while :; do
+    case $lib_dir in
+        [[:space:]]*) lib_dir="${lib_dir#?}" ;;
+        *[[:space:]]) lib_dir="${lib_dir%?}" ;;
+        *) break ;;
+    esac
+done
+[ -n "$lib_dir" ] || lib_dir="$(cd -L "$here/../.." && pwd -L)/lib"
+core="$(dirname "$lib_dir")/libexec/ccmorph-core"
+if [ ! -x "$core" ]; then
+    printf '%s: %s not found\n' 'ccmorph-rc-hosts' "$core" >&2
+    exit 1
+fi
+exec "$core" rc-hosts "$@"

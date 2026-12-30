@@ -288,11 +288,19 @@ def run_pty(command, env, exchanges=(), size=(24, 100), library=CCMORPH):
 
 
 # Stop a launch at the adapter boundary: a core whose `adapter` reports the model
-# it was asked for as its refusal (the launch prints it on stderr) and fails, all
-# else the real core.
-ADAPTER_BOUNDARY = r'''mkdir -p "$HOME/core"
+# it was asked for as its refusal (the launch prints it on stderr) and fails,
+# routing `daemon` through tests/fake_daemon.py over daemon.sock, all else the
+# real core.
+FAKE_DAEMON = ROOT / 'tests/fake_daemon.py'
+ADAPTER_BOUNDARY = (
+    r'''mkdir -p "$HOME/core"
 real="$_CCMORPH_LIBEXEC_DIR/ccmorph-core"
 printf '%s\n' '#!/bin/sh' "real='$real'" \
+  'if [ "$1" = daemon ]; then shift; exec "'''
+    + sys.executable
+    + '" "'
+    + str(FAKE_DAEMON)
+    + r'''" "$0" "$real" "$@"; fi' \
   'if [ "$1" = adapter ]; then m=; p=; for a in "$@"; do [ "$p" = --model ] && m=$a; p=$a; done; printf "EXIT=SELECTED=<%s>\n" "$m"; exit 1; fi' \
   'exec "$real" "$@"' > "$HOME/core/ccmorph-core"
 chmod +x "$HOME/core/ccmorph-core"
@@ -303,13 +311,14 @@ mkdir -p "$HOME/bin"
 ln -sfn "$real" "$HOME/bin/ccmorph"
 _CCMORPH_LIBEXEC_DIR="$HOME/core"
 '''
+)
 
 # GH-260's endings for an unreachable gateway, as a launch states them: the
 # refused port named, or the bounded no-answer sentence. The launch's probe may
 # stop curl at its bound before curl's own refusal is reaped, so a refused stub
 # can end in the bounded class; and the seconds it states are measured from the
 # call and capped at the claim the progress line promised plus curl's reap
-# grace (util/reach.go, #891), never the at-rest count. Any other cause, or a
+# grace (cli/ops/reach.go, #891), never the at-rest count. Any other cause, or a
 # count past the claim, is no ending GH-260 promised (#943).
 REACH_REFUSED = 'connection refused: old.example port 443'
 REACH_NO_ANSWER = re.compile(r'no answer from old\.example port 443 after ([0-9]+) seconds?')
@@ -3174,9 +3183,10 @@ fi
             if not wait_until(refused, min(deadline - time.monotonic(), 30), interval=0.02):
                 raise AssertionError('the platform never refused the exited leader its group')
 
+        env = self.env()
         with patch(__name__ + '._drain', side_effect=drain_until_the_leader_is_a_zombie), \
                 patch.object(subprocess.Popen, 'wait', _wait_that_times_out_once()):
-            rc, out, missed = run_pty('exit 7', self.env())
+            rc, out, missed = run_pty('exit 7', env)
         self.assertEqual(missed, b'process did not exit', out)
         self.assertEqual(rc, 7, out)
 
@@ -3188,10 +3198,11 @@ fi
         # on its own and the reap that follows the refused kill is real, which
         # is what the assertions read.
         for refusal in (PermissionError, ProcessLookupError):
+            env = self.env()
             with self.subTest(refusal=refusal.__name__), \
                     patch.object(os, 'killpg', side_effect=refusal), \
                     patch.object(subprocess.Popen, 'wait', _wait_that_times_out_once()):
-                rc, out, missed = run_pty('exit 7', self.env())
+                rc, out, missed = run_pty('exit 7', env)
                 self.assertEqual(missed, b'process did not exit', out)
                 self.assertEqual(rc, 7, out)
 
@@ -3204,9 +3215,10 @@ fi
             if _pump(master, out, 0, b'holding-the-terminal', deadline, process) is None:
                 raise AssertionError('the child never reached its read')
 
+        env = self.env()
         with patch(__name__ + '._drain', side_effect=drain_while_the_child_holds_its_terminal), \
                 patch.object(subprocess.Popen, 'wait', _wait_that_times_out_once()):
-            rc, out, missed = run_pty('print -r -- holding-the-terminal; read -r line', self.env())
+            rc, out, missed = run_pty('print -r -- holding-the-terminal; read -r line', env)
         self.assertEqual(missed, b'process did not exit', out)
         self.assertEqual(rc, -signal.SIGKILL, out)
 

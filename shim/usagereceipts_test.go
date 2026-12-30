@@ -13,6 +13,12 @@ import (
 	"testing"
 )
 
+// readUsageDay is the test wrapper for reading a full day folder with its
+// hash-bound archive and default options.
+func readUsageDay(dir string) ([]storedUsageRow, error) {
+	return readUsageDayNotesOnRead(dir, true, nil, nil, nil)
+}
+
 // A listed receipt the store moved before its read is the store's own
 // relocation: told to Moved, never to Unreadable, and not returned (#583). One
 // that is still there and cannot be read is told to Unreadable.
@@ -40,26 +46,19 @@ func TestReadUsageReceiptsTellsAMovedReceiptFromAnUnreadableOne(t *testing.T) {
 				t.Fatal(err)
 			}
 			gone := filepath.Join(dir, "b.json")
-			rowFileRead = func(p string) {
+			onRead := func(p string) {
 				if p == gone {
 					os.Remove(gone) // the move takes the name after its listing, before its read
 				}
 			}
-			t.Cleanup(func() { rowFileRead = nil })
 			var moved, unreadable []string
-			read := ReadUsageReceipts
-			if tc.uncached {
-				read = func(base, first, last string, notes ReceiptNotes) (out []UsageReceipt, err error) {
-					err = VisitUsageReceiptsUncached(base, first, last, notes, func(r UsageReceipt) error {
-						out = append(out, r)
-						return nil
-					})
-					return
-				}
-			}
-			got, err := read(base, "", "9999-12-31", ReceiptNotes{
+			var got []UsageReceipt
+			err := visitUsageReceiptsWith(base, "", "9999-12-31", ReceiptNotes{
 				Moved:      func(p string) { moved = append(moved, p) },
 				Unreadable: func(p string, _ error) { unreadable = append(unreadable, p) },
+			}, !tc.uncached, onRead, func(r UsageReceipt) error {
+				got = append(got, r)
+				return nil
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -135,13 +134,22 @@ func TestVisitUsageReceiptsUncachedStreamsDays(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(base, "flat.json"), []byte(`{}`), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			oldSettle, oldLoaded := paths.ArchiveSettle, paths.UsageArchiveLoaded
-			paths.ArchiveSettle = 0
+			// Model a second-day publication interrupted between the index and
+			// data renames. Reading that day heals the orphaned index.
+			second := filepath.Join(base, "2026-11-15.jsonl")
+			if err := os.Remove(second); err != nil {
+				t.Fatal(err)
+			}
+			seedCompactRow(t, base, "2026-11-15", "a.json", `{"response_id":"second"}`, 10)
+
 			var events []string
-			paths.UsageArchiveLoaded = func(p string) { events = append(events, "load "+filepath.Base(p)) }
-			t.Cleanup(func() { paths.ArchiveSettle, paths.UsageArchiveLoaded = oldSettle, oldLoaded })
 			stopped := errors.New("stop")
 			err := VisitUsageReceiptsUncached(base, "", "9999-12-31", ReceiptNotes{}, func(r UsageReceipt) error {
+				if len(events) == 0 {
+					if _, err := os.Stat(second + ".idx"); err != nil {
+						t.Fatalf("second day read before visiting the first: %v", err)
+					}
+				}
 				rel, _ := filepath.Rel(base, r.Path)
 				events = append(events, "visit "+rel)
 				if stop {
@@ -149,7 +157,7 @@ func TestVisitUsageReceiptsUncachedStreamsDays(t *testing.T) {
 				}
 				return nil
 			})
-			want := []string{"load 2026-11-14.jsonl", "visit 2026-11-14/a.json"}
+			want := []string{"visit 2026-11-14/a.json"}
 			if stop {
 				if err != stopped {
 					t.Fatalf("error = %v, want stop", err)
@@ -158,13 +166,17 @@ func TestVisitUsageReceiptsUncachedStreamsDays(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				want = append(want, "visit 2026-11-14/b.json", "load 2026-11-15.jsonl", "visit 2026-11-15/a.json", "visit flat.json")
+				want = append(want, "visit 2026-11-14/b.json", "visit 2026-11-15/a.json", "visit flat.json")
 			}
 			if !reflect.DeepEqual(events, want) {
 				t.Fatalf("events = %v, want %v", events, want)
 			}
+			if _, err := os.Stat(second + ".idx"); (stop && err != nil) || (!stop && !errors.Is(err, os.ErrNotExist)) {
+				t.Fatalf("second-day index after stop=%t: %v", stop, err)
+			}
 			events = nil
-			if rows, err := paths.ReadUsageArchive(filepath.Join(base, "2026-11-14.jsonl")); err != nil || len(rows) != 1 {
+			onLoad := func(p string) { events = append(events, "load "+filepath.Base(p)) }
+			if rows, err := paths.ReadUsageArchiveObservedAfter(filepath.Join(base, "2026-11-14.jsonl"), onLoad, 0); err != nil || len(rows) != 1 {
 				t.Fatalf("rows=%v err=%v", rows, err)
 			}
 			if !reflect.DeepEqual(events, []string{"load 2026-11-14.jsonl"}) {

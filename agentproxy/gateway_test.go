@@ -3,17 +3,21 @@ package agentproxy
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestStartGatewayAuthGuards(t *testing.T) {
@@ -22,8 +26,12 @@ func TestStartGatewayAuthGuards(t *testing.T) {
 	if _, err := StartGateway(GatewayOptions{Listen: "127.0.0.1:0", Resolve: noop}); err == nil {
 		t.Fatal("expected error when no token and AllowUnauthenticated=false")
 	}
-	if _, err := StartGateway(GatewayOptions{Listen: "0.0.0.0:0", AllowUnauthenticated: true, Resolve: noop}); err == nil {
-		t.Fatal("expected error for AllowUnauthenticated on non-loopback address")
+	for _, listen := range []string{"0.0.0.0:0", ":0"} {
+		gw, err := StartGateway(GatewayOptions{Listen: listen, AllowUnauthenticated: true, Resolve: noop})
+		if err == nil {
+			gw.Close()
+			t.Errorf("expected error for AllowUnauthenticated on wildcard address %q", listen)
+		}
 	}
 	gw, err := StartGateway(GatewayOptions{Listen: "127.0.0.1:0", AllowUnauthenticated: true, Resolve: noop})
 	if err != nil {
@@ -207,6 +215,56 @@ func TestGatewayRoutingAuthCredentialsModelsAndStreaming(t *testing.T) {
 	}
 }
 
+func TestGatewayCloseDropsIdleUpstreamAudit25(t *testing.T) {
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, "upstream")
+	}))
+	idle, closed := watchUpstreamKeepAlive(upstream)
+	upstream.Start()
+	t.Cleanup(upstream.Close)
+	base, _ := url.Parse(upstream.URL)
+	gw, err := StartGateway(GatewayOptions{
+		Listen: "127.0.0.1:0", AllowUnauthenticated: true,
+		Resolve: func(Pick) (Target, error) { return Target{Base: base}, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = gw.Close() })
+	client := &http.Client{Transport: &http.Transport{}, Timeout: time.Second}
+	defer client.CloseIdleConnections()
+	resp, err := client.Post("http://"+gw.Addr()+"/p/gw/v1/messages", "application/json", strings.NewReader(`{"model":"m"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK || string(body) != "upstream" {
+		t.Fatalf("upstream response = %s, %q, %v", resp.Status, body, err)
+	}
+	awaitAudit25(t, idle, "upstream keep-alive to become idle")
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	awaitAudit25(t, closed, "upstream keep-alive to close after Gateway.Close")
+}
+
+func TestGatewayCloseStopsUpgradeAudit26(t *testing.T) {
+	testUpgradeShutdownAudit26(t, func(t *testing.T, upstream *httptest.Server) (net.Conn, string, func() error) {
+		upstream.Start()
+		base, _ := url.Parse(upstream.URL)
+		gw, err := StartGateway(GatewayOptions{
+			AllowUnauthenticated: true,
+			Resolve:              func(Pick) (Target, error) { return Target{Base: base}, nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = gw.Close() })
+		return dialUpgradeAudit26(t, gw.Addr()), "/p/gw/v1/models", gw.Close
+	})
+}
+
 // A bare HandlerFunc (unlike http.ServeMux) receives the raw request path, so
 // "//" and ".." segments must be canonicalized before profile parsing, the
 // allowlist, isInference and the upstream join: unclean inference paths still
@@ -238,11 +296,11 @@ func TestGatewayCanonicalizesUncleanPathsBeforeChecks(t *testing.T) {
 	}
 
 	gate := &BudgetGate{
-		ReadLimit: func(_, name string) (float64, bool) {
+		ReadLimit: func(_, name string) (float64, bool, error) {
 			if name == "capped" {
-				return 1.0, true
+				return 1.0, true, nil
 			}
-			return 100.0, true
+			return 100.0, true, nil
 		},
 		ReadSpend: func(string) (float64, error) { return 2.0, nil },
 	}
@@ -423,7 +481,7 @@ func TestGatewayRejectsNonAnthropicRoutesAndEncodedSeparators(t *testing.T) {
 	upURL, _ := url.Parse(up.URL + "/anthropic")
 
 	gate := &BudgetGate{
-		ReadLimit: func(_, _ string) (float64, bool) { return 1.0, true },
+		ReadLimit: func(_, _ string) (float64, bool, error) { return 1.0, true, nil },
 		ReadSpend: func(string) (float64, error) { return 5.0, nil },
 	}
 	gw, err := StartGateway(GatewayOptions{
@@ -676,5 +734,129 @@ func BenchmarkGatewayModelRewrite(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestGatewayServeErrorLoggedAndDoneCloses(t *testing.T) {
+	var mu sync.Mutex
+	var logs []string
+	gw, err := StartGateway(GatewayOptions{
+		Listen:               "127.0.0.1:0",
+		AllowUnauthenticated: true,
+		Resolve:              func(Pick) (Target, error) { return Target{}, nil },
+		Logf: func(format string, args ...any) {
+			mu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartGateway: %v", err)
+	}
+	defer gw.Close()
+
+	// Closing the underlying listener directly produces a non-ErrServerClosed error from Serve.
+	if err := gw.ln.Close(); err != nil {
+		t.Fatalf("ln.Close: %v", err)
+	}
+	select {
+	case <-gw.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Gateway did not stop serving after listener failure")
+	}
+	mu.Lock()
+	joined := strings.Join(logs, "\n")
+	mu.Unlock()
+	if !strings.Contains(joined, "gateway: serve failed:") {
+		t.Fatalf("expected serve failure log, got %q", joined)
+	}
+}
+
+func TestGatewayCloseJoinsReleaseAfterForceClose(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		cleanup         func(*testing.T)
+		wantReleased    bool
+		shutdownTimeout time.Duration
+	}{
+		{"slow release", func(*testing.T) { time.Sleep(25 * time.Millisecond) }, true, 250 * time.Millisecond},
+		{"hung release", func(t *testing.T) { <-t.Context().Done() }, false, 50 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testGatewayForceClose(t, func() { tc.cleanup(t) }, tc.wantReleased, tc.shutdownTimeout)
+		})
+	}
+}
+
+func testGatewayForceClose(t *testing.T, release func(), wantReleased bool, timeout time.Duration) {
+	t.Helper()
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "event: message_start\ndata: {}\n\n")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	t.Cleanup(up.Close)
+	base, err := url.Parse(up.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	released := make(chan struct{})
+	gw, err := StartGateway(GatewayOptions{
+		AllowUnauthenticated: true,
+		Resolve: func(Pick) (Target, error) {
+			return Target{Base: base, Release: func() {
+				release()
+				close(released)
+			}}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw.shutdownTimeout = timeout
+	t.Cleanup(func() {
+		_ = gw.srv.Close()
+		<-gw.done
+	})
+
+	const testTimeout = 5 * time.Second
+	client := &http.Client{Timeout: testTimeout}
+	resp, err := client.Post("http://"+gw.Addr()+"/p/gw/v1/messages", "application/json", strings.NewReader(`{"model":"m","stream":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("stream status = %d, want 200", resp.StatusCode)
+	}
+
+	type closeResult struct {
+		err      error
+		released bool
+	}
+	closed := make(chan closeResult, 1)
+	go func() {
+		result := closeResult{err: gw.Close()}
+		select {
+		case <-released:
+			result.released = true
+		default:
+		}
+		closed <- result
+	}()
+	select {
+	case result := <-closed:
+		if !errors.Is(result.err, context.DeadlineExceeded) {
+			t.Fatalf("Close error = %v, want graceful shutdown deadline", result.err)
+		}
+		if result.released != wantReleased {
+			t.Fatalf("Target.Release completed before Close returned = %t, want %t", result.released, wantReleased)
+		}
+	case <-time.After(testTimeout):
+		t.Fatal("Close did not return within the test timeout")
+	}
+	if _, err := io.ReadAll(resp.Body); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("stream read error after force-close = %v, want unexpected EOF", err)
 	}
 }

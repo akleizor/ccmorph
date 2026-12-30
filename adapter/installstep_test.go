@@ -38,8 +38,8 @@ func TestTranslatorRefusalOnMissingOverride(t *testing.T) {
 	t.Setenv("CCMORPH_TRANSLATOR", missing)
 	swap(t, &freePortFn, func() (int, error) { return 45999, nil })
 	stdout := captureStdio(t)
-	code, did := exits(t, func() {
-		serve(&cliArgs{profile: "demo", reserved: -1}, []Row{row("chat")}, "", "https://gateway", "k", "id", "",
+	code, did := exits(t, func(run *adapterRun) {
+		run.serve(&cliArgs{profile: "demo", reserved: -1}, []Row{row("chat")}, "", "https://gateway", "k", "id", "",
 			map[string]string{}, map[string]string{}, nil)
 	})
 	if code != 1 || !did {

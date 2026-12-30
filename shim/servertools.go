@@ -1,10 +1,8 @@
 package shim
 
 import (
-	"net/url"
 	"strings"
 
-	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/ordjson"
 )
 
@@ -126,14 +124,15 @@ func filterServerToolBlocks(p *ordjson.Obj, drop func(*ordjson.Obj) bool) bool {
 		}
 		changed = true
 		if len(kept) == 0 {
-			kept = []any{serverToolPlaceholder()}
+			kept = []any{PlaceholderTextBlock()}
 		}
 		msg.Set("content", kept)
 	}
 	return changed
 }
 
-func serverToolPlaceholder() *ordjson.Obj {
+// PlaceholderTextBlock keeps a turn from becoming empty after filtering.
+func PlaceholderTextBlock() *ordjson.Obj {
 	o := ordjson.New()
 	o.Set("type", "text")
 	o.Set("text", ".")
@@ -168,7 +167,7 @@ func sanitizeToolChoice(p *ordjson.Obj) bool {
 	if len(names) > 0 && typ == "any" {
 		return false
 	}
-	return objDel(p, "tool_choice")
+	return p.Delete("tool_choice")
 }
 
 func objField(o *ordjson.Obj, k string) any {
@@ -194,40 +193,16 @@ func objList(o *ordjson.Obj, k string) []any {
 	return l
 }
 
-func objDel(o *ordjson.Obj, k string) bool {
-	if !o.Has(k) {
-		return false
-	}
-	o.Delete(k)
-	return true
-}
-
-// firstParty reports whether the endpoint that ultimately receives the
-// request is Anthropic's own API. The adapter's translator route fronts a
-// loopback translator, so its route spec's upstream names the real endpoint;
-// a shim started without a route uses its own Target.
-func (s *Server) firstParty() bool {
-	target := s.Target
-	if s.Routes != nil && s.Routes.upstream != "" {
-		target = s.Routes.upstream
-	}
-	u, err := url.Parse(target)
-	if err != nil {
-		return false
-	}
-	return netroute.IsFirstPartyHost(u.Hostname())
-}
-
 // dropServerTools rewrites body without its Anthropic server tools when a
 // non-first-party target would refuse them. The fast span scan leaves every
 // ordinary body byte-identical and parsed no extra time.
-func (s *Server) dropServerTools(body []byte, d *doc) ([]byte, *doc) {
+func dropServerTools(body []byte, d *doc, keepAdvisor bool) ([]byte, *doc) {
 	if !serverToolBodyNeedsDrop(body, d) {
 		return body, d
 	}
 	v, err := ordjson.Parse(body)
 	p, ok := v.(*ordjson.Obj)
-	if err != nil || !ok || !dropServerToolsObj(p, s.KeepAdvisor) {
+	if err != nil || !ok || !dropServerToolsObj(p, keepAdvisor) {
 		return body, d
 	}
 	out := ordjson.Marshal(p, false)
@@ -242,40 +217,51 @@ func serverToolBodyNeedsDrop(b []byte, d *doc) bool {
 		return false
 	}
 	if tsp, ok := lastMember(d.ms, "tools"); ok && b[tsp.Start] == '[' {
-		decls, _ := Array(b, tsp.Start)
+		decls := Array(b, tsp.Start)
 		for _, sp := range decls {
 			if serverToolSpan(b, sp) {
 				return true
 			}
 		}
 	}
+	return messagesHaveServerTool(b, d)
+}
+
+func messagesHaveServerTool(b []byte, d *doc) bool {
 	msp, ok := lastMember(d.ms, "messages")
 	if !ok || b[msp.Start] != '[' {
 		return false
 	}
-	msgs, _ := Array(b, msp.Start)
+	msgs := Array(b, msp.Start)
 	for _, msg := range msgs {
-		if b[msg.Start] != '{' {
+		if msgHasServerToolBlock(b, msg) {
+			return true
+		}
+	}
+	return false
+}
+
+func msgHasServerToolBlock(b []byte, msg Span) bool {
+	if b[msg.Start] != '{' {
+		return false
+	}
+	ms := Object(b, msg.Start)
+	csp, ok := lastMember(ms, "content")
+	if !ok || b[csp.Start] != '[' {
+		return false
+	}
+	blocks := Array(b, csp.Start)
+	for _, blk := range blocks {
+		if b[blk.Start] != '{' {
 			continue
 		}
-		ms, _ := Object(b, msg.Start)
-		csp, ok := lastMember(ms, "content")
-		if !ok || b[csp.Start] != '[' {
+		bms := Object(b, blk.Start)
+		bsp, ok := lastMember(bms, "type")
+		if !ok {
 			continue
 		}
-		blocks, _ := Array(b, csp.Start)
-		for _, blk := range blocks {
-			if b[blk.Start] != '{' {
-				continue
-			}
-			bms, _ := Object(b, blk.Start)
-			bsp, ok := lastMember(bms, "type")
-			if !ok {
-				continue
-			}
-			if typ, ok := str(b, bsp); ok && serverToolBlockType(typ) {
-				return true
-			}
+		if typ, ok := str(b, bsp); ok && serverToolBlockType(typ) {
+			return true
 		}
 	}
 	return false
@@ -287,7 +273,7 @@ func serverToolSpan(b []byte, sp Span) bool {
 	if b[sp.Start] != '{' {
 		return false
 	}
-	ms, _ := Object(b, sp.Start)
+	ms := Object(b, sp.Start)
 	if isp, ok := lastMember(ms, "input_schema"); ok && !isJSONNull(b, isp) {
 		return false
 	}

@@ -8,7 +8,9 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/budget"
+	pidstate "github.com/akleizor/ccmorph/util/proc"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // bannerVersion is the line `cliproxyapi -h` prints (exit 0 on 7.2.x and 8.0.x
@@ -23,20 +25,26 @@ var bannerVersion = regexp.MustCompile(`CLIProxyAPI Version: v?(\d+)\.(\d+)\.(\d
 // bound: a positive number of seconds that fits a duration; anything else
 // keeps the default. Parsing and the range check are EnvSeconds' (#770).
 func bannerReadLimit() time.Duration {
-	if limit, err := util.EnvSeconds(os.Getenv, "CCMORPH_BRIDGE_BANNER_TIMEOUT", 5); err == nil {
+	if limit, err := wire.EnvSeconds(os.Getenv, "CCMORPH_BRIDGE_BANNER_TIMEOUT", 5); err == nil {
 		return limit
 	}
 	return 5 * time.Second
 }
 
 // ClipBanner is a cliproxyapi binary's `-h` output, or "" when it cannot run.
-// The read is bounded so a hung binary cannot hold the caller.
-func ClipBanner(path string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), bannerReadLimit())
+// The read is bound to both ctx and bannerReadLimit, and the banner child runs
+// in its own process group so signal cancellation stops it and any descendant
+// before returning.
+func ClipBanner(ctx context.Context, path string) string {
+	ctx, cancel := context.WithTimeout(ctx, bannerReadLimit())
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, "-h")
-	cmd.Env = util.WithoutTicketBudget(cmd.Environ())
+	pidstate.IsolateGracefulCmd(cmd, time.Second)
+	cmd.Env = budget.WithoutTicketBudget(cmd.Environ())
 	out, _ := cmd.CombinedOutput()
+	if cmd.Process != nil {
+		pidstate.DrainGroup(cmd.Process.Pid, 0)
+	}
 	return string(out)
 }
 

@@ -64,9 +64,9 @@ type retrying struct {
 func newRetrying(t *testing.T, target string) *retrying {
 	r := &retrying{t: t}
 	r.s = NewServer(target)
-	r.s.RetryTransport = true
-	r.s.Breaker = &Breaker{clock: func() float64 { return r.now }}
-	r.s.Sleep = func(d time.Duration) { r.delays = append(r.delays, d) }
+	r.s.policy.RetryTransport = true
+	r.s.policy.Breaker = &Breaker{clock: func() float64 { return r.now }}
+	r.s.transport.Sleep = func(d time.Duration) { r.delays = append(r.delays, d) }
 	srv := httptest.NewServer(r.s)
 	t.Cleanup(srv.Close)
 	r.url = srv.URL
@@ -113,7 +113,7 @@ func TestTransportRetryHonorsShouldRetryFalseAnd402(t *testing.T) {
 			}))
 			defer up.Close()
 			r := newRetrying(t, up.URL)
-			r.s.RetryTransport = tc.retry
+			r.s.policy.RetryTransport = tc.retry
 			resp := post(t, r.url, "/v1/messages", retryBody)
 			defer resp.Body.Close()
 			if resp.StatusCode != tc.status {
@@ -147,7 +147,7 @@ func TestTransportRetry(t *testing.T) {
 			srv := httptest.NewServer(up)
 			defer srv.Close()
 			r := newRetrying(t, srv.URL)
-			r.s.RetryTransport = tc.retry
+			r.s.policy.RetryTransport = tc.retry
 			if status, _ := r.post(); status != tc.status {
 				t.Fatalf("status %d", status)
 			}
@@ -182,7 +182,7 @@ func (timeoutErr) Temporary() bool { return true }
 // would stack that wait three times and push the failures out of the breaker's window.
 func TestConnectStallIsNotRetried(t *testing.T) {
 	r := newRetrying(t, "http://127.0.0.1:1")
-	r.s.loopback.Transport.(*http.Transport).DialContext = func(context.Context, string, string) (net.Conn, error) {
+	r.s.transport.loopback.Transport.(*http.Transport).DialContext = func(context.Context, string, string) (net.Conn, error) {
 		return nil, &net.OpError{Op: "dial", Err: timeoutErr{}}
 	}
 	if status, _ := r.post(); status != 502 || len(r.delays) != 0 {
@@ -194,8 +194,8 @@ func TestRetryDelayIsJitteredAndBounded(t *testing.T) {
 	s := NewServer("")
 	distinct := map[time.Duration]bool{}
 	for i := 0; i < 20; i++ {
-		d := s.retryDelay(2)
-		if d < 0 || d > 2*s.RetryBase {
+		d := retryDelay(s.transport.RetryBase, 2)
+		if d < 0 || d > 2*s.transport.RetryBase {
 			t.Fatal(d)
 		}
 		distinct[d] = true

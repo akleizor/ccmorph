@@ -4,14 +4,12 @@ import (
 	"fmt"
 
 	"github.com/akleizor/ccmorph/profile"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
 )
 
 // Profile is the non-secret projection of one ccmorph profile conf that
-// Remote Control reads. It carries only the fields the add-on's decisions
-// need: the profile type, its model, its bridge provider and the provider
-// driver's core-stamp capability. Credentials (api_key, token) are never
-// fields here and can never be projected through any exported value.
+// Remote Control reads: the profile type, model, bridge provider and the
+// provider driver's core-stamp capability. It does not expose credentials.
 type Profile struct {
 	Type              string
 	Model             string
@@ -37,7 +35,7 @@ func (e *ProfileError) Error() string {
 // ReadProfile reads stateDir/<name>.conf through the launch's own reader
 // (profile.Read) without securing or writing it, and projects only its
 // non-secret fields. BridgeCoreStamped is derived from the validated provider
-// through util.BridgeDriverForIn, matching the provider driver's core-stamp
+// through bridge.BridgeDriverForIn, matching the provider driver's core-stamp
 // capability; it is false for every non-provider profile. A refusal is always
 // a *ProfileError, never the reader's own message.
 func ReadProfile(stateDir, name string) (Profile, error) {
@@ -51,17 +49,15 @@ func ReadProfile(stateDir, name string) (Profile, error) {
 		Provider: conf["provider"],
 	}
 	if p.Type == "provider" {
-		p.BridgeCoreStamped = util.BridgeDriverForIn(stateDir, p.Provider).CoreStamped
+		p.BridgeCoreStamped = bridge.BridgeDriverForIn(stateDir, p.Provider).CoreStamped
 	}
 	return p, nil
 }
 
 // LookupProfile is ReadProfile for callers that must not fail on a damaged or
 // unreadable conf (GH-845). A refused profile yields the zero Profile and the
-// cause is handed to report as one "ccmorph-rc: ..." line, matching the
-// add-on's nonfatal profile_fields reader; the refused conf is never modified
-// and no credential value can appear in the cause. A nil report discards the
-// line.
+// cause is handed to report as one "ccmorph-rc: ..." line with no credential
+// values. The refused conf is not modified. A nil report discards the line.
 func LookupProfile(stateDir, name string, report func(string)) Profile {
 	p, err := ReadProfile(stateDir, name)
 	if err != nil {

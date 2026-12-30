@@ -22,7 +22,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/ordjson"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 func TestCanonMatchesPythonDumps(t *testing.T) {
@@ -43,7 +43,7 @@ func TestCanonMatchesPythonDumps(t *testing.T) {
 }
 
 func TestLoneSurrogateFallsBackToAscii(t *testing.T) {
-	got, ok := encodeBody([]byte(`{"a":"\ud800 é"}`), nil, false)
+	got, ok := encodeBody([]byte(`{"a":"\ud800 é"}`), nil)
 	if !ok || string(got) != `{"a":"\ud800 \u00e9"}` {
 		t.Fatalf("got %s %v", got, ok)
 	}
@@ -64,7 +64,7 @@ func TestUnquoteOfATruncatedEscapeKeepsThePrefix(t *testing.T) {
 // rewrote survives a rewrite by the other rewriter byte for byte.
 func TestLoneSurrogateRoundTripsThroughBothRewriters(t *testing.T) {
 	orig := []byte(`{"a":"\ud800 é"}`)
-	rewritten, ok := encodeBody(orig, nil, false)
+	rewritten, ok := encodeBody(orig, nil)
 	if !ok {
 		t.Fatal("canon refused the body")
 	}
@@ -132,7 +132,7 @@ func TestRewriteIDsUniqueAndNested(t *testing.T) {
 		!strings.Contains(out, `"id": "in_1"`) || !strings.Contains(out, `"id": "keep"`) {
 		t.Fatalf("%s", out)
 	}
-	s.PreserveIDs = true
+	s.policy.PreserveIDs = true
 	if got := rewritten(t, s, in, "", true); got != in {
 		t.Fatalf("preserve: %s", got)
 	}
@@ -146,7 +146,7 @@ func TestEmptyThinkingRemovedFromJSON(t *testing.T) {
 
 func emptyThinkingRemovedFromJSON(t *testing.T, preserve bool) {
 	s := NewServer("http://x")
-	s.PreserveIDs = preserve
+	s.policy.PreserveIDs = preserve
 	for name, tc := range map[string]struct{ in, want string }{
 		"empty dropped":                       {`{"content":[{"type":"thinking","thinking":""},{"type":"text","text":"a"}]}`, `{"content":[{"type":"text","text":"a"}]}`},
 		"missing text":                        {`{"content":[{"type":"thinking"},{"type":"text","text":"a"}]}`, `{"content":[{"type":"text","text":"a"}]}`},
@@ -315,7 +315,7 @@ func TestTaskTags(t *testing.T) {
 	if g := tagsOf(h); g.session != nil {
 		t.Errorf("the request's own key must never become a session: %v", *g.session)
 	}
-	if util.ValidTaskTag("x\n") {
+	if wire.ValidTaskTag("x\n") {
 		t.Fatal("$ must not match before a trailing newline")
 	}
 }
@@ -363,7 +363,7 @@ func TestBreaker(t *testing.T) {
 
 func TestDeviceIDSwap(t *testing.T) {
 	s := NewServer("http://x")
-	s.RandomDeviceID = true
+	s.policy.RandomDeviceID = true
 	user := `{"device_id":"` + strings.Repeat("d", 64) + `","account_uuid":"","session_id":"sess-1"}`
 	quoted, _ := jsontext.AppendQuote(nil, user)
 	body := []byte(`{"model":"m","metadata":{"user_id":` + string(quoted) + `},"x":"粵"}`)
@@ -448,7 +448,7 @@ func TestRelayParsesEachBodyVersionOnce(t *testing.T) {
 	s := NewServer("http://up.invalid")
 	// No listener: the upstream answers in-process, and the client request
 	// goes through the handler directly.
-	s.remote = &http.Client{Transport: roundTrip(func(*http.Request) *http.Response {
+	s.transport.remote = &http.Client{Transport: roundTrip(func(*http.Request) *http.Response {
 		const body = `{"id":"msg_x","model":"m","usage":{"input_tokens":1}}`
 		return &http.Response{StatusCode: 200, Status: "200 OK",
 			Header:        http.Header{"Content-Type": []string{"application/json"}},
@@ -458,13 +458,13 @@ func TestRelayParsesEachBodyVersionOnce(t *testing.T) {
 	sum := sha256.Sum256([]byte("k"))
 	spec := `{"profile":"p","identity":"i","upstream":"http://up.invalid","timeout":1,"key_sha256":"` +
 		hex.EncodeToString(sum[:]) + `","model_map":{"m":"routed-target"}}`
-	routes, err := newModelRoutes(spec, s.remote)
+	routes, err := newModelRoutes(spec, s.transport.remote)
 	if err != nil {
 		t.Fatal(err)
 	}
 	routes.usage.prices = nil // no price book: this test writes rows only
 	s.Routes = routes
-	s.RandomDeviceID = true
+	s.policy.RandomDeviceID = true
 	s.mask = testMasker(t, "")
 
 	// Count the parses of this request's bytes: every version carries the
@@ -522,7 +522,7 @@ func TestRelayNeverRescansAnUnchangedVersion(t *testing.T) {
 			stateHome(t)
 			s := NewServer("http://up.invalid")
 			var got []byte
-			s.remote = &http.Client{Transport: roundTrip(func(r *http.Request) *http.Response {
+			s.transport.remote = &http.Client{Transport: roundTrip(func(r *http.Request) *http.Response {
 				if r.URL.Path == "/v1/messages" {
 					got, _ = io.ReadAll(r.Body)
 				}
@@ -536,7 +536,7 @@ func TestRelayNeverRescansAnUnchangedVersion(t *testing.T) {
 				sum := sha256.Sum256([]byte("k"))
 				spec := `{"profile":"p","identity":"i","upstream":"http://up.invalid","timeout":1,"key_sha256":"` +
 					hex.EncodeToString(sum[:]) + `","model_map":{"m":"routed-target"}}`
-				routes, err := newModelRoutes(spec, s.remote)
+				routes, err := newModelRoutes(spec, s.transport.remote)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -634,11 +634,11 @@ func TestEmptyThinkingStream(t *testing.T) {
 	if strings.ReplaceAll(strings.ReplaceAll(got, ` {"type"`, `{"type"`), `data:`, `data: `) != strings.ReplaceAll(strings.ReplaceAll(want, ` {"type"`, `{"type"`), `data:`, `data: `) {
 		t.Fatalf("got %q\nwant %q", got, want)
 	}
-	s.PreserveIDs = true
+	s.policy.PreserveIDs = true
 	if got := streamThrough(t, s, up, nil, ""); strings.ReplaceAll(strings.ReplaceAll(got, ` {"type"`, `{"type"`), `data:`, `data: `) != strings.ReplaceAll(strings.ReplaceAll(want, ` {"type"`, `{"type"`), `data:`, `data: `) {
 		t.Fatalf("preserved ids: %q", got)
 	}
-	s.PreserveIDs = false
+	s.policy.PreserveIDs = false
 	// no thinking at all: relayed unchanged
 	if plain := start(0, `{"type":"text","text":""}`) + stop(0); streamThrough(t, s, plain, nil, "") != plain {
 		t.Fatal("a stream without thinking changed")
@@ -657,7 +657,7 @@ func TestEmptyThinkingStream(t *testing.T) {
 
 func TestTrailingEmptyThinkingAfterText(t *testing.T) {
 	s := NewServer("http://x")
-	s.PreserveIDs = true
+	s.policy.PreserveIDs = true
 
 	// JSON path
 	for name, tc := range map[string]struct{ in, want string }{
@@ -946,7 +946,7 @@ func TestTerminalEventEndsTheReplyWithoutWaiting(t *testing.T) {
 			defer srv.Close()
 			defer close(release)
 			s := NewServer(srv.URL)
-			s.Stall = 5 * time.Second
+			s.transport.Stall = 5 * time.Second
 			s.setClients()
 			front := httptest.NewServer(s)
 			defer front.Close()
@@ -1038,7 +1038,7 @@ func TestTerminalEventEndsTheMaskedReplyWithoutWaiting(t *testing.T) {
 		rq := &request{w: w, rc: http.NewResponseController(w)}
 		ended := make(chan error, 1)
 		go func() {
-			readErr, writeErr := NewServer("").relayStream(rq, src, nil, strp("m"), "")
+			readErr, writeErr := (&relayFlow{s: NewServer(""), rq: rq, relayRequest: relayRequest{requested: strp("m")}}).relayStream(src, nil)
 			ended <- errors.Join(readErr, writeErr)
 		}()
 		select {
@@ -1113,7 +1113,7 @@ func TestStallEndsStreamWithErrorEvent(t *testing.T) {
 	}))
 	defer srv.Close()
 	s := NewServer(srv.URL)
-	s.Stall = 200 * time.Millisecond
+	s.transport.Stall = 200 * time.Millisecond
 	s.setClients()
 	front := httptest.NewServer(s)
 	defer front.Close()
@@ -1133,7 +1133,7 @@ func TestSilentUpstreamAnswers504(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { time.Sleep(500 * time.Millisecond) }))
 	defer srv.Close()
 	s := NewServer(srv.URL)
-	s.Stall = 200 * time.Millisecond
+	s.transport.Stall = 200 * time.Millisecond
 	s.setClients()
 	front := httptest.NewServer(s)
 	defer front.Close()
@@ -1147,7 +1147,7 @@ func TestSilentUpstreamAnswers504(t *testing.T) {
 
 func front(t *testing.T, s *Server) string {
 	t.Helper()
-	s.Sleep = func(time.Duration) {}
+	s.transport.Sleep = func(time.Duration) {}
 	srv := httptest.NewServer(s)
 	t.Cleanup(srv.Close)
 	return srv.URL
@@ -1215,11 +1215,11 @@ func TestTransportRetryAndBreaker(t *testing.T) {
 	}))
 	defer up.Close()
 	s := NewServer(up.URL)
-	s.RetryTransport = true
-	s.Breaker = NewBreaker()
+	s.policy.RetryTransport = true
+	s.policy.Breaker = NewBreaker()
 	var delays []time.Duration
 	url := front(t, s)
-	s.Sleep = func(d time.Duration) { delays = append(delays, d) }
+	s.transport.Sleep = func(d time.Duration) { delays = append(delays, d) }
 	for i := 0; i < breakerFailures; i++ {
 		if r := post(t, url, "/v1/messages", "{}"); r.StatusCode != 503 {
 			t.Fatal(r.StatusCode)
@@ -1229,7 +1229,7 @@ func TestTransportRetryAndBreaker(t *testing.T) {
 		t.Fatal(calls, delays)
 	}
 	for i, d := range delays {
-		if i%2 == 0 && d > s.RetryBase || i%2 == 1 && d > 2*s.RetryBase {
+		if i%2 == 0 && d > s.transport.RetryBase || i%2 == 1 && d > 2*s.transport.RetryBase {
 			t.Fatal("full jitter bound", d)
 		}
 	}
@@ -1305,7 +1305,7 @@ func TestShimSkipsDoubleModelMapWhenEdgeAlreadyMapped(t *testing.T) {
 	s := NewServer("http://up.invalid")
 	var gotBody []byte
 	var gotHdr http.Header
-	s.remote = &http.Client{Transport: roundTrip(func(r *http.Request) *http.Response {
+	s.transport.remote = &http.Client{Transport: roundTrip(func(r *http.Request) *http.Response {
 		if r.URL.Path == "/v1/messages" {
 			gotBody, _ = io.ReadAll(r.Body)
 			gotHdr = r.Header.Clone()
@@ -1321,7 +1321,7 @@ func TestShimSkipsDoubleModelMapWhenEdgeAlreadyMapped(t *testing.T) {
 	sum := sha256.Sum256([]byte("k"))
 	spec := `{"profile":"p","identity":"i","upstream":"http://up.invalid","timeout":1,"key_sha256":"` +
 		hex.EncodeToString(sum[:]) + `","model_map":{"a":"b","b":"c","x":"y","y":"x"}}`
-	routes, err := newModelRoutes(spec, s.remote)
+	routes, err := newModelRoutes(spec, s.transport.remote)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1444,8 +1444,10 @@ func TestSidecarLifecycleAndModes(t *testing.T) {
 	if len(got) != 1 || !strings.Contains(got[0], `"complete":true`) || !strings.Contains(got[0], `"usage":{"input_tokens":11,"output_tokens":42}`) {
 		t.Fatal(got)
 	}
-	if st, _ := os.Stat(dir); st.Mode().Perm() != 0o700 {
-		t.Fatal(st.Mode())
+	for _, d := range []string{filepath.Dir(dir), dir} {
+		if st, _ := os.Stat(d); st.Mode().Perm() != 0o700 {
+			t.Fatalf("%s mode = %04o, want 0700", d, st.Mode().Perm())
+		}
 	}
 	files := rowFilesOf(dir)
 	if st, _ := os.Stat(files[0]); st.Mode().Perm() != 0o600 {
@@ -1507,7 +1509,9 @@ func TestNonStreamResponseRowAndUnwritableState(t *testing.T) {
 func TestOutcomeAndReport(t *testing.T) {
 	state := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", state)
-	recordOutcome("issue-42", "accepted")
+	if err := recordOutcome("issue-42", "accepted"); err != nil {
+		t.Fatal(err)
+	}
 	b, _ := os.ReadFile(filepath.Join(state, "ccmorph", "outcomes.jsonl"))
 	if !regexp.MustCompile(`^\{"task":"issue-42","outcome":"accepted","timestamp":"[^"]+\+00:00"\}\n$`).Match(b) {
 		t.Fatal(string(b))
@@ -1522,6 +1526,18 @@ func TestOutcomeAndReport(t *testing.T) {
 	}
 }
 
+func TestRecordOutcomeRefusesUnwritableLog(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	logPath := filepath.Join(state, "ccmorph", "outcomes.jsonl")
+	if err := os.MkdirAll(logPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordOutcome("issue-42", "accepted"); err == nil || !strings.Contains(err.Error(), logPath) {
+		t.Fatalf("recordOutcome error = %v, want refusal naming %s", err, logPath)
+	}
+}
+
 func parseTimeRow(line string) bool {
 	d := parseDoc([]byte(line))
 	if d == nil {
@@ -1529,7 +1545,7 @@ func parseTimeRow(line string) bool {
 	}
 	task, _ := d.str("task")
 	outcome, _ := d.str("outcome")
-	return util.ValidTaskTag(task) && (outcome == "accepted")
+	return wire.ValidTaskTag(task) && (outcome == "accepted")
 }
 
 func TestParseTime(t *testing.T) {
@@ -1555,7 +1571,7 @@ func catalogueServer(t *testing.T, body string, hits *int) *Catalogue {
 		w.Write([]byte(body))
 	}))
 	t.Cleanup(up.Close)
-	return newCatalogue(up.URL, "", NewServer("").remote)
+	return newCatalogue(up.URL, "", NewServer("").transport.remote)
 }
 
 func TestCatalogueEndpointsAndTTL(t *testing.T) {
@@ -1611,7 +1627,7 @@ func TestCatalogueUsesTheProxyForRemoteTargets(t *testing.T) {
 	// ProxyFromEnvironment reads the environment once per process, so assert the
 	// wiring: the catalogue client honours it, the loopback client never does.
 	s := NewServer("")
-	if s.remote.Transport.(*http.Transport).Proxy == nil || s.loopback.Transport.(*http.Transport).Proxy != nil {
+	if s.transport.remote.Transport.(*http.Transport).Proxy == nil || s.transport.loopback.Transport.(*http.Transport).Proxy != nil {
 		t.Fatal("remote must honour the proxy environment, loopback must not")
 	}
 }

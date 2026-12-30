@@ -13,7 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
+	"github.com/akleizor/ccmorph/util/daemonclient"
 )
 
 func startTestSleepChild(t *testing.T) int {
@@ -96,8 +99,30 @@ func TestCurrentCorePathPrefersLibexecCore(t *testing.T) {
 		want = core
 	}
 	l := &launcher{libexec: libexec}
-	if got := l.currentCorePath(); got != want {
+	if got := l.verbs().currentCorePath(); got != want {
 		t.Fatalf("currentCorePath() = %q, want %q", got, want)
+	}
+}
+
+func TestLiveSessionFlatJSON(t *testing.T) {
+	t.Parallel()
+	session := LiveSession{SessionID: "session", Details: SessionDetails{Name: "<relay & tools>"}}
+	var out strings.Builder
+	enc := json.NewEncoder(&out)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(session); err != nil {
+		t.Fatal(err)
+	}
+	const want = `{"session_id":"session","relay_pid":0,"claude_pid":0,"profile":"","outdated":false,"can_reload":false,"private":false,"name":"<relay & tools>"}`
+	if got := strings.TrimSpace(out.String()); got != want {
+		t.Errorf("encoded session = %s, want %s", got, want)
+	}
+	var decoded LiveSession
+	if err := json.Unmarshal([]byte(want), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.SessionID != session.SessionID || decoded.Details != session.Details {
+		t.Errorf("decoded session = %+v, want %+v", decoded, session)
 	}
 }
 
@@ -119,7 +144,7 @@ func TestSessionsListsLiveAndEnrichesClaudeState(t *testing.T) {
 
 	l := &launcher{dir: dir, profileDirs: profiles, version: "0.6.64"}
 	relayID := strconv.Itoa(os.Getpid()) + ".1798341214_000001.42"
-	l.writeSessionRecord(sessionRecord{
+	l.verbs().writeSessionRecord(sessionRecord{
 		RelayID:   relayID,
 		RelayPID:  os.Getpid(),
 		ClaudePID: childPID,
@@ -131,7 +156,7 @@ func TestSessionsListsLiveAndEnrichesClaudeState(t *testing.T) {
 		StartedAt: 1798341214,
 	})
 
-	out, rc := captureStdout(t, func() int { return l.sessions([]string{"--json"}) })
+	out, rc := captureStdout(t, func() int { return l.verbs().sessions([]string{"--json"}) })
 	if rc != 0 {
 		t.Fatalf("sessions --json rc = %d", rc)
 	}
@@ -149,14 +174,14 @@ func TestSessionsListsLiveAndEnrichesClaudeState(t *testing.T) {
 	if s.SessionID != "sess-live-1" || s.RelayID != relayID || s.ClaudePID != childPID {
 		t.Errorf("unexpected identity: %+v", s)
 	}
-	if !s.Outdated || !s.CanReload || s.Status != "idle" || s.Name != "Refactor relay" {
+	if !s.Outdated || !s.CanReload || s.Details.Status != "idle" || s.Details.Name != "Refactor relay" {
 		t.Errorf("unexpected metadata: %+v", s)
 	}
 	if !slices.Equal(s.Flags, []string{"--dangerously-skip-permissions"}) {
 		t.Errorf("flags = %v", s.Flags)
 	}
 
-	human, rc := captureStdout(t, func() int { return l.sessions(nil) })
+	human, rc := captureStdout(t, func() int { return l.verbs().sessions(nil) })
 	if rc != 0 || !strings.Contains(human, "(outdated)") || !strings.Contains(human, "Refactor relay") {
 		t.Errorf("human output rc=%d out=%q", rc, human)
 	}
@@ -171,7 +196,7 @@ func TestReloadAtomicGuardsAndSignal(t *testing.T) {
 	cfgDir := filepath.Join(profiles, "work")
 	l := &launcher{dir: dir, profileDirs: profiles, version: "0.6.64"}
 	relayID := strconv.Itoa(os.Getpid()) + ".1798341214_000002.99"
-	l.writeSessionRecord(sessionRecord{
+	l.verbs().writeSessionRecord(sessionRecord{
 		RelayID:   relayID,
 		RelayPID:  os.Getpid(),
 		ClaudePID: childPID,
@@ -196,7 +221,7 @@ func TestReloadAtomicGuardsAndSignal(t *testing.T) {
 	}
 
 	// 2. Private session refused.
-	l.writeSessionRecord(sessionRecord{
+	l.verbs().writeSessionRecord(sessionRecord{
 		RelayID:   relayID,
 		RelayPID:  os.Getpid(),
 		ClaudePID: childPID,
@@ -216,7 +241,7 @@ func TestReloadAtomicGuardsAndSignal(t *testing.T) {
 	}
 
 	// 3. Idle non-private session succeeds: writes reload=1 relay and signals Claude PID.
-	l.writeSessionRecord(sessionRecord{
+	l.verbs().writeSessionRecord(sessionRecord{
 		RelayID:   relayID,
 		RelayPID:  os.Getpid(),
 		ClaudePID: childPID,
@@ -242,7 +267,7 @@ func TestReloadAtomicGuardsAndSignal(t *testing.T) {
 	if killedPID != childPID || killedSig != syscall.SIGTERM {
 		t.Errorf("kill = (%d, %v), want (%d, SIGTERM)", killedPID, killedSig, childPID)
 	}
-	rs, err := util.ReadRelay(relayFile)
+	rs, err := ops.ReadRelay(relayFile)
 	if err != nil {
 		t.Fatalf("ReadRelay: %v", err)
 	}
@@ -277,7 +302,7 @@ func TestExecInstalledBuildsCleanEnvAndArgv(t *testing.T) {
 	t.Setenv("KEEP_ME", "yes")
 
 	l := &launcher{libDir: "/opt/homebrew/Cellar/ccmorph/0.6.63/lib"}
-	err := l.execInstalled(&relayNext{
+	err := execInstalled(l.libDir, &relayNext{
 		profile: "work",
 		session: "sid-1",
 		args:    []string{"--dangerously-skip-permissions", "--resume", "sid-1"},
@@ -324,7 +349,7 @@ func TestGCStaleSweepsDeadSessionRecords(t *testing.T) {
 	}
 	_ = os.Chtimes(live, oldTime, oldTime)
 
-	util.GCStale(state, profiles, tmp)
+	util.GCStale(state, profiles, tmp, nil)
 	if _, err := os.Stat(dead); !os.IsNotExist(err) {
 		t.Errorf("dead session record was not reaped")
 	}
@@ -338,10 +363,10 @@ func TestGCStaleSweepsDeadSessionRecords(t *testing.T) {
 // probe, not a previous test's fake — a test may call this more than once.
 var realProbeDaemon = probeDaemon
 
-func withProbeDaemon(t *testing.T, h util.DaemonHealth, err error) {
+func withProbeDaemon(t *testing.T, h daemonclient.DaemonHealth, err error) {
 	t.Helper()
 	t.Cleanup(func() { probeDaemon = realProbeDaemon })
-	probeDaemon = func(string) (util.DaemonHealth, error) { return h, err }
+	probeDaemon = func(string) (daemonclient.DaemonHealth, error) { return h, err }
 }
 
 func TestSessionsShowsDaemonVersionAndOutdatedMarker(t *testing.T) {
@@ -351,7 +376,7 @@ func TestSessionsShowsDaemonVersionAndOutdatedMarker(t *testing.T) {
 
 	read := func() SessionsReport {
 		t.Helper()
-		out, rc := captureStdout(t, func() int { return l.sessions([]string{"--json"}) })
+		out, rc := captureStdout(t, func() int { return l.verbs().sessions([]string{"--json"}) })
 		if rc != 0 {
 			t.Fatalf("sessions --json rc = %d", rc)
 		}
@@ -363,8 +388,8 @@ func TestSessionsShowsDaemonVersionAndOutdatedMarker(t *testing.T) {
 	}
 
 	// A current daemon: version and binary shown, no outdated marker.
-	withProbeDaemon(t, util.DaemonHealth{
-		PID: 4242, Version: Version, Binary: util.CurrentCoreIdentity(),
+	withProbeDaemon(t, daemonclient.DaemonHealth{
+		PID: 4242, Version: Version, Binary: bridge.CurrentCoreIdentity(Version),
 	}, nil)
 	report := read()
 	if !report.Daemon.Running {
@@ -373,13 +398,13 @@ func TestSessionsShowsDaemonVersionAndOutdatedMarker(t *testing.T) {
 	if report.Daemon.Version != Version {
 		t.Errorf("daemon version = %q, want %q", report.Daemon.Version, Version)
 	}
-	if report.Daemon.Binary != util.CurrentCoreIdentity() {
-		t.Errorf("daemon binary = %q, want %q", report.Daemon.Binary, util.CurrentCoreIdentity())
+	if report.Daemon.Binary != bridge.CurrentCoreIdentity(Version) {
+		t.Errorf("daemon binary = %q, want %q", report.Daemon.Binary, bridge.CurrentCoreIdentity(Version))
 	}
 	if report.Daemon.Outdated {
 		t.Errorf("an up-to-date daemon must not be marked outdated: %+v", report.Daemon)
 	}
-	human, rc := captureStdout(t, func() int { return l.sessions(nil) })
+	human, rc := captureStdout(t, func() int { return l.verbs().sessions(nil) })
 	if rc != 0 {
 		t.Fatalf("sessions rc = %d", rc)
 	}
@@ -392,36 +417,84 @@ func TestSessionsShowsDaemonVersionAndOutdatedMarker(t *testing.T) {
 
 	// The daemon says its own on-disk binary replaced it: outdated in both
 	// views.
-	withProbeDaemon(t, util.DaemonHealth{
-		PID: 4242, Version: Version, Binary: util.CurrentCoreIdentity(), Outdated: true,
+	withProbeDaemon(t, daemonclient.DaemonHealth{
+		PID: 4242, Version: Version, Binary: bridge.CurrentCoreIdentity(Version), Outdated: true,
 	}, nil)
 	if report = read(); !report.Daemon.Outdated {
 		t.Errorf("stale daemon must be outdated in --json: %+v", report.Daemon)
 	}
-	human, rc = captureStdout(t, func() int { return l.sessions(nil) })
+	human, rc = captureStdout(t, func() int { return l.verbs().sessions(nil) })
 	if rc != 0 || !strings.Contains(human, "outdated") {
 		t.Errorf("stale daemon must carry the outdated marker, rc=%d out=%q", rc, human)
 	}
 
 	// An identity strictly older than this command (Cellar-style upgrade at a
 	// new path) is outdated too, even without the daemon's own flag.
-	withProbeDaemon(t, util.DaemonHealth{
-		PID: 4242, Version: Version, Binary: staleIdentity(t, util.CurrentCoreIdentity()),
+	withProbeDaemon(t, daemonclient.DaemonHealth{
+		PID: 4242, Version: Version, Binary: staleIdentity(t, bridge.CurrentCoreIdentity(Version)),
 	}, nil)
 	if report = read(); !report.Daemon.Outdated {
 		t.Errorf("daemon older than this command must be outdated in --json: %+v", report.Daemon)
 	}
-	human, rc = captureStdout(t, func() int { return l.sessions(nil) })
+	human, rc = captureStdout(t, func() int { return l.verbs().sessions(nil) })
 	if rc != 0 || !strings.Contains(human, "outdated") {
 		t.Errorf("daemon older than this command must carry the marker, rc=%d out=%q", rc, human)
 	}
 }
 
+func TestSessionsRejectsUnreadableRegistry(t *testing.T) {
+	for _, tc := range []struct{ path, kind, reason string }{
+		{"sessions", "mode-000", "permission denied"},
+		{"sessions/record.json", "mode-000", "permission denied"},
+		{"sessions/record.json", "fifo", "not a regular file"},
+		{"sessions/record.json", "malformed", "decode"},
+	} {
+		t.Run(tc.path+"/"+tc.kind, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			l := testLauncher(t)
+			path := filepath.Join(l.dir, tc.path)
+			if err := os.Mkdir(filepath.Join(l.dir, "sessions"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			prepareSessionRegistryBlocker(t, l.dir, path, tc.kind)
+			for _, args := range [][]string{nil, {"--json"}} {
+				stdout, stderr, rc := capturePrepareOutput(t, func() int { return l.verbs().sessions(args) })
+				if rc != 1 || stdout != "" || !strings.Contains(stderr, path) || !strings.Contains(stderr, tc.reason) {
+					t.Errorf("sessions %v: rc=%d stdout=%q stderr=%q; want error naming %s", args, rc, stdout, stderr, path)
+				}
+			}
+		})
+	}
+}
+
+func prepareSessionRegistryBlocker(t *testing.T, dir, path, kind string) {
+	t.Helper()
+	var err error
+	switch kind {
+	case "mode-000":
+		if os.Geteuid() == 0 {
+			t.Skip("root can read mode-000 paths")
+		}
+		if filepath.Dir(path) != dir {
+			extraWrite(t, path, `{"relay_pid":1,"claude_pid":2}`, 0o600)
+		}
+		err = os.Chmod(path, 0)
+		t.Cleanup(func() { _ = os.Chmod(path, 0o700) })
+	case "fifo":
+		err = syscall.Mkfifo(path, 0o600)
+	case "malformed":
+		extraWrite(t, path, "{", 0o600)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSessionsWithoutDaemonReportsNone(t *testing.T) {
 	dir := t.TempDir()
-	withProbeDaemon(t, util.DaemonHealth{}, errors.New("connect: no such file or directory"))
+	withProbeDaemon(t, daemonclient.DaemonHealth{}, errors.New("connect: no such file or directory"))
 	l := &launcher{dir: dir, profileDirs: t.TempDir(), version: "0.6.64"}
-	out, rc := captureStdout(t, func() int { return l.sessions([]string{"--json"}) })
+	out, rc := captureStdout(t, func() int { return l.verbs().sessions([]string{"--json"}) })
 	if rc != 0 {
 		t.Fatalf("sessions --json rc = %d", rc)
 	}
@@ -432,7 +505,7 @@ func TestSessionsWithoutDaemonReportsNone(t *testing.T) {
 	if report.Daemon.Running {
 		t.Errorf("no daemon may be reported without a live socket: %+v", report.Daemon)
 	}
-	human, rc := captureStdout(t, func() int { return l.sessions(nil) })
+	human, rc := captureStdout(t, func() int { return l.verbs().sessions(nil) })
 	if rc != 0 || strings.Contains(human, "daemon:") {
 		t.Errorf("no daemon line without a daemon, rc=%d out=%q", rc, human)
 	}

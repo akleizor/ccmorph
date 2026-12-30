@@ -68,6 +68,10 @@ func CanonicalCatalogueWindow(catalogue obj, modelID, ownedBy string) *Limit {
 		}
 		// An exact match with no usable window falls through to the family tier.
 	}
+	return familyCatalogueWindow(catalogue, modelID, ownedBy)
+}
+
+func familyCatalogueWindow(catalogue obj, modelID, ownedBy string) *Limit {
 	var bestKey string
 	var best *Limit
 	for k, v := range catalogue {
@@ -105,8 +109,8 @@ func ExecDir() string {
 	return filepath.Dir(exe)
 }
 
-// ShareDir holds the bundled catalogue; a var so tests can point it elsewhere.
-var ShareDir = func() string { return filepath.Join(ExecDir(), "..", "share") }
+// shareDir holds the bundled catalogue; a var so tests can point it elsewhere.
+var shareDir = func() string { return filepath.Join(ExecDir(), "..", "share") }
 
 // Inputs caches the profile and endpoint metadata for a walk over many models.
 type Inputs struct {
@@ -219,7 +223,7 @@ func readCatalogueModels(path string) obj {
 		}
 		catalogueMemo.mu.Unlock()
 	}
-	b, err := os.ReadFile(path)
+	b, err := paths.ReadRegularFile(path)
 	if err != nil {
 		return nil
 	}
@@ -237,12 +241,12 @@ func readCatalogueModels(path string) obj {
 
 func (in *Inputs) catalogueModels() obj {
 	return in.catalogue.get(func() obj {
-		return readCatalogueModels(filepath.Join(ShareDir(), "model-catalogue.json"))
+		return readCatalogueModels(filepath.Join(shareDir(), "model-catalogue.json"))
 	})
 }
 
 func stated(row obj) (int64, bool) {
-	for _, f := range DeclaredFields {
+	for _, f := range DeclaredFields() {
 		v := row[f]
 		if n, ok := asPosInt(v); ok {
 			return n, true
@@ -258,17 +262,6 @@ type Record struct {
 	Source   string
 	Unprobed bool
 	Budget   int64
-}
-
-// JSON is the record as json.dumps prints it.
-func (r Record) JSON() string {
-	return jsonString(struct {
-		Window   int64  `json:"window"`
-		SendID   string `json:"send_id"`
-		Source   string `json:"source"`
-		Unprobed bool   `json:"unprobed,omitempty"`
-		Budget   int64  `json:"budget,omitempty"`
-	}{r.Window, r.SendID, r.Source, r.Unprobed, r.Budget})
 }
 
 // Fields is the record as "<window>\t<source>\t<budget>\t<send_id>" for the shell.

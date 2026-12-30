@@ -19,7 +19,7 @@ type servedRecord struct {
 
 func readServed(t *testing.T, e *Edge) servedRecord {
 	t.Helper()
-	b, err := os.ReadFile(e.servedPath())
+	b, err := os.ReadFile(ServedPath(e.bridge(), e.Parent))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +45,7 @@ func TestTheOutcomeIsKeptWithoutADebugLog(t *testing.T) {
 	write(t, filepath.Join(r.bridge, "sessions", "cse_pick"), []byte("gw\n"))
 	h, _ := json.Marshal(map[string]any{"upstream": r.otherU, "key": "gw-key", "tiers": map[string]string{}})
 	write(t, filepath.Join(r.bridge, "switch-gw.json"), h)
-	r.e.Take("gw")
+	r.e.handoffs.take(r.e, "gw")
 	r.post(t, msgs, headerID("cse_pick"), "", "sonnet", "x") // the pick's endpoint answers: served
 	r.expect(t, r.other, "the pick's endpoint")
 	r.post(t, msgs, headerID("cse_none"), "", "sonnet", "x") // another session on the route: asked=route, served
@@ -133,7 +133,7 @@ func TestTheOutcomeGoesWithItsProxyAndOnlyItsOwn(t *testing.T) {
 // way, and a name that is not a regular file is no history.
 func TestAFifoUnderTheOutcomeNameNeverHoldsATurn(t *testing.T) {
 	e := newServedEdge(t, "s1")
-	if err := syscall.Mkfifo(e.servedPath(), 0o600); err != nil {
+	if err := syscall.Mkfifo(ServedPath(e.bridge(), e.Parent), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan struct{})

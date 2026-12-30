@@ -149,9 +149,9 @@ func TestLoopProducerUsesResolvedModelAndEndpoint(t *testing.T) {
 	r := newEdgeRig(t, nil)
 	r.word(t, "switch-profile")
 	hold := func(upstream, key, model string) {
-		r.e.mu.Lock()
-		defer r.e.mu.Unlock()
-		r.e.handoff["switch-profile"] = endpoint{upstream: upstream, key: key, modelMap: map[string]string{"input-old": model, "input-new": "served-new"}}
+		r.e.handoffs.mu.Lock()
+		defer r.e.handoffs.mu.Unlock()
+		r.e.handoffs.handoff["switch-profile"] = endpoint{upstream: upstream, key: key, modelMap: map[string]string{"input-old": model, "input-new": "served-new"}}
 	}
 	hold(r.otherU, "old-key", "served-old")
 	r.post(t, msgs, "session", "", "input-old", "start")
@@ -206,9 +206,9 @@ func TestRecoveredPickWaitsForFallbackLoopToFinish(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			r := newEdgeRig(t, nil)
 			hold := func() {
-				r.e.mu.Lock()
-				r.e.handoff["picked"] = endpoint{upstream: r.otherU, key: "pick-key"}
-				r.e.mu.Unlock()
+				r.e.handoffs.mu.Lock()
+				r.e.handoffs.handoff["picked"] = endpoint{upstream: r.otherU, key: "pick-key"}
+				r.e.handoffs.mu.Unlock()
 			}
 			fallback := r.route
 			if name == "account rejoin" {
@@ -217,7 +217,7 @@ func TestRecoveredPickWaitsForFallbackLoopToFinish(t *testing.T) {
 			}
 			if name == "quota" {
 				hold()
-				r.e.noteBackoff("picked", "pick-model", "60", http.StatusTooManyRequests)
+				r.e.backoff.noteAndLog("picked", "pick-model", "60", http.StatusTooManyRequests, r.e.now(), r.e.logf)
 			}
 			marked := stagePick(t, r.e.AgentsDir(), "session", "do work", Pick{Word: "picked", Model: "pick-model"})
 			r.post(t, msgs, "session", "worker", "fallback-model", marked)
@@ -226,9 +226,7 @@ func TestRecoveredPickWaitsForFallbackLoopToFinish(t *testing.T) {
 				t.Fatalf("wrong fallback producer: %+v", g)
 			}
 			hold()
-			r.e.mu.Lock()
-			r.e.clearBackoffLocked("picked")
-			r.e.mu.Unlock()
+			r.e.backoff.clear("picked")
 			r.send(t, msgs, "session", "worker", loopBody(false), nil)
 			if g := r.expect(t, fallback, "fallback's tool result"); g.body["model"] != "fallback-model" {
 				t.Fatal(g.body)
@@ -246,9 +244,9 @@ func TestRejectedRouteDoesNotReplacePin(t *testing.T) {
 	r.post(t, msgs, "session", "", "original", "start")
 	r.expect(t, r.route, "original producer")
 	r.word(t, "invalid-profile")
-	r.e.mu.Lock()
-	r.e.handoff["invalid-profile"] = endpoint{upstream: "file:///not-an-http-endpoint"}
-	r.e.mu.Unlock()
+	r.e.handoffs.mu.Lock()
+	r.e.handoffs.handoff["invalid-profile"] = endpoint{upstream: "file:///not-an-http-endpoint"}
+	r.e.handoffs.mu.Unlock()
 	if code, _ := r.post(t, msgs, "session", "", "replacement", "rejected"); code != http.StatusBadGateway {
 		t.Fatalf("invalid endpoint returned %d", code)
 	}
@@ -342,9 +340,9 @@ func TestQuotaReplayPublishesTheSuccessfulProducer(t *testing.T) {
 	defer upstream.Close()
 	r := newEdgeRig(t, nil)
 	r.word(t, "limited")
-	r.e.mu.Lock()
-	r.e.handoff["limited"] = endpoint{upstream: upstream.URL, key: "limited-key", modelMap: map[string]string{"request-model": "limited-model"}}
-	r.e.mu.Unlock()
+	r.e.handoffs.mu.Lock()
+	r.e.handoffs.handoff["limited"] = endpoint{upstream: upstream.URL, key: "limited-key", modelMap: map[string]string{"request-model": "limited-model"}}
+	r.e.handoffs.mu.Unlock()
 	if code, _ := r.post(t, msgs, "session", "", "request-model", "start"); code != http.StatusOK {
 		t.Fatalf("initial turn: %d", code)
 	}
@@ -356,9 +354,7 @@ func TestQuotaReplayPublishesTheSuccessfulProducer(t *testing.T) {
 		t.Fatalf("wrong portable replay: %s", g.raw)
 	}
 	quota.Store(false)
-	r.e.mu.Lock()
-	r.e.clearBackoffLocked("limited")
-	r.e.mu.Unlock()
+	r.e.backoff.clear("limited")
 	r.send(t, msgs, "session", "", body, nil)
 	r.expect(t, r.route, "tool results stay with the successful fallback")
 }

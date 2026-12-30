@@ -1,30 +1,18 @@
 package rc
 
 import (
-	"math"
 	"os"
 	"os/user"
 	"slices"
-	"strconv"
 	"strings"
 	"unicode"
-)
-
-// Default numeric settings matching ccmorph-rc-hosts.
-const (
-	DefaultIdleDays  = 1.0
-	DefaultPurgeDays = 7.0
-	DefaultParkHours = 6.0
 )
 
 // SettingID identifies a registered hosts-config setting in SettingsRegistry.
 type SettingID int
 
 const (
-	SettingIdleDays SettingID = iota + 1
-	SettingPurgeDays
-	SettingParkHours
-	SettingPermission
+	SettingPermission SettingID = iota + 1
 	SettingInference
 	SettingRetire
 	SettingTier
@@ -36,15 +24,12 @@ type SettingsEntry struct {
 	ID     SettingID
 }
 
-// SettingsRegistry is the single source of truth for rc-hosts settings lines
-// (everything except `route=`, which ParseHostsConfig handles directly). Every
+// SettingsRegistry is the single source of truth for supported rc-hosts setting
+// readers (`route=` is handled directly by ParseHostsConfig). Every
 // reader looks up its prefix here, and ParseHostsConfig skips every registered
 // prefix so a documented setting can never become a ghost folder (GH-655).
 func SettingsRegistry() []SettingsEntry {
 	return []SettingsEntry{
-		{Prefix: "idle_days=", ID: SettingIdleDays},
-		{Prefix: "purge_days=", ID: SettingPurgeDays},
-		{Prefix: "park_hours=", ID: SettingParkHours},
 		{Prefix: "permission=", ID: SettingPermission},
 		{Prefix: "inference=", ID: SettingInference},
 		{Prefix: "retire=", ID: SettingRetire},
@@ -78,13 +63,6 @@ func PermissionModes() []string {
 	return []string{"default", "acceptEdits", "auto", "bypassPermissions", "dontAsk", "plan"}
 }
 
-// ConfigLine holds a raw line alongside its comment-stripped, whitespace-trimmed
-// form under the single rc-hosts line rule (GH-847).
-type ConfigLine struct {
-	Raw   string
-	Clean string
-}
-
 // splitLines splits text on LF, CRLF, or CR without keeping a trailing empty
 // element after a final line break.
 func splitLines(s string) []string {
@@ -98,12 +76,12 @@ func splitLines(s string) []string {
 }
 
 // ConfigLines splits text into lines, strips `#` comments, and trims whitespace.
-func ConfigLines(text string) []ConfigLine {
+func ConfigLines(text string) []string {
 	raws := splitLines(text)
-	out := make([]ConfigLine, len(raws))
+	out := make([]string, len(raws))
 	for i, raw := range raws {
 		head, _, _ := strings.Cut(raw, "#")
-		out[i] = ConfigLine{Raw: raw, Clean: strings.TrimSpace(head)}
+		out[i] = strings.TrimSpace(head)
 	}
 	return out
 }
@@ -124,8 +102,8 @@ func SettingValues(text string, id SettingID) []string {
 		return nil
 	}
 	var values []string
-	for _, cl := range ConfigLines(text) {
-		if v := SettingText(cl.Clean, prefix); v != "" {
+	for _, line := range ConfigLines(text) {
+		if v := SettingText(line, prefix); v != "" {
 			values = append(values, v)
 		}
 	}
@@ -173,51 +151,6 @@ func InferenceName(text string) (string, bool) {
 func Inference(text string) string {
 	v, _ := InferenceName(text)
 	return v
-}
-
-func isASCIIFloatChars(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if (c < '0' || c > '9') && c != '.' {
-			return false
-		}
-	}
-	return true
-}
-
-// DaysSetting reads a non-negative floating-point setting under ConfigLines,
-// falling back to def (and logging once) when malformed.
-func DaysSetting(text string, id SettingID, def float64, logf func(string, ...any)) float64 {
-	val, ok := SettingValue(text, id)
-	if !ok {
-		return def
-	}
-	if isASCIIFloatChars(val) {
-		if parsed, err := strconv.ParseFloat(val, 64); err == nil && !math.IsNaN(parsed) && !math.IsInf(parsed, 0) {
-			return parsed
-		}
-	}
-	prefix, _ := SettingsKey(id)
-	emitConfigLog(logf, "config: %s%s is not a number; using the default %g", prefix, val, def)
-	return def
-}
-
-// IdleDays reads `idle_days=` or returns DefaultIdleDays.
-func IdleDays(text string, logf func(string, ...any)) float64 {
-	return DaysSetting(text, SettingIdleDays, DefaultIdleDays, logf)
-}
-
-// PurgeDays reads `purge_days=` or returns DefaultPurgeDays.
-func PurgeDays(text string, logf func(string, ...any)) float64 {
-	return DaysSetting(text, SettingPurgeDays, DefaultPurgeDays, logf)
-}
-
-// ParkHours reads `park_hours=` or returns DefaultParkHours (0 keeps all idle processes).
-func ParkHours(text string, logf func(string, ...any)) float64 {
-	return DaysSetting(text, SettingParkHours, DefaultParkHours, logf)
 }
 
 func expandUserPath(p string) string {
@@ -301,7 +234,8 @@ func extractInlineRoute(rest string) string {
 
 // ParseHostsConfig parses rc-hosts config text into {canonical folder: HostSpec},
 // excluding retired folders, unresolvable paths, settings lines, entries pinning
-// `--session-id`, and entries without an effective route.
+// `--session-id`, and entries without an effective route. Unsupported legacy
+// settings are skipped with a warning.
 func ParseHostsConfig(text string, logf func(string, ...any)) map[string]HostSpec {
 	defaultRoute := ""
 	prefixes := SettingsPrefixes()
@@ -311,14 +245,20 @@ func ParseHostsConfig(text string, logf func(string, ...any)) map[string]HostSpe
 		args     []string
 	}
 	parsed := make(map[string]pendingHost)
-	for _, cl := range ConfigLines(text) {
-		line := cl.Clean
+	for _, line := range ConfigLines(text) {
 		if line == "" {
 			continue
 		}
 		if strings.HasPrefix(line, "route=") {
 			defaultRoute = strings.TrimSpace(line[len("route="):])
 			continue
+		}
+		if key, _, ok := strings.Cut(line, "="); ok {
+			switch key {
+			case "idle_days", "purge_days", "park_hours":
+				emitConfigLog(logf, "setting %q is unsupported by the native supervisor and ignored", key)
+				continue
+			}
 		}
 		if hasAnyPrefix(line, prefixes) {
 			continue

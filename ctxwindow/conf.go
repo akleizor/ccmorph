@@ -21,6 +21,7 @@ import (
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 const (
@@ -33,21 +34,17 @@ const (
 	oneM          = 1_000_000
 )
 
-// DeclaredFields are the listing fields a gateway may use to state a window.
-var DeclaredFields = []string{"max_input_tokens", "max_context_length", "context_length", "context_window"}
-
-// ValidProfileName uses the same profile-name gate as launch.
-func ValidProfileName(s string) bool { return profile.ValidProfileName(s) }
-
-// StateDir is where ccmorph keeps profile configuration.
-func StateDir() string { return paths.ProfileRoot() }
+// DeclaredFields returns the listing fields a gateway may use to state a window.
+func DeclaredFields() []string {
+	return []string{"max_input_tokens", "max_context_length", "context_length", "context_window"}
+}
 
 // ProfilePath is the conf file for a profile (MODEL_WINDOW_PROFILE_CONF overrides).
-func ProfilePath(profile string) (string, error) {
-	if !ValidProfileName(profile) {
+func ProfilePath(name string) (string, error) {
+	if !profile.ValidProfileName(name) {
 		return "", errors.New("invalid profile name")
 	}
-	return profilePath(profile), nil
+	return profilePath(name), nil
 }
 
 // profilePath is the conf path both name gates share.
@@ -55,7 +52,7 @@ func profilePath(name string) string {
 	if v := os.Getenv("MODEL_WINDOW_PROFILE_CONF"); v != "" {
 		return filepath.Clean(v)
 	}
-	return filepath.Join(StateDir(), name+".conf")
+	return filepath.Join(paths.ProfileRoot(), name+".conf")
 }
 
 // ReadConf returns the conf text and its key=value fields, merging the
@@ -77,7 +74,8 @@ func openConf(path string) (*os.File, error) {
 	if paths.IsSymlink(path) {
 		return nil, errors.New("profile configuration must not be a symlink")
 	}
-	return os.Open(path)
+	f, _, err := paths.OpenRegular(path)
+	return f, err
 }
 
 // decodeConf uses the launch syntax and prefers an inline record to the sidecar.
@@ -103,7 +101,7 @@ func decodeConf(path string, data []byte, loadSidecar func() []byte) (string, ma
 // readSidecar reads the conf's models.json sidecar, returning nil when absent
 // or unreadable.
 func readSidecar(path string) []byte {
-	data, err := os.ReadFile(DiscoveredPath(path))
+	data, err := paths.ReadRegularFile(DiscoveredPath(path))
 	if err != nil {
 		return nil
 	}
@@ -255,7 +253,7 @@ func parseModelMap(fields map[string]string) obj {
 // mappedTarget is mappedTargetFromFields over an already-parsed mapping.
 func mappedTarget(fields map[string]string, mapping obj, bare string) string {
 	base := strings.TrimRight(fields["base_url"], "/")
-	if base == "" || base == "https://api.anthropic.com" {
+	if base == "" || base == wire.AnthropicBaseURL {
 		return bare
 	}
 	s, _ := mapping[bare].(string)
@@ -279,7 +277,7 @@ var confSections = [][]string{
 // opus's glob also places its display name and description lines.
 func tierConfKeys() []string {
 	var keys []string
-	for _, w := range modelid.TierWords {
+	for _, w := range modelid.TierWords() {
 		k := "env." + modelid.TierEnvKey(w)
 		if w == "opus" {
 			k += "*"
@@ -336,7 +334,10 @@ func CanonicalConf(text string) string {
 			pending = append(pending, line)
 			continue
 		}
-		key, _, _ := strings.Cut(bare, "=")
+		key, _, _ := profile.ParseConfLine("", bare)
+		if key == "" {
+			key = bare
+		}
 		entries = append(entries, entry{confRank(key), append(pending, line)})
 		pending = nil
 	}
@@ -384,9 +385,10 @@ func replaceFields(path, text string, fields []Field, expected *Identity) (bool,
 	for _, f := range fields {
 		names[f.Key] = true
 	}
+	delete(names, "")
 	var rows []string
 	for _, line := range strings.Split(text, "\n") {
-		key, _, _ := strings.Cut(strings.Trim(line, " \t\r"), "=")
+		key, _, _ := profile.ParseConfLine("", strings.Trim(line, " \t\r"))
 		if !names[key] {
 			rows = append(rows, line)
 		}
@@ -409,7 +411,7 @@ func replaceFields(path, text string, fields []Field, expected *Identity) (bool,
 			return nil
 		}
 		// Also protects against non-locking editors before the atomic replace.
-		cur, err := os.Open(path)
+		cur, _, err := paths.OpenRegular(path)
 		if err != nil {
 			return err
 		}
@@ -418,7 +420,7 @@ func replaceFields(path, text string, fields []Field, expected *Identity) (bool,
 		if err != nil {
 			return err
 		}
-		now.models = expected.models // ReplaceFields guards the conf only
+		now.models = expected.models // replaceFields guards the conf only
 		if *now != *expected {
 			return errConfChanged
 		}

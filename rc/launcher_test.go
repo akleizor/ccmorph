@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/akleizor/ccmorph/agentproxy"
 )
@@ -20,7 +21,7 @@ import (
 func TestNativeLauncherCommands(t *testing.T) {
 	state := t.TempDir()
 	t.Setenv("CCMORPH_STATE_DIR", state)
-	bridge := filepath.Join(state, "profiles", ".rc-bridge")
+	bridge := agentproxy.BridgeDir(state)
 	path, err := SessionInferencePath(bridge, "cse_native")
 	if err != nil {
 		t.Fatal(err)
@@ -45,7 +46,7 @@ func TestNativeLauncherCommands(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var output bytes.Buffer
-			if code := Main(tc.args, &output, &output); code != tc.code || !strings.Contains(output.String(), tc.msg) {
+			if code := Main(tc.args, "", &output, &output); code != tc.code || !strings.Contains(output.String(), tc.msg) {
 				t.Fatalf("exit %d, output %q; want %d and %q", code, output.String(), tc.code, tc.msg)
 			}
 		})
@@ -53,7 +54,7 @@ func TestNativeLauncherCommands(t *testing.T) {
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("unswitched session still accessible: %v", err)
 	}
-	if word := ReadInference(InferencePath(bridge)); word != "" {
+	if word := ReadInference(agentproxy.InferencePath(bridge)); word != "" {
 		t.Fatalf("refused switch wrote %q", word)
 	}
 }
@@ -63,12 +64,12 @@ const launcherEndpointKey = "test-key-native-rc"
 func launcherTestSession(t *testing.T) *launcherSession {
 	t.Helper()
 	t.Setenv("CCMORPH_STATE_DIR", t.TempDir())
-	rt, err := nativeRuntime(io.Discard, io.Discard)
+	rt, err := nativeRuntime("", io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
 	env := NewEnvSession(rt)
-	bridge := filepath.Dir(rt.EdgesRoot())
+	bridge := agentproxy.BridgeDir(rt.StateRoot())
 	if err := os.MkdirAll(bridge, PrivateDirMode); err != nil {
 		t.Fatal(err)
 	}
@@ -165,7 +166,7 @@ func TestNativeEdgePublishesAndTakesSwitch(t *testing.T) {
 	if err != nil || up.Hand.Value == "" || ReadInference(word) != "next" {
 		t.Fatalf("switch not committed: %+v, %v", up, err)
 	}
-	for _, glob := range []string{"route-key.*", "proxy-ready.*", "switch-*.json", "taken.*"} {
+	for _, glob := range []string{agentproxy.RouteKeyTempPattern(os.Getpid(), "*"), agentproxy.ProxyReadyTempPattern(os.Getpid(), "*"), agentproxy.SwitchPath("", "*"), "taken.*"} {
 		if files, err := filepath.Glob(filepath.Join(s.bridge, glob)); err != nil || len(files) != 0 {
 			t.Errorf("%s left files: %v (%v)", glob, files, err)
 		}
@@ -178,7 +179,7 @@ func TestNativeEdgePublishesAndTakesSwitch(t *testing.T) {
 
 func TestNativeHandoffFailureRemovesKey(t *testing.T) {
 	s := launcherTestSession(t)
-	name := filepath.Join(s.bridge, "switch-next.json")
+	name := agentproxy.SwitchPath(s.bridge, "next")
 	for _, tc := range []struct {
 		name string
 		want error
@@ -220,6 +221,34 @@ func TestNativeHandoffFailureRemovesKey(t *testing.T) {
 	}
 }
 
+func TestSweepOrphansChecksTakenArtifactOwnerStart(t *testing.T) {
+	s := launcherSession{bridge: t.TempDir()}
+	pid := os.Getpid()
+	started, ok := agentproxy.ProcStarted(pid)
+	if !ok {
+		t.Fatal("could not read test process start")
+	}
+	tag := agentproxy.StartTag(started)
+	staleTag := "0000000000000000"
+	if tag == staleTag {
+		staleTag = "1111111111111111"
+	}
+	paths := map[string]error{}
+	for candidate, wantErr := range map[string]error{tag: nil, staleTag: os.ErrNotExist, "unknown": nil} {
+		path := filepath.Join(s.bridge, fmt.Sprintf("taken.%d.%s.gw.json", pid, candidate))
+		launcherWriteFile(t, path, "{}", PrivateFileMode)
+		paths[path] = wantErr
+	}
+	if err := s.sweepOrphans(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for path, wantErr := range paths {
+		if _, err := os.Stat(path); !errors.Is(err, wantErr) {
+			t.Errorf("stat %q after sweep: %v, want %v", filepath.Base(path), err, wantErr)
+		}
+	}
+}
+
 func TestNativeProxyStartFailureRemovesTemporaryFiles(t *testing.T) {
 	s := launcherTestSession(t)
 	s.rt.CorePath = writeAdapterTestCore(t, `exit 1`)
@@ -233,9 +262,44 @@ func TestNativeProxyStartFailureRemovesTemporaryFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), "route-key.") || strings.HasPrefix(entry.Name(), "proxy-ready.") {
+		if pid, _ := agentproxy.ParsePIDArtifact(entry.Name()); pid != 0 {
 			t.Errorf("failed startup left %s", entry.Name())
 		}
+	}
+}
+
+func TestNativeProxyValidatesBinaryBeforeWritingKey(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(*testing.T, string)
+	}{
+		{"missing-audit-33", func(*testing.T, string) {}},
+		{"not-executable-audit-33", func(t *testing.T, path string) {
+			launcherWriteFile(t, path, "#!/bin/sh\nexit 0\n", PrivateFileMode)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := launcherTestSession(t)
+			s.rt.CorePath = filepath.Join(t.TempDir(), "ccmorph-core")
+			tc.setup(t, s.rt.CorePath)
+			// Creating and unlinking a temporary entry also changes the directory mtime.
+			past := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			if err := os.Chtimes(s.bridge, past, past); err != nil {
+				t.Fatal(err)
+			}
+			_, _, err := s.startProxy(t.Context(), LauncherArgs{Route: "test"}, 0, "http://127.0.0.1:1",
+				launcherEndpointKey, "", map[string]string{}, nil, nil)
+			if err == nil {
+				t.Fatal("launcher accepted an unavailable proxy binary")
+			}
+			info, err := os.Stat(s.bridge)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !info.ModTime().Equal(past) {
+				t.Fatal("unavailable proxy binary did not prevent temporary files from being created")
+			}
+		})
 	}
 }
 
@@ -309,9 +373,9 @@ func TestNativeRCChild(t *testing.T) {
 	args := os.Args[i+1:]
 	switch args[0] {
 	case "edge-proxy":
-		os.Exit(agentproxy.EdgeMain(args[1:], os.Stdout, os.Stderr))
+		os.Exit(agentproxy.EdgeMain(args[1:], "", os.Stdout, os.Stderr))
 	case "test-host":
-		rt, err := nativeRuntime(os.Stdout, os.Stderr)
+		rt, err := nativeRuntime("", os.Stderr)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -333,7 +397,7 @@ func TestNativeRCChild(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s := launcherSession{rt: rt, env: env, bridge: filepath.Dir(rt.EdgesRoot())}
+		s := launcherSession{rt: rt, env: env, bridge: agentproxy.BridgeDir(rt.StateRoot())}
 		_, err = s.run(t.Context(), parsed)
 		t.Fatalf("exec returned: %v", err)
 	default:

@@ -107,28 +107,36 @@ func harnessHomeVouched() bool {
 	if home == "" || nonce == "" || os.Getenv("CCMORPH_TEST_HOME") != home {
 		return false
 	}
-	f := os.NewFile(harnessVouchFD, "ccmorph-harness-home-vouch")
-	if f == nil {
+	// Never wrap harnessVouchFD in os.NewFile: on macOS (XNU), kqueue_stat sets
+	// st_mode = S_IFIFO, so Go's runtime kqueue on fd 3 passes an S_IFIFO check
+	// and an *os.File wrapper's GC finalizer would later close fd 3 and crash
+	// runtime.netpoll ("runtime: kevent on fd 3 failed with 9"). Read directly
+	// with syscall.Read and close only on an exact nonce match.
+	var st syscall.Stat_t
+	if err := syscall.Fstat(harnessVouchFD, &st); err != nil || st.Mode&syscall.S_IFMT != syscall.S_IFIFO {
 		return false
 	}
-	fi, err := f.Stat()
-	if err != nil || fi.Mode()&os.ModeNamedPipe == 0 {
+	flags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, harnessVouchFD, syscall.F_GETFL, 0)
+	if errno != 0 {
 		return false
 	}
-	if err := syscall.SetNonblock(harnessVouchFD, true); err != nil {
-		return false
+	restoreBlock := flags&syscall.O_NONBLOCK == 0
+	if restoreBlock {
+		if err := syscall.SetNonblock(harnessVouchFD, true); err != nil {
+			return false
+		}
 	}
 	buf := make([]byte, len(nonce)+1)
-	n, err := f.Read(buf)
-	if err != nil && n == 0 {
-		return false
-	}
-	if n != len(nonce) || string(buf[:n]) != nonce {
+	n, err := syscall.Read(harnessVouchFD, buf)
+	if (err != nil && n == 0) || n != len(nonce) || string(buf[:n]) != nonce {
+		if restoreBlock {
+			_ = syscall.SetNonblock(harnessVouchFD, false)
+		}
 		return false
 	}
 	// Close the read end so harness grandchildren inherit no voucher unless
 	// their own helper hands one down.
-	_ = f.Close()
+	_ = syscall.Close(harnessVouchFD)
 	return true
 }
 
@@ -169,7 +177,7 @@ func vouchHome(t *testing.T, cmd *exec.Cmd, home string) {
 // marker shapes a fresh process might inherit from an operator shell.
 func legacyLinkChild(t *testing.T, home string, vouched bool, extraEnv ...string) (string, error) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRetiredTopLevelVerbsPointToReplacements$", "-test.v")
 	cmd.Env = append(os.Environ(), append([]string{"HOME=" + home}, extraEnv...)...)

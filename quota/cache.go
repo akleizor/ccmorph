@@ -2,7 +2,6 @@ package quota
 
 import (
 	"encoding/json"
-	"os"
 	"path/filepath"
 	"strconv"
 
@@ -49,7 +48,7 @@ func load(name string) (Reading, bool) {
 	if !validName(name) {
 		return r, false
 	}
-	b, err := os.ReadFile(cachePath(name))
+	b, err := paths.ReadRegularFile(cachePath(name))
 	if err != nil || json.Unmarshal(b, &r) != nil || r.ReadAt == 0 {
 		return Reading{}, false
 	}

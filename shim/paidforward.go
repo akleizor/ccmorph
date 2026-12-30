@@ -34,38 +34,38 @@ func guardRedirect(status int, h http.Header) {
 	}
 }
 
-// PaidForwarder is the paid boundary behind a translated launch. The caller
-// renders the same base path at this listener as at the real gateway. Only
-// those known wire paths can go out, and the request never chooses an origin.
-func PaidForwarder(base, key string, via *url.URL, stall time.Duration, budget *TicketAllowance) (http.Handler, error) {
+type paidLeaseKey struct{}
+
+func validatePaidForwarder(base, key string, budget *TicketAllowance) (*url.URL, map[string]bool, string, error) {
 	target, err := url.Parse(base)
 	if err != nil || (target.Scheme != "http" && target.Scheme != "https") || target.Hostname() == "" ||
 		target.User != nil || target.RawQuery != "" || target.ForceQuery || target.Fragment != "" || key == "" || budget == nil {
-		return nil, fmt.Errorf("invalid guarded gateway")
+		return nil, nil, "", fmt.Errorf("invalid guarded gateway")
 	}
 	paths := make(map[string]bool)
 	for _, p := range []string{pathMessages, pathCount, "/v1/chat/completions", "/v1/responses"} {
 		u, err := url.Parse(ctxwindow.APIURL(base, p))
 		if err != nil {
-			return nil, fmt.Errorf("invalid guarded gateway path")
+			return nil, nil, "", fmt.Errorf("invalid guarded gateway path")
 		}
 		paths[u.EscapedPath()] = true
 	}
 	models, err := url.Parse(ctxwindow.APIURL(base, "/v1/models"))
 	if err != nil {
-		return nil, fmt.Errorf("invalid guarded gateway models path")
+		return nil, nil, "", fmt.Errorf("invalid guarded gateway models path")
 	}
-	transport := &http.Transport{
-		DialContext:           (&net.Dialer{Timeout: ConnectTimeout(stall)}).DialContext,
-		Proxy:                 func(r *http.Request) (*url.URL, error) { return netroute.Proxy(via, r) },
-		DisableKeepAlives:     true,
-		ResponseHeaderTimeout: stall,
-		TLSHandshakeTimeout:   ConnectTimeout(stall),
-		TLSClientConfig:       netroute.ExtraCAs(),
-		DisableCompression:    true,
-	}
-	type leaseKey struct{}
-	proxy := &httputil.ReverseProxy{
+	return target, paths, models.EscapedPath(), nil
+}
+
+func newPaidProxy(target, via *url.URL, stall time.Duration, budget *TicketAllowance) *httputil.ReverseProxy {
+	transport := netroute.Transport(func(r *http.Request) (*url.URL, error) { return netroute.Proxy(via, r) })
+	transport.ForceAttemptHTTP2 = false
+	transport.DialContext = (&net.Dialer{Timeout: ConnectTimeout(stall)}).DialContext
+	transport.DisableKeepAlives = true
+	transport.ResponseHeaderTimeout = stall
+	transport.TLSHandshakeTimeout = ConnectTimeout(stall)
+	transport.DisableCompression = true
+	return &httputil.ReverseProxy{
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.Out.URL.Scheme, r.Out.URL.Host, r.Out.Host = target.Scheme, target.Host, target.Host
 			r.Out.URL.RawQuery = r.In.URL.RawQuery
@@ -83,7 +83,7 @@ func PaidForwarder(base, key string, via *url.URL, stall time.Duration, budget *
 		FlushInterval: -1,
 		ModifyResponse: func(resp *http.Response) error {
 			guardRedirect(resp.StatusCode, resp.Header)
-			if l, ok := resp.Request.Context().Value(leaseKey{}).(*Lease); ok {
+			if l, ok := resp.Request.Context().Value(paidLeaseKey{}).(*Lease); ok {
 				TapUsage(resp, l, nil)
 			}
 			return nil
@@ -92,6 +92,17 @@ func PaidForwarder(base, key string, via *url.URL, stall time.Duration, budget *
 			http.Error(w, "ccmorph: guarded gateway exchange failed", http.StatusBadGateway)
 		},
 	}
+}
+
+// PaidForwarder is the paid boundary behind a translated launch. The caller
+// renders the same base path at this listener as at the real gateway. Only
+// those known wire paths can go out, and the request never chooses an origin.
+func PaidForwarder(base, key string, via *url.URL, stall time.Duration, budget *TicketAllowance) (http.Handler, error) {
+	target, paths, modelsPath, err := validatePaidForwarder(base, key, budget)
+	if err != nil {
+		return nil, err
+	}
+	proxy := newPaidProxy(target, via, stall, budget)
 	keyHash := fmt.Sprintf("%x", sha256.Sum256([]byte(key)))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rq := &request{w: w}
@@ -100,7 +111,7 @@ func PaidForwarder(base, key string, via *url.URL, stall time.Duration, budget *
 			return
 		}
 		path := r.URL.EscapedPath()
-		if r.Method == http.MethodGet && path == models.EscapedPath() && r.Header.Get("Upgrade") == "" {
+		if r.Method == http.MethodGet && path == modelsPath && r.Header.Get("Upgrade") == "" {
 			proxy.ServeHTTP(w, r)
 			return
 		}
@@ -114,7 +125,7 @@ func PaidForwarder(base, key string, via *url.URL, stall time.Duration, budget *
 			return
 		}
 		if lease != nil {
-			r = r.WithContext(context.WithValue(r.Context(), leaseKey{}, lease))
+			r = r.WithContext(context.WithValue(r.Context(), paidLeaseKey{}, lease))
 		}
 		proxy.ServeHTTP(w, r)
 	}), nil

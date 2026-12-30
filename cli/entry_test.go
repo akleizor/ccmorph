@@ -108,6 +108,34 @@ func TestEntryRefusesAWrongLibDir(t *testing.T) {
 	}
 }
 
+func TestEntryAcceptsSymlinkDotDotAndPaddedLibDir(t *testing.T) {
+	base := realTempDir(t)
+	real := filepath.Join(base, "real")
+	deep := filepath.Join(real, "deep")
+	work := filepath.Join(base, "work")
+	for _, dir := range []string{deep, filepath.Join(real, "lib"), filepath.Join(real, "libexec"), work} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(deep, filepath.Join(work, "link")); err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{
+		filepath.Join(work, "link") + "/../lib",
+		"  " + filepath.Join(real, "lib") + "  ",
+	} {
+		t.Setenv("CCMORPH_LIB_DIR", raw)
+		var errw bytes.Buffer
+		if rc := Entry([]string{"--version"}, &errw); rc != 0 {
+			t.Fatalf("Entry with CCMORPH_LIB_DIR=%q: rc=%d err=%q", raw, rc, errw.String())
+		}
+		if got, want := os.Getenv("CCMORPH_LIB_DIR"), filepath.Join(real, "lib"); got != want {
+			t.Fatalf("anchored CCMORPH_LIB_DIR=%q, want %q", got, want)
+		}
+	}
+}
+
 func TestExtractHomeFlag(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("CCMORPH_HOME", "")

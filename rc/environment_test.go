@@ -3,10 +3,14 @@ package rc
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/akleizor/ccmorph/cli"
+	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/modelid"
 )
 
@@ -50,7 +54,7 @@ func TestEnvStripEnvCachesPerSessionAndFiltersTokens(t *testing.T) {
 	if gotReadonly != "1" {
 		t.Fatalf("CCMORPH_DOCTOR_READONLY = %q, want 1", gotReadonly)
 	}
-	want := append([]string{"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_BASE_URL"}, ProxyEnvKeys()...)
+	want := append([]string{"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_BASE_URL"}, profile.ProxyEnv()...)
 	if !slices.Equal(keys1, want) {
 		t.Fatalf("keys = %v, want %v", keys1, want)
 	}
@@ -75,6 +79,54 @@ func TestEnvStripEnvCachesPerSessionAndFiltersTokens(t *testing.T) {
 	}
 	if calls != 2 {
 		t.Fatalf("fresh session should not share cache: calls=%d", calls)
+	}
+}
+
+func TestStripEnvBackendCommandHelper(t *testing.T) {
+	for i, arg := range os.Args {
+		if arg == "--" {
+			home := os.Getenv("HOME")
+			code := cli.Entry(os.Args[i+1:], os.Stderr)
+			if got := os.Getenv("HOME"); got != home {
+				t.Fatalf("_backend_env changed HOME from %q to %q", home, got)
+			}
+			os.Exit(code)
+		}
+	}
+}
+
+func TestStripEnvUsesReadOnlyBackendListWithProxies(t *testing.T) {
+	home, install := t.TempDir(), t.TempDir()
+	state := filepath.Join(home, ".config", "ccmorph")
+	launcherWriteFile(t, filepath.Join(state, "local.sh"), "print \"PATH HOME ready\"\nexport HOME=/should-not-be-used\n", PrivateFileMode)
+	if err := os.Mkdir(filepath.Join(install, "libexec"), PrivateDirMode); err != nil {
+		t.Fatal(err)
+	}
+	s := &EnvSession{
+		CorePath: os.Args[0],
+		BaseEnv: []string{
+			"HOME=" + home,
+			"CCMORPH_STATE_DIR=" + state,
+			"CCMORPH_LIB_DIR=" + filepath.Join(install, "lib"),
+		},
+		Runner: func(ctx context.Context, corePath, argv0 string, args, env []string) (CoreResult, error) {
+			return defaultCoreRunner(ctx, corePath, argv0, append([]string{"-test.run=^TestStripEnvBackendCommandHelper$", "--"}, args...), env)
+		},
+	}
+	keys, err := s.StripEnv(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := append(profile.BackendEnv(), "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")
+	if !slices.Equal(keys, want) {
+		t.Fatalf("StripEnv = %v, want %v", keys, want)
+	}
+	env, err := s.SessionEnv(t.Context(), envMap(s.BaseEnv), nil, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := env["HOME"]; got != home {
+		t.Fatalf("session HOME = %q, want %q", got, home)
 	}
 }
 
@@ -146,13 +198,10 @@ func TestEnvProfileEnvAndResolveRoute(t *testing.T) {
 }
 
 func TestEnvAdapterEnvKeepsProxyStripsCredentials(t *testing.T) {
-	rt := &Runtime{
-		CorePath:  "/opt/ccmorph/libexec/ccmorph-core",
-		StateRoot: func() string { return "/tmp/state" },
-	}
+	rt := &Runtime{CorePath: "/opt/ccmorph/libexec/ccmorph-core"}
 	s := NewEnvSession(rt)
-	if s.CorePath != rt.CorePath || s.StateRoot != "/tmp/state" {
-		t.Fatalf("NewEnvSession = %+v", s)
+	if s.CorePath != rt.CorePath {
+		t.Fatalf("NewEnvSession CorePath = %q, want %q", s.CorePath, rt.CorePath)
 	}
 	s.Runner = func(context.Context, string, string, []string, []string) (CoreResult, error) {
 		return CoreResult{Stdout: "ANTHROPIC_API_KEY\nCLAUDE_CODE_OAUTH_TOKEN\n"}, nil

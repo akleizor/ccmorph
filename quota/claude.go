@@ -10,6 +10,7 @@ import (
 
 	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // readKeychain is swapped by tests.
@@ -27,7 +28,7 @@ func readClaude(ctx context.Context, client *http.Client, name, token, plan stri
 	e := Entry{Profile: name, Kind: "claude", Plan: plan, Windows: []Window{}}
 	req, _ := http.NewRequestWithContext(ctx, "GET", usageURL, nil)
 	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("anthropic-beta", "oauth-2025-04-20")
+	req.Header.Set("anthropic-beta", wire.OAuthBeta)
 	body, status, err := fetch(client, req)
 	// A token's refusal varies (403, then 429 once repeated reads earn a rate
 	// limit); its row must not, and no cached reading stands in for it (#270).
@@ -155,30 +156,19 @@ func claudePlan(subscriptionType, rateLimitTier string) string {
 
 // SubscriptionToken is the profile's claude.ai access token and the plan tier
 // recorded beside it, from the keychain item Claude Code keeps for that config
-// dir (macOS) or its .credentials.json.
+// dir (macOS) or its credential file.
 func SubscriptionToken(dir string) (string, string, error) {
-	raw, err := util.ReadSigninCredentials(dir, readKeychain)
-	if err != nil {
+	oauth, err := util.ReadClaudeOAuth(dir, readKeychain, false)
+	if err != nil || oauth.AccessToken == "" {
 		return "", "", errors.New("not signed in")
 	}
-	var c struct {
-		OAuth struct {
-			AccessToken      string `json:"accessToken"`
-			ExpiresAt        int64  `json:"expiresAt"`
-			SubscriptionType string `json:"subscriptionType"`
-			RateLimitTier    string `json:"rateLimitTier"`
-		} `json:"claudeAiOauth"`
-	}
-	if json.Unmarshal(raw, &c) != nil || c.OAuth.AccessToken == "" {
-		return "", "", errors.New("not signed in")
-	}
-	if c.OAuth.ExpiresAt > 0 && now().UnixMilli() >= c.OAuth.ExpiresAt {
+	if oauth.ExpiresAt > 0 && now().UnixMilli() >= oauth.ExpiresAt {
 		// The recorded plan still names the account the user has; only the read
 		// is refused, so the row keeps its tier beside the refusal.
-		return "", claudePlan(c.OAuth.SubscriptionType, c.OAuth.RateLimitTier),
+		return "", claudePlan(oauth.SubscriptionType, oauth.RateLimitTier),
 			errors.New("sign-in expired; start a session on it to refresh")
 	}
-	return c.OAuth.AccessToken, claudePlan(c.OAuth.SubscriptionType, c.OAuth.RateLimitTier), nil
+	return oauth.AccessToken, claudePlan(oauth.SubscriptionType, oauth.RateLimitTier), nil
 }
 
 // httpClient honours the proxy environment, and the extra CA a Claude Code
@@ -187,9 +177,5 @@ func httpClient() *http.Client {
 	if transport != nil {
 		return &http.Client{Transport: transport, Timeout: 15 * time.Second}
 	}
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	if cfg := netroute.ExtraCAs(); cfg != nil {
-		tr.TLSClientConfig = cfg
-	}
-	return &http.Client{Transport: tr, Timeout: 15 * time.Second}
+	return &http.Client{Transport: netroute.Transport(http.ProxyFromEnvironment), Timeout: 15 * time.Second}
 }

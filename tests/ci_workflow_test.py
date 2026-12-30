@@ -3,7 +3,10 @@ import json
 import os
 import re
 import subprocess
-from pathlib import Path
+from collections import defaultdict
+from fnmatch import fnmatchcase
+from functools import lru_cache
+from pathlib import Path, PurePosixPath
 from textwrap import dedent
 from types import SimpleNamespace
 
@@ -11,7 +14,14 @@ import pytest
 
 from support import HANG_TIMEOUT, step_subprocess_env
 
-CI = Path(__file__).resolve().parent.parent / ".github/workflows/ci.yml"
+try:
+    import tomllib
+except ImportError:  # pytest installs tomli on Python < 3.11
+    import tomli as tomllib
+
+ROOT = Path(__file__).resolve().parents[1]
+CI = ROOT / ".github/workflows/ci.yml"
+LOCAL_CI = ROOT / ".github/ci.toml"
 
 
 def jobs_by_name(text):
@@ -42,7 +52,46 @@ def test_every_job_ends_inside_merge_gates_30_minutes():
     assert not late, f"set timeout-minutes <= 30 on {late}: a hung step otherwise holds CI for GitHub's 6 h default"
 
 
-def test_plan_exports_scoped_stamp_and_inline_stamp_uses_it():
+@pytest.mark.parametrize(("target", "job"), [
+    ("test-go-race", "lint-go"),
+    ("check-coverage", "lint-go"),
+    ("test-go-legacyhome", "test"),
+    pytest.param("deadcode", "lint-go", id="deadcode"),
+])
+def test_both_ci_configs_run_required_go_gates(target, job):
+    jobs = jobs_by_name(CI.read_text(encoding="utf-8"))
+    # The workflow can pass Make variable overrides (e.g. a cached tool path).
+    command = rf"(?:run: )?make {re.escape(target)}(?:\s+\w+=\S+)*(?:\s+#.*)?"
+    assert any(re.fullmatch(command, line.strip())
+               for line in jobs[job]), f"{CI.name} job {job} must run make {target}"
+
+    checks = tomllib.loads(LOCAL_CI.read_text(encoding="utf-8"))["checks"]["commands"]
+    assert f"make {target}" in {check["cmd"] for check in checks}, (
+        f"{LOCAL_CI.name} must run make {target}"
+    )
+
+
+def test_local_ci_discovers_the_full_python_suite(request):
+    suites = tomllib.loads(LOCAL_CI.read_text(encoding="utf-8"))["suite"]
+    suite = next(s for s in suites if s["name"] == "pytest-linux")
+    assert "{targets}" in suite["run"].split(), "pytest must receive the discovered targets"
+    discovered = subprocess.run(
+        ["sh", "-c", suite["discover"]], cwd=ROOT, check=True, capture_output=True,
+        text=True, timeout=HANG_TIMEOUT,
+    )
+    targets = set(discovered.stdout.splitlines())
+    expected = {
+        p.relative_to(ROOT).as_posix()
+        for pattern in request.config.getini("python_files")
+        for p in (ROOT / "tests").rglob(pattern)
+        # Explicit pytest file arguments bypass conftest.py's directory exclusions.
+        if p.is_file() and p.name != "timeout_verdict_test.py"
+    }
+    assert expected, "pytest test-file patterns matched nothing under tests/"
+    assert targets == expected, f"missing: {sorted(expected - targets)}; extra: {sorted(targets - expected)}"
+
+
+def test_plan_exports_scope_for_gate_but_cannot_stamp_an_unchecked_tree():
     text = CI.read_text()
     plan = text.split("\n  plan:\n", 1)[1].split("\n  build-core-linux:\n", 1)[0]
     outputs = plan.split("    outputs:\n", 1)[1].split("    steps:\n", 1)[0]
@@ -50,13 +99,174 @@ def test_plan_exports_scoped_stamp_and_inline_stamp_uses_it():
         assert re.search(rf"^      {key}:", outputs, re.M), f"plan must export {key}"
     assert "steps.dedupe.outputs.scope_hash" in outputs
     assert "steps.dedupe.outputs.stamp_name" in outputs
-    inline = plan.split("uses: ./.github/actions/ci-stamp\n", 1)[1].split("- id: inline", 1)[0]
-    assert "stamp_name: ${{ steps.dedupe.outputs.stamp_name }}" in inline
+    assert "./.github/actions/ci-stamp" not in plan
+    inline = plan.split("- id: inline\n", 1)[1]
+    assert "if: success() && steps.dedupe.outputs.skip == 'true'" in inline.splitlines()[0]
     gate = text.split("\n  ci-gate:\n", 1)[1]
     assert "needs.plan.outputs.scope_hash != ''" in gate
     assert "needs.plan.outputs.stamp_name != ''" in gate
     assert "name: ${{ needs.plan.outputs.stamp_name }}" in gate
     assert "ci-green-tree-${{ needs.plan.outputs.tree_sha }}" not in gate
+
+
+def scope_step():
+    plan = "\n".join(jobs_by_name(CI.read_text())["plan"])
+    scope = plan.split("        id: scope\n", 1)[1].split("\n      - ", 1)[0]
+    return (dedent(scope.split("        run: |\n", 1)[1])
+            .replace("${{ github.event_name }}", "pull_request")
+            .replace("${{ github.event.pull_request.base.sha }}", "base")
+            .replace("${{ github.event.before }}", ""))
+
+
+# GitHub supplies the base; Git supplies the changed paths. Run the actual Bash
+# step without depending on the checkout's history.
+SCOPE_GIT = """git() {
+  case "$1" in
+    cat-file) return 0 ;;
+    diff) printf '%s\\n' "$CHANGED_PATHS" ;;
+    *) return 99 ;;
+  esac
+}
+"""
+
+
+@pytest.mark.parametrize(("paths", "enabled"), [
+    (".go-arch-lint.yml", {"go", "shell", "python"}),
+    pytest.param("docs/guide.md", {"go", "shell", "python", "install"}, id="audit-16-installer-guide"),
+    ("docs/ARCHITECTURE.md", {"go", "shell", "python"}),
+    ("libexec/ccmorph-core", {"go", "shell", "python", "install"}),
+    ("lib/ccmorph.sh", {"go", "shell", "python", "install"}),
+    ("tests/harness/new-helper.zsh", {"go", "shell", "python"}),
+    (".github/ci.toml", {"go", "shell", "python", "install"}),
+    *(
+        pytest.param(f"scripts/ci/{script}", {"go", "shell", "python", "install"},
+                     id=f"audit-14-{script}")
+        for script in ("check-coverage", "test-go-variant", "install-check")
+    ),
+    ("new/unclassified.asset", {"go", "shell", "python", "install"}),
+    ("docs/ARCHITECTURE.md\nnew/unclassified.asset", {"go", "shell", "python", "install"}),
+    ("docs/ARCHITECTURE.md\ntests/smoke.zsh", {"go", "shell", "python"}),
+    (".go-arch-lint.yml\nlib/ccmorph.sh", {"go", "shell", "python", "install"}),
+    ("", {"go", "shell", "python", "install"}),
+])
+def test_plan_scope_selects_suites(tmp_path, paths, enabled):
+    output = tmp_path / "outputs"
+    subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", SCOPE_GIT + scope_step()],
+        cwd=tmp_path, env={**os.environ, "CHANGED_PATHS": paths, "GITHUB_OUTPUT": str(output)},
+        check=True, capture_output=True, text=True, timeout=HANG_TIMEOUT,
+    )
+    assert dict(line.split("=", 1) for line in output.read_text().splitlines()) == {
+        f"run_{suite}": str(suite in enabled).lower()
+        for suite in ("go", "shell", "python", "install")
+    }
+
+
+# A lexical scan, not a Go/Python/zsh interpreter. Resolve only paths in the
+# checkout; this filters system paths, synthetic home files and URL fragments.
+# Recognize split literals in pathlib expressions and filepath.Join calls too.
+PATH_TOKEN = re.compile(r"(?<![\w./*-])[\w.*?-]+(?:/[\w.*?-]+)*")
+PATH_JOIN = re.compile(r'([\'\"])(?:\s*/\s*|,\s*)([\'\"])')
+
+
+def suite_references(tracked):
+    root_files = {path for path in tracked if "/" not in path}
+
+    @lru_cache(maxsize=None)
+    def globbed(pattern):
+        prefix, _, _ = pattern.partition("/")
+        if not any(path.startswith(prefix + "/") for path in tracked):
+            return ()
+        return tuple(path for path in sorted(tracked) if fnmatchcase(path, pattern))
+
+    references = defaultdict(dict)
+    for name in sorted(tracked):
+        source = PurePosixPath(name)
+        if name.endswith("_test.go"):
+            suites = ("go",)
+        elif source.parent == PurePosixPath("tests") and source.suffix == ".py":
+            suites = ("python",)
+        elif name in {"tests/install_test.zsh", "scripts/ci/install-check"}:
+            suites = ("install", "shell")  # CI runs the zsh installer under run_shell.
+        elif name.startswith("tests/harness/") or (
+                source.parent == PurePosixPath("tests") and source.suffix in {".sh", ".zsh"}):
+            suites = ("shell",)
+        else:
+            continue
+        references[name]["python"] = "routing check scans this suite source"
+        parent = source.parent.as_posix() + "/" if source.parent.parts else ""
+        for number, line in enumerate((ROOT / name).read_text().splitlines(), 1):
+            for token in PATH_TOKEN.findall(PATH_JOIN.sub("/", line)):
+                parts = token.split("/")
+                for i in range(len(parts)):
+                    path = "/".join(parts[i:])
+                    if i and "/" not in path and path not in root_files:
+                        continue
+                    candidates = (path, parent + path) if not i and parent else (path,)
+                    for candidate in candidates:
+                        if candidate in tracked:
+                            matches = (candidate,)
+                        elif "/" in path and ("*" in path or "?" in path):
+                            matches = globbed(candidate)
+                        else:
+                            continue
+                        for match in matches:
+                            if not match.endswith(".go"):
+                                for suite in suites:
+                                    references[match].setdefault(suite, f"{name}:{number}")
+    # test_source_carries_no_host_specific_defaults scans the tracked tree, not
+    # a fixed list of paths (tests/ccmorph_test.zsh, the git ls-files loop).
+    for path in tracked:
+        references[path].setdefault("shell", "tests/ccmorph_test.zsh: tracked-source scan")
+    return references
+
+
+def test_plan_scope_covers_suite_references(tmp_path):
+    listed = subprocess.run(
+        ["git", "ls-files", "-z"], cwd=ROOT, check=True, capture_output=True,
+        text=True, timeout=HANG_TIMEOUT,
+    )
+    tracked = set(listed.stdout.rstrip("\0").split("\0"))
+    references = suite_references(tracked)
+    assert {suite for readers in references.values() for suite in readers} == {
+        "go", "python", "shell", "install",
+    }
+    # Use one Bash process for the inventory, but feed each path separately so
+    # one path cannot mask a missing route for another path.
+    script = SCOPE_GIT + "scope() (\n" + scope_step() + "\n)\n" + '''
+while IFS= read -r -d '' CHANGED_PATHS; do
+  printf '%s\\0' "$CHANGED_PATHS"
+  scope 3>&1 >/dev/null
+  printf '\\0'
+done
+'''
+    result = subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", script],
+        cwd=tmp_path, env={**os.environ, "GITHUB_OUTPUT": "/dev/fd/3"},
+        input="".join(path + "\0" for path in sorted(references)),
+        check=True, capture_output=True, text=True, timeout=HANG_TIMEOUT,
+    )
+    rows = iter(result.stdout.rstrip("\0").split("\0"))
+    enabled = {
+        path: {line[4:-5] for line in flags.splitlines() if line.endswith("=true")}
+        for path, flags in zip(rows, rows)
+    }
+    assert enabled.keys() == references.keys()
+    missing = [f"{path}: {suite} ({source})"
+               for path, readers in sorted(references.items())
+               for suite, source in sorted(readers.items()) if suite not in enabled[path]]
+    assert not missing, "Missing CI routes:\n" + "\n".join(missing)
+
+
+def test_workflow_does_not_suppress_pytest_failures():
+    workflow = CI.read_text()
+    assert re.search(r"(?m)^ +python3 -m pytest .*tests/repo_layout_test\.py .*tests/ci_workflow_test\.py", workflow)
+    assert not re.search(r"\bpytest\b[^\n]*(?:\\\n[^\n]*)*\|\|\s*true\b", workflow)
+    plan = jobs_by_name(workflow)["plan"]
+    assert [
+        line.strip() for line in plan
+        if line.strip().startswith("python3 -m pip install ")
+    ] == ["python3 -m pip install -q -r scripts/ci/requirements-test.txt"]
 
 
 def test_apt_gives_up_on_a_dead_mirror():

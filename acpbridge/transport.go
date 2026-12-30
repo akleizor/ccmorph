@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
@@ -183,11 +182,24 @@ func (b *tailBuffer) String() string {
 	return b.buf.String()
 }
 
+type acpProc struct {
+	pgid          int
+	stdin, stdout *os.File
+	stderr        *tailBuffer
+}
+
+type acpLifecycle struct {
+	shuttingDown *atomic.Bool
+	active       atomic.Int64
+	closed       atomic.Bool
+	cancelAt     atomic.Int64
+	waitDone     chan struct{}
+	readDone     chan struct{}
+	sendWG       sync.WaitGroup
+}
+
 type acpClient struct {
-	cmd                    *exec.Cmd
-	pgid                   int
-	stdin, stdout          *os.File
-	stderr                 *tailBuffer
+	proc                   acpProc
 	canClose, canSysAppend bool
 
 	writeMu sync.Mutex
@@ -202,13 +214,7 @@ type acpClient struct {
 	modelEfforts map[string][]string
 	backend      Backend
 
-	shuttingDown *atomic.Bool
-	active       atomic.Int64
-	closed       atomic.Bool
-	cancelAt     atomic.Int64
-	waitDone     chan struct{}
-	readDone     chan struct{}
-	sendWG       sync.WaitGroup
+	life acpLifecycle
 }
 
 func startACPClient(ctx context.Context, backend Backend, binary, workDir string) (*acpClient, error) {
@@ -237,6 +243,7 @@ func startACPClient(ctx context.Context, backend Backend, binary, workDir string
 
 	stderr := &tailBuffer{}
 	cmd.Dir, cmd.Stdin, cmd.Stdout, cmd.Stderr = workDir, stdinR, stdoutW, stderr
+	cmd.WaitDelay = 500 * time.Millisecond // Bound the stderr copy after the driver exits.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		_, _, _, _ = stdinR.Close(), stdinW.Close(), stdoutR.Close(), stdoutW.Close()
@@ -245,13 +252,17 @@ func startACPClient(ctx context.Context, backend Backend, binary, workDir string
 	_, _ = stdinR.Close(), stdoutW.Close()
 
 	c := &acpClient{
-		cmd: cmd, pgid: cmd.Process.Pid, stdin: stdinW, stdout: stdoutR, stderr: stderr,
+		proc: acpProc{
+			pgid: cmd.Process.Pid, stdin: stdinW, stdout: stdoutR, stderr: stderr,
+		},
 		nextID: 1, pending: make(map[int]chan acpRPCResult), queues: make(map[string]*eventQueue),
 		effortClamp: make(map[string]string), modelEfforts: make(map[string][]string),
-		backend:  backend,
-		waitDone: make(chan struct{}), readDone: make(chan struct{}),
+		backend: backend,
+		life: acpLifecycle{
+			waitDone: make(chan struct{}), readDone: make(chan struct{}),
+		},
 	}
-	go func() { _ = cmd.Wait(); close(c.waitDone) }()
+	go func() { _ = cmd.Wait(); close(c.life.waitDone) }()
 	go c.readLoop()
 
 	initRaw, err := c.call(ctx, "initialize", map[string]any{"protocolVersion": 1, "clientCapabilities": map[string]any{}})
@@ -279,14 +290,14 @@ func rawJSONSet(r json.RawMessage) bool {
 }
 
 func (c *acpClient) signalTerm() {
-	if c.cancelAt.CompareAndSwap(0, time.Now().UnixNano()) {
-		_ = syscall.Kill(-c.pgid, syscall.SIGTERM)
+	if c.life.cancelAt.CompareAndSwap(0, time.Now().UnixNano()) {
+		_ = syscall.Kill(-c.proc.pgid, syscall.SIGTERM)
 	}
 }
 
 func (c *acpClient) waitExit(d time.Duration) bool {
 	select {
-	case <-c.waitDone:
+	case <-c.life.waitDone:
 		return true
 	case <-time.After(d):
 		return false
@@ -294,27 +305,28 @@ func (c *acpClient) waitExit(d time.Duration) bool {
 }
 
 func (c *acpClient) close(forceReap bool) {
-	if !c.closed.CompareAndSwap(false, true) {
-		<-c.waitDone
-		<-c.readDone
-		c.sendWG.Wait()
+	if !c.life.closed.CompareAndSwap(false, true) {
+		<-c.life.waitDone
+		<-c.life.readDone
+		c.life.sendWG.Wait()
 		return
 	}
 	if forceReap {
 		c.signalTerm()
 	}
-	_ = c.stdin.Close()
+	_ = c.proc.stdin.Close()
 	if !forceReap && !c.waitExit(500*time.Millisecond) {
 		c.signalTerm()
 	}
-	if !c.waitExit(termGrace) || forceReap || c.cancelAt.Load() != 0 || proc.ProbeGroup(c.pgid) != proc.Gone {
+	if !c.waitExit(termGrace) || forceReap || c.life.cancelAt.Load() != 0 || proc.ProbeGroup(c.proc.pgid) != proc.Gone {
 		c.signalTerm()
-		reapGroup(c.pgid, c.cancelAt.Load())
+		reapGroup(c.proc.pgid, c.life.cancelAt.Load())
 	}
-	<-c.waitDone
-	_ = c.stdout.Close()
-	<-c.readDone
-	c.sendWG.Wait()
+	<-c.life.waitDone
+	// Wait owns the stderr copy, but stdout is our pipe. Close it to wake the reader.
+	_ = c.proc.stdout.Close()
+	<-c.life.readDone
+	c.life.sendWG.Wait()
 }
 
 func reapGroup(pgid int, cancelNano int64) {
@@ -322,25 +334,10 @@ func reapGroup(pgid int, cancelNano int64) {
 	if cancelNano > 0 {
 		grace = termGrace - time.Since(time.Unix(0, cancelNano))
 	}
-	if waitGroupGone(pgid, grace) {
+	if proc.WaitGroupGone(pgid, grace) {
 		return
 	}
-	_ = syscall.Kill(-pgid, syscall.SIGKILL)
-	waitGroupGone(pgid, killConfirm)
-}
-
-func waitGroupGone(pgid int, d time.Duration) bool {
-	if pgid <= 0 {
-		return true
-	}
-	for deadline := time.Now().Add(d); ; time.Sleep(50 * time.Millisecond) {
-		if proc.ProbeGroup(pgid) == proc.Gone {
-			return true
-		}
-		if !time.Now().Before(deadline) {
-			return false
-		}
-	}
+	proc.DrainGroup(pgid, killConfirm)
 }
 
 func (c *acpClient) markDead(err error) {
@@ -352,7 +349,7 @@ func (c *acpClient) markDead(err error) {
 }
 
 func (c *acpClient) alive() bool {
-	if c.closed.Load() || c.cancelAt.Load() != 0 {
+	if c.life.closed.Load() || c.life.cancelAt.Load() != 0 {
 		return false
 	}
 	c.mu.Lock()
@@ -362,7 +359,7 @@ func (c *acpClient) alive() bool {
 		return false
 	}
 	select {
-	case <-c.waitDone:
+	case <-c.life.waitDone:
 		return false
 	default:
 		return true
@@ -371,7 +368,7 @@ func (c *acpClient) alive() bool {
 
 func (c *acpClient) waitStderr() string {
 	c.waitExit(200 * time.Millisecond)
-	return strings.TrimSpace(c.stderr.String())
+	return strings.TrimSpace(c.proc.stderr.String())
 }
 
 func (c *acpClient) send(ctx context.Context, obj any) (writeFailed bool, err error) {
@@ -387,13 +384,13 @@ func (c *acpClient) send(ctx context.Context, obj any) (writeFailed bool, err er
 	if ctx != nil && ctx.Err() != nil {
 		return false, ctx.Err()
 	}
-	_, err = c.stdin.Write(append(data, '\n'))
+	_, err = c.proc.stdin.Write(append(data, '\n'))
 	return err != nil, err
 }
 
 func (c *acpClient) readLoop() {
-	defer close(c.readDone)
-	br := bufio.NewReaderSize(c.stdout, 64<<10)
+	defer close(c.life.readDone)
+	br := bufio.NewReaderSize(c.proc.stdout, 64<<10)
 	for {
 		line, err := br.ReadBytes('\n')
 		if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
@@ -434,9 +431,9 @@ func (c *acpClient) handleStdoutLine(line []byte) {
 	}
 	if msg.Method != "" && rawJSONSet(msg.ID) {
 		idCopy, paramsCopy, method := json.RawMessage(bytes.Clone(msg.ID)), json.RawMessage(bytes.Clone(msg.Params)), msg.Method
-		c.sendWG.Add(1)
+		c.life.sendWG.Add(1)
 		go func() {
-			defer c.sendWG.Done()
+			defer c.life.sendWG.Done()
 			ctx, cancel := context.WithTimeout(context.Background(), acpCloseSessionTimeout)
 			defer cancel()
 			reply := map[string]any{"jsonrpc": "2.0", "id": idCopy}
@@ -450,37 +447,7 @@ func (c *acpClient) handleStdoutLine(line []byte) {
 		return
 	}
 	if msg.Method == "session/update" {
-		var up struct {
-			SessionID string `json:"sessionId"`
-			Update    struct {
-				SessionUpdate string `json:"sessionUpdate"`
-				Used, Size    int
-				Content       struct{ Type, Text string } `json:"content"`
-			} `json:"update"`
-		}
-		if json.Unmarshal(msg.Params, &up) != nil {
-			return
-		}
-		c.mu.Lock()
-		q := c.queues[up.SessionID]
-		c.mu.Unlock()
-		if q == nil {
-			return
-		}
-		switch up.Update.SessionUpdate {
-		case "agent_thought_chunk":
-			if up.Update.Content.Type == "text" && up.Update.Content.Text != "" {
-				q.push(acpEvent{kind: evThought, text: up.Update.Content.Text})
-			}
-		case "agent_message_chunk":
-			if up.Update.Content.Type == "text" && up.Update.Content.Text != "" {
-				q.push(acpEvent{kind: evDelta, text: up.Update.Content.Text})
-			}
-		case "usage_update":
-			if up.Update.Used > 0 || up.Update.Size > 0 {
-				q.push(acpEvent{kind: evUsage, used: up.Update.Used, size: up.Update.Size})
-			}
-		}
+		c.handleSessionUpdate(msg.Params)
 		return
 	}
 	if rawJSONSet(msg.ID) && (len(msg.Result) > 0 || msg.Error != nil) {
@@ -498,6 +465,40 @@ func (c *acpClient) handleStdoutLine(line []byte) {
 				rpcErr = msg.Error
 			}
 			ch <- acpRPCResult{result: msg.Result, err: rpcErr}
+		}
+	}
+}
+
+func (c *acpClient) handleSessionUpdate(params json.RawMessage) {
+	var up struct {
+		SessionID string `json:"sessionId"`
+		Update    struct {
+			SessionUpdate string `json:"sessionUpdate"`
+			Used, Size    int
+			Content       struct{ Type, Text string } `json:"content"`
+		} `json:"update"`
+	}
+	if json.Unmarshal(params, &up) != nil {
+		return
+	}
+	c.mu.Lock()
+	q := c.queues[up.SessionID]
+	c.mu.Unlock()
+	if q == nil {
+		return
+	}
+	switch up.Update.SessionUpdate {
+	case "agent_thought_chunk":
+		if up.Update.Content.Type == "text" && up.Update.Content.Text != "" {
+			q.push(acpEvent{kind: evThought, text: up.Update.Content.Text})
+		}
+	case "agent_message_chunk":
+		if up.Update.Content.Type == "text" && up.Update.Content.Text != "" {
+			q.push(acpEvent{kind: evDelta, text: up.Update.Content.Text})
+		}
+	case "usage_update":
+		if up.Update.Used > 0 || up.Update.Size > 0 {
+			q.push(acpEvent{kind: evUsage, used: up.Update.Used, size: up.Update.Size})
 		}
 	}
 }
@@ -532,16 +533,12 @@ func (c *acpClient) call(ctx context.Context, method string, params any) (json.R
 	return c.roundTrip(ctx, method, params, "", nil, turnHooks{})
 }
 
-func (c *acpClient) roundTrip(ctx context.Context, method string, params any, sessionID string, q *eventQueue, hooks turnHooks) (json.RawMessage, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
+func (c *acpClient) registerCall(sessionID string, q *eventQueue) (int, chan acpRPCResult, error) {
 	ch := make(chan acpRPCResult, 1)
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.dead {
-		err := c.termErr
-		c.mu.Unlock()
-		return nil, err
+		return 0, nil, c.termErr
 	}
 	id := c.nextID
 	c.nextID++
@@ -549,20 +546,30 @@ func (c *acpClient) roundTrip(ctx context.Context, method string, params any, se
 	if q != nil && sessionID != "" {
 		c.queues[sessionID] = q
 	}
-	c.mu.Unlock()
+	return id, ch, nil
+}
 
+func startPingTicker(q *eventQueue, hooks turnHooks) (<-chan struct{}, <-chan time.Time, func()) {
+	if q == nil {
+		return nil, nil, func() {}
+	}
+	if hooks.onPing != nil && ssePingInterval > 0 {
+		ticker := time.NewTicker(ssePingInterval)
+		return q.notify, ticker.C, ticker.Stop
+	}
+	return q.notify, nil, func() {}
+}
+
+func (c *acpClient) roundTrip(ctx context.Context, method string, params any, sessionID string, q *eventQueue, hooks turnHooks) (json.RawMessage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	id, ch, err := c.registerCall(sessionID, q)
+	if err != nil {
+		return nil, err
+	}
 	unregister := func() {
-		if q == nil {
-			return
-		}
-		if sessionID != "" {
-			c.mu.Lock()
-			if c.queues[sessionID] == q {
-				delete(c.queues, sessionID)
-			}
-			c.mu.Unlock()
-		}
-		q.close()
+		c.unregisterQueue(sessionID, q)
 	}
 	keepPending := false
 	defer func() {
@@ -574,30 +581,12 @@ func (c *acpClient) roundTrip(ctx context.Context, method string, params any, se
 		}
 	}()
 
-	if writeFailed, err := c.send(ctx, map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}); err != nil {
-		if !writeFailed {
-			return nil, err
-		}
-		writeErr := fmt.Errorf("%w: write acp %s: %v", errACPWorkerGone, method, err)
-		if ctx.Err() != nil {
-			writeErr = fmt.Errorf("%w: %w", errACPCancelHung, ctx.Err())
-		} else if msg := c.waitStderr(); msg != "" {
-			writeErr = fmt.Errorf("%w: %s", errACPWorkerGone, msg)
-		}
-		c.markDead(writeErr)
-		return nil, writeErr
+	if err := c.sendRequest(ctx, id, method, params); err != nil {
+		return nil, err
 	}
 
-	var notify <-chan struct{}
-	var pingC <-chan time.Time
-	if q != nil {
-		notify = q.notify
-		if hooks.onPing != nil && ssePingInterval > 0 {
-			ticker := time.NewTicker(ssePingInterval)
-			defer ticker.Stop()
-			pingC = ticker.C
-		}
-	}
+	notify, pingC, stopPing := startPingTicker(q, hooks)
+	defer stopPing()
 	for {
 		select {
 		case <-notify:
@@ -623,16 +612,47 @@ func (c *acpClient) roundTrip(ctx context.Context, method string, params any, se
 	}
 }
 
+func (c *acpClient) unregisterQueue(sessionID string, q *eventQueue) {
+	if q == nil {
+		return
+	}
+	if sessionID != "" {
+		c.mu.Lock()
+		if c.queues[sessionID] == q {
+			delete(c.queues, sessionID)
+		}
+		c.mu.Unlock()
+	}
+	q.close()
+}
+
+func (c *acpClient) sendRequest(ctx context.Context, id int, method string, params any) error {
+	if writeFailed, err := c.send(ctx, map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}); err != nil {
+		if !writeFailed {
+			return err
+		}
+		writeErr := fmt.Errorf("%w: write acp %s: %v", errACPWorkerGone, method, err)
+		if ctx.Err() != nil {
+			writeErr = fmt.Errorf("%w: %w", errACPCancelHung, ctx.Err())
+		} else if msg := c.waitStderr(); msg != "" {
+			writeErr = fmt.Errorf("%w: %s", errACPWorkerGone, msg)
+		}
+		c.markDead(writeErr)
+		return writeErr
+	}
+	return nil
+}
+
 func (c *acpClient) cancelPrompt(ctx context.Context, sessionID string, id int, ch <-chan acpRPCResult) (bool, error) {
 	c.cancelSession(sessionID)
 	select {
 	case <-ch:
 		return false, ctx.Err()
 	case <-time.After(acpCancelGrace):
-		if c.active.Load() > 1 {
-			c.sendWG.Add(1)
+		if c.life.active.Load() > 1 {
+			c.life.sendWG.Add(1)
 			go func() {
-				defer c.sendWG.Done()
+				defer c.life.sendWG.Done()
 				defer func() {
 					c.mu.Lock()
 					delete(c.pending, id)
@@ -696,7 +716,7 @@ func (c *acpClient) newSession(ctx context.Context, cwd, sysAppend string) (stri
 }
 
 func (c *acpClient) closeSession(ctx context.Context, sessionID string) {
-	if !c.canClose || sessionID == "" || ctx.Err() != nil || !c.alive() || (c.shuttingDown != nil && c.shuttingDown.Load()) {
+	if !c.canClose || sessionID == "" || ctx.Err() != nil || !c.alive() || (c.life.shuttingDown != nil && c.life.shuttingDown.Load()) {
 		return
 	}
 	closeCtx, cancel := context.WithTimeout(ctx, acpCloseSessionTimeout)
@@ -722,16 +742,17 @@ func (c *acpClient) setModel(ctx context.Context, sessionID, model string) error
 
 func effortCandidates(effort string, advertised []string) []string {
 	var ladder []string
+	efforts := profile.Efforts()
 	if effort == "none" {
-		ladder = append([]string{"none"}, profile.Efforts...)
+		ladder = append([]string{"none"}, efforts...)
 	} else {
-		idx := slices.Index(profile.Efforts, effort)
+		idx := slices.Index(efforts, effort)
 		ladder = append(ladder, effort)
 		for i := idx - 1; i >= 0; i-- {
-			ladder = append(ladder, profile.Efforts[i])
+			ladder = append(ladder, efforts[i])
 		}
-		for i := idx + 1; idx >= 0 && i < len(profile.Efforts); i++ {
-			ladder = append(ladder, profile.Efforts[i])
+		for i := idx + 1; idx >= 0 && i < len(efforts); i++ {
+			ladder = append(ladder, efforts[i])
 		}
 	}
 	if len(advertised) == 0 {
@@ -746,6 +767,15 @@ func effortCandidates(effort string, advertised []string) []string {
 		return nil
 	}
 	return ladder
+}
+
+func isEffortUnsupportedError(effort string, err error) bool {
+	low := strings.ToLower(err.Error())
+	if strings.Contains(low, "is not offered for") || strings.Contains(low, "not supported for model") || strings.Contains(low, "thought_level") {
+		return true
+	}
+	var rpcErr *acpRPCError
+	return effort == "none" && errors.As(err, &rpcErr) && rpcErr.Code == -32602
 }
 
 func (c *acpClient) setEffort(ctx context.Context, sessionID, model, effort string) error {
@@ -780,10 +810,7 @@ func (c *acpClient) setEffort(ctx context.Context, sessionID, model, effort stri
 			}
 			return nil
 		}
-		low := strings.ToLower(err.Error())
-		var rpcErr *acpRPCError
-		if !strings.Contains(low, "is not offered for") && !strings.Contains(low, "not supported for model") &&
-			!strings.Contains(low, "thought_level") && !(effort == "none" && errors.As(err, &rpcErr) && rpcErr.Code == -32602) {
+		if !isEffortUnsupportedError(effort, err) {
 			return err
 		}
 		lastErr = err
@@ -828,29 +855,42 @@ func acpPromptBlocks(prompt string, media []mediaAttachment) []map[string]any {
 	return blocks
 }
 
-func normalizeACPUsage(u acpUsage, usedTokens int) (inTok, outTok, cacheRead, cacheCreate, thought int) {
-	cacheRead, cacheCreate, thought = max(0, u.CachedReadTokens), max(0, u.CachedWriteTokens), max(0, u.ThoughtTokens)
-	rawIn, rawOut, cached := max(0, u.InputTokens), max(0, u.OutputTokens), cacheRead+cacheCreate
-
-	outTok = rawOut
-	if thought > 0 && !(usedTokens > 0 && rawOut >= thought && (rawIn+rawOut == usedTokens || (cached > 0 && rawIn+cached+rawOut == usedTokens))) {
-		outTok = rawOut + thought
+func thoughtAlreadyCounted(rawIn, rawOut, cached, thought, usedTokens int) bool {
+	if usedTokens <= 0 || rawOut < thought {
+		return false
 	}
+	return rawIn+rawOut == usedTokens || (cached > 0 && rawIn+cached+rawOut == usedTokens)
+}
+
+func resolveACPInputTokens(rawIn, outTok, cached, usedTokens int) int {
 	if rawIn == 0 && usedTokens > 0 && usedTokens >= outTok {
-		return max(0, usedTokens-outTok-cached), outTok, cacheRead, cacheCreate, thought
+		return max(0, usedTokens-outTok-cached)
 	}
 	if cached > 0 && rawIn > 0 && usedTokens > 0 {
 		for _, usedIn := range []int{usedTokens - outTok, usedTokens} {
 			if usedIn >= 0 && rawIn+cached == usedIn {
-				return rawIn, outTok, cacheRead, cacheCreate, thought
+				return rawIn
 			}
 			if usedIn >= 0 && rawIn == usedIn {
-				return max(0, rawIn-cached), outTok, cacheRead, cacheCreate, thought
+				return max(0, rawIn-cached)
 			}
 		}
 	}
 	if cached > 0 && rawIn >= cached {
-		return rawIn - cached, outTok, cacheRead, cacheCreate, thought
+		return rawIn - cached
 	}
-	return rawIn, outTok, cacheRead, cacheCreate, thought
+	return rawIn
+}
+
+func normalizeACPUsage(u acpUsage, usedTokens int) (inTok, outTok, cacheRead, cacheCreate int) {
+	cacheRead, cacheCreate = max(0, u.CachedReadTokens), max(0, u.CachedWriteTokens)
+	thought := max(0, u.ThoughtTokens)
+	rawIn, rawOut, cached := max(0, u.InputTokens), max(0, u.OutputTokens), cacheRead+cacheCreate
+
+	outTok = rawOut
+	if thought > 0 && !thoughtAlreadyCounted(rawIn, rawOut, cached, thought, usedTokens) {
+		outTok = rawOut + thought
+	}
+	inTok = resolveACPInputTokens(rawIn, outTok, cached, usedTokens)
+	return inTok, outTok, cacheRead, cacheCreate
 }

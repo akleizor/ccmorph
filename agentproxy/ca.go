@@ -135,11 +135,11 @@ func makeCA(dir string) error {
 }
 
 func readCA(dir string, minLife time.Duration) (*CA, error) {
-	certPEM, err := os.ReadFile(filepath.Join(dir, caCertFile))
+	certPEM, err := paths.ReadRegularFile(filepath.Join(dir, caCertFile))
 	if err != nil {
 		return nil, err
 	}
-	keyPEM, err := os.ReadFile(filepath.Join(dir, caKeyFile))
+	keyPEM, err := paths.ReadRegularFile(filepath.Join(dir, caKeyFile))
 	if err != nil {
 		return nil, err
 	}

@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io/fs"
 	"math"
 	"os"
@@ -89,7 +90,7 @@ func bucketsOf(b []byte, usage Span, ok bool) usageRow {
 	if !ok || b[usage.Start] != '{' {
 		return nil
 	}
-	ms, _ := Object(b, usage.Start)
+	ms := Object(b, usage.Start)
 	row := numbers(b, ms, usageBuckets)
 	if sp, ok := lastMember(ms, "cost"); ok {
 		if f, fin := finiteNumber(b[sp.Start:sp.End]); fin && f >= 0 && f < costLimit {
@@ -97,7 +98,7 @@ func bucketsOf(b []byte, usage Span, ok bool) usageRow {
 		}
 	}
 	if sp, ok := lastMember(ms, "cache_creation"); ok && b[sp.Start] == '{' {
-		cms, _ := Object(b, sp.Start)
+		cms := Object(b, sp.Start)
 		if nested := numbers(b, cms, creationNames); len(nested) > 0 {
 			row = append(row, kv{"cache_creation", nested.json()})
 		}
@@ -173,7 +174,7 @@ func cacheable(b []byte, blk Span) bool {
 	case '"':
 		return Unquote(b[blk.Start:blk.End]) != ""
 	case '{':
-		ms, _ := Object(b, blk.Start)
+		ms := Object(b, blk.Start)
 		typ := ""
 		if sp, ok := lastMember(ms, "type"); ok {
 			typ, _ = str(b, sp)
@@ -199,119 +200,168 @@ func cacheable(b []byte, blk Span) bool {
 // parse is not a cache lineage. An object with no cache_control markers gets
 // the head only — with no breakpoint, no warm read of it can be correlated.
 func lineageOf(body []byte, d *doc) (head, lineage string) {
-	var ms []Member
-	if d != nil && bytes.Equal(d.b, body) {
-		ms = d.ms
-	} else {
-		if len(body) == 0 || !validJSON(body) {
-			return "", ""
-		}
-		i := skipWS(body, 0)
-		if body[i] != '{' {
-			return "", ""
-		}
-		ms, _ = Object(body, i)
+	ms, ok := lineageMembers(body, d)
+	if !ok {
+		return "", ""
 	}
+	w := newLineageWalker(body, ms)
+	w.walkPrefix(ms)
+	head = w.headHash(ms)
+	w.walkMessages(ms)
+	return head, w.finish()
+}
+
+// lineageMembers is the object members of the body, reusing the caller's parse
+// when the bytes are the version it holds. False unless the body is a JSON
+// object.
+func lineageMembers(body []byte, d *doc) ([]Member, bool) {
+	if d != nil && bytes.Equal(d.b, body) {
+		return d.ms, true
+	}
+	if len(body) == 0 || !validJSON(body) {
+		return nil, false
+	}
+	i := skipWS(body, 0)
+	if body[i] != '{' {
+		return nil, false
+	}
+	ms := Object(body, i)
+	return ms, true
+}
+
+// lineageWalker feeds the running prompt hash and collects the breakpoint
+// entries in one walk, so an entry's name and digest come from the same
+// snapshot and cannot disagree.
+type lineageWalker struct {
+	body    []byte
+	h       hash.Hash
+	entries []string
+	// Automatic caching: a top-level cache_control marker puts the endpoint's
+	// breakpoint on the last block it can cache. The walk remembers that
+	// block's position and the hash frozen there.
+	autoCC    Span
+	autoOn    bool
+	autoPos   string
+	autoState []byte
+}
+
+func newLineageWalker(body []byte, ms []Member) *lineageWalker {
 	h := sha256.New()
 	h.Write([]byte("ccmorph-prompt-lineage-v1\x00"))
-	feed := func(tag string, sp Span, ok bool) {
-		h.Write([]byte(tag))
-		if !ok {
-			h.Write([]byte{0})
-			return
-		}
-		h.Write([]byte{1})
-		var l [8]byte
-		binary.BigEndian.PutUint64(l[:], uint64(sp.End-sp.Start))
-		h.Write(l[:])
-		h.Write(body[sp.Start:sp.End])
-	}
-	// snap freezes the running hash through the state marshaler sha256's Hash
-	// carries: a few hundred bytes per breakpoint, and a call marks few.
-	snap := func() []byte {
-		s, err := h.(encoding.BinaryMarshaler).MarshalBinary()
-		if err != nil {
-			return nil
-		}
-		return s
-	}
-	// sumOf is the hex digest of a frozen state, "" when it cannot be read.
-	sumOf := func(s []byte) string {
-		if s == nil {
-			return ""
-		}
-		c := sha256.New()
-		if err := c.(encoding.BinaryUnmarshaler).UnmarshalBinary(s); err != nil {
-			return ""
-		}
-		return hex.EncodeToString(c.Sum(nil))
-	}
-	digest := func() string { return sumOf(snap()) }
-	var entries []string
-	// markCC records the breakpoint a cache_control object makes at the
-	// current end of the prompt; a marker that is not an object marks nothing.
-	markCC := func(pos string, cc Span) {
-		if body[cc.Start] != '{' {
-			return
-		}
-		cms, _ := Object(body, cc.Start)
-		if dg := digest(); dg != "" {
-			entries = append(entries, pos+":"+cacheTTL(body, cms)+":"+dg)
-		}
-	}
-	mark := func(pos string, blk Span) {
-		if body[blk.Start] != '{' {
-			return
-		}
-		bms, _ := Object(body, blk.Start)
-		if cc, ok := lastMember(bms, "cache_control"); ok {
-			markCC(pos, cc)
-		}
-	}
-	// Automatic caching: a top-level cache_control marker puts the endpoint's
-	// breakpoint on the last block it can cache. The walk that feeds the hash
-	// also remembers that block's position and the hash frozen there, so the
-	// entry's name and digest come from one snapshot and cannot disagree.
 	autoCC, autoOK := lastMember(ms, "cache_control")
-	autoOn := autoOK && autoCC.Start < len(body) && body[autoCC.Start] == '{'
-	var autoPos string
-	var autoState []byte
-	cand := func(pos string, blk Span) {
-		if !autoOn || !cacheable(body, blk) {
-			return
-		}
-		if s := snap(); s != nil {
-			autoPos, autoState = pos, s
-		}
+	return &lineageWalker{
+		body:   body,
+		h:      h,
+		autoCC: autoCC,
+		autoOn: autoOK && autoCC.Start < len(body) && body[autoCC.Start] == '{',
 	}
+}
+
+func (w *lineageWalker) feed(tag string, sp Span, ok bool) {
+	w.h.Write([]byte(tag))
+	if !ok {
+		w.h.Write([]byte{0})
+		return
+	}
+	w.h.Write([]byte{1})
+	var l [8]byte
+	binary.BigEndian.PutUint64(l[:], uint64(sp.End-sp.Start))
+	w.h.Write(l[:])
+	w.h.Write(w.body[sp.Start:sp.End])
+}
+
+// snap freezes the running hash through the state marshaler sha256's Hash
+// carries: a few hundred bytes per breakpoint, and a call marks few.
+func (w *lineageWalker) snap() []byte {
+	s, err := w.h.(encoding.BinaryMarshaler).MarshalBinary()
+	if err != nil {
+		return nil
+	}
+	return s
+}
+
+// sumOf is the hex digest of a frozen state, "" when it cannot be read.
+func (w *lineageWalker) sumOf(s []byte) string {
+	if s == nil {
+		return ""
+	}
+	c := sha256.New()
+	if err := c.(encoding.BinaryUnmarshaler).UnmarshalBinary(s); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(c.Sum(nil))
+}
+
+func (w *lineageWalker) digest() string { return w.sumOf(w.snap()) }
+
+// markCC records the breakpoint a cache_control object makes at the
+// current end of the prompt; a marker that is not an object marks nothing.
+func (w *lineageWalker) markCC(pos string, cc Span) {
+	if w.body[cc.Start] != '{' {
+		return
+	}
+	cms := Object(w.body, cc.Start)
+	if dg := w.digest(); dg != "" {
+		w.entries = append(w.entries, pos+":"+cacheTTL(w.body, cms)+":"+dg)
+	}
+}
+
+func (w *lineageWalker) mark(pos string, blk Span) {
+	if w.body[blk.Start] != '{' {
+		return
+	}
+	bms := Object(w.body, blk.Start)
+	if cc, ok := lastMember(bms, "cache_control"); ok {
+		w.markCC(pos, cc)
+	}
+}
+
+// cand remembers the block the automatic breakpoint would land on: the last
+// cacheable block fed so far, with the hash frozen there.
+func (w *lineageWalker) cand(pos string, blk Span) {
+	if !w.autoOn || !cacheable(w.body, blk) {
+		return
+	}
+	if s := w.snap(); s != nil {
+		w.autoPos, w.autoState = pos, s
+	}
+}
+
+// walkPrefix feeds the stable head — model, tools, system — recording explicit
+// markers and the automatic candidate as it goes.
+func (w *lineageWalker) walkPrefix(ms []Member) {
+	body := w.body
 	sp, ok := lastMember(ms, "model")
-	feed("model", sp, ok)
+	w.feed("model", sp, ok)
 	if tsp, ok := lastMember(ms, "tools"); ok && body[tsp.Start] == '[' {
-		es, _ := Array(body, tsp.Start)
+		es := Array(body, tsp.Start)
 		for i, e := range es {
-			feed("tool", e, true)
-			mark("t"+strconv.Itoa(i), e)
-			cand("t"+strconv.Itoa(i), e)
+			w.feed("tool", e, true)
+			w.mark("t"+strconv.Itoa(i), e)
+			w.cand("t"+strconv.Itoa(i), e)
 		}
 	} else {
-		feed("tools", tsp, ok)
+		w.feed("tools", tsp, ok)
 	}
 	if ssp, ok := lastMember(ms, "system"); ok && body[ssp.Start] == '[' {
-		es, _ := Array(body, ssp.Start)
+		es := Array(body, ssp.Start)
 		for i, e := range es {
-			feed("system", e, true)
-			mark("s"+strconv.Itoa(i), e)
-			cand("s"+strconv.Itoa(i), e)
+			w.feed("system", e, true)
+			w.mark("s"+strconv.Itoa(i), e)
+			w.cand("s"+strconv.Itoa(i), e)
 		}
 	} else {
-		feed("system", ssp, ok)
-		cand("s0", ssp)
+		w.feed("system", ssp, ok)
+		w.cand("s0", ssp)
 	}
-	// head_sha256 also folds in tool_choice: it is not prompt bytes, so it
-	// stays out of every prefix digest, but the endpoint drops a cache entry
-	// whose tool_choice changed. A moved head with unmoved breakpoint digests
-	// then names that class instead of blaming the prompt bytes.
-	head = digest()
+}
+
+// headHash is head_sha256, folding in tool_choice: it is not prompt bytes, so
+// it stays out of every prefix digest, but the endpoint drops a cache entry
+// whose tool_choice changed. A moved head with unmoved breakpoint digests
+// then names that class instead of blaming the prompt bytes.
+func (w *lineageWalker) headHash(ms []Member) string {
+	head := w.digest()
 	tc := sha256.New()
 	tc.Write([]byte("ccmorph-prompt-head-v1\x00"))
 	if sp, ok := lastMember(ms, "tool_choice"); ok {
@@ -319,54 +369,67 @@ func lineageOf(body []byte, d *doc) (head, lineage string) {
 		var l [8]byte
 		binary.BigEndian.PutUint64(l[:], uint64(sp.End-sp.Start))
 		tc.Write(l[:])
-		tc.Write(body[sp.Start:sp.End])
+		tc.Write(w.body[sp.Start:sp.End])
 	} else {
 		tc.Write([]byte{0})
 	}
 	sum := sha256.Sum256(append(append([]byte("ccmorph-prompt-head-v1\x00"), head...), tc.Sum(nil)...))
-	head = hex.EncodeToString(sum[:])
-	if msp, ok := lastMember(ms, "messages"); ok && body[msp.Start] == '[' {
-		es, _ := Array(body, msp.Start)
+	return hex.EncodeToString(sum[:])
+}
+
+func (w *lineageWalker) walkMessages(ms []Member) {
+	if msp, ok := lastMember(ms, "messages"); ok && w.body[msp.Start] == '[' {
+		es := Array(w.body, msp.Start)
 		for i, m := range es {
-			if body[m.Start] != '{' {
-				feed("msg", m, true)
-				continue
-			}
-			mms, _ := Object(body, m.Start)
-			rsp, ok := lastMember(mms, "role")
-			feed("role", rsp, ok)
-			csp, ok := lastMember(mms, "content")
-			if !ok {
-				feed("block", csp, false)
-				continue
-			}
-			if body[csp.Start] == '[' {
-				bs, _ := Array(body, csp.Start)
-				for j, blk := range bs {
-					feed("block", blk, true)
-					mark("m"+strconv.Itoa(i)+"."+strconv.Itoa(j), blk)
-					cand("m"+strconv.Itoa(i)+"."+strconv.Itoa(j), blk)
-				}
-				continue
-			}
-			feed("block", csp, true)
-			cand("m"+strconv.Itoa(i)+".0", csp)
+			w.feedMessage(i, m)
 		}
 	}
-	// The automatic entry names the block its breakpoint landed on, so an
-	// append that moves the breakpoint is a changed name, not only a new
-	// digest. With no eligible block the name says so; the digest is then the
-	// whole prompt, as the endpoint falls back to its own last block.
-	if autoOn {
-		if autoState == nil {
-			autoPos, autoState = "none", snap()
+}
+
+func (w *lineageWalker) feedMessage(i int, m Span) {
+	body := w.body
+	if body[m.Start] != '{' {
+		w.feed("msg", m, true)
+		return
+	}
+	mms := Object(body, m.Start)
+	rsp, ok := lastMember(mms, "role")
+	w.feed("role", rsp, ok)
+	csp, ok := lastMember(mms, "content")
+	if !ok {
+		w.feed("block", csp, false)
+		return
+	}
+	if body[csp.Start] == '[' {
+		bs := Array(body, csp.Start)
+		for j, blk := range bs {
+			pos := "m" + strconv.Itoa(i) + "." + strconv.Itoa(j)
+			w.feed("block", blk, true)
+			w.mark(pos, blk)
+			w.cand(pos, blk)
 		}
-		ams, _ := Object(body, autoCC.Start)
-		if dg := sumOf(autoState); dg != "" {
-			entries = append(entries, "auto@"+autoPos+":"+cacheTTL(body, ams)+":"+dg)
+		return
+	}
+	w.feed("block", csp, true)
+	w.cand("m"+strconv.Itoa(i)+".0", csp)
+}
+
+// finish appends the automatic entry and joins the lineage. The automatic
+// entry names the block its breakpoint landed on, so an append that moves the
+// breakpoint is a changed name, not only a new digest. With no eligible block
+// the name says so; the digest is then the whole prompt, as the endpoint falls
+// back to its own last block.
+func (w *lineageWalker) finish() string {
+	if w.autoOn {
+		if w.autoState == nil {
+			w.autoPos, w.autoState = "none", w.snap()
+		}
+		ams := Object(w.body, w.autoCC.Start)
+		if dg := w.sumOf(w.autoState); dg != "" {
+			w.entries = append(w.entries, "auto@"+w.autoPos+":"+cacheTTL(w.body, ams)+":"+dg)
 		}
 	}
-	return head, strings.Join(entries, ",")
+	return strings.Join(w.entries, ",")
 }
 
 type record struct {
@@ -377,10 +440,7 @@ type record struct {
 	masked             map[string]int
 	head               string
 	lineage            string
-	task               *string
-	session            *string
-	parent             *string
-	attempt            int
+	tags               taskTags
 	responseModel      *string
 	timestamp          string
 	usage              usageRow
@@ -430,7 +490,7 @@ func (u *UsageSidecar) start(id string, requested *string, model *string, usage 
 	return &record{
 		responseID: id, turnID: randHex(16), requested: requested, servedModel: u.served,
 		retries: u.retries, masked: u.masked, head: u.lineageHead, lineage: u.lineage,
-		task: u.tags.task, session: u.tags.session, parent: u.tags.parent, attempt: u.tags.attempt, responseModel: model,
+		tags: u.tags, responseModel: model,
 		timestamp: utcStamp(time.Now().UTC()), usage: usage,
 	}
 }
@@ -472,16 +532,16 @@ func (u *UsageSidecar) row(r *record) []byte {
 		out = append(out, jsonStr(r.lineage)...)
 	}
 	out = append(out, `,"task":`...)
-	out = append(out, optStr(r.task)...)
-	if r.session != nil {
+	out = append(out, optStr(r.tags.task)...)
+	if r.tags.session != nil {
 		out = append(out, `,"session":`...)
-		out = append(out, optStr(r.session)...)
+		out = append(out, optStr(r.tags.session)...)
 	}
-	if r.parent != nil {
+	if r.tags.parent != nil {
 		out = append(out, `,"parent":`...)
-		out = append(out, optStr(r.parent)...)
+		out = append(out, optStr(r.tags.parent)...)
 	}
-	out = append(out, `,"attempt":`+strconv.Itoa(r.attempt)+`,"response_model":`...)
+	out = append(out, `,"attempt":`+strconv.Itoa(r.tags.attempt)+`,"response_model":`...)
 	out = append(out, optStr(r.responseModel)...)
 	out = append(out, `,"timestamp":"`+r.timestamp+`","usage":`...)
 	out = append(out, u.withCost(r).json()...)
@@ -612,40 +672,11 @@ func (u *UsageSidecar) write(r *record) error {
 func (u *UsageSidecar) writeLocked(r *record) error {
 	base := usageBase()
 	dir := filepath.Join(base, usageDay(r.timestamp))
-	if err := os.MkdirAll(filepath.Dir(base), 0o777); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	if err := os.Mkdir(base, 0o700); err != nil {
-		if !errors.Is(err, fs.ErrExist) || !paths.IsDir(base) {
-			return err
-		}
-	}
-	if err := os.Mkdir(dir, 0o700); err != nil {
-		if !errors.Is(err, fs.ErrExist) || !paths.IsDir(dir) {
-			return err
-		}
-	}
 	primary, spills := rowNames(dir, r.responseID, r.turnID)
-	archived, err := paths.ReadUsageArchive(dir + ".jsonl")
-	if err != nil {
-		// A damaged archive this run cannot read no longer holds every write
-		// of the day: recorded once, the claim proceeds on the folder alone.
-		// Readers merge the original filename once, so no row is double-counted.
-		logScanOnce(err)
-		archived = nil
-	}
-	// The claim asks the archive about this response's own names only: a map of
-	// the whole day per written row made every row of a long transcript pay for
-	// the day's size under the store's exclusive lock (#654). The archive's
-	// names are strictly ordered (ReadUsageArchive verifies it).
-	archivedRow := func(path string) ([]byte, bool) {
-		name := filepath.Base(path)
-		i := sort.Search(len(archived), func(i int) bool { return archived[i].Name >= name })
-		if i < len(archived) && archived[i].Name == name {
-			return archived[i].Data, true
-		}
-		return nil, false
-	}
+	archived := loadArchivedRows(dir + ".jsonl")
 	f, err := os.CreateTemp(dir, "tmp*.tmp")
 	if err != nil {
 		return err
@@ -655,27 +686,60 @@ func (u *UsageSidecar) writeLocked(r *record) error {
 	if cerr := f.Close(); werr == nil {
 		werr = cerr
 	}
-	fail := func(err error) error { remove(tmp); return err }
 	if werr != nil {
-		return fail(werr)
+		remove(tmp)
+		return werr
 	}
+	if err := claimRow(tmp, primary, spills, r, archived); err != nil {
+		remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func loadArchivedRows(path string) []paths.UsageArchiveRow {
+	archived, err := paths.ReadUsageArchive(path)
+	if err != nil {
+		// A damaged archive this run cannot read no longer holds every write
+		// of the day: recorded once, the claim proceeds on the folder alone.
+		// Readers merge the original filename once, so no row is double-counted.
+		logScanOnce(err)
+		return nil
+	}
+	return archived
+}
+
+// lookupArchivedRow asks the archive about this response's own names only: a
+// map of the whole day per written row made every row of a long transcript pay
+// for the day's size under the store's exclusive lock (#654). The archive's
+// names are strictly ordered (ReadUsageArchive verifies it).
+func lookupArchivedRow(archived []paths.UsageArchiveRow, path string) ([]byte, bool) {
+	name := filepath.Base(path)
+	i := sort.Search(len(archived), func(i int) bool { return archived[i].Name >= name })
+	if i < len(archived) && archived[i].Name == name {
+		return archived[i].Data, true
+	}
+	return nil, false
+}
+
+func claimRow(tmp, primary string, spills []string, r *record, archived []paths.UsageArchiveRow) error {
 	// A spill this turn already owns stays its file even if the primary (or an
 	// earlier spill) was removed; ownership comes from the disk row.
 	var candidates []string
 	for _, s := range spills {
-		if data, _ := archivedRow(s); owns(s, r.turnID) || usageOwned(data, r.responseID, r.turnID) {
+		if data, _ := lookupArchivedRow(archived, s); owns(s, r.turnID) || usageOwned(data, r.responseID, r.turnID) {
 			candidates = append(candidates, s)
 			break
 		}
 	}
 	candidates = append(append(candidates, primary), spills...)
 	for _, c := range candidates {
-		if data, ok := archivedRow(c); ok && !usageOwned(data, r.responseID, r.turnID) {
+		if data, ok := lookupArchivedRow(archived, c); ok && !usageOwned(data, r.responseID, r.turnID) {
 			continue
 		}
 		ok, err := claim(tmp, c, r.turnID)
 		if err != nil {
-			return fail(err)
+			return err
 		}
 		if ok {
 			return nil
@@ -685,7 +749,7 @@ func (u *UsageSidecar) writeLocked(r *record) error {
 	// sentinel is distinct because a directory failure can also wrap fs.ErrExist
 	// (a file where the usage dir belongs), and a transcript reader must retry
 	// that one while this one is permanent.
-	return fail(errRowNameTaken)
+	return errRowNameTaken
 }
 
 // retireEarlierCopies removes this turn's own row from every directory but the
@@ -735,7 +799,7 @@ func (u *UsageSidecar) observe(d *doc, rec *record, requested *string) *record {
 	switch {
 	case kind == "message_start":
 		if sp, ok := d.last("message"); ok && d.b[sp.Start] == '{' {
-			ms, _ := Object(d.b, sp.Start)
+			ms := Object(d.b, sp.Start)
 			if idSpan, ok := lastMember(ms, "id"); ok {
 				if id, isStr := str(d.b, idSpan); isStr {
 					var model *string

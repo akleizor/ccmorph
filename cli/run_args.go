@@ -14,8 +14,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/router"
-	"github.com/akleizor/ccmorph/util"
 )
 
 func runFlag(a string) bool {
@@ -31,10 +31,10 @@ func gatewayProgress(name string) (onProgress func(), clear func()) {
 	onProgress = func() {
 		shown = true
 		if tty {
-			fmt.Fprintf(os.Stderr, "\rccmorph: connecting to '%s' (up to %ds, Ctrl-C to cancel)…", name, util.ReachBoundSeconds())
+			fmt.Fprintf(os.Stderr, "\rccmorph: connecting to '%s' (up to %ds, Ctrl-C to cancel)…", name, ops.ReachBoundSeconds())
 			return
 		}
-		fmt.Fprintf(os.Stderr, "ccmorph: connecting to '%s' (up to %ds, Ctrl-C to cancel)\n", name, util.ReachBoundSeconds())
+		fmt.Fprintf(os.Stderr, "ccmorph: connecting to '%s' (up to %ds, Ctrl-C to cancel)\n", name, ops.ReachBoundSeconds())
 	}
 	clear = func() {
 		if shown && tty {
@@ -47,40 +47,24 @@ func gatewayProgress(name string) (onProgress func(), clear func()) {
 // gatewayStrip names the environment keys a gateway request must not carry:
 // inside the Remote Control edge, its proxy belongs to the edge's own route and
 // a named profile never dials through it (see resolveLaunch).
-func (l *launcher) gatewayStrip() []string {
+func gatewayStrip() []string {
 	if inEdge() {
 		return edgeEnv
 	}
 	return nil
 }
 
-func probeVerdict(code string) probeStatus { return util.ProbeVerdict(code) }
-
-// nativeBase is the one rule for Anthropic's own endpoint: the URL an empty
-// base_url means, and the spellings that count as that endpoint — the bare URL
-// and the trailing-slash form, util.NativeBase's list, which doctor and masking
-// already read — so the defaults launch, models, quota and config fill in and
-// the native tests run and inspect make cannot drift apart (#488). b is the
-// URL to talk to, a typed base untouched; native is whether base is
-// Anthropic's own.
-func nativeBase(base string) (b string, native bool) {
-	if base == "" {
-		return "https://api.anthropic.com", true
-	}
-	return base, util.NativeBase(base)
-}
-
 // savedEffort is the effort level a new session on this profile starts at:
 // the per-model override for the model it runs at — Claude Code consults those
 // before the top-level default, so the launch does too — else the profile's
 // own default. Empty when neither is saved (#356).
-func (l *launcher) savedEffort(name, model string) string {
+func (flow *profileStore) savedEffort(name, model string) string {
 	if model != "" {
-		if v, rc := l.configStore("get", name, "effort."+model); rc == 0 && v != "" {
+		if v, rc := flow.configStore("get", name, "effort."+model); rc == 0 && v != "" {
 			return v
 		}
 	}
-	v, _ := l.configStore("get", name, "effort")
+	v, _ := flow.configStore("get", name, "effort")
 	return v
 }
 
@@ -136,16 +120,16 @@ func stripPermissionModeRelay(args []string) []string {
 // from its transcript when the caller did not explicitly pass a permission
 // flag on argv. Claude Code records permissionMode in the transcript but does
 // not restore it on --resume, falling back to settings.permissions.defaultMode.
-func (l *launcher) inheritResumePermission(args []string, resume string, flags launchFlags, opensSession bool, table map[string]string) ([]string, map[string]string) {
+func (flow *sessionState) inheritResumePermission(args []string, resume string, flags launchFlags, opensSession bool, table map[string]string) ([]string, map[string]string) {
 	if !opensSession || resume == "" || flags.UserPermission {
 		return args, table
 	}
-	mode, ok := l.resumePermissionMode(resume)
+	mode, ok := flow.env.history().resumePermissionMode(resume)
 	if !ok {
 		return args, table
 	}
 	if table == nil {
-		table = l.claudeArity()
+		table = flow.env.claudeArgs.claudeArity()
 	}
 	if mode == "bypassPermissions" {
 		if table["--dangerously-skip-permissions"] == "flag" {
@@ -192,11 +176,20 @@ func yesNo(b bool) string {
 // router's Agent hooks only while it is on and never in its own workers. A worker inherits the parent session's value, which names the
 // router plugin there, so the inherited entries are filtered first: the guard
 // below owns that entry alone.
-func pluginDirs(libDir string) string {
-	return sessionPluginDirs(libDir, os.Getenv(router.WorkerEnv) != "1" && router.Enabled())
+func (l *runtimeEnv) pluginDirs() string {
+	return sessionPluginDirs(l.libDir, l.launchRouterEnabled())
+}
+
+func (l *runtimeEnv) launchRouterEnabled() bool {
+	on, err := router.Enabled(l.dir)
+	if err != nil {
+		l.warn("router disabled: " + err.Error())
+	}
+	return on
 }
 
 func sessionPluginDirs(libDir string, withRouter bool) string {
+	withRouter = withRouter && os.Getenv(router.WorkerEnv) != "1"
 	share := filepath.Join(filepath.Dir(libDir), "share")
 	dirs := prefixed(withoutOwn(os.Getenv("CLAUDE_CODE_PLUGIN_DIRS"), share)) + filepath.Join(share, "claude-plugin")
 	if withRouter {

@@ -12,6 +12,9 @@ import (
 	"testing"
 	"time"
 	"unsafe"
+
+	"github.com/akleizor/ccmorph/cli/ui"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 const (
@@ -147,8 +150,8 @@ func TestPrepareCmdTerminalInputChild(t *testing.T) {
 	prepareGrace = 100 * time.Millisecond
 	started := filepath.Join(dir, "started")
 	answer := filepath.Join(dir, "answer")
-	hook := "touch " + shellQuote(started) +
-		"; IFS= read -r answer; printf '%s' \"$answer\" > " + shellQuote(answer)
+	hook := "touch " + paths.ShellSingleQuote(started) +
+		"; IFS= read -r answer; printf '%s' \"$answer\" > " + paths.ShellSingleQuote(answer)
 	conf := "type=sub\nemail=a\nprepare_cmd=" + hook + "\n"
 	if err := os.WriteFile(filepath.Join(dir, "tty.conf"), []byte(conf), 0o600); err != nil {
 		t.Fatal(err)
@@ -166,7 +169,7 @@ func TestPrepareCmdTerminalInputChild(t *testing.T) {
 		}
 		defer func() { _ = other.Process.Kill(); _ = other.Wait() }()
 		setForegroundQuietly(0, int32(other.Process.Pid))
-		if fg, _ := foregroundPgrp(0); int(fg) == syscall.Getpgrp() {
+		if fg, _ := ui.ForegroundPgrp(0); int(fg) == syscall.Getpgrp() {
 			t.Fatal("helper did not move to the background")
 		}
 		go func() {
@@ -183,13 +186,12 @@ func TestPrepareCmdTerminalInputChild(t *testing.T) {
 	l := &launcher{
 		dir:         dir,
 		profileDirs: filepath.Join(dir, "profiles"),
-		confReads:   map[string]*confMemo{},
-		storeReads:  map[string]*storeMemo{},
+		cache:       cacheState{confReads: map[string]*confMemo{}, storeReads: map[string]*storeMemo{}},
 	}
-	if rc := l.use([]string{"tty"}); rc != 0 {
+	if rc := l.verbs().use([]string{"tty"}); rc != 0 {
 		t.Fatalf("use returned %d", rc)
 	}
-	fg, err := foregroundPgrp(0)
+	fg, err := ui.ForegroundPgrp(0)
 	if err != nil || int(fg) != syscall.Getpgrp() {
 		t.Fatalf("foreground pgrp after prepare = %d (%v), want restored %d", fg, err, syscall.Getpgrp())
 	}

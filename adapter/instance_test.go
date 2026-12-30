@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/budget"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
@@ -90,7 +90,7 @@ func TestStartInstanceTranslatedInProcessAndDynamicEnsureModel(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	inst, err := StartInstance(InstanceOptions{
+	inst, err := StartInstance(t.Context(), InstanceOptions{
 		Profile:     "gw",
 		Model:       "model-a",
 		StateDir:    state,
@@ -101,8 +101,8 @@ func TestStartInstanceTranslatedInProcessAndDynamicEnsureModel(t *testing.T) {
 	}
 	defer inst.Close()
 
-	if inst.tr == nil || inst.Port <= 0 {
-		t.Fatalf("expected in-process translator and bound shim port, got tr=%v port=%d", inst.tr != nil, inst.Port)
+	if inst.translation.handler == nil || inst.Port <= 0 {
+		t.Fatalf("expected in-process translator and bound shim port, got tr=%v port=%d", inst.translation.handler != nil, inst.Port)
 	}
 
 	call := func(model string) string {
@@ -183,7 +183,7 @@ func TestStartInstanceConcurrentMultiProfile(t *testing.T) {
 		wg.Add(1)
 		go func(idx int, prof, model string) {
 			defer wg.Done()
-			inst, err := StartInstance(InstanceOptions{
+			inst, err := StartInstance(t.Context(), InstanceOptions{
 				Profile:     prof,
 				Model:       model,
 				StateDir:    state,
@@ -227,8 +227,6 @@ func TestStartInstanceConcurrentMultiProfile(t *testing.T) {
 func TestInstanceAliveDoesNotBlockDuringEnsureModel(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	prevInv := inventoryFn
-	t.Cleanup(func() { inventoryFn = prevInv })
 
 	state := t.TempDir()
 	profiles := filepath.Join(state, "profiles")
@@ -239,13 +237,14 @@ func TestInstanceAliveDoesNotBlockDuringEnsureModel(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(state, "gw.conf"), []byte(conf), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	inst, err := StartInstance(InstanceOptions{Profile: "gw", Model: "m-old", StateDir: state, ProfileDirs: profiles})
+	inst, err := StartInstance(t.Context(), InstanceOptions{Profile: "gw", Model: "m-old", StateDir: state, ProfileDirs: profiles})
 	if err != nil {
 		t.Fatalf("StartInstance: %v", err)
 	}
 	defer inst.Close()
 
-	inventoryFn = func(context.Context, string, string, *http.Client) ([]any, []string, error) {
+	inst.translation.prober = defaultProber()
+	inst.translation.prober.inventory = func(context.Context, string, string, *http.Client) ([]any, []string, error) {
 		close(entered)
 		<-release
 		return nil, nil, context.DeadlineExceeded
@@ -298,24 +297,23 @@ func TestInstanceClassificationFailureIsolation(t *testing.T) {
 					writeFile(t, filepath.Join(state, p.name+".conf"), "type=apikey\nbase_url="+p.base+"\napi_key="+p.key+"\n", 0o600)
 				}
 				opts := InstanceOptions{Profile: "p1", Model: "good", StateDir: state, ProfileDirs: profiles}
-				a, err := StartInstance(opts)
+				a, err := StartInstance(t.Context(), opts)
 				if err != nil {
 					t.Fatal(err)
 				}
 				defer a.Close()
 				opts.Profile = "p2"
-				b, err := StartInstance(opts)
+				b, err := StartInstance(t.Context(), opts)
 				if err != nil {
 					t.Fatal(err)
 				}
 				defer b.Close()
-				swap(t, &exitFn, func(code int) {
-					exiting.Store(false)
-					t.Errorf("classification invoked process exit(%d)", code)
-				})
+
 				cache := cachePath(profiles, second.URL)
 				required := "bad"
 				var want string
+				callCtx := context.Background()
+				probe := defaultProber()
 				switch failure {
 				case "cached-unusable":
 					if err := writeCache(cache, second.URL, []Row{{Model: "bad", Dialect: "unusable", Status: 404, Note: "unsupported"}}); err != nil {
@@ -323,12 +321,20 @@ func TestInstanceClassificationFailureIsolation(t *testing.T) {
 					}
 					want = fmt.Sprintf("model 'bad' is cached as unusable on %s (unsupported); choose another model. Cache: %s", second.URL, cache)
 				case "probed-unusable":
-					swap(t, &dialectAutoFn, func(context.Context, string, string, string) (string, string, int) {
+					probe.dialectAuto = func(context.Context, string, string, string) (string, string, int) {
 						return "unusable", "no metadata", 404
-					})
-					swap(t, &dialectOfFn, func(context.Context, string, string, string, bool) (string, string, int) {
+					}
+					probe.dialectOf = func(context.Context, string, string, string, bool) (string, string, int) {
 						return "unusable", "unsupported", 404
-					})
+					}
+					// ensureModel classifies with the listing it just fetched;
+					// an auto pass answers a fresh model from that listing
+					// unless it declares nothing. The stand-in listing
+					// declares nothing, so the verdict falls to the
+					// inference probe the dialectOf stub answers.
+					probe.inventory = func(context.Context, string, string, *http.Client) ([]any, []string, error) {
+						return []any{map[string]any{"id": "good"}, map[string]any{"id": "bad"}}, []string{"good", "bad"}, nil
+					}
 					want = fmt.Sprintf("model 'bad' is unusable on %s (unsupported)", second.URL)
 				case "lock-required", "lock-empty":
 					swap(t, &lockWait, time.Duration(0))
@@ -351,17 +357,18 @@ func TestInstanceClassificationFailureIsolation(t *testing.T) {
 				}
 				if operation != "ensure" {
 					if operation == "guarded-start" {
-						opts.Budget = &util.TicketBudget{}
+						opts.Budget = &budget.TicketBudget{}
 					}
 					opts.Model = required
-					failed, startErr := StartInstance(opts)
+					failed, startErr := startInstance(callCtx, opts, probe)
 					if failed != nil {
 						failed.Close()
 						t.Fatal("failed classification started an instance")
 					}
 					err = startErr
 				} else {
-					err = b.ensureModel(context.Background(), required)
+					b.translation.prober = probe
+					err = b.ensureModel(callCtx, required)
 				}
 				if err == nil || err.Error() != want {
 					t.Fatalf("error = %v, want %q", err, want)
@@ -408,7 +415,7 @@ func TestEnsureModelCancellation(t *testing.T) {
 			defer initial.Close()
 			state := t.TempDir()
 			writeFile(t, filepath.Join(state, "gw.conf"), "type=apikey\nbase_url="+initial.URL+"\napi_key=key\n", 0o600)
-			inst, err := StartInstance(InstanceOptions{Profile: "gw", Model: "old", StateDir: state, ProfileDirs: filepath.Join(state, "profiles")})
+			inst, err := StartInstance(t.Context(), InstanceOptions{Profile: "gw", Model: "old", StateDir: state, ProfileDirs: filepath.Join(state, "profiles")})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -509,7 +516,7 @@ func TestStartInstanceTurnKeepsUsageRowsOutOfHomeState(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	inst, err := StartInstance(InstanceOptions{Profile: "gw", Model: "model-a", StateDir: state, ProfileDirs: profiles})
+	inst, err := StartInstance(t.Context(), InstanceOptions{Profile: "gw", Model: "model-a", StateDir: state, ProfileDirs: profiles})
 	if err != nil {
 		t.Fatalf("StartInstance: %v", err)
 	}
@@ -554,5 +561,312 @@ func TestStartInstanceTurnKeepsUsageRowsOutOfHomeState(t *testing.T) {
 	fallback := filepath.Join(home, ".local", "state", "ccmorph")
 	if _, err := os.Stat(fallback); !os.IsNotExist(err) {
 		t.Fatalf("GH-2181: the turn wrote into the $HOME fallback ledger %s (err=%v)", fallback, err)
+	}
+}
+
+func TestInstanceTranslatorServeErrorLoggedAndMarksDead(t *testing.T) {
+	srv := fakeChatGateway(t, []string{"model-a"}, "sk-trerr")
+	defer srv.Close()
+
+	state := t.TempDir()
+	profiles := filepath.Join(state, "profiles")
+	if err := os.MkdirAll(profiles, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	conf := "type=apikey\nbase_url=" + srv.URL + "\napi_" + "key=sk-trerr\n"
+	if err := os.WriteFile(filepath.Join(state, "gw.conf"), []byte(conf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var logs []string
+	inst, err := StartInstance(t.Context(), InstanceOptions{
+		Profile:     "gw",
+		Model:       "model-a",
+		StateDir:    state,
+		ProfileDirs: profiles,
+		Logf: func(format string, args ...any) {
+			mu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartInstance: %v", err)
+	}
+	defer inst.Close()
+
+	if !inst.Alive() {
+		t.Fatal("instance should be alive after start")
+	}
+	// Closing the translator listener directly triggers a non-ErrServerClosed error from Serve.
+	if err := inst.translation.listener.Close(); err != nil {
+		t.Fatalf("trLn.Close: %v", err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && inst.Alive() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if inst.Alive() {
+		t.Fatal("instance still Alive() after translator listener failed")
+	}
+	mu.Lock()
+	joined := strings.Join(logs, "\n")
+	mu.Unlock()
+	if !strings.Contains(joined, "translator serve failed for profile gw:") {
+		t.Fatalf("expected translator serve error log, got %q", joined)
+	}
+}
+
+func TestInstanceCloseGracefulShutdownAndBoundedFallback(t *testing.T) {
+	t.Run("drains-in-flight", func(t *testing.T) {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/models"):
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"m1","object":"model","supported_endpoints":["/v1/chat/completions"]}]}`))
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/chat/completions"):
+				close(entered)
+				<-release
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"id":"chatcmpl-drain","object":"chat.completion","model":"m1","choices":[{"index":0,"message":{"role":"assistant","content":"drained"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer gw.Close()
+
+		state := t.TempDir()
+		profiles := filepath.Join(state, "profiles")
+		_ = os.MkdirAll(profiles, 0o700)
+		writeFile(t, filepath.Join(state, "gw.conf"), "type=apikey\nbase_url="+gw.URL+"\napi_"+"key=sk-drain\n", 0o600)
+
+		inst, err := StartInstance(t.Context(), InstanceOptions{Profile: "gw", Model: "m1", StateDir: state, ProfileDirs: profiles})
+		if err != nil {
+			t.Fatalf("StartInstance: %v", err)
+		}
+
+		reqDone := make(chan int, 1)
+		go func() {
+			raw := []byte(`{"model":"m1","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`)
+			req, _ := http.NewRequest(http.MethodPost, "http://127.0.0.1:"+itoa(inst.Port)+"/v1/messages", bytes.NewReader(raw))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("x-api-key", "sk-drain")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				reqDone <- -1
+				return
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			reqDone <- resp.StatusCode
+		}()
+
+		<-entered
+		closeDone := make(chan struct{})
+		go func() {
+			inst.Close()
+			close(closeDone)
+		}()
+
+		// Give Close() time to enter Shutdown(ctx), then release the upstream response.
+		time.Sleep(50 * time.Millisecond)
+		close(release)
+
+		select {
+		case status := <-reqDone:
+			if status != http.StatusOK {
+				t.Fatalf("in-flight request status = %d, want 200 (graceful drain)", status)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("in-flight request did not finish")
+		}
+		select {
+		case <-closeDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Instance.Close() did not return after drain")
+		}
+	})
+
+	t.Run("bounded-timeout-fallback", func(t *testing.T) {
+		entered := make(chan struct{})
+		unblock := make(chan struct{})
+		var enteredOnce sync.Once
+		gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/models"):
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"m1","object":"model","supported_endpoints":["/v1/chat/completions"]}]}`))
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/chat/completions"):
+				enteredOnce.Do(func() { close(entered) })
+				select {
+				case <-unblock:
+				case <-r.Context().Done():
+				}
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer func() {
+			close(unblock)
+			gw.CloseClientConnections()
+			gw.Close()
+		}()
+
+		state := t.TempDir()
+		profiles := filepath.Join(state, "profiles")
+		_ = os.MkdirAll(profiles, 0o700)
+		writeFile(t, filepath.Join(state, "gw.conf"), "type=apikey\nbase_url="+gw.URL+"\napi_"+"key=sk-bound\n", 0o600)
+
+		inst, err := StartInstance(t.Context(), InstanceOptions{Profile: "gw", Model: "m1", StateDir: state, ProfileDirs: profiles})
+		if err != nil {
+			t.Fatalf("StartInstance: %v", err)
+		}
+
+		inst.mu.Lock()
+		inst.shutdownTimeout = 100 * time.Millisecond
+		inst.mu.Unlock()
+
+		reqDone := make(chan struct{})
+		go func() {
+			defer close(reqDone)
+			raw := []byte(`{"model":"m1","max_tokens":8,"messages":[{"role":"user","content":"hang"}]}`)
+			req, _ := http.NewRequest(http.MethodPost, "http://127.0.0.1:"+itoa(inst.Port)+"/v1/messages", bytes.NewReader(raw))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("x-api-key", "sk-bound")
+			resp, err := http.DefaultClient.Do(req)
+			if err == nil {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+			}
+		}()
+
+		<-entered
+		closeDone := make(chan struct{})
+		go func() {
+			inst.Close()
+			close(closeDone)
+		}()
+		select {
+		case <-closeDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("Instance.Close() hung past bounded shutdown timeout")
+		}
+		select {
+		case <-inst.translation.serveDone:
+		default:
+			t.Fatal("Instance.Close() returned before translator Serve stopped")
+		}
+		<-reqDone
+	})
+}
+
+func audit18InstanceOptions(t *testing.T, upstream string) InstanceOptions {
+	t.Helper()
+	state := t.TempDir()
+	writeFile(t, filepath.Join(state, "gw.conf"), "type="+"apikey\nbase_url="+upstream+"\napi_"+"key=k\n", 0o600)
+	return InstanceOptions{Profile: "gw", Model: "known", StateDir: state}
+}
+
+func TestInstanceAudit18CloseCancelsAndJoinsEnsureProbe(t *testing.T) {
+	gw := fakeChatGateway(t, []string{"known"}, "k")
+	defer gw.Close()
+	inst, err := StartInstance(t.Context(), audit18InstanceOptions(t, gw.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inst.Close()
+	entered, canceled, returned := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	ctx, cancel := context.WithTimeout(t.Context(), ensureSignalTimeout)
+	defer cancel()
+	inst.translation.prober.inventory = func(probeCtx context.Context, _, _ string, _ *http.Client) ([]any, []string, error) {
+		defer close(returned)
+		close(entered)
+		select {
+		case <-probeCtx.Done():
+			close(canceled)
+			return nil, nil, probeCtx.Err()
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		}
+	}
+	ensured := make(chan error, 1)
+	go func() { ensured <- inst.ensureModel(t.Context(), "new") }()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("ensure probe did not start")
+	}
+	closed := make(chan struct{})
+	go func() { inst.Close(); close(closed) }()
+	select {
+	case <-closed:
+	case <-ctx.Done():
+		t.Fatal("Close did not cancel and join the probe")
+	}
+	select {
+	case <-returned:
+	default:
+		t.Fatal("Close returned before the probe finished")
+	}
+	select {
+	case <-canceled:
+	default:
+		t.Fatal("Close did not cancel the probe context")
+	}
+	if !inst.ensureMu.TryLock() {
+		t.Fatal("Close returned before ensureModel released the probe lock")
+	}
+	inst.ensureMu.Unlock()
+	if err := <-ensured; !errors.Is(err, context.Canceled) {
+		t.Fatalf("ensureModel returned %v, want cancellation", err)
+	}
+}
+
+func TestInstanceAudit18StartupContextCancelsProbe(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), ensureSignalTimeout)
+	defer cancel()
+	probeCtx, cancelProbe := context.WithCancel(ctx)
+	defer cancelProbe()
+	entered, canceled := make(chan struct{}), make(chan struct{})
+	gw := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		close(entered)
+		select {
+		case <-r.Context().Done():
+			close(canceled)
+		case <-ctx.Done():
+		}
+	}))
+	defer gw.Close()
+	opts := audit18InstanceOptions(t, gw.URL)
+	started := make(chan error, 1)
+	go func() {
+		inst, err := StartInstance(probeCtx, opts)
+		inst.Close()
+		started <- err
+	}()
+	select {
+	case <-entered:
+	case err := <-started:
+		t.Fatalf("StartInstance returned before probing: %v", err)
+	case <-ctx.Done():
+		t.Fatal("startup probe did not reach the upstream")
+	}
+	cancelProbe()
+	select {
+	case err := <-started:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("StartInstance returned %v, want cancellation", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("StartInstance did not return after cancellation")
+	}
+	select {
+	case <-canceled:
+	case <-ctx.Done():
+		t.Fatal("startup probe was not canceled upstream")
 	}
 }

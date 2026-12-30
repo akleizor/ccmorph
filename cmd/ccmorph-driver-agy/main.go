@@ -5,40 +5,47 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
-	"syscall"
 
 	"github.com/akleizor/ccmorph/agyadapter"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/agymodel"
+	"github.com/akleizor/ccmorph/util/bridge"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // make shim and make dist inject the release from cli/version.go without linking cli.
-var version = util.DevelopmentVersion
-
-func init() { util.SetCoreVersion(version) }
+var version = bridge.DevelopmentVersion
 
 func main() {
-	if len(os.Args) > 1 {
-		switch os.Args[1] {
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 {
+		switch args[0] {
 		case "serve":
-			os.Exit(agyadapter.Serve(os.Args[2:]))
+			return agyadapter.Serve(args[1:], version)
 		case "version", "--version":
-			fmt.Println(version)
-			return
+			fmt.Fprintln(stdout, version)
+			return 0
 		case "verify-login":
-			fs := flag.NewFlagSet("verify-login", flag.ExitOnError)
+			fs := flag.NewFlagSet("verify-login", flag.ContinueOnError)
+			fs.SetOutput(stderr)
 			bin := fs.String("agy", "agy", "agy executable")
-			fs.Parse(os.Args[2:])
-			ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-			models, err := util.AgyModels(ctx, *bin)
+			if err := fs.Parse(args[1:]); err != nil {
+				return 2
+			}
+			ctx, stop := signal.NotifyContext(context.Background(), proc.TermSignals()...)
+			models, err := agymodel.AgyModels(ctx, *bin)
 			stop()
 			if err != nil || len(models) == 0 {
-				os.Exit(1)
+				return 1
 			}
-			return
+			return 0
 		}
 	}
-	fmt.Fprintln(os.Stderr, "usage: ccmorph-driver-agy serve|verify-login|version")
-	os.Exit(2)
+	fmt.Fprintln(stderr, "usage: ccmorph-driver-agy serve|verify-login|version")
+	return 2
 }

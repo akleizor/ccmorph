@@ -172,7 +172,7 @@ func (r *acpRunner) acquire(ctx context.Context, backend Backend, binary, workDi
 	r.mu.Lock()
 	if r.client != nil && r.client.alive() {
 		c := r.client
-		c.active.Add(1)
+		c.life.active.Add(1)
 		r.mu.Unlock()
 		return c, nil
 	}
@@ -189,7 +189,7 @@ func (r *acpRunner) acquire(ctx context.Context, backend Backend, binary, workDi
 	if err != nil {
 		return nil, err
 	}
-	c.shuttingDown = &r.shuttingDown
+	c.life.shuttingDown = &r.shuttingDown
 
 	r.mu.Lock()
 	if r.shuttingDown.Load() {
@@ -199,13 +199,13 @@ func (r *acpRunner) acquire(ctx context.Context, backend Backend, binary, workDi
 	}
 	if r.client != nil && r.client.alive() {
 		existing := r.client
-		existing.active.Add(1)
+		existing.life.active.Add(1)
 		r.mu.Unlock()
 		c.close(false)
 		return existing, nil
 	}
 	r.client, r.sessions = c, make(map[string]*cachedSession)
-	c.active.Add(1)
+	c.life.active.Add(1)
 	r.mu.Unlock()
 	return c, nil
 }
@@ -224,7 +224,7 @@ func (r *acpRunner) prewarm(ctx context.Context, backend Backend, binary, workDi
 		return
 	}
 	if c, err := r.acquire(ctx, backend, binary, workDir); err == nil {
-		c.active.Add(-1)
+		c.life.active.Add(-1)
 	}
 }
 
@@ -256,7 +256,7 @@ func (r *acpRunner) run(ctx context.Context, backend Backend, binary string, in 
 			h.onDelta = func(s string) { streamed.Store(true); orig(s) }
 		}
 		res, updated, err := r.runOnClient(ctx, c, in, h, finalize)
-		c.active.Add(-1)
+		c.life.active.Add(-1)
 		if err == nil {
 			r.putSession(c, updated)
 			return res, nil
@@ -280,22 +280,25 @@ type sessionLease struct {
 
 func (r *acpRunner) openSessionLease(ctx context.Context, c *acpClient, in acpTurnInput) (sessionLease, error) {
 	if prev := r.claimSession(in.fp, in.msgHashes, in.toolTag); prev != nil {
-		// Cannot clear a previously set effort back to default on an existing session.
-		if !(prev.effort != "" && in.effort == "") {
-			var dm []mediaAttachment
-			deltaBare, _, _ := flattenMessageSlice(in.messages[len(prev.msgHashes):], &dm, toolNamesByUseID(in.messages[:len(prev.msgHashes)]), true, true)
-			dp := appendTurnSuffix(deltaBare, in.toolFooter, in.toolChoiceNote, in.jsonSchema)
-			if len(dp) > acpMaxPromptBytes && in.toolFooter != "" {
-				dp = appendTurnSuffix(deltaBare, "", in.toolChoiceNote, in.jsonSchema)
-			}
-			if (dp != "" || len(dm) > 0) && len(dp) <= acpMaxPromptBytes {
-				return sessionLease{id: prev.sessionID, prompt: dp, media: dm, needEffort: prev.effort != in.effort}, nil
-			}
+		if lease, ok := resumeSessionLease(prev, in); ok {
+			return lease, nil
 		}
 		c.closeSession(context.Background(), prev.sessionID)
 	}
 
-	sysAppend, prompt, media := in.sys, in.fullPrompt, in.fullMedia
+	sysAppend, prompt, media, err := prepareNewSessionPrompt(c, in)
+	if err != nil {
+		return sessionLease{}, err
+	}
+	sid, err := c.newSession(ctx, in.workDir, sysAppend)
+	if err != nil {
+		return sessionLease{}, err
+	}
+	return sessionLease{id: sid, prompt: prompt, media: media, needModel: true, needEffort: true}, nil
+}
+
+func prepareNewSessionPrompt(c *acpClient, in acpTurnInput) (sysAppend, prompt string, media []mediaAttachment, err error) {
+	sysAppend, prompt, media = in.sys, in.fullPrompt, in.fullMedia
 	if c.canSysAppend && in.sys != "" {
 		prompt = in.messagesPrompt
 	}
@@ -308,35 +311,54 @@ func (r *acpRunner) openSessionLease(ctx context.Context, c *acpClient, in acpTu
 		}
 	}
 	if len(prompt) > acpMaxPromptBytes && c.canSysAppend && len(in.messages) > 1 {
-		prior, _, _ := flattenMessageSlice(in.messages[:len(in.messages)-1], nil, nil, false, false)
-		var lastMedia []mediaAttachment
-		lastBare, _, _ := flattenMessageSlice(in.messages[len(in.messages)-1:], &lastMedia, toolNamesByUseID(in.messages[:len(in.messages)-1]), true, true)
-		last := appendTurnSuffix(lastBare, in.toolFooter, in.toolChoiceNote, in.jsonSchema)
-		spilledFooter := false
-		if len(last) > acpMaxPromptBytes && in.toolFooter != "" {
-			if noFooter := appendTurnSuffix(lastBare, "", in.toolChoiceNote, in.jsonSchema); len(noFooter) <= acpMaxPromptBytes {
-				last, spilledFooter = noFooter, true
-			}
-		}
-		if len(last) <= acpMaxPromptBytes {
-			sysAppend = appendPromptBlock(sysAppend, "[Prior conversation history (reference only; do not re-execute past tool calls):]\n"+prior)
-			if spilledFooter {
-				sysAppend = appendPromptBlock(sysAppend, in.toolFooter)
-			}
-			prompt, media, seeded = last, lastMedia, true
+		if prior, last, lastMedia, ok := seedPriorHistory(in, sysAppend); ok {
+			sysAppend, prompt, media, seeded = prior, last, lastMedia, true
 		}
 	}
 	if len(prompt) > acpMaxPromptBytes {
 		if !seeded && len(in.messages) > 1 {
-			return sessionLease{}, fmt.Errorf("prompt is too long: %d tokens > %d maximum", (len(prompt)+3)/4, acpMaxPromptBytes/4)
+			return "", "", nil, fmt.Errorf("prompt is too long: %d tokens > %d maximum", (len(prompt)+3)/4, acpMaxPromptBytes/4)
 		}
-		return sessionLease{}, fmt.Errorf("single turn or tool definitions exceed %s prompt limit (%d bytes > %d bytes)", c.backend.name(), len(prompt), acpMaxPromptBytes)
+		return "", "", nil, fmt.Errorf("single turn or tool definitions exceed %s prompt limit (%d bytes > %d bytes)", c.backend.name(), len(prompt), acpMaxPromptBytes)
 	}
-	sid, err := c.newSession(ctx, in.workDir, sysAppend)
-	if err != nil {
-		return sessionLease{}, err
+	return sysAppend, prompt, media, nil
+}
+
+func resumeSessionLease(prev *cachedSession, in acpTurnInput) (sessionLease, bool) {
+	// Cannot clear a previously set effort back to default on an existing session.
+	if !(prev.effort != "" && in.effort == "") {
+		var dm []mediaAttachment
+		deltaBare, _, _ := flattenMessageSlice(in.messages[len(prev.msgHashes):], &dm, toolNamesByUseID(in.messages[:len(prev.msgHashes)]), true, true)
+		dp := appendTurnSuffix(deltaBare, in.toolFooter, in.toolChoiceNote, in.jsonSchema)
+		if len(dp) > acpMaxPromptBytes && in.toolFooter != "" {
+			dp = appendTurnSuffix(deltaBare, "", in.toolChoiceNote, in.jsonSchema)
+		}
+		if (dp != "" || len(dm) > 0) && len(dp) <= acpMaxPromptBytes {
+			return sessionLease{id: prev.sessionID, prompt: dp, media: dm, needEffort: prev.effort != in.effort}, true
+		}
 	}
-	return sessionLease{id: sid, prompt: prompt, media: media, needModel: true, needEffort: true}, nil
+	return sessionLease{}, false
+}
+
+func seedPriorHistory(in acpTurnInput, sysAppend string) (string, string, []mediaAttachment, bool) {
+	prior, _, _ := flattenMessageSlice(in.messages[:len(in.messages)-1], nil, nil, false, false)
+	var lastMedia []mediaAttachment
+	lastBare, _, _ := flattenMessageSlice(in.messages[len(in.messages)-1:], &lastMedia, toolNamesByUseID(in.messages[:len(in.messages)-1]), true, true)
+	last := appendTurnSuffix(lastBare, in.toolFooter, in.toolChoiceNote, in.jsonSchema)
+	spilledFooter := false
+	if len(last) > acpMaxPromptBytes && in.toolFooter != "" {
+		if noFooter := appendTurnSuffix(lastBare, "", in.toolChoiceNote, in.jsonSchema); len(noFooter) <= acpMaxPromptBytes {
+			last, spilledFooter = noFooter, true
+		}
+	}
+	if len(last) <= acpMaxPromptBytes {
+		sysAppend = appendPromptBlock(sysAppend, "[Prior conversation history (reference only; do not re-execute past tool calls):]\n"+prior)
+		if spilledFooter {
+			sysAppend = appendPromptBlock(sysAppend, in.toolFooter)
+		}
+		return sysAppend, last, lastMedia, true
+	}
+	return "", "", nil, false
 }
 
 func (r *acpRunner) runOnClient(ctx context.Context, c *acpClient, in acpTurnInput, hooks turnHooks, finalize func(Result) ([32]byte, bool)) (Result, *cachedSession, error) {
@@ -376,13 +398,13 @@ func (r *acpRunner) runOnClient(ctx context.Context, c *acpClient, in acpTurnInp
 		Usage      acpUsage `json:"usage"`
 	}
 	_ = json.Unmarshal(raw, &pr)
-	inTok, outTok, cacheRead, cacheCreate, thoughtTok := normalizeACPUsage(pr.Usage, q.used)
+	inTok, outTok, cacheRead, cacheCreate := normalizeACPUsage(pr.Usage, q.used)
 	res := Result{
-		ConversationID: lease.id, Status: "SUCCESS", StopReason: pr.StopReason,
-		Thought: q.thought.String(), Response: q.response.String(), ContextWindow: q.size,
+		StopReason: pr.StopReason,
+		Thought:    q.thought.String(), Response: q.response.String(), ContextWindow: q.size,
 	}
 	res.Usage.InputTokens, res.Usage.OutputTokens = inTok, outTok
-	res.Usage.CacheReadTokens, res.Usage.CacheCreationTokens, res.Usage.ThinkingTokens = cacheRead, cacheCreate, thoughtTok
+	res.Usage.CacheReadTokens, res.Usage.CacheCreationTokens = cacheRead, cacheCreate
 
 	if finalize != nil {
 		if digest, ok := finalize(res); ok && res.StopReason != "max_tokens" && res.StopReason != "cancelled" {

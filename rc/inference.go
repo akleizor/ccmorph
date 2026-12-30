@@ -1,16 +1,12 @@
 package rc
 
 import (
+	"path/filepath"
 	"strings"
 
 	"github.com/akleizor/ccmorph/agentproxy"
+	"github.com/akleizor/ccmorph/util/paths"
 )
-
-// InferencePath returns the shared switch-word file under bridge without
-// lexically collapsing ".." components before symlink resolution.
-func InferencePath(bridge string) string {
-	return newLogicalPath(bridge).join("inference").String()
-}
 
 // SessionInferencePath returns the per-session switch-word file under
 // bridge/sessions/<session> after validating session with ValidateSessionID.
@@ -18,12 +14,12 @@ func SessionInferencePath(bridge, session string) (string, error) {
 	if err := ValidateSessionID(session); err != nil {
 		return "", err
 	}
-	return newLogicalPath(bridge).join("sessions", session).String(), nil
+	return filepath.Join(agentproxy.SessionsDir(paths.AnchorPath(bridge)), session), nil
 }
 
 // SwitchLockPath returns the interprocess handoff/switch lock file under bridge.
 func SwitchLockPath(bridge string) string {
-	return newLogicalPath(bridge).join(".switch.lock").String()
+	return filepath.Join(paths.AnchorPath(bridge), ".switch.lock")
 }
 
 // WriteInference atomically writes the switch word followed by a trailing
@@ -37,7 +33,7 @@ func WriteInference(word, path string) error {
 
 // ReadInference reads the switch word from path, trimmed of surrounding
 // whitespace. Returns "" when path is missing, unreadable, non-regular, or
-// blank (matching Python read_inference returning None).
+// blank.
 func ReadInference(path string) string {
 	data, err := ReadRecordBytes(path, MaxRecordBytes)
 	if err != nil {

@@ -10,7 +10,7 @@ import (
 	"strings"
 )
 
-// TierWords are the four tier words, in the picker's order — fable, opus,
+// TierWords returns the four tier words, in the picker's order — fable, opus,
 // sonnet, haiku — the aliases a settings layer pins by word (through the env
 // key TierEnvKey builds) and every route resolves without a listing: the
 // served probes answer yes for one, a refusal never names one, and the sizing
@@ -19,13 +19,13 @@ import (
 // rows and the add wizard's env keys are built from it, and no other file
 // spells a word — the dedup guard counts the quoted, tab-literal and
 // uppercase-key spellings alike.
-var TierWords = []string{"fable", "opus", "sonnet", "haiku"}
+func TierWords() []string { return []string{"fable", "opus", "sonnet", "haiku"} }
 
 // IsTier is whether model is one of the tier words. The comparison is exact:
 // callers pass the bare word, TierWord(model) — the one spelling of that
 // normalization — where their input could carry case or the window marker.
 func IsTier(model string) bool {
-	return slices.Contains(TierWords, model)
+	return slices.Contains(TierWords(), model)
 }
 
 // TierWord is the comparison spelling of a model id: the word lowercased with

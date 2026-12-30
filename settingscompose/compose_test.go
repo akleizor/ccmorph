@@ -11,8 +11,10 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 func write(t *testing.T, path, text string) {
@@ -114,6 +116,81 @@ func TestPolicyReadFailurePreservesTheGeneratedSandbox(t *testing.T) {
 				t.Fatal("the generated settings lost the sandbox")
 			}
 		})
+	}
+}
+
+func TestMaterializeNamesBadSettingsFiles(t *testing.T) {
+	type testCase struct{ name, fault string }
+	cases := []testCase{{lockFile, "fifo"}}
+	for _, name := range []string{GeneratedFile, LayerFile, BaseFile} {
+		cases = append(cases, testCase{name, "fifo"}, testCase{name, "json"})
+	}
+	for _, tc := range cases {
+		t.Run(tc.name+"/"+tc.fault, func(t *testing.T) {
+			f := newFixture(t)
+			path := filepath.Join(f.profile, tc.name)
+			want := "invalid JSON"
+			if tc.fault == "fifo" {
+				if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := syscall.Mkfifo(path, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				want = (&os.PathError{Op: "open", Path: path, Err: paths.ErrNotRegular}).Error()
+			} else {
+				write(t, path, "{")
+			}
+			type result struct {
+				code   int
+				stderr string
+			}
+			done := make(chan result, 1)
+			go func() {
+				code, stderr := f.run("materialize")
+				done <- result{code, stderr}
+			}()
+			select {
+			case r := <-done:
+				if r.code == 0 || !strings.Contains(r.stderr, path) || !strings.Contains(r.stderr, want) {
+					t.Fatalf("expected %q for %s, got %d %q", want, path, r.code, r.stderr)
+				}
+			case <-time.After(paths.LockWait):
+				t.Fatalf("materialize blocked on %s", path)
+			}
+		})
+	}
+}
+
+func TestMaterializeReportsHeldSettingsLock(t *testing.T) {
+	f := newFixture(t)
+	path := filepath.Join(f.profile, lockFile)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := paths.OpenLockedFile(path, os.O_CREATE|os.O_RDWR, syscall.LOCK_EX|syscall.LOCK_NB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	type result struct {
+		code   int
+		stderr string
+	}
+	done := make(chan result, 1)
+	go func() {
+		code, stderr := f.run("materialize")
+		done <- result{code, stderr}
+	}()
+	select {
+	case got := <-done:
+		if got.code == 0 || !strings.Contains(got.stderr, path+": lock busy") {
+			t.Fatalf("materialize = %d %q; want busy error for %s", got.code, got.stderr, path)
+		}
+	case <-time.After(2 * paths.LockWait):
+		lock.Close()
+		<-done
+		t.Fatalf("materialize blocked on %s", path)
 	}
 }
 
@@ -880,7 +957,7 @@ func TestMaterializeStripsProxyEnvFromCanonicalAndProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 	env, _ := doc["env"].(map[string]any)
-	for _, banned := range profile.SessionProxyEnv {
+	for _, banned := range profile.SessionProxyEnv() {
 		if _, ok := env[banned]; ok {
 			t.Fatalf("projected settings.json must not carry %s (would override launch/edge process env): %v", banned, env)
 		}
@@ -918,5 +995,29 @@ func TestMaterializeGateStripsLaunchOwnedProxyVars(t *testing.T) {
 		if _, ok := env[tc.key]; ok {
 			t.Fatalf("launch-owned proxy var %s projected into settings.json (settings.json env overrides edge/launch process env; add %s to profile.SessionProxyEnv)", tc.key, tc.key)
 		}
+	}
+}
+
+func TestBackupCreatesPrivateDirAndFile(t *testing.T) {
+	dir := t.TempDir()
+	backup(dir, []byte(`{"env":{"SECRET":"val"}}`))
+	folder := filepath.Join(dir, backupsDir)
+	fi, err := os.Stat(folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("backup dir mode = %04o, want 0700", perm)
+	}
+	files, err := filepath.Glob(filepath.Join(folder, "settings.*.json"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("backups = %v, err = %v", files, err)
+	}
+	bfi, err := os.Stat(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := bfi.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("backup file mode = %04o, want 0600", perm)
 	}
 }

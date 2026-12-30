@@ -3,7 +3,6 @@ package rc
 import (
 	"github.com/akleizor/ccmorph/agentproxy"
 	"github.com/akleizor/ccmorph/util"
-	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // ProcImageFunc reads a process's executable path and complete argv. A false
@@ -15,17 +14,17 @@ type ProcImageFunc func(pid int) (exe string, argv []string, ok bool)
 // token could not be read.
 type ProcStartedFunc func(pid int) (started string, ok bool)
 
-// ProcProbeFunc reads a process's liveness as Gone, Alive or Unknown.
-type ProcProbeFunc func(pid int) proc.State
-
 // ProcessMatch validates process identity through injectable process-table
 // lookups. The zero ProcessMatch reads the live system through util.ProcImage,
-// agentproxy.ProcStarted and util/proc.Probe; tests replace the fields so
+// agentproxy.ProcStarted; tests replace the fields so
 // decisions are deterministic.
 type ProcessMatch struct {
 	Image   ProcImageFunc
 	Started ProcStartedFunc
-	Probe   ProcProbeFunc
+}
+
+func defaultProcessMatch() ProcessMatch {
+	return ProcessMatch{Image: util.ProcImage, Started: agentproxy.ProcStarted}
 }
 
 // ImageOf reads pid's executable path and argv, refusing non-positive PIDs
@@ -50,14 +49,6 @@ func (m ProcessMatch) StartedAt(pid int) (string, bool) {
 		return m.Started(pid)
 	}
 	return agentproxy.ProcStarted(pid)
-}
-
-// ProbeState reads pid's liveness, treating Unknown as neither Gone nor Alive.
-func (m ProcessMatch) ProbeState(pid int) proc.State {
-	if m.Probe != nil {
-		return m.Probe(pid)
-	}
-	return proc.Probe(pid)
 }
 
 // EdgeIdentity reports whether the process at pid still carries the kernel

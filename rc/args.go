@@ -7,10 +7,11 @@ import (
 	"unicode"
 
 	"github.com/akleizor/ccmorph/util/argparse"
+	"github.com/akleizor/ccmorph/util/modelid"
 )
 
-// Program names and exit statuses the Python CLI contract uses. Usage errors
-// exit 2 (argparse), a human-facing refusal exits 1, and help exits 0.
+// Program names and exit statuses for Remote Control. Usage errors exit 2,
+// a human-facing refusal exits 1, and help exits 0.
 const (
 	ProgramLauncher = "ccmorph-rc"
 	ProgramHosts    = "ccmorph-rc-hosts"
@@ -56,22 +57,15 @@ options:
                       instead of Remote Control
 `
 
-const hostsUsage = `usage: ccmorph-rc-hosts [-h] [--config PATH] [--list-sessions]
-                        [--session-titles]`
+const hostsUsage = `usage: ccmorph-rc-hosts [-h] [--config PATH]`
 
-const hostsHelp = `usage: ccmorph-rc-hosts [-h] [--config PATH] [--list-sessions]
-                        [--session-titles]
+const hostsHelp = hostsUsage + `
 
 Keep one Remote Control host alive per folder listed in a config file.
 
 options:
   -h, --help        show this help message and exit
-  --config PATH     folder list to watch (default: $CCMORPH_STATE_DIR/rc-
-                    hosts)
-  --list-sessions   print the repo hosts' active sessions and each one's own
-                    profile as JSON, then exit
-  --session-titles  print every session's title, active and archived, as JSON,
-                    then exit
+  --config PATH     folder list to watch (default: rc-hosts in the state root)
 `
 
 // ProgramUsage returns the argparse usage block for program (without a
@@ -146,8 +140,8 @@ func (h *HelpRequested) WriteTo(w io.Writer) (int64, error) {
 }
 
 // DiagnosticError is a one-shot human-facing refusal: exit status 1 with one
-// "<program>: <message>" line on stderr and no usage block. The account
-// refusal and the --unswitch session-id refusal use it.
+// "<program>: <message>" line on stderr and no usage block. It reports account
+// selection refusals, invalid --unswitch session IDs, and missing provider endpoints.
 type DiagnosticError struct {
 	Program string
 	Message string
@@ -169,13 +163,12 @@ func (e *DiagnosticError) WriteTo(w io.Writer) (int64, error) {
 	return int64(n), err
 }
 
-// LauncherArgs is the parsed ccmorph-rc command line. RouteSet, SessionSet,
-// UnswitchSet and AccountSet distinguish an omitted option from an
-// explicitly empty spelling such as --session=, matching Python argparse.
+// LauncherArgs is the parsed ccmorph-rc command line. SessionSet,
+// UnswitchSet, and AccountSet distinguish omitted arguments from explicitly
+// empty values, which validation rejects.
 // Passthrough holds the arguments after the first "--" verbatim.
 type LauncherArgs struct {
 	Route       string
-	RouteSet    bool
 	Account     string
 	AccountSet  bool
 	Debug       bool
@@ -194,10 +187,7 @@ type LauncherArgs struct {
 
 // HostsArgs is the parsed ccmorph-rc-hosts command line.
 type HostsArgs struct {
-	Config        string
-	ConfigSet     bool
-	ListSessions  bool
-	SessionTitles bool
+	Config string
 }
 
 type optionSpec struct {
@@ -226,8 +216,6 @@ func hostsOptions() []optionSpec {
 	return []optionSpec{
 		{name: "--help", display: "-h/--help"},
 		{name: "--config", display: "--config", takesValue: true},
-		{name: "--list-sessions", display: "--list-sessions"},
-		{name: "--session-titles", display: "--session-titles"},
 	}
 }
 
@@ -254,130 +242,143 @@ func resolveOption(program, arg string, specs []optionSpec) (optionSpec, string,
 	return byName[matches[0]], attached, hasEq, nil
 }
 
+// parseLongOption resolves one "--..." token starting at raw[idx].
+// When the token is unrecognized, it returns a zero optionSpec and nil error.
+// For --help it returns *HelpRequested (or *UsageError if attached with "=").
+func parseLongOption(program string, raw []string, idx int, specs []optionSpec) (optionSpec, string, int, error) {
+	spec, attached, hasEq, err := resolveOption(program, raw[idx], specs)
+	if err != nil || spec.name == "" {
+		return optionSpec{}, "", idx, err
+	}
+	if !spec.takesValue {
+		if hasEq {
+			return optionSpec{}, "", idx, &UsageError{
+				Program: program,
+				Message: fmt.Sprintf("argument %s: ignored explicit argument '%s'", spec.display, attached),
+			}
+		}
+		if spec.name == "--help" {
+			return optionSpec{}, "", idx, &HelpRequested{Program: program}
+		}
+		return spec, "", idx, nil
+	}
+	value := attached
+	if !hasEq {
+		if idx+1 >= len(raw) || isValueRefused(program, raw[idx+1], specs) {
+			return optionSpec{}, "", idx, &UsageError{
+				Program: program,
+				Message: fmt.Sprintf("argument %s: expected one argument", spec.display),
+			}
+		}
+		idx++
+		value = raw[idx]
+	}
+	return spec, value, idx, nil
+}
+
+func splitPassthrough(argv []string) ([]string, []string) {
+	for i, arg := range argv {
+		if arg == "--" {
+			return argv[:i], append([]string(nil), argv[i+1:]...)
+		}
+	}
+	return argv, nil
+}
+
+func (a *LauncherArgs) applyOption(name, value string) {
+	switch name {
+	case "--debug":
+		a.Debug = true
+	case "--route-models":
+		a.RouteModels = true
+	case "--edge":
+		a.Edge = true
+	case "--switch":
+		a.Switch = true
+	case "--rehand":
+		a.Rehand = true
+	case "--probe":
+		a.Probe = true
+	case "--as":
+		a.Account, a.AccountSet = value, true
+	case "--tier":
+		a.Tiers = append(a.Tiers, value)
+	case "--session":
+		a.Session, a.SessionSet = value, true
+	case "--unswitch":
+		a.Unswitch, a.UnswitchSet = value, true
+	}
+}
+
+func (a *LauncherArgs) validate() error {
+	if a.SessionSet && a.Session == "" {
+		return &UsageError{Program: ProgramLauncher, Message: "--session requires a session id"}
+	}
+	if a.AccountSet && a.Account == "" {
+		return &UsageError{Program: ProgramLauncher, Message: "--as requires an account profile"}
+	}
+	if a.UnswitchSet {
+		return ValidateSessionID(a.Unswitch)
+	}
+	if a.Route == "" {
+		return &UsageError{Program: ProgramLauncher, Message: "the route profile is required"}
+	}
+	if a.Session != "" && !a.Switch {
+		return &UsageError{Program: ProgramLauncher, Message: "--session goes with --switch"}
+	}
+	if a.Rehand && (!a.Switch || a.Session != "") {
+		return &UsageError{Program: ProgramLauncher,
+			Message: "--rehand goes with --switch, for every host's word"}
+	}
+	return nil
+}
+
 // ParseLauncherArgs parses argv with the exact ccmorph-rc grammar, splitting
 // at the first "--" before parsing so trailing arguments pass through
-// untouched. It performs argparse's validation and the launcher's post-parse
-// ordering: a non-empty --unswitch is validated and returned before any route,
-// session or rehand check and requires no launch prerequisites. Help is
+// untouched. After rejecting empty --session and --as values, it validates a
+// supplied --unswitch independently of route and switch prerequisites. Help is
 // returned as *HelpRequested; usage refusals are *UsageError and an invalid
 // --unswitch id is a *DiagnosticError.
 func ParseLauncherArgs(argv []string) (LauncherArgs, error) {
-	args := LauncherArgs{}
-	raw := argv
-	for i, arg := range argv {
-		if arg == "--" {
-			raw = argv[:i]
-			args.Passthrough = append([]string(nil), argv[i+1:]...)
-			break
-		}
-	}
+	raw, passthrough := splitPassthrough(argv)
+	args := LauncherArgs{Passthrough: passthrough}
 	specs := launcherOptions()
 	var extras []string
+	var routeSeen bool // An empty positional argument still occupies the route slot.
 	for i := 0; i < len(raw); i++ {
 		arg := raw[i]
 		if strings.HasPrefix(arg, "--") {
-			spec, attached, hasEq, err := resolveOption(ProgramLauncher, arg, specs)
+			spec, value, nextIdx, err := parseLongOption(ProgramLauncher, raw, i, specs)
 			if err != nil {
 				return LauncherArgs{}, err
 			}
 			if spec.name == "" {
-				if strings.Contains(arg, " ") {
-					if !args.RouteSet {
-						args.Route = arg
-						args.RouteSet = true
-					} else {
-						extras = append(extras, arg)
-					}
-					continue
-				}
-				extras = append(extras, arg)
-				continue
-			}
-			if spec.name == "--help" {
-				if hasEq {
-					return LauncherArgs{}, &UsageError{Program: ProgramLauncher,
-						Message: fmt.Sprintf("argument %s: ignored explicit argument '%s'", spec.display, attached)}
-				}
-				return LauncherArgs{}, &HelpRequested{Program: ProgramLauncher}
-			}
-			if !spec.takesValue {
-				if hasEq {
-					return LauncherArgs{}, &UsageError{Program: ProgramLauncher,
-						Message: fmt.Sprintf("argument %s: ignored explicit argument '%s'", spec.display, attached)}
-				}
-				switch spec.name {
-				case "--debug":
-					args.Debug = true
-				case "--route-models":
-					args.RouteModels = true
-				case "--edge":
-					args.Edge = true
-				case "--switch":
-					args.Switch = true
-				case "--rehand":
-					args.Rehand = true
-				case "--probe":
-					args.Probe = true
+				if strings.Contains(arg, " ") && !routeSeen {
+					args.Route, routeSeen = arg, true
+				} else {
+					extras = append(extras, arg)
 				}
 				continue
 			}
-			value := attached
-			if !hasEq {
-				if i+1 >= len(raw) || isValueRefused(ProgramLauncher, raw[i+1], specs) {
-					return LauncherArgs{}, &UsageError{Program: ProgramLauncher,
-						Message: fmt.Sprintf("argument %s: expected one argument", spec.display)}
-				}
-				i++
-				value = raw[i]
-			}
-			switch spec.name {
-			case "--as":
-				args.Account = value
-				args.AccountSet = true
-			case "--tier":
-				args.Tiers = append(args.Tiers, value)
-			case "--session":
-				args.Session = value
-				args.SessionSet = true
-			case "--unswitch":
-				args.Unswitch = value
-				args.UnswitchSet = true
-			}
+			i = nextIdx
+			args.applyOption(spec.name, value)
 			continue
 		}
 		if handled, err := parseShortHelp(ProgramLauncher, arg); handled {
 			return LauncherArgs{}, err
 		}
-		if optionLikeShort(ProgramLauncher, arg, specs) {
+		if optionLikeShort(ProgramLauncher, arg, specs) || routeSeen {
 			extras = append(extras, arg)
 			continue
 		}
-		if !args.RouteSet {
-			args.Route = arg
-			args.RouteSet = true
-		} else {
-			extras = append(extras, arg)
-		}
+		args.Route, routeSeen = arg, true
 	}
 	if len(extras) > 0 {
 		return LauncherArgs{}, &UsageError{Program: ProgramLauncher,
 			Message: "unrecognized arguments: " + strings.Join(extras, " ")}
 	}
-	if args.Unswitch != "" {
-		if err := ValidateSessionID(args.Unswitch); err != nil {
-			return LauncherArgs{}, err
-		}
-		return args, nil
-	}
-	if !args.RouteSet {
-		return LauncherArgs{}, &UsageError{Program: ProgramLauncher, Message: "the route profile is required"}
-	}
-	if args.Session != "" && !args.Switch {
-		return LauncherArgs{}, &UsageError{Program: ProgramLauncher, Message: "--session goes with --switch"}
-	}
-	if args.Rehand && (!args.Switch || args.Session != "") {
-		return LauncherArgs{}, &UsageError{Program: ProgramLauncher,
-			Message: "--rehand goes with --switch, for every host's word"}
+	if err := args.validate(); err != nil {
+		return LauncherArgs{}, err
 	}
 	return args, nil
 }
@@ -486,7 +487,7 @@ func ValidateSessionID(session string) error {
 	}
 }
 
-// ValidSessionID reports whether id matches SESSION_ID.fullmatch in Python:
+// ValidSessionID reports whether id matches the RC session ID format:
 // [A-Za-z0-9][A-Za-z0-9_-]{0,127}. Path separators, dots and anything over
 // 128 bytes are refused, so an id can only name one file under sessions/.
 func ValidSessionID(id string) bool {
@@ -512,10 +513,8 @@ func isASCIIAlnum(c byte) bool {
 // ParseTierOverrides parses repeatable --tier alias=model arguments into
 // {alias: model}: aliases are trimmed and lowercased, models trimmed, a
 // missing separator or empty side is ignored, later duplicates win, and a
-// trailing lowercase window marker is stripped as the Python
-// parse_tier_overrides does: only the exact modelid.WindowMarker spelling, so
-// a "[1M]" suffix stays part of the requested model id (modelid.TrimWindowMarker
-// would also strip it and change the pin).
+// trailing [1m] or [1M] marker is stripped case-insensitively by
+// modelid.TrimWindowMarker.
 func ParseTierOverrides(items []string) map[string]string {
 	out := map[string]string{}
 	for _, item := range items {
@@ -523,16 +522,14 @@ func ParseTierOverrides(items []string) map[string]string {
 		alias = strings.ToLower(strings.TrimSpace(alias))
 		model = strings.TrimSpace(model)
 		if ok && alias != "" && model != "" {
-			out[alias] = TrimWindowMarker(model)
+			out[alias] = modelid.TrimWindowMarker(model)
 		}
 	}
 	return out
 }
 
-// ParseHostsArgs parses argv with the exact ccmorph-rc-hosts grammar:
-// --config PATH (attached or separate, validated immediately like argparse's
-// config_path type), --list-sessions, --session-titles, their mutual
-// exclusion, -h/--help and unrecognized-argument refusal.
+// ParseHostsArgs accepts --config PATH (attached or separate) and -h/--help.
+// It rejects unrecognized arguments and validates the path as it is parsed.
 func ParseHostsArgs(argv []string) (HostsArgs, error) {
 	args := HostsArgs{}
 	specs := hostsOptions()
@@ -544,7 +541,7 @@ func ParseHostsArgs(argv []string) (HostsArgs, error) {
 			break
 		}
 		if strings.HasPrefix(arg, "--") {
-			spec, attached, hasEq, err := resolveOption(ProgramHosts, arg, specs)
+			spec, value, nextIdx, err := parseLongOption(ProgramHosts, argv, i, specs)
 			if err != nil {
 				return HostsArgs{}, err
 			}
@@ -552,62 +549,25 @@ func ParseHostsArgs(argv []string) (HostsArgs, error) {
 				extras = append(extras, arg)
 				continue
 			}
-			if spec.name == "--help" {
-				if hasEq {
-					return HostsArgs{}, &UsageError{Program: ProgramHosts,
-						Message: fmt.Sprintf("argument %s: ignored explicit argument '%s'", spec.display, attached)}
-				}
-				return HostsArgs{}, &HelpRequested{Program: ProgramHosts}
-			}
-			if !spec.takesValue {
-				if hasEq {
-					return HostsArgs{}, &UsageError{Program: ProgramHosts,
-						Message: fmt.Sprintf("argument %s: ignored explicit argument '%s'", spec.display, attached)}
-				}
-				switch spec.name {
-				case "--list-sessions":
-					args.ListSessions = true
-				case "--session-titles":
-					args.SessionTitles = true
-				}
-				continue
-			}
-			value := attached
-			if !hasEq {
-				if i+1 >= len(argv) || isValueRefused(ProgramHosts, argv[i+1], specs) {
-					return HostsArgs{}, &UsageError{Program: ProgramHosts,
-						Message: fmt.Sprintf("argument %s: expected one argument", spec.display)}
-				}
-				i++
-				value = argv[i]
-			}
+			i = nextIdx
 			if value == "" {
-				return HostsArgs{}, &UsageError{Program: ProgramHosts, Message: "argument --config: requires a path"}
+				return HostsArgs{}, &UsageError{Program: ProgramHosts, Message: "--config requires a file path"}
 			}
+			args.Config = value
 			if strings.HasPrefix(value, "-") {
 				return HostsArgs{}, &UsageError{Program: ProgramHosts,
 					Message: fmt.Sprintf("argument --config: %s is a flag, not a path", value)}
 			}
-			args.Config = value
-			args.ConfigSet = true
 			continue
 		}
 		if handled, err := parseShortHelp(ProgramHosts, arg); handled {
 			return HostsArgs{}, err
-		}
-		if optionLikeShort(ProgramHosts, arg, specs) {
-			extras = append(extras, arg)
-			continue
 		}
 		extras = append(extras, arg)
 	}
 	if len(extras) > 0 {
 		return HostsArgs{}, &UsageError{Program: ProgramHosts,
 			Message: "unrecognized arguments: " + strings.Join(extras, " ")}
-	}
-	if args.ListSessions && args.SessionTitles {
-		return HostsArgs{}, &UsageError{Program: ProgramHosts,
-			Message: "--list-sessions and --session-titles cannot be combined"}
 	}
 	return args, nil
 }

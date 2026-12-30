@@ -3,13 +3,13 @@ package translator
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
-	"os/signal"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -17,7 +17,9 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
+	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/shim"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // bridgeMissRefreshTTL bounds how often a missing/unlisted model triggers a
@@ -31,13 +33,6 @@ type bridgeCatalog struct {
 	routes        atomic.Pointer[map[string]ModelRoute]
 	lastRefreshNs atomic.Int64
 	now           func() time.Time
-}
-
-func (b *bridgeCatalog) nowTime() time.Time {
-	if b.now != nil {
-		return b.now()
-	}
-	return time.Now()
 }
 
 func bridgeDialect(id, kind, owner, provider string) string {
@@ -77,7 +72,7 @@ func (b *bridgeCatalog) route(ctx context.Context, c *snapshot, model string) Mo
 		return r
 	}
 	last := b.lastRefreshNs.Load()
-	if last == 0 || b.nowTime().UnixNano()-last >= int64(bridgeMissRefreshTTL) {
+	if last == 0 || b.now().UnixNano()-last >= int64(bridgeMissRefreshTTL) {
 		b.list(ctx, c, nil, "")
 		if r := lookup(); r.Name != "" {
 			return r
@@ -91,9 +86,9 @@ func (b *bridgeCatalog) route(ctx context.Context, c *snapshot, model string) Mo
 func (b *bridgeCatalog) list(ctx context.Context, c *snapshot, w http.ResponseWriter, query string) bool {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, "GET", c.OpenAIBase+"/models", nil)
+	req, _ := http.NewRequestWithContext(ctx, "GET", c.cfg.OpenAIBase+"/models", nil)
 	req.URL.RawQuery = query
-	req.Header.Set("Authorization", "Bearer "+c.APIKey)
+	req.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
 	resp, err := c.client.Do(req)
 	var raw []byte
 	if err == nil {
@@ -102,7 +97,7 @@ func (b *bridgeCatalog) list(ctx context.Context, c *snapshot, w http.ResponseWr
 	}
 	if err != nil {
 		if b.routes.Load() != nil {
-			b.lastRefreshNs.Store(b.nowTime().UnixNano())
+			b.lastRefreshNs.Store(b.now().UnixNano())
 		}
 		if w != nil {
 			sendJSON(w, 502, failure(502, "provider listing unavailable"))
@@ -120,7 +115,7 @@ func (b *bridgeCatalog) list(ctx context.Context, c *snapshot, w http.ResponseWr
 	}
 	if resp.StatusCode != http.StatusOK {
 		if b.routes.Load() != nil {
-			b.lastRefreshNs.Store(b.nowTime().UnixNano())
+			b.lastRefreshNs.Store(b.now().UnixNano())
 		}
 		return false
 	}
@@ -138,33 +133,59 @@ func (b *bridgeCatalog) list(ctx context.Context, c *snapshot, w http.ResponseWr
 		}
 	}
 	b.routes.Store(&routes)
-	b.lastRefreshNs.Store(b.nowTime().UnixNano())
+	b.lastRefreshNs.Store(b.now().UnixNano())
 	return verdict == ctxwindow.ListingServed
 }
 
 func newBridge(base, key, provider string) *server {
-	s := &server{bridge: &bridgeCatalog{provider: provider}}
+	tr := netroute.LocalTransport()
+	tr.MaxIdleConnsPerHost = 16
+	s := &server{bridge: &bridgeCatalog{provider: provider, now: time.Now}}
 	s.active.Store(&snapshot{
-		Config: Config{APIKey: key, Upstream: base, OpenAIBase: base + "/v1"},
-		cache:  &sidecar{},
+		cfg:   Config{APIKey: key, Upstream: base, OpenAIBase: base + "/v1"},
+		cache: &sidecar{},
 		client: &http.Client{
-			Transport:     &http.Transport{Proxy: nil, MaxIdleConnsPerHost: 16},
+			Transport:     tr,
 			CheckRedirect: shim.RedirectPolicy(false),
 		},
 	})
 	return s
 }
 
-func runBridge(port, internal int, provider string, args []string, watch func(int) error) error {
+func validateBridgeArgs(port, internal int, args []string) error {
 	if len(args) == 0 || port <= 0 || port > 65535 || internal <= 0 || internal > 65535 || internal == port {
 		return fmt.Errorf("invalid bridge arguments")
 	}
-	key, err := io.ReadAll(io.LimitReader(os.Stdin, 4096))
-	if err != nil || len(key) == 0 {
-		return fmt.Errorf("missing bridge key")
+	return nil
+}
+
+// BridgeStopGrace bounds how long the bridge group gets to wind down after
+// SIGTERM before it is killed outright.
+const BridgeStopGrace = 2 * time.Second
+
+// stopBridgeProcess stops the bridge child and every process still running in
+// its group (Setpgid made the child the group leader): SIGTERM the group,
+// SIGKILL the group when the child ignores it, then one sweep of the group for
+// descendants that survived the first SIGTERM, so no helper outlives the
+// bridge as an orphan.
+func stopBridgeProcess(cmd *exec.Cmd, died <-chan struct{}) {
+	proc.StopGroup(cmd.Process.Pid, died, BridgeStopGrace)
+}
+
+func serveBridge(ctx context.Context, s *server, srv *http.Server) error {
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for !s.bridge.list(ctx, s.active.Load(), nil, "") {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		}
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
-	defer stop()
+	return runHTTPServer(ctx, srv)
+}
+
+func runBridge(ctx context.Context, port, internal int, provider, key string, args []string, watch func(int) error) (err error) {
 	cmd := exec.Command(args[0], args[1:]...)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -173,40 +194,31 @@ func runBridge(port, internal int, provider string, args []string, watch func(in
 	}
 	died := make(chan struct{})
 	go func() { _ = cmd.Wait(); close(died) }()
+	ctx, stop := context.WithCancel(ctx)
+	var result chan error
 	defer func() {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
-		select {
-		case <-died:
-		case <-time.After(3 * time.Second):
-			_ = cmd.Process.Kill()
-			<-died
+		// Start HTTP shutdown before draining the group, then join both.
+		stop()
+		stopBridgeProcess(cmd, died)
+		if result != nil {
+			err = errors.Join(err, <-result)
 		}
 	}()
 	if err := watch(cmd.Process.Pid); err != nil {
 		return err
 	}
-	s := newBridge("http://127.0.0.1:"+strconv.Itoa(internal), string(key), provider)
-	srv := &http.Server{Addr: net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), Handler: s, ReadHeaderTimeout: 10 * time.Second}
-	defer srv.Close()
-	result := make(chan error, 1)
-	go func() {
-		ticker := time.NewTicker(100 * time.Millisecond)
-		defer ticker.Stop()
-		for !s.bridge.list(ctx, s.active.Load(), nil, "") {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-			}
-		}
-		result <- srv.ListenAndServe()
-	}()
+	s := newBridge("http://127.0.0.1:"+strconv.Itoa(internal), key, provider)
+	srv := netroute.NewServer(http.Handler(s), 0)
+	srv.Addr = net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	result = make(chan error, 1)
+	go func(done chan<- error) { done <- serveBridge(ctx, s, srv) }(result)
 	select {
 	case <-ctx.Done():
 		return nil
 	case <-died:
 		return fmt.Errorf("provider exited: %s", cmd.ProcessState)
 	case err := <-result:
+		result = nil
 		return err
 	}
 }

@@ -33,7 +33,7 @@ override MAIN_COMMIT := $(call exact_commit,$(MAIN_REF))
 DIST := dist
 TARBALL := $(DIST)/ccmorph-$(TAG).tar.gz
 
-.PHONY: help shim test test-go test-go-vet test-go-default test-go-umask test-go-proxy test-go-session test-go-tier test-go-legacyhome test-file verify gate check gate-launch gate-install gate-configure gate-py check-psgrace boundaries deadcode check-version tag-on-main dist release clean
+.PHONY: help shim test-harness test test-go test-go-vet test-go-race test-go-default test-go-umask test-go-proxy test-go-session test-go-tier test-go-legacyhome test-file verify gate check gate-launch gate-install gate-configure gate-py check-psgrace check-coverage boundaries deadcode check-version tag-on-main dist release clean
 
 help:
 	@echo "ccmorph $(VERSION)"
@@ -98,6 +98,16 @@ shim:
 	  mv -f "$$driver" libexec/ccmorph-driver-agy && mv -f "$$stage" libexec/ccmorph-core; \
 	rc=$$?; rm -f "$$stage"; if [ -n "$$made" ]; then rm -rf "$$made"; fi; exit $$rc
 
+# Test-only commands never enter shim or the release tarball. Build privately
+# beside the destination, then publish the finished binary by atomic rename.
+test-harness:
+	@stage=$$(mktemp -d libexec/.test-harness.XXXXXX) || exit 1; \
+	trap 'rm -rf "$$stage"' EXIT; trap 'exit 1' HUP INT TERM; \
+	go build -tags ccmorph_test_harness -trimpath -ldflags "-X main.version=$(VERSION)" \
+	  -o "$$stage/ccmorph-test-core" ./cmd/ccmorph-core && \
+	  { cmp -s "$$stage/ccmorph-test-core" libexec/ccmorph-test-core 2>/dev/null || \
+	    mv -f "$$stage/ccmorph-test-core" libexec/ccmorph-test-core; }
+
 test: gate
 
 # The Hive repo contract's fast pre-push check: this repo's whole gate is the fast check (~1 minute at once on a quiet host).
@@ -139,12 +149,20 @@ GOTEST_RUN = out=$$(mktemp); ( $(1) ) >"$$out" 2>&1; rc=$$?; cat "$$out"; rm -f 
 test-go: test-go-vet
 	@$(MAKE) --no-print-directory -j$(GATE_GO_VARIANTS) GATE_GO_WORKERS=$(GATE_GO_WORKERS) GATE_GO_P=$(GATE_GO_P) test-go-default test-go-umask test-go-proxy test-go-session test-go-tier test-go-legacyhome
 
+# Run the race detector across all Go packages independently of the gate fan-out and in CI.
+RACE_PKGS := ./...
+test-go-race:
+	@$(call GOTEST_RUN,go test -race -count=1 $(RACE_PKGS) && go test -race -tags ccmorph_test_harness -count=1 ./cli); [ $$rc -eq 0 ] || exit $$rc
+
 test-go-vet:
+	@unformatted=$$(gofmt -l .); if [ -n "$$unformatted" ]; then echo "these files are not gofmt-clean:"; printf '%s\n' "$$unformatted"; printf '%s\n' "$$unformatted" | xargs gofmt -d; exit 1; fi
 	go vet -p $(TEST_GO_BUDGET) ./...
 	go build -p $(TEST_GO_BUDGET) ./...
+	go vet -p $(TEST_GO_BUDGET) -tags ccmorph_test_harness ./...
+	go build -p $(TEST_GO_BUDGET) -tags ccmorph_test_harness ./...
 
 test-go-default:
-	@$(call GOTEST_RUN,CCMORPH_GO_WORKERS=$(GATE_GO_WORKERS) CCMORPH_GO_P=$(GATE_GO_P) scripts/ci/test-go-variant); [ $$rc -eq 0 ] || exit $$rc
+	@$(call GOTEST_RUN,CCMORPH_GO_WORKERS=$(GATE_GO_WORKERS) CCMORPH_GO_P=$(GATE_GO_P) scripts/ci/test-go-variant && { [ -n "$${CCMORPH_GO_JOB_SHARD:-}" ] && [ "$${CCMORPH_GO_JOB_SHARD}" != cli ] || go test -p $(GATE_GO_P) -tags ccmorph_test_harness -count=1 ./cli; }); [ $$rc -eq 0 ] || exit $$rc
 
 test-go-umask:
 	@$(call GOTEST_RUN,umask 077 && CCMORPH_GO_WORKERS=$(GATE_GO_WORKERS) CCMORPH_GO_P=$(GATE_GO_P) scripts/ci/test-go-variant -count=1); [ $$rc -eq 0 ] || exit $$rc
@@ -180,23 +198,23 @@ test-go-legacyhome:
 # mostly waits on process spawns, so one after another is 185 s but about a
 # minute at once on a quiet host. Never chain the suites.
 gate: shim check-psgrace
-	@$(MAKE) --no-print-directory -j1 GATE_GO_BUDGET=$(GATE_GO_BUDGET) boundaries deadcode
+	@$(MAKE) --no-print-directory -j1 GATE_GO_BUDGET=$(GATE_GO_BUDGET) boundaries deadcode check-coverage
 	@$(MAKE) -j7 GATE_PY_WORKERS=$(GATE_PY_WORKERS) TEST_GO_BUDGET=$(GATE_GO_BUDGET) gate-launch gate-install gate-configure gate-py test-go
 
-gate-launch:
+gate-launch: test-harness
 	@zsh tests/ccmorph_test.zsh
 
 gate-install:
 	@zsh tests/install_test.zsh
 
-gate-configure:
+gate-configure: test-harness
 	@zsh tests/cli_configure_test.zsh
 
-gate-py:
+gate-py: test-harness
 	@CCMORPH_LIB_DIR="$$PWD/lib" CCMORPH_PYTEST_WORKERS=$(GATE_PY_WORKERS) uv run python -m pytest tests/ -q
 
 # The named python test files only, with gate-py's runner: test-guard runs a change's own tests through this.
-test-file:
+test-file: test-harness
 	@CCMORPH_LIB_DIR="$$PWD/lib" uv run python -m pytest -q $(FILES)
 
 # The real CLI, feature by feature, in disposable homes (.agents/skills/verify-ccmorph): every gate feature.
@@ -212,17 +230,18 @@ GO_ARCH_LINT_CMD ?= go run -p $(GATE_GO_BUDGET) $(GO_ARCH_LINT)
 boundaries:
 	@$(GO_ARCH_LINT_CMD) check || { echo "ERROR: an import crosses a boundary in .go-arch-lint.yml. Fix: import from the tier below, or move the code; see docs/ARCHITECTURE.md \"Import boundaries\"."; exit 1; }
 
-# Dead-code gate (#1351): unreachable functions in production or test packages
-# fail the gate. Pinned and run by version, matching GO_ARCH_LINT above, so
-# go.mod gains no tool dependency.
+# Dead-code gate (#1351): check test binaries and production entry points separately
+# so references from tests do not hide unused production functions. Pin the tool
+# by version, matching GO_ARCH_LINT, so go.mod gains no tool dependency.
 DEADCODE := golang.org/x/tools/cmd/deadcode@v0.54.0
 DEADCODE_CMD ?= go run -p $(GATE_GO_BUDGET) $(DEADCODE)
 deadcode:
-	@out=$$($(DEADCODE_CMD) -test ./...); \
-	rc=$$?; \
-	if [ $$rc -ne 0 ] || [ -n "$$out" ]; then \
-		[ -n "$$out" ] && printf '%s\n' "$$out"; \
-		echo "ERROR: deadcode found unreachable func(s) — delete it or wire it."; \
+	@out=$$($(DEADCODE_CMD) -test ./...); rc=$$?; \
+	out2=$$($(DEADCODE_CMD) ./cmd/...); rc2=$$?; \
+	if [ $$rc -ne 0 ] || [ $$rc2 -ne 0 ] || [ -n "$$out" ] || [ -n "$$out2" ]; then \
+		[ -n "$$out" ] && printf 'With test entry points:\n%s\n' "$$out"; \
+		[ -n "$$out2" ] && printf 'With production entry points:\n%s\n' "$$out2"; \
+		echo "ERROR: deadcode reported findings or failed; see diagnostics above."; \
 		exit 1; \
 	fi
 
@@ -231,6 +250,10 @@ deadcode:
 # file-wide exemption also let callers in util/hop.go bypass the shared read.
 check-psgrace:
 	@go test ./util/ -run '^TestPsGrace' -count=1 || { printf '%s\n' 'ERROR (#1072): ps grace guard failed; see the finding above. Fix: call psOutput and use its graced result to make only the consumer’s own decision.'; exit 1; }
+
+# Per-package Go unit statement coverage floor (80% across every non-testdata package).
+check-coverage:
+	@python3 scripts/ci/check-coverage --floor 80
 
 # Three places state the version and nothing checked they agree: the assignment
 # the installer greps, the changelog a reader trusts, and the tag a package

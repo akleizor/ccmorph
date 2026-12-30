@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -12,19 +13,13 @@ import (
 	"github.com/akleizor/ccmorph/util/modelid"
 )
 
-// TrimWindowMarker strips a trailing lowercase modelid.WindowMarker suffix,
-// matching Python RC's _trim_window_marker.
-func TrimWindowMarker(value string) string {
-	return strings.TrimSuffix(value, modelid.WindowMarker)
-}
-
 // PinnedTiers extracts {alias: model} for the tier env vars present and
 // non-empty in base, stripping any trailing window marker.
 func PinnedTiers(base map[string]string) map[string]string {
 	out := make(map[string]string)
-	for _, tier := range modelid.TierWords {
+	for _, tier := range modelid.TierWords() {
 		if v := base[modelid.TierEnvKey(tier)]; v != "" {
-			out[tier] = TrimWindowMarker(v)
+			out[tier] = modelid.TrimWindowMarker(v)
 		}
 	}
 	return out
@@ -40,13 +35,13 @@ func CleanModelMap(parsed any) map[string]string {
 		for k, raw := range m {
 			v, ok := raw.(string)
 			if ok && k != "" && v != "" {
-				out[k] = TrimWindowMarker(v)
+				out[k] = modelid.TrimWindowMarker(v)
 			}
 		}
 	case map[string]string:
 		for k, v := range m {
 			if k != "" && v != "" {
-				out[k] = TrimWindowMarker(v)
+				out[k] = modelid.TrimWindowMarker(v)
 			}
 		}
 	}
@@ -86,7 +81,7 @@ func EdgeTiers(base, routeEnv map[string]string, routeModels bool, overrides map
 	tiers := PinnedTiers(src)
 	for alias, model := range overrides {
 		if alias != "" && model != "" && isModelEnvKey(modelid.TierEnvKey(alias)) {
-			tiers[alias] = TrimWindowMarker(model)
+			tiers[alias] = modelid.TrimWindowMarker(model)
 		}
 	}
 	return tiers
@@ -130,7 +125,7 @@ func (s *EnvSession) GetTiers(ctx context.Context, profileName string) (map[stri
 	out := make(map[string]string, len(rawTiers))
 	for alias, raw := range rawTiers {
 		if m, ok := raw.(string); ok && m != "" {
-			out[alias] = TrimWindowMarker(m)
+			out[alias] = modelid.TrimWindowMarker(m)
 		}
 	}
 	return out, true
@@ -185,30 +180,19 @@ func (s *EnvSession) ReadProfileTiers(ctx context.Context, route string) (map[st
 		return nil, false
 	}
 	ptype, _ := doc["type"].(string)
-	if ptype != "" {
-		if s.routeTypes == nil {
-			s.routeTypes = make(map[string]string)
-		}
-		s.routeTypes[route] = ptype
+	rawTiers := profileTierObject(doc, ptype)
+	if rawTiers == nil {
+		return nil, false
 	}
+	if s.routeTypes == nil {
+		s.routeTypes = make(map[string]string)
+	}
+	s.routeTypes[route] = ptype
 	if s.routeModelMaps == nil {
 		s.routeModelMaps = make(map[string]map[string]string)
 	}
 	s.routeModelMaps[route] = CleanModelMap(doc["model_map"])
 
-	var rawTiers map[string]any
-	if ptype == "provider" {
-		if tr, ok := doc["tiers_route"].(map[string]any); ok {
-			rawTiers = tr
-		}
-	}
-	if rawTiers == nil {
-		tr, ok := doc["tiers"].(map[string]any)
-		if !ok {
-			return nil, false
-		}
-		rawTiers = tr
-	}
 	tiers := make(map[string]string, len(rawTiers))
 	for alias, raw := range rawTiers {
 		if m, ok := raw.(string); ok {
@@ -218,8 +202,18 @@ func (s *EnvSession) ReadProfileTiers(ctx context.Context, route string) (map[st
 	return tiers, true
 }
 
-// RouteModelMap returns a copy of the exact-ID model_map last read for route
-// by ReadProfileTiers / RouteTiers.
+func profileTierObject(doc map[string]any, profileType string) map[string]any {
+	if profileType == "provider" {
+		if tr, ok := doc["tiers_route"].(map[string]any); ok {
+			return tr
+		}
+	}
+	tr, _ := doc["tiers"].(map[string]any)
+	return tr
+}
+
+// RouteModelMap returns a copy of the last successfully read exact-ID model map
+// for route, or an empty map if there is none.
 func (s *EnvSession) RouteModelMap(route string) map[string]string {
 	out := make(map[string]string)
 	if s != nil && s.routeModelMaps != nil {
@@ -236,15 +230,13 @@ type ProfileStamp struct {
 }
 
 // ProfileStamps returns the stat mtimes for sorted routes under stateRoot
-// (`<stateRoot>/<route>.conf`), preserving Python's logical path semantics and
-// missing-file tolerance.
+// (`<stateRoot>/<route>.conf`), tolerating missing files.
 func ProfileStamps(stateRoot string, routes []string) []ProfileStamp {
 	sorted := slices.Clone(routes)
 	slices.Sort(sorted)
-	root := newLogicalPath(stateRoot)
 	stamps := make([]ProfileStamp, len(sorted))
 	for i, r := range sorted {
-		fi, err := os.Stat(root.join(r + ".conf").String())
+		fi, err := os.Stat(filepath.Join(stateRoot, r+".conf"))
 		if err != nil {
 			continue
 		}
@@ -253,12 +245,20 @@ func ProfileStamps(stateRoot string, routes []string) []ProfileStamp {
 	return stamps
 }
 
+// HasRouteTiers reports whether RouteTiers has read this route successfully,
+// including profiles that declare no pins.
+func (s *EnvSession) HasRouteTiers(route string) bool {
+	_, ok := s.routeTiers[route]
+	return ok
+}
+
 // RouteTiers resolves the {alias: model} pins a supervisor host for route
 // applies: for provider routes every declared modelid alias (including
 // same-family IDs) overlaid by explicit `tier.<alias>=<model>` lines; for other
-// routes TierMap filtered to modelid tier aliases. A failed read reuses the
-// last read map for route and logs once per unread episode.
-func (s *EnvSession) RouteTiers(ctx context.Context, route, configText string) map[string]string {
+// routes HostTierMap filtered to modelid tier aliases. The boolean reports whether
+// the profile read succeeded. A failed read overlays current config pins on the
+// last successfully read tiers (if any) and logs once until a read succeeds.
+func (s *EnvSession) RouteTiers(ctx context.Context, route, configText string) (map[string]string, bool) {
 	read, ok := s.ReadProfileTiers(ctx, route)
 	if !ok {
 		if s.unreadRoutes == nil {
@@ -266,7 +266,7 @@ func (s *EnvSession) RouteTiers(ctx context.Context, route, configText string) m
 		}
 		if !s.unreadRoutes[route] {
 			s.unreadRoutes[route] = true
-			s.logf("%s: cannot read the profile's tiers (ccmorph get %s --json); pinning the last read map and the tier. lines", route, route)
+			s.logf("%s: cannot read the profile's tiers (ccmorph get %s --json)", route, route)
 		}
 		read = s.routeTiers[route]
 	} else {
@@ -292,7 +292,7 @@ func (s *EnvSession) RouteTiers(ctx context.Context, route, configText string) m
 				out[alias] = model
 			}
 		}
-		return out
+		return out, ok
 	}
 
 	out := make(map[string]string)
@@ -301,5 +301,5 @@ func (s *EnvSession) RouteTiers(ctx context.Context, route, configText string) m
 			out[alias] = model
 		}
 	}
-	return out
+	return out, ok
 }

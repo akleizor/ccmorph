@@ -11,13 +11,14 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 type env struct {
 	root, state, a, b string
 }
 
-// setup mirrors tests/profile_context_store_test.py's setUp: two routed profiles
+// setup creates two routed profiles
 // in an isolated state dir.
 func setup(t *testing.T) env {
 	t.Helper()
@@ -37,8 +38,8 @@ func setup(t *testing.T) env {
 		t.Fatal(err)
 	}
 	write(t, e.b, "type=apikey\nbase_url=https://b.invalid\napi_key=canary-b\n")
-	ShareDir = func() string { return filepath.Join(root, "share") }
-	t.Cleanup(func() { ShareDir = func() string { return filepath.Join(ExecDir(), "..", "share") } })
+	shareDir = func() string { return filepath.Join(root, "share") }
+	t.Cleanup(func() { shareDir = func() string { return filepath.Join(ExecDir(), "..", "share") } })
 	return e
 }
 
@@ -259,7 +260,7 @@ func TestModelChoiceDoesNotChangeTheRoute(t *testing.T) {
 // Python: model_window_test.test_every_shell_mapping_key_is_excluded_from_the_route.
 func TestEveryMappingKeyIsExcludedFromTheRoute(t *testing.T) {
 	n := 0
-	for _, key := range profile.MappingEnv {
+	for _, key := range profile.MappingEnv() {
 		if strings.HasPrefix(key, "ANTHROPIC_") {
 			n++
 			if !modelChoiceEnv.MatchString("env." + key) {
@@ -523,6 +524,43 @@ func oneLockFile(t *testing.T, state, a, b string) {
 }
 
 // GH-259: case twins can refer to the same lock file.
+func TestHeldWriterLockBoundsProfileOperations(t *testing.T) {
+	e := setup(t)
+	path := lockName(e.a)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := paths.OpenLockedFile(path, os.O_CREATE|os.O_RDWR, syscall.LOCK_EX|syscall.LOCK_NB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	set := make(chan error, 1)
+	remove := make(chan error, 1)
+	go func() { set <- SetContext("a", "model", "1000") }()
+	go func() {
+		_, release, err := AcquireProfileLocks([]string{"a"})
+		if release != nil {
+			release()
+		}
+		remove <- err
+	}()
+	deadline := time.NewTimer(2 * paths.LockWait)
+	defer deadline.Stop()
+	for _, done := range []chan error{set, remove} {
+		select {
+		case err := <-done:
+			if err == nil || !strings.Contains(err.Error(), path) {
+				t.Errorf("profile lock error = %v; want error naming %s", err, path)
+			}
+		case <-deadline.C:
+			lock.Close()
+			<-done
+			t.Fatalf("profile operation blocked on %s", path)
+		}
+	}
+}
+
 func TestLockedNamesSharingOneLockFileTakeItOnce(t *testing.T) {
 	e := setup(t)
 	oneLockFile(t, e.state, "work2", "Work2")

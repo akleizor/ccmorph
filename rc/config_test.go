@@ -46,7 +46,7 @@ func TestConfigSettingsRegistryAndPrefixes(t *testing.T) {
 		t.Fatal("SettingsKey(unknown) returned ok=true, want false")
 	}
 
-	// No registered setting line (with or without comments/spaces) may ever be parsed as a folder.
+	// Settings, including unsupported legacy assignments, must not become folders.
 	dir := t.TempDir()
 	realDir, err := filepath.EvalSymlinks(dir)
 	if err != nil {
@@ -54,9 +54,10 @@ func TestConfigSettingsRegistryAndPrefixes(t *testing.T) {
 	}
 	cfg := strings.Join([]string{
 		"route=gw",
-		"idle_days=2 # comment",
+		"  idle_days=2 # comment",
 		"purge_days= 14",
-		"park_hours=0",
+		"park_hours=",
+		"# park_hours=0",
 		"permission=bypassPermissions",
 		"inference=gateway",
 		"retire=/nonexistent/retired",
@@ -65,8 +66,13 @@ func TestConfigSettingsRegistryAndPrefixes(t *testing.T) {
 	}, "\n")
 	logs, logf := collectLogs()
 	got := ParseHostsConfig(cfg, logf)
-	if len(*logs) != 0 {
-		t.Fatalf("unexpected logs: %v", *logs)
+	wantLogs := []string{
+		`setting "idle_days" is unsupported by the native supervisor and ignored`,
+		`setting "purge_days" is unsupported by the native supervisor and ignored`,
+		`setting "park_hours" is unsupported by the native supervisor and ignored`,
+	}
+	if !slices.Equal(*logs, wantLogs) {
+		t.Errorf("logs = %q, want %q", *logs, wantLogs)
 	}
 	if len(got) != 1 {
 		t.Fatalf("ParseHostsConfig returned %d entries (%v), want 1 (%s)", len(got), got, realDir)
@@ -78,15 +84,22 @@ func TestConfigSettingsRegistryAndPrefixes(t *testing.T) {
 
 func TestConfigLineRuleAndSettingsReaders(t *testing.T) {
 	text := strings.Join([]string{
-		"  # full comment with inference=fake permission=auto idle_days=99",
+		"  # full comment with inference=fake permission=auto",
 		"permission=  acceptEdits  # inline comment",
 		"inference=  edge-a # another comment",
-		"idle_days= 2.5 # days",
-		"purge_days=10.",
-		"park_hours=.25",
 		"tier.sonnet = custom-sonnet # override",
 		"tier.haiku = ",
 	}, "\r\n")
+	wantLines := []string{
+		"",
+		"permission=  acceptEdits",
+		"inference=  edge-a",
+		"tier.sonnet = custom-sonnet",
+		"tier.haiku =",
+	}
+	if got := ConfigLines(text); !reflect.DeepEqual(got, wantLines) {
+		t.Fatalf("ConfigLines = %+v, want %+v", got, wantLines)
+	}
 
 	logs, logf := collectLogs()
 	if got := PermissionMode(text, logf); got != "acceptEdits" {
@@ -97,15 +110,6 @@ func TestConfigLineRuleAndSettingsReaders(t *testing.T) {
 	}
 	if got := Inference(text); got != "edge-a" {
 		t.Fatalf("Inference = %q, want edge-a", got)
-	}
-	if got := IdleDays(text, logf); got != 2.5 {
-		t.Fatalf("IdleDays = %v, want 2.5", got)
-	}
-	if got := PurgeDays(text, logf); got != 10.0 {
-		t.Fatalf("PurgeDays = %v, want 10", got)
-	}
-	if got := ParkHours(text, logf); got != 0.25 {
-		t.Fatalf("ParkHours = %v, want 0.25", got)
 	}
 	if got := HostTierMap(text, nil); !reflect.DeepEqual(got, map[string]string{"sonnet": "custom-sonnet"}) {
 		t.Fatalf("HostTierMap = %v, want {sonnet:custom-sonnet}", got)
@@ -140,43 +144,6 @@ func TestConfigPermissionModeValidation(t *testing.T) {
 	}
 	if len(*logs) != 1 || !strings.Contains((*logs)[0], "config: permission=yolo is not one of") {
 		t.Fatalf("logs = %v, want refusal mentioning permission=yolo", *logs)
-	}
-}
-
-func TestConfigDaysSettingsDefaultsAndMalformed(t *testing.T) {
-	// Absent -> documented defaults, zero logs.
-	logs, logf := collectLogs()
-	if got := IdleDays("", logf); got != DefaultIdleDays {
-		t.Fatalf("IdleDays('') = %v, want %v", got, DefaultIdleDays)
-	}
-	if got := PurgeDays("", logf); got != DefaultPurgeDays {
-		t.Fatalf("PurgeDays('') = %v, want %v", got, DefaultPurgeDays)
-	}
-	if got := ParkHours("", logf); got != DefaultParkHours {
-		t.Fatalf("ParkHours('') = %v, want %v", got, DefaultParkHours)
-	}
-	if len(*logs) != 0 {
-		t.Fatalf("unexpected logs for absent defaults: %v", *logs)
-	}
-
-	// Malformed inputs (including '.', '1..0', negative, scientific, text) fall back and log.
-	for _, bad := range []string{".", "1..0", "-1", "1e2", "NaN", "inf", "abc", "2 days"} {
-		logs, logf := collectLogs()
-		if got := IdleDays("idle_days="+bad+"\n", logf); got != DefaultIdleDays {
-			t.Fatalf("IdleDays(%q) = %v, want %v", bad, got, DefaultIdleDays)
-		}
-		if len(*logs) != 1 || !strings.Contains((*logs)[0], "is not a number; using the default 1") {
-			t.Fatalf("IdleDays(%q) logs = %v, want malformed warning", bad, *logs)
-		}
-	}
-
-	// Zero is explicitly valid (e.g. park_hours=0 keeps every idle process).
-	logs, logf = collectLogs()
-	if got := ParkHours("park_hours=0\n", logf); got != 0 {
-		t.Fatalf("ParkHours('0') = %v, want 0", got)
-	}
-	if len(*logs) != 0 {
-		t.Fatalf("unexpected logs for park_hours=0: %v", *logs)
 	}
 }
 

@@ -1,21 +1,21 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
 	"strings"
-	"syscall"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/cli/gatewayd"
+	"github.com/akleizor/ccmorph/cli/ops"
+	"github.com/akleizor/ccmorph/cli/store"
+	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/proc"
 )
-
-func (l *launcher) claudeAuth(dir string, args ...string) *exec.Cmd {
-	return l.claudeAuthCtx(context.Background(), dir, args...)
-}
 
 // claudeInstallStep is the one command that installs Claude Code where none
 // is: the native installer the setup page the refusal sentence links opens
@@ -31,82 +31,51 @@ const claudeInstallStep = "Install Claude Code with: curl -fsSL https://claude.a
 // a first-time user meets a blocked default with a way on, never one line
 // that names nothing. The methods that exec no claude (token, apikey) are
 // untouched: it guards the account flow, which is all it can fail.
-func (l *launcher) requireClaude(recovery string) bool {
+func (flow *addWizard) requireClaude(recovery string) bool {
 	if _, err := exec.LookPath("claude"); err != nil {
-		l.err(util.ClaudeMissing)
-		l.err(recovery)
+		flow.env.err(ops.ClaudeMissing)
+		flow.env.err(recovery)
 		return false
 	}
 	return true
 }
 
-// claudeAuthCtx is claudeAuth bound to ctx, for the one caller that must not
-// wait forever (doctor's sign-in check); a browser login keeps no deadline.
-func (l *launcher) claudeAuthCtx(ctx context.Context, dir string, args ...string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, "claude", append([]string{"auth"}, args...)...)
-	env := os.Environ()
-	for _, k := range append(append([]string{}, l.backend...), "CLAUDE_SECURESTORAGE_CONFIG_DIR") {
-		env = envDrop(env, k)
-	}
-	cmd.Env = append(env, "CLAUDE_CONFIG_DIR="+dir)
-	return cmd
-}
-
-// handSignInSignals keeps SIGHUP, SIGTERM and SIGINT from killing this process
-// while a browser sign-in waits (GH-649, GH-837). Closing a terminal or
-// dropping SSH sends HUP and TERM to the whole foreground process group, and
-// Ctrl-C sends INT; a parent that dies mid-wait never reaches the rollback that
-// makes an interrupted sign-in clean up the way a cancelled one does. While the
-// returned release is pending, those signals go on to the sign-in child — the
-// child owns the wait and a terminal sends it the signals too — so the child
-// exits, the caller's failure path runs, and Ctrl-C cancels setup as the help
-// promises instead of leaving a half-made profile and its lock behind (GH-837).
-func handSignInSignals(child *os.Process) (release func()) {
-	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT)
-	go func() {
-		for s := range sigs {
-			if sig, ok := s.(syscall.Signal); ok {
-				_ = child.Signal(sig) // the child may already be gone
-			}
-		}
-	}()
-	return func() {
-		signal.Stop(sigs) // returns once no more signals can arrive
-		close(sigs)
+func signalPending(sigs <-chan os.Signal) bool {
+	select {
+	case <-sigs:
+		return true
+	default:
+		return false
 	}
 }
 
 // subBrowserLogin runs Claude Code's browser sign-in against the profile's
 // config dir and returns the signed-in email. add and login both put a Claude
 // account profile through it; the readback is what names the profile.
-func (l *launcher) subBrowserLogin(name string) (string, bool) {
-	dir := filepath.Join(l.profileDirs, name)
-	fmt.Println(l.dim + "Opening your browser to sign in — Ctrl-C to cancel." + l.reset)
-	login := l.claudeAuth(dir, "login")
+func (flow *addWizard) subBrowserLogin(name string, sigs <-chan os.Signal) (string, bool) {
+	dir := filepath.Join(flow.env.profileDirs, name)
+	fmt.Println(flow.env.colors.dim + "Opening your browser to sign in — Ctrl-C to cancel." + flow.env.colors.reset)
+	login := gatewayd.ClaudeAuthCmd(context.Background(), dir, "login")
 	login.Stdin, login.Stdout, login.Stderr = os.Stdin, os.Stdout, os.Stderr
-	if login.Start() != nil {
-		l.err("login failed")
+	if runWithForwardedSignals(login, sigs) != nil {
+		flow.env.err("login failed")
 		return "", false
 	}
-	release := handSignInSignals(login.Process)
-	err := login.Wait()
-	release()
-	if err != nil {
-		l.err("login failed")
-		return "", false
-	}
-	out, err := l.claudeAuth(dir, "status").CombinedOutput()
-	if err != nil {
-		l.err("could not read authentication status")
+	var out bytes.Buffer
+	statusCtx, cancelStatus := context.WithTimeout(context.Background(), authStatusDeadline)
+	defer cancelStatus()
+	status := gatewayd.ClaudeAuthCmd(statusCtx, dir, "status")
+	status.Stdout, status.Stderr = &out, &out
+	if runWithForwardedSignals(status, sigs) != nil {
+		flow.env.err("could not read authentication status")
 		return "", false
 	}
 	email := ""
-	if m := emailRE.FindSubmatch(out); m != nil {
+	if m := emailRE.FindSubmatch(out.Bytes()); m != nil {
 		email = string(m[1])
 	}
 	if email == "" || strings.ContainsAny(email, "\r\n") {
-		l.err("no Claude account profile found after login — nothing was saved")
+		flow.env.err("no Claude account profile found after login — nothing was saved")
 		return "", false
 	}
 	return email, true
@@ -119,34 +88,42 @@ func (l *launcher) subBrowserLogin(name string) (string, bool) {
 // the user to re-create it while add called the same name taken and pointed at
 // login. A profile that was never signed in is not a profile, and no cleanup
 // can promise what a save that comes last simply never owes.
-func (l *launcher) addSub(name string) int {
-	if !l.requireClaude(claudeInstallStep +
+func (flow *addWizard) addSub(name string) int {
+	if !flow.requireClaude(claudeInstallStep +
 		" — or pick another sign-in method: 2) Claude token, 3) API key") {
 		// Before setupDir: a machine with no claude can complete no part of
 		// this flow, so it leaves nothing that needs the rollback below.
 		return 1
 	}
-	if !l.setupDir(name, "sub", liveNote) {
-		l.rollback(name)
+	sigs, stopSigs := proc.WatchTermSignals()
+	defer stopSigs()
+	if signalPending(sigs) {
 		return 1
 	}
-	dir := filepath.Join(l.profileDirs, name)
-	if l.claudeAuth(dir, "logout").Run() != nil {
-		l.err("logout failed")
-		l.rollback(name)
+	if !(profileSetup{env: flow.env}).setupProfileDir(name, "sub", liveNote) || signalPending(sigs) {
+		flow.rollback(name)
 		return 1
 	}
-	email, ok := l.subBrowserLogin(name)
-	if !ok {
-		l.rollback(name)
+	dir := filepath.Join(flow.env.profileDirs, name)
+	logoutCtx, cancelLogout := context.WithTimeout(context.Background(), authStatusDeadline)
+	defer cancelLogout()
+	logout := gatewayd.ClaudeAuthCmd(logoutCtx, dir, "logout")
+	if runWithForwardedSignals(logout, sigs) != nil {
+		flow.env.err("logout failed")
+		flow.rollback(name)
 		return 1
 	}
-	if l.writeConf(name, "type=sub\nemail="+email+"\n") != nil {
-		l.err("could not save profile '" + name + "'")
-		l.rollback(name)
+	email, ok := flow.subBrowserLogin(name, sigs)
+	if !ok || signalPending(sigs) {
+		flow.rollback(name)
 		return 1
 	}
-	fmt.Println(l.accent + "Added" + l.reset + " " + name + " (Claude account: " + email + ")")
+	if flow.env.profiles.writeConf(name, "type=sub\nemail="+email+"\n") != nil {
+		flow.env.err("could not save profile '" + name + "'")
+		flow.rollback(name)
+		return 1
+	}
+	fmt.Println(flow.env.colors.accent + "Added" + flow.env.colors.reset + " " + name + " (Claude account: " + email + ")")
 	return 0
 }
 
@@ -154,20 +131,25 @@ func (l *launcher) addSub(name string) int {
 // add performs, run on the profile's existing home, so a signed-out profile
 // signs in again without being re-created. Only the email line changes; the
 // sign-in itself lives in the profile home, where Claude Code keeps it.
-func (l *launcher) subLogin(name string, f map[string]string) int {
-	if !l.requireClaude(claudeInstallStep + ", then run: ccmorph login " + name) {
+func (flow *addWizard) subLogin(name string, f map[string]string) int {
+	if !flow.requireClaude(claudeInstallStep + ", then run: ccmorph login " + name) {
 		return 1
 	}
-	if !l.setupDir(name, "sub", liveSilent) {
+	sigs, stopSigs := proc.WatchTermSignals()
+	defer stopSigs()
+	if signalPending(sigs) {
 		return 1
 	}
-	email, ok := l.subBrowserLogin(name)
-	if !ok {
+	if !(profileSetup{env: flow.env}).setupProfileDir(name, "sub", liveSilent) || signalPending(sigs) {
+		return 1
+	}
+	email, ok := flow.subBrowserLogin(name, sigs)
+	if !ok || signalPending(sigs) {
 		return 1
 	}
 	if f["email"] != email {
-		if err := l.setEmail(name, email); err != nil {
-			l.err("could not save profile '" + name + "'")
+		if err := flow.setEmail(name, email); err != nil {
+			flow.env.err("could not save profile '" + name + "'")
 			return 1
 		}
 	}
@@ -177,61 +159,61 @@ func (l *launcher) subLogin(name string, f map[string]string) int {
 
 // setEmail rewrites the profile conf's email line, leaving every other line as
 // it is, so a renewed sign-in does not discard what config wrote around it.
-func (l *launcher) setEmail(name, email string) error {
-	raw, err := os.ReadFile(l.conf(name))
+func (flow *addWizard) setEmail(name, email string) error {
+	raw, err := paths.ReadRegularFile(flow.env.conf(name))
 	if err != nil {
 		return err
 	}
 	lines := strings.Split(string(raw), "\n")
 	for i, line := range lines {
-		if strings.HasPrefix(line, "email=") {
+		if k, _, err := profile.ParseConfLine(name, line); err == nil && k == "email" {
 			lines[i] = "email=" + email
-			return l.writeConf(name, strings.Join(lines, "\n"))
+			return flow.env.profiles.writeConf(name, strings.Join(lines, "\n"))
 		}
 	}
 	// GH-649: the line can be absent, not just stale — that is what an
 	// interrupted sign-in used to leave behind, and silently reporting success
 	// over a conf it never repaired is the lie this verb may not tell. What a
 	// completed sign-in knows and the conf lacks, the conf gets.
-	return l.writeConf(name, strings.TrimSuffix(string(raw), "\n")+"\nemail="+email+"\n")
+	return flow.env.profiles.writeConf(name, strings.TrimSuffix(string(raw), "\n")+"\nemail="+email+"\n")
 }
 
-func (l *launcher) addToken(name string) int {
-	fmt.Println(l.dim + "Make one with claude setup-token; a valid one starts with sk-ant-oat01-." + l.reset)
+func (flow *addWizard) addToken(name string) int {
+	fmt.Println(flow.env.colors.dim + "Make one with claude setup-token; a valid one starts with sk-ant-oat01-." + flow.env.colors.reset)
 	// A Claude token has one shape, so a paste without it is refused at the
 	// prompt. A shaped one is offered to Anthropic here — Bearer-only, like the
 	// launch that will spend it — and only Anthropic can judge it: a refusal is
 	// reported and the token asked for again before anything is saved; no
 	// answer is not a verdict, so it is said as not-checked and the add saves.
 	for {
-		token, ok := l.askCredential("Paste the Claude token (starts with "+"sk-ant-oat01-…"+"), hidden — for "+name+": ", "token")
+		token, ok := flow.askCredential("Paste the Claude token (starts with "+"sk-ant-oat01-…"+"), hidden — for "+name+": ", "token")
 		if !ok {
 			return 1
 		}
-		if !util.TokenShaped(token) {
-			l.err("that is not a Claude token's shape — copy the whole token again")
+		if !store.TokenShaped(token) {
+			flow.env.err("that is not a Claude token's shape — copy the whole token again")
 			continue
 		}
-		switch code := util.ProbeToken(token); probeVerdict(code) {
+		switch code := store.ProbeToken(token); ops.ProbeVerdict(code) {
 		case probeAccepted:
-			fmt.Println(l.dim + "Anthropic accepted the token (HTTP " + code + ")" + l.reset)
+			fmt.Println(flow.env.colors.dim + "Anthropic accepted the token (HTTP " + code + ")" + flow.env.colors.reset)
 		case probeRejected:
-			l.err("Anthropic rejected the token (HTTP " + code + ") — paste it again")
+			flow.env.err("Anthropic rejected the token (HTTP " + code + ") — paste it again")
 			continue
 		case probeSilent:
-			fmt.Println(l.dim + "Anthropic did not answer, so the token was not checked" + l.reset)
+			fmt.Println(flow.env.colors.dim + "Anthropic did not answer, so the token was not checked" + flow.env.colors.reset)
 		default:
-			fmt.Println(l.dim + "Anthropic answered HTTP " + code + ", so the token was not checked" + l.reset)
+			fmt.Println(flow.env.colors.dim + "Anthropic answered HTTP " + code + ", so the token was not checked" + flow.env.colors.reset)
 		}
-		if l.writeConf(name, "type=token\ntoken="+token+"\n") != nil {
-			l.err("could not save profile '" + name + "'")
+		if flow.env.profiles.writeConf(name, "type=token\ntoken="+token+"\n") != nil {
+			flow.env.err("could not save profile '" + name + "'")
 			return 1
 		}
-		if _, ok := l.readRaw(name); !ok || !l.setupDir(name, "token", liveNote) {
-			l.rollback(name)
+		if _, ok := flow.env.profiles.readRaw(name); !ok || !(profileSetup{env: flow.env}).setupProfileDir(name, "token", liveNote) {
+			flow.rollback(name)
 			return 1
 		}
-		fmt.Println(l.accent + "Added" + l.reset + " " + name + " (Claude token)")
+		fmt.Println(flow.env.colors.accent + "Added" + flow.env.colors.reset + " " + name + " (Claude token)")
 		return 0
 	}
 }

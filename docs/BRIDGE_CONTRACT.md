@@ -23,8 +23,13 @@ argument, with no shell, quoting, word splitting, or variable expansion.
 in at least one argument. The core uses the executable, arguments and scratch
 path to identify the process before stopping it and to protect live scratch
 files from garbage collection. Keep the manifest installed until all users
-have disconnected. On last release the core sends `SIGTERM`. Drain requests,
-stop any helpers and exit within five seconds or the core sends `SIGKILL`.
+have disconnected. On last release the core sends `SIGTERM`. Drain requests
+and exit within five seconds or the core sends `SIGKILL`. During shutdown or
+failed startup, as soon as ccmorph confirms the driver has exited, it kills
+any remaining processes in the driver's `Setsid` process group without a
+separate grace period. This applies whether the driver exits cleanly, exits
+before it becomes ready, or exits after `SIGKILL` escalation. The driver must
+wait for its helpers to flush and stop before it exits.
 
 The child receives OS, locale, proxy and certificate settings, `LC_*`,
 `XDG_*`, and variables selected by `env_prefixes`. Caller backend credentials,
@@ -67,7 +72,7 @@ selects `libexec/ccmorph-driver-agy` and requires `agy` on `PATH`.
 ```
 
 The first five fields are required. `provider` must be a valid profile name
-matching the filename stem. `name` is the display label. `binary` is an
+matching the filename stem. `name` is the display label. `binary` is a
 bare executable name or an absolute path without whitespace or NUL. The core
 looks for bare names in the installation's `libexec/` first, then on `PATH`.
 
@@ -75,7 +80,7 @@ looks for bare names in the installation's `libexec/` first, then on `PATH`.
 | --- | --- | --- |
 | `requires_binary` | unset | Additional CLI name required on `PATH` for discovery, login and launch. Shown as the sign-in command. |
 | `quota_command` | unset | Bare executable name supplied to the quota reader. |
-| `version_stamped` | `false` | Publish `bridge_core_stamped=true` for Remote Control and compare the live identity with the installed driver at acquisition. |
+| `version_stamped` | `false` | Set `Profile.BridgeCoreStamped` to true for Remote Control and compare the live identity with the installed driver at acquisition. |
 | `key_env` | `CCMORPH_BRIDGE_KEY` | Uppercase variable name (`[A-Z_][A-Z0-9_]*`); excludes `PATH`, `HOME`, `LD_*`, `DYLD_*`, backend credentials and session markers. |
 | `health_path` | `/health` | Absolute HTTP path without `..`, query or fragment. |
 | `ready_timeout_sec` | `60` | Startup deadline, integer 1 to 600. |
@@ -90,7 +95,7 @@ looks for bare names in the installation's `libexec/` first, then on `PATH`.
 
 Return `X-Ccmorph-Driver-Version` on the health endpoint (`X-Ccmorph-Core`
 is also accepted). Use the same release version as the core, in the format
-`version|mtime_ns|sha256_16` from `util.BinaryIdentity`: semantic version,
+`version|mtime_ns|sha256_16` from `bridge.BinaryIdentity`: semantic version,
 executable modification time in nanoseconds and the first 16 hex digits of
 its SHA-256. A newer release or a later rebuild supersedes the running
 instance. A removed executable with a different identity also qualifies, as

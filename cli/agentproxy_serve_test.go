@@ -13,14 +13,15 @@ import (
 	"testing"
 
 	"github.com/akleizor/ccmorph/agentproxy"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/cli/gatewayd"
+	"github.com/akleizor/ccmorph/util/bridge"
 )
 
 func TestAgentProxyServesProvidersAndAccounts(t *testing.T) {
 	t.Parallel()
 	for typ, want := range map[string]bool{"token": true, "apikey": true, "proxy": true, "provider": true, "sub": true, "bogus": false, "": false} {
-		if got := agentProxyServes(typ); got != want {
-			t.Errorf("agentProxyServes(%q) = %v, want %v", typ, got, want)
+		if got := gatewayd.ServesProfileType(typ); got != want {
+			t.Errorf("gatewayd.ServesProfileType(%q) = %v, want %v", typ, got, want)
 		}
 	}
 }
@@ -55,7 +56,7 @@ func proxyFixture(t *testing.T, confs map[string]string) (*launcher, *agentHop, 
 	}
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	l := &launcher{dir: dir, libexec: libexec, profileDirs: filepath.Join(dir, "profiles")}
-	return l, &agentHop{targets: map[string]*target{}}, count
+	return l, &agentHop{}, count
 }
 
 // usersHeld: another open file holds the bridge's users lock.
@@ -73,7 +74,7 @@ func TestAProviderPickJoinsItsBridgeOnceAndLetsGoWithTheSession(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(l.dir, "auth", "gw"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	resolve := h.resolver(l)
+	resolve := h.resolver(l.runtimeEnv())
 	var wg sync.WaitGroup
 	for range 4 {
 		wg.Add(1)
@@ -83,13 +84,16 @@ func TestAProviderPickJoinsItsBridgeOnceAndLetsGoWithTheSession(t *testing.T) {
 			if err != nil || tg.Base.String() != "http://127.0.0.1:4242" || tg.Key != "k-bridge" || tg.OAuth != "" {
 				t.Errorf("provider target: %+v %v", tg, err)
 			}
+			if err == nil {
+				tg.Release()
+			}
 		}()
 	}
 	wg.Wait()
 	if b, _ := os.ReadFile(count); strings.Count(string(b), "x") != 1 {
 		t.Fatalf("the bridge starts once for concurrent requests: %q", b)
 	}
-	users := util.BridgeFiles(filepath.Join(l.dir, "auth"), "gw")[2]
+	users := bridge.BridgeFiles(filepath.Join(l.dir, "auth"), "gw")[2]
 	if !usersHeld(users) {
 		t.Fatal("the session holds a use of the bridge while it runs")
 	}
@@ -109,7 +113,7 @@ func TestAProviderPickJoinsItsBridgeOnceAndLetsGoWithTheSession(t *testing.T) {
 
 func TestAProviderPickWithoutASignInIsRefusedInTheLaunchsWords(t *testing.T) {
 	l, h, _ := proxyFixture(t, map[string]string{"gw": "type=provider\nprovider=codex\nmodel=m1\n"})
-	_, err := h.resolver(l)(agentproxy.Pick{Word: "gw", Model: "m1"})
+	_, err := h.resolver(l.runtimeEnv())(agentproxy.Pick{Word: "gw", Model: "m1"})
 	if err == nil || !strings.Contains(err.Error(), "ccmorph login gw") {
 		t.Fatalf("no auth dir: %v", err)
 	}
@@ -133,17 +137,17 @@ func TestASubPickReadsTheAccountsTokenAndAnExpiredOneIsRenewedByClaudeCode(t *te
 		tok = "fresh-token"
 		return exec.CommandContext(ctx, "true")
 	}
-	got, err := subToken("/p/alex", read, auth)
+	got, err := gatewayd.SubToken(context.Background(), "/p/work", read, auth)
 	if err != nil || got != "fresh-token" || renewed != 1 {
 		t.Fatalf("expired token: %q %v after %d renewals", got, err, renewed)
 	}
 	renewed = 0
 	read = func(string) (string, string, error) { return "live", "Max", nil }
-	if got, err := subToken("/p/alex", read, auth); err != nil || got != "live" || renewed != 0 {
+	if got, err := gatewayd.SubToken(context.Background(), "/p/work", read, auth); err != nil || got != "live" || renewed != 0 {
 		t.Fatalf("a live token is left alone: %q %v", got, err)
 	}
 	read = func(string) (string, string, error) { return "", "", errors.New("not signed in") }
-	if _, err := subToken("/p/alex", read, auth); err == nil || renewed != 0 {
+	if _, err := gatewayd.SubToken(context.Background(), "/p/work", read, auth); err == nil || renewed != 0 {
 		t.Fatalf("no sign-in is not renewed: %v", err)
 	}
 }

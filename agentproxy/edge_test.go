@@ -10,7 +10,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/akleizor/ccmorph/netroute"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // proxyOf is the proxy of edge `parent` (whose start is `started`) over a fresh bridge dir.
@@ -52,9 +56,9 @@ func heldProfiles(t *testing.T, bridge string, pid int) map[string]any {
 }
 
 func (e *Edge) lookup(profile string) (endpoint, bool) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	ep, ok := e.handoff[profile]
+	e.handoffs.mu.Lock()
+	defer e.handoffs.mu.Unlock()
+	ep, ok := e.handoffs.handoff[profile]
 	return ep, ok
 }
 
@@ -126,7 +130,7 @@ func TestOnlyFirstPartyMessagesAreInference(t *testing.T) {
 		{"evil.example", "/v1/messages", false},
 		{"api.anthropic.com.evil.example", "/v1/messages", false},
 	} {
-		if got := IsFirstPartyHost(c.host) && isInference(c.path); got != c.want {
+		if got := netroute.IsFirstPartyHost(c.host) && isInference(c.path); got != c.want {
 			t.Errorf("%s %s: got %v", c.host, c.path, got)
 		}
 	}
@@ -136,14 +140,49 @@ func TestOnlyFirstPartyMessagesAreInference(t *testing.T) {
 func TestAHandoffIsReadOnceAndKeptThereafter(t *testing.T) {
 	e, bridge := proxyOf(t, 500, "start-500")
 	write(t, filepath.Join(bridge, "switch-gw.json"), handoff("http://127.0.0.1:54505", "route-key", "h1", 500, "start-500"))
-	ep, ok := e.endpoint("gw")
+	ep, ok := e.handoffs.endpoint(e, "gw")
 	if !ok || ep.upstream != "http://127.0.0.1:54505" || ep.key != "route-key" {
 		t.Fatalf("%+v %v", ep, ok)
 	}
 	none(t, bridge, "switch-*") // the key lived one hop, never on disk
 	none(t, bridge, "taken.*")
-	if again, _ := e.endpoint("gw"); again.upstream != ep.upstream {
+	if again, _ := e.handoffs.endpoint(e, "gw"); again.upstream != ep.upstream {
 		t.Fatal("a later turn lost it") // brought up once; every turn follows
+	}
+}
+
+func TestEdgeParentWatchStopsOnUnknownOrReusedPID(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		pid   int
+		stale bool
+	}{
+		{"inaccessible PID 1", 1, false},
+		{"reused PID", os.Getpid(), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var started string
+			if tc.stale {
+				// The token must be rejected whether the current start is readable or not.
+				current, _ := ProcStarted(tc.pid)
+				started = current + "-stale"
+			} else if proc.Probe(tc.pid) == proc.Alive {
+				t.Skip("PID 1 is signalable in this environment")
+			}
+			synctest.Test(t, func(t *testing.T) {
+				e := NewEdge(&Edge{Parent: tc.pid, ParentStarted: started})
+				done, stopped := make(chan struct{}), make(chan struct{})
+				defer e.Stop()
+				defer close(done)
+				e.Run(done, func() { close(stopped) })
+				synctest.Wait()
+				select {
+				case <-stopped:
+				default:
+					t.Fatal("edge did not request shutdown on the first parent check")
+				}
+			})
+		})
 	}
 }
 
@@ -194,7 +233,7 @@ func TestAHandoffIsRecordedBeforeItIsAcknowledged(t *testing.T) {
 		}
 		seen <- "never acknowledged"
 	}()
-	e.Take("gw")
+	e.handoffs.take(e, "gw")
 	wg.Wait()
 	if msg := <-seen; msg != "" {
 		t.Fatal(msg)
@@ -214,13 +253,13 @@ func TestAHandoffHoldingNoEndpointIsRemovedWithoutRecordingAnything(t *testing.T
 	} {
 		e, bridge := proxyOf(t, 0, "")
 		write(t, filepath.Join(bridge, "switch-gw.json"), body)
-		if _, ok := e.endpoint("gw"); ok {
+		if _, ok := e.handoffs.endpoint(e, "gw"); ok {
 			t.Errorf("%s: an endpoint from nothing", name)
 		}
 		none(t, bridge, "switch-*")
 		none(t, bridge, "taken.*")
-		if len(e.handoff) != 0 || len(e.held) != 0 {
-			t.Errorf("%s: recorded %v %v", name, e.handoff, e.held)
+		if len(e.handoffs.handoff) != 0 || len(e.handoffs.held) != 0 {
+			t.Errorf("%s: recorded %v %v", name, e.handoffs.handoff, e.handoffs.held)
 		}
 	}
 }
@@ -230,29 +269,29 @@ func TestAFailedHandoffRenameLeavesTheEndpointUntouched(t *testing.T) {
 	e, bridge := proxyOf(t, 500, "start-500")
 	hand := filepath.Join(bridge, "switch-gw.json")
 	write(t, hand, handoff("http://127.0.0.1:54505", "k1", "h1", 500, "start-500"))
-	e.Take("gw") // the baseline
+	e.handoffs.take(e, "gw") // the baseline
 	// the rename cannot land: its destination is a directory that holds something
-	taken := filepath.Join(bridge, "taken."+itoa(os.Getpid())+"."+e.ownTag+".gw.json")
+	taken := filepath.Join(bridge, "taken."+itoa(os.Getpid())+"."+e.handoffs.ownTag+".gw.json")
 	os.MkdirAll(filepath.Join(taken, "x"), 0o700)
 	write(t, hand, handoff("http://127.0.0.1:54599", "k2", "h2", 500, "start-500"))
-	e.Take("gw")
+	e.handoffs.take(e, "gw")
 	if ep, _ := e.lookup("gw"); ep.upstream != "http://127.0.0.1:54505" {
 		t.Fatalf("the new one was recorded: %+v", ep)
 	}
-	if e.held["gw"] != "h1" {
-		t.Fatal(e.held)
+	if e.handoffs.held["gw"] != "h1" {
+		t.Fatal(e.handoffs.held)
 	}
 	if _, err := os.Stat(hand); err != nil {
 		t.Fatal("the handoff no longer stands for a retry")
 	}
 	// A profile with no prior entry: the failed take records nothing.
-	os.MkdirAll(filepath.Join(bridge, "taken."+itoa(os.Getpid())+"."+e.ownTag+".no.json", "x"), 0o700)
+	os.MkdirAll(filepath.Join(bridge, "taken."+itoa(os.Getpid())+"."+e.handoffs.ownTag+".no.json", "x"), 0o700)
 	write(t, filepath.Join(bridge, "switch-no.json"), handoff("http://127.0.0.1:54598", "k9", "h9", 500, "start-500"))
-	e.Take("no")
+	e.handoffs.take(e, "no")
 	if _, ok := e.lookup("no"); ok {
 		t.Fatal("recorded")
 	}
-	if _, ok := e.held["no"]; ok {
+	if _, ok := e.handoffs.held["no"]; ok {
 		t.Fatal("held")
 	}
 }
@@ -262,16 +301,12 @@ func TestATakeThatPutsAnotherEdgesHandoffBackSwitchesNothing(t *testing.T) {
 	e, bridge := proxyOf(t, 500, "start-500")
 	hand := filepath.Join(bridge, "switch-oli.json")
 	write(t, hand, handoff("u1", "k", "h1", 500, "start-500"))
-	e.Take("oli")
-	e.testHook = func(stage string) {
-		if stage == "peeked" { // another edge's publication lands before the move
-			write(t, hand, handoff("other", "k", "h600", 600, "start-600"))
-		}
-	}
-	write(t, hand, handoff("u2", "k", "h2", 500, "start-500"))
-	e.Take("oli")
-	if ep, _ := e.lookup("oli"); ep.upstream != "u1" || e.held["oli"] != "h1" {
-		t.Fatalf("switched: %+v %v", ep, e.held)
+	e.handoffs.take(e, "oli")
+	// The first peek authorized a take, but the file now names another edge.
+	write(t, hand, handoff("other", "k", "h600", 600, "start-600"))
+	e.handoffs.moveHandoff(e, "oli", hand, filepath.Join(bridge, "taken.oli"))
+	if ep, _ := e.lookup("oli"); ep.upstream != "u1" || e.handoffs.held["oli"] != "h1" {
+		t.Fatalf("switched: %+v %v", ep, e.handoffs.held)
 	}
 	b, _ := os.ReadFile(hand)
 	if !strings.Contains(string(b), `"h600"`) { // theirs stands, taken by its proxy
@@ -286,32 +321,23 @@ func TestATakeThatPutsAnotherEdgesHandoffBackSwitchesNothing(t *testing.T) {
 // test_a_same_edge_replacement_the_take_moves_is_recorded_before_it_is_acknowledged:
 // the publication the move takes decides, however the one the take looked at read.
 func TestASameEdgeReplacementTheTakeMovesIsTheOneRecorded(t *testing.T) {
-	for _, first := range []string{"valid", "garbage", "rewritten in place"} {
+	for _, first := range []string{"replaced", "rewritten in place"} {
 		e, bridge := proxyOf(t, 500, "start-500")
 		hand := filepath.Join(bridge, "switch-oli.json")
-		switch first {
-		case "garbage":
-			write(t, hand, []byte("not json"))
-		default:
-			write(t, hand, handoff("old", "k", "h1", 500, "start-500"))
+		// The peek has completed. Replace the publication before the move.
+		tmp := filepath.Join(bridge, "newer")
+		write(t, tmp, handoff("new", "k", "h2", 500, "start-500"))
+		if err := os.Rename(tmp, hand); err != nil {
+			t.Fatal(err)
 		}
-		e.testHook = func(stage string) {
-			if stage == "peeked" { // the next publication, landing before the move
-				tmp := filepath.Join(bridge, "newer")
-				write(t, tmp, handoff("new", "k", "h2", 500, "start-500"))
-				os.Rename(tmp, hand)
-				if first == "rewritten in place" {
-					write(t, hand, handoff("newest", "k", "h3", 500, "start-500"))
-				}
-			}
-		}
-		e.Take("oli")
 		want, id := "new", "h2"
 		if first == "rewritten in place" {
 			want, id = "newest", "h3"
+			write(t, hand, handoff(want, "k", id, 500, "start-500"))
 		}
-		if ep, ok := e.lookup("oli"); !ok || ep.upstream != want || e.held["oli"] != id {
-			t.Fatalf("%s: %+v %v", first, ep, e.held)
+		e.handoffs.moveHandoff(e, "oli", hand, filepath.Join(bridge, "taken.oli"))
+		if ep, ok := e.lookup("oli"); !ok || ep.upstream != want || e.handoffs.held["oli"] != id {
+			t.Fatalf("%s: %+v %v", first, ep, e.handoffs.held)
 		}
 		none(t, bridge, "switch-*")
 		none(t, bridge, "taken.*")
@@ -327,25 +353,18 @@ func TestATakeThatMovedNothingOfItsOwnLeavesTheEndpointUntouched(t *testing.T) {
 		e, bridge := proxyOf(t, 500, "start-500")
 		hand := filepath.Join(bridge, "switch-oli.json")
 		write(t, hand, handoff("old", "k", "h1", 500, "start-500"))
-		e.Take("oli")
+		e.handoffs.take(e, "oli")
 		prior, _ := os.ReadFile(filepath.Join(bridge, "held.500.json"))
-		e.testHook = func(stage string) {
-			if stage != "peeked" {
-				return
-			}
-			switch meanwhile {
-			case "withdrawn":
-				os.Remove(hand)
-			case "garbage":
-				write(t, hand, []byte("not json"))
-			default:
-				write(t, hand, []byte{0xff})
-			}
+		// The take's first read is stale: the publication changed or vanished.
+		switch meanwhile {
+		case "garbage":
+			write(t, hand, []byte("not json"))
+		case "invalid utf-8":
+			write(t, hand, []byte{0xff})
 		}
-		write(t, hand, handoff("new", "k", "h2", 500, "start-500"))
-		e.Take("oli")
-		if ep, _ := e.lookup("oli"); ep.upstream != "old" || e.held["oli"] != "h1" {
-			t.Fatalf("%s: %+v %v", meanwhile, ep, e.held)
+		e.handoffs.moveHandoff(e, "oli", hand, filepath.Join(bridge, "taken.oli"))
+		if ep, _ := e.lookup("oli"); ep.upstream != "old" || e.handoffs.held["oli"] != "h1" {
+			t.Fatalf("%s: %+v %v", meanwhile, ep, e.handoffs.held)
 		}
 		none(t, bridge, "switch-*")
 		none(t, bridge, "taken.*")
@@ -368,7 +387,7 @@ func TestAProxyTakesOnlyItsOwnEdgesHandoffAndSaysWhatItHolds(t *testing.T) {
 	hand := filepath.Join(bridge, "switch-oli.json")
 	for _, other := range [][2]any{{600, "start-600"}, {500, "other-500"}} {
 		write(t, hand, handoff("u", "k", "h0", other[0].(int), other[1].(string)))
-		if _, ok := e.endpoint("oli"); ok {
+		if _, ok := e.handoffs.endpoint(e, "oli"); ok {
 			t.Fatalf("took %v's handoff", other)
 		}
 		if _, err := os.Stat(hand); err != nil {
@@ -376,7 +395,7 @@ func TestAProxyTakesOnlyItsOwnEdgesHandoffAndSaysWhatItHolds(t *testing.T) {
 		}
 	}
 	write(t, hand, handoff("u", "k", "h1", 500, "start-500"))
-	if _, ok := e.endpoint("oli"); !ok {
+	if _, ok := e.handoffs.endpoint(e, "oli"); !ok {
 		t.Fatal("did not take its own")
 	}
 	none(t, bridge, "switch-*")
@@ -397,12 +416,13 @@ func TestADelayedProxyNeverRemovesAHandoffPublishedAfterItsTake(t *testing.T) {
 	e, bridge := proxyOf(t, 500, "old")
 	hand := filepath.Join(bridge, "switch-oli.json")
 	write(t, hand, handoff("u", "k", "old", 500, "old"))
-	e.testHook = func(stage string) {
-		if stage == "moved" { // the replacement edge's switch publishes now
-			write(t, hand, handoff("u", "k", "new", 500, "new"))
-		}
+	taken := filepath.Join(bridge, "taken.oli")
+	if err := os.Rename(hand, taken); err != nil {
+		t.Fatal(err)
 	}
-	if _, ok := e.endpoint("oli"); !ok {
+	write(t, hand, handoff("u", "k", "new", 500, "new"))
+	e.handoffs.acceptMovedHandoff(e, "oli", hand, taken)
+	if ep, ok := e.lookup("oli"); !ok || ep.upstream != "u" {
 		t.Fatal("not taken")
 	}
 	b, _ := os.ReadFile(hand)
@@ -418,7 +438,7 @@ func TestAHeldRecordThatCannotBeWrittenNeverCutsTheTakeShort(t *testing.T) {
 	os.MkdirAll(filepath.Join(bridge, "held.500.json", "x"), 0o700) // the record's name is taken
 	hand := filepath.Join(bridge, "switch-oli.json")
 	write(t, hand, handoff("u", "k", "h1", 500, "start-500"))
-	if _, ok := e.endpoint("oli"); !ok || e.held["oli"] != "h1" {
+	if _, ok := e.handoffs.endpoint(e, "oli"); !ok || e.handoffs.held["oli"] != "h1" {
 		t.Fatal("the endpoint taken is not held")
 	}
 	none(t, bridge, "switch-*")
@@ -432,19 +452,20 @@ func TestAProxyShutdownNeverRemovesTheHeldRecordAReplacementWrote(t *testing.T) 
 	old := `{"edge":500,"edge_started":"old","profiles":{"oli":"h-old"}}`
 	repl := `{"edge":500,"edge_started":"new","profiles":{"oli":"h-new"}}`
 	write(t, held, []byte(old))
-	e.testHook = func(stage string) {
-		if stage == "forget-checked" { // the replacement's proxy writes now
-			write(t, filepath.Join(bridge, "new-held"), []byte(repl))
-			os.Rename(filepath.Join(bridge, "new-held"), held)
-		}
+	if !ownedHeld(held, e.ParentStarted) {
+		t.Fatal("old record was not owned")
 	}
-	e.ForgetHeld()
+	tmp := filepath.Join(bridge, "new-held")
+	write(t, tmp, []byte(repl))
+	if err := os.Rename(tmp, held); err != nil {
+		t.Fatal(err)
+	}
+	forgetMovedRecord(held, e.ParentStarted)
 	if b, _ := os.ReadFile(held); string(b) != repl {
 		t.Fatalf("the replacement's record is gone: %s", b)
 	}
 	none(t, bridge, "held.500.json.*") // nothing left aside
-	e.testHook = nil
-	e.ForgetHeld() // never ours from the start: not touched
+	e.ForgetHeld()                     // never ours from the start: not touched
 	if b, _ := os.ReadFile(held); string(b) != repl {
 		t.Fatalf("a record that was never ours was removed: %s", b)
 	}

@@ -4,7 +4,8 @@
 #
 # ROOT is the checkout: this file lives at <root>/tests/harness/ccmorph.sh.
 _CCMORPH_ROOT="${${(%):-%x}:A:h:h:h}"
-_CCMORPH_DIR="${CCMORPH_STATE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/ccmorph}"
+_CCMORPH_DIR="${CCMORPH_STATE_DIR:-${CCMORPH_HOME:+$CCMORPH_HOME/config}}"
+_CCMORPH_DIR="${_CCMORPH_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/ccmorph}"
 _CCMORPH_LIB_DIR="${CCMORPH_LIB_DIR:-$_CCMORPH_ROOT/lib}"
 # libexec sits beside lib/ in every install; a test's copied install names its
 # own by CCMORPH_LIB_DIR.

@@ -1,200 +1,112 @@
 package cli
 
 import (
-	"bufio"
-	"bytes"
-	"io"
-	"net/http"
-	"net/http/httptest"
-	"net/url"
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
-	"github.com/akleizor/ccmorph/agentproxy"
+	"github.com/akleizor/ccmorph/adapter"
+	"github.com/akleizor/ccmorph/cli/gatewayd"
+	"github.com/akleizor/ccmorph/util/daemonclient"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
-func TestServeHelpAnswersWithoutProvisioningState(t *testing.T) {
-	state := filepath.Join(t.TempDir(), "missing-state")
-	l := &launcher{dir: state, profileDirs: filepath.Join(t.TempDir(), "missing-profiles")}
-	out, errText, rc := dispatchOutput(t, l, "serve", "--help")
-	if rc != 0 {
-		t.Fatalf("serve --help rc=%d stderr=%q", rc, errText)
+// fakeDaemonExec returns a POSIX sh snippet that delegates `ccmorph-core daemon`
+// invocations to tests/fake_daemon.py so shell-script test doubles exercise the
+// real production daemon.sock /lease protocol, and registers t.Cleanup to drain
+// and reap every spawned test daemon before t.TempDir() tears down.
+func fakeDaemonExec(t *testing.T, stateDir string) string {
+	t.Helper()
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("runtime.Caller failed")
 	}
-	if !strings.HasPrefix(out, "Usage: ccmorph serve ") {
-		t.Fatalf("serve --help stdout=%q", out)
-	}
-	if _, err := os.Stat(state); !os.IsNotExist(err) {
-		t.Fatalf("serve --help provisioned state dir %s", state)
-	}
+	script := filepath.Join(filepath.Dir(filepath.Dir(thisFile)), "tests", "fake_daemon.py")
+	pidFile := filepath.Join(t.TempDir(), "fake-daemon.pids")
+	t.Cleanup(func() {
+		sock := daemonclient.DaemonSocketPath(stateDir)
+		_ = daemonclient.SendDaemonDrain(sock)
+		pids := readRecordedPIDs(pidFile)
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(sock); os.IsNotExist(err) && allPIDsGone(pids) {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		for _, pid := range pids {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+		killDeadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(killDeadline) && !allPIDsGone(pids) {
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
+	return "if [ \"$1\" = daemon ]; then shift; printf '%s\\n' \"$$\" >> " + paths.ShellSingleQuote(pidFile) + "; exec python3 " + paths.ShellSingleQuote(script) + " \"$0\" " + paths.ShellSingleQuote("ver:"+Version) + " \"$@\"; fi\n"
 }
 
-func TestServeEndToEndAndConfReload(t *testing.T) {
-	state := t.TempDir()
-	profiles := t.TempDir()
-	tokFile := filepath.Join(t.TempDir(), "gw.token")
-	if err := os.WriteFile(tokFile, []byte("test-gw-token\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	var gotAuth string
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotAuth = r.Header.Get("Authorization")
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ok":true}`))
-	}))
-	defer upstream.Close()
-
-	// Use a token profile pointed at our local test server via anthropicURL swap
-	// so we exercise the real cli resolver without spawning external adapters.
-	oldAnthropic := anthropicURL
-	upURL, err := url.Parse(upstream.URL)
+func readRecordedPIDs(path string) []int {
+	raw, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatal(err)
+		return nil
 	}
-	anthropicURL = upURL
-	defer func() { anthropicURL = oldAnthropic }()
-
-	confPath := filepath.Join(state, "tokprof.conf")
-	writeConf := func(tok string) {
-		t.Helper()
-		if err := os.WriteFile(confPath, []byte("type=token\ntoken="+tok+"\n"), 0o600); err != nil {
-			t.Fatal(err)
+	var pids []int
+	for _, line := range strings.Fields(string(raw)) {
+		if pid, err := strconv.Atoi(line); err == nil && pid > 0 {
+			pids = append(pids, pid)
 		}
-		// Ensure mtime advances on fast filesystems so confStamp changes deterministically.
-		future := time.Now().Add(2 * time.Second)
-		_ = os.Chtimes(confPath, future, future)
 	}
-	writeConf("sk-ant-oat01-first-token-aaaaaaaaaaaaaaaaaaaa")
-
-	l := &launcher{dir: state, profileDirs: profiles, libexec: t.TempDir()}
-	pr, pw := io.Pipe()
-	var stderr bytes.Buffer
-	stopCh := make(chan struct{})
-	done := make(chan int, 1)
-	go func() {
-		done <- l.serveIO([]string{"--listen", "127.0.0.1:0", "--token-file", tokFile}, pw, &stderr, stopCh)
-		pw.Close()
-	}()
-
-	readyLine, err := bufio.NewReader(pr).ReadString('\n')
-	if err != nil {
-		t.Fatalf("read READY line: %v (stderr=%q)", err, stderr.String())
-	}
-	if !strings.HasPrefix(readyLine, "READY pid=") {
-		t.Fatalf("unexpected READY line: %q", readyLine)
-	}
-	_, addr, ok := strings.Cut(strings.TrimSpace(readyLine), "addr=")
-	if !ok || addr == "" {
-		t.Fatalf("missing addr in READY line: %q", readyLine)
-	}
-
-	call := func(path string) int {
-		t.Helper()
-		req, _ := http.NewRequest(http.MethodPost, "http://"+addr+path, strings.NewReader(`{"model":"claude-sonnet-5-5"}`))
-		req.Header.Set("Authorization", "Bearer test-gw-token")
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp.Body.Close()
-		return resp.StatusCode
-	}
-
-	// Initial token resolves and forwards cleanly.
-	if st := call("/p/tokprof/v1/messages"); st != http.StatusOK {
-		t.Fatalf("first call status=%d stderr=%q", st, stderr.String())
-	}
-	if gotAuth != "Bearer sk-ant-oat01-first-token-aaaaaaaaaaaaaaaaaaaa" {
-		t.Fatalf("gotAuth=%q", gotAuth)
-	}
-
-	// Editing tokprof.conf on disk reloads immediately without restarting serve.
-	writeConf("sk-ant-oat01-second-token-bbbbbbbbbbbbbbbbbbb")
-	if st := call("/p/tokprof/v1/messages"); st != http.StatusOK {
-		t.Fatalf("reload call status=%d", st)
-	}
-	if gotAuth != "Bearer sk-ant-oat01-second-token-bbbbbbbbbbbbbbbbbbb" {
-		t.Fatalf("reloaded gotAuth=%q", gotAuth)
-	}
-
-	// Deleting tokprof.conf evicts the cached target and returns 404.
-	if err := os.Remove(confPath); err != nil {
-		t.Fatal(err)
-	}
-	if st := call("/p/tokprof/v1/messages"); st != http.StatusNotFound {
-		t.Fatalf("deleted profile status=%d, want 404", st)
-	}
-
-	close(stopCh)
-	if rc := <-done; rc != 0 {
-		t.Fatalf("serve exit code=%d stderr=%q", rc, stderr.String())
-	}
+	return pids
 }
 
-func TestTargetReloadDefersReleaseWhileRequestInFlight(t *testing.T) {
-	state := t.TempDir()
-	profiles := t.TempDir()
-	confPath := filepath.Join(state, "tokprof.conf")
-	writeConf := func(tok string, offset time.Duration) {
-		t.Helper()
-		if err := os.WriteFile(confPath, []byte("type=token\ntoken="+tok+"\n"), 0o600); err != nil {
-			t.Fatal(err)
+func allPIDsGone(pids []int) bool {
+	for _, pid := range pids {
+		if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+			return false
 		}
-		ts := time.Now().Add(offset)
-		_ = os.Chtimes(confPath, ts, ts)
 	}
-	writeConf("tok-v1", 0)
+	return true
+}
 
-	l := &launcher{dir: state, profileDirs: profiles, libexec: t.TempDir()}
-	h := &agentHop{targets: map[string]*target{}}
-	defer h.stop()
-	resolve := h.resolver(l)
-	pick := agentproxy.Pick{Word: "tokprof", Model: "claude-sonnet-5-5", Strict: true}
+type daemonServer struct {
+	*gatewayd.Server
+	startInst func(adapter.InstanceOptions) (*adapter.Instance, error)
+}
 
-	t1, err := resolve(pick)
-	if err != nil {
-		t.Fatalf("first resolve: %v", err)
-	}
-	if t1.Release == nil {
-		t.Fatal("expected non-nil Target.Release")
-	}
+func newDaemonServer(stateDir, profileDirs string, supervised bool, logf func(string, ...any)) *daemonServer {
+	d := &daemonServer{}
+	d.Server = gatewayd.NewServer(gatewayd.ServerConfig{
+		StateDir: stateDir, ProfileDirs: profileDirs, Supervised: supervised, Logf: logf,
+		StartInst: func(ctx context.Context, opts adapter.InstanceOptions) (*adapter.Instance, error) {
+			if d.startInst != nil {
+				return d.startInst(opts)
+			}
+			return adapter.StartInstance(ctx, opts)
+		},
+	})
+	return d
+}
 
-	// Capture the underlying target entry for v1 before rewriting conf.
-	h.mu.Lock()
-	e1 := h.targets["tokprof"]
-	h.mu.Unlock()
-	if e1 == nil || e1.inFlight != 1 {
-		t.Fatalf("e1=%+v, want inFlight=1", e1)
-	}
+func (d *daemonServer) acquireProfile(name, model, role string, launcherPID int) (uint64, string, error) {
+	return d.Server.AcquireProfile(context.Background(), name, model, role, launcherPID)
+}
 
-	// Edit conf and resolve again while request 1 is still in flight.
-	writeConf("tok-v2", 3*time.Second)
-	t2, err := resolve(pick)
-	if err != nil {
-		t.Fatalf("second resolve: %v", err)
-	}
-	if t2.OAuth != "tok-v2" {
-		t.Fatalf("t2.OAuth = %q, want tok-v2", t2.OAuth)
-	}
+func (d *daemonServer) releaseLease(id uint64) {
+	d.Server.ReleaseLease(id)
+}
 
-	// e1 is evicted, but must NOT be released while request 1 is still in flight.
-	h.mu.Lock()
-	evicted, released, inFlight := e1.evicted, e1.released, e1.inFlight
-	h.mu.Unlock()
-	if !evicted || released || inFlight != 1 {
-		t.Fatalf("while request 1 active: evicted=%v released=%v inFlight=%d, want true/false/1", evicted, released, inFlight)
+func staleIdentity(t *testing.T, id string) string {
+	t.Helper()
+	parts := strings.Split(id, "|")
+	if len(parts) != 3 {
+		t.Fatalf("unexpected core identity %q", id)
 	}
-
-	// Once request 1 finishes and calls Release, e1's holds detach immediately.
-	t1.Release()
-	h.mu.Lock()
-	released, inFlight = e1.released, e1.inFlight
-	h.mu.Unlock()
-	if !released || inFlight != 0 {
-		t.Fatalf("after request 1 release: released=%v inFlight=%d, want true/0", released, inFlight)
-	}
-	t2.Release()
+	return parts[0] + "|" + strconv.FormatInt(time.Now().Add(-time.Hour).UnixNano(), 10) + "|" + parts[2]
 }

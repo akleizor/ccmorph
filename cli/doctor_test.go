@@ -4,15 +4,22 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/akleizor/ccmorph/adapter"
+	"github.com/akleizor/ccmorph/cli/store"
+	"github.com/akleizor/ccmorph/settingscompose"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
+	"github.com/akleizor/ccmorph/util/daemonclient"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // doctorOutput runs doctor for one profile and returns what it printed with its
@@ -26,7 +33,7 @@ func doctorOutput(t *testing.T, l *launcher, name string) (string, int) {
 		t.Fatal(err)
 	}
 	os.Stdout = w
-	rc := l.doctor(name, false)
+	rc := l.doctor().diagnose(name, false)
 	w.Close()
 	os.Stdout = old
 	b, err := io.ReadAll(r)
@@ -360,7 +367,7 @@ func TestDoctorEffortRowUsesResolvedWindowIssue556(t *testing.T) {
 	if _, err := os.Stat(securityLog); !os.IsNotExist(err) {
 		t.Fatalf("doctor ran the credential migration: %v", err)
 	}
-	if r := l.modelWindow("gw556", "claude-sonnet-4-5"); r.SendID != "claude-sonnet-4-5[1m]" {
+	if r := l.runner().modelWindow("gw556", "claude-sonnet-4-5"); r.SendID != "claude-sonnet-4-5[1m]" {
 		t.Fatalf("doctor and launch disagree: %+v", r)
 	}
 }
@@ -407,6 +414,305 @@ func TestDoctorCredentialStorageRow(t *testing.T) {
 	}
 }
 
+func TestDoctorRefusesBrokenSettingsFiles(t *testing.T) {
+	for _, tc := range []struct {
+		file, body, want string
+		mode             os.FileMode
+	}{
+		{settingscompose.LayerFile, `{}`, "cannot read", 0},
+		{settingscompose.BaseFile, `{`, "invalid JSON or not an object", 0o600},
+		{settingscompose.GeneratedFile, `{}`, "cannot read", 0},
+	} {
+		t.Run(tc.file, func(t *testing.T) {
+			if tc.mode == 0 && os.Geteuid() == 0 {
+				t.Skip("root can read mode-000 files")
+			}
+			t.Setenv("HOME", t.TempDir())
+			bin := t.TempDir()
+			if err := os.WriteFile(filepath.Join(bin, "claude"), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin)
+			l := testLauncher(t)
+			if err := l.writeConf("demo", "type=apikey\napi_key=fixture\n"); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(l.profileDirs, "demo", tc.file)
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(tc.body), tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			got, rc := doctorOutput(t, l, "demo")
+			if rc != 1 || !strings.Contains(got, "FAIL profile settings: "+tc.want) || !strings.Contains(got, path) || strings.Contains(got, "OK ready") {
+				t.Fatalf("doctor must fail and name %s (%s), got rc=%d:\n%s", path, tc.want, rc, got)
+			}
+		})
+	}
+}
+
+func TestDoctorRefusesUnsafeLaunchStateAudit56(t *testing.T) {
+	for _, tc := range []struct{ path, kind string }{
+		{"profiles/demo/settings.json", "fifo"},
+		{"profiles/demo/settings.json", "garbage"},
+		{"profiles/demo/config.json", "fifo"},
+		{"profiles/demo/config.json", "garbage"},
+		{"profiles/demo/.claude.json", "fifo"},
+		{"profiles/demo/.claude.json", "garbage"},
+		{".locks/demo.live", "fifo"},
+		{".locks/demo.lock", "fifo"},
+		{"profiles/demo/CLAUDE.md", "link"},
+		{"profiles/demo/skills", "link"},
+		{"sub.conf", "link"},
+		{"demo.conf", "fifo"},
+		{"profiles", "garbage"},
+		{"run/daemon.start.lock", "fifo"},
+		{"run/daemon.start.lock", "link"},
+		{"run", "garbage"},
+		{".locks", "link"},
+		{"profiles/demo/history.jsonl", "directory"},
+		{"profiles/demo/history.jsonl", "fifo"},
+	} {
+		t.Run(tc.path+"/"+tc.kind, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			bin := t.TempDir()
+			extraWrite(t, filepath.Join(bin, "claude"), "#!/bin/sh\nexit 0\n", 0o700)
+			t.Setenv("PATH", bin)
+			l := testLauncher(t)
+			if tc.path != "demo.conf" {
+				extraWrite(t, l.conf("demo"), "type=sub\nemail=fixture@example.invalid\n", 0o600)
+			}
+			path := filepath.Join(l.dir, tc.path)
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			writeDoctorBlocker(t, path, tc.kind)
+			out, rc := doctorOutput(t, l, "demo")
+			if rc != 1 || !strings.Contains(out, "FAIL") || !strings.Contains(out, path) || strings.Contains(out, "OK ready") {
+				t.Fatalf("doctor should fail and name %s: rc=%d stdout=%q", path, rc, out)
+			}
+			if !paths.Lexists(path) || paths.Lexists(paths.LiveLockPath(l.profileDirs, "demo")) != (tc.path == ".locks/demo.live") {
+				t.Fatal("doctor modified the profile state")
+			}
+			assertDoctorBlockerRemedy(t, tc.path, path, out)
+			assertDoctorLaunchBlocker(t, l, tc.path, path, out)
+		})
+	}
+}
+
+func audit59DoctorLauncher(t *testing.T) *launcher {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	bin := t.TempDir()
+	for _, command := range []string{"claude", "cliproxyapi"} {
+		extraWrite(t, filepath.Join(bin, command), "#!/bin/sh\nexit 0\n", 0o700)
+	}
+	t.Setenv("PATH", bin)
+	l := testLauncher(t)
+	extraWrite(t, l.conf("demo"), "type=provider\nprovider=antigravity\n", 0o600)
+	if err := os.MkdirAll(filepath.Join(l.dir, "auth", "demo"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return l
+}
+
+func TestDoctorRejectsInaccessibleRuntimeDirectoriesAudit59(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory mode permissions")
+	}
+	for _, relative := range []string{"run", ".locks"} {
+		for _, mode := range []os.FileMode{0, 0o500} {
+			t.Run(relative+"/"+mode.String(), func(t *testing.T) {
+				l := audit59DoctorLauncher(t)
+				dir := filepath.Join(l.dir, relative)
+				if err := os.Mkdir(dir, mode); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+				assertAudit59Doctor(t, l, 1, dir+" is not accessible", "restore read/write/execute permissions")
+			})
+		}
+	}
+}
+
+func TestDoctorRejectsCanonicalSkillsBlockersAudit59(t *testing.T) {
+	for _, kind := range []string{"garbage", "fifo", "link"} {
+		t.Run(kind, func(t *testing.T) {
+			l := audit59DoctorLauncher(t)
+			path := filepath.Join(paths.ClaudeHome(), "skills")
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			writeDoctorBlocker(t, path, kind)
+			assertAudit59Doctor(t, l, 1, "FAIL shared store: shared 'skills' at '"+path+"'")
+		})
+	}
+}
+
+func TestDoctorWarnsAboutBrokenRouterAudit59(t *testing.T) {
+	for _, kind := range []string{"garbage", "mode-000", "fifo"} {
+		t.Run(kind, func(t *testing.T) {
+			l := audit59DoctorLauncher(t)
+			path := filepath.Join(l.dir, "router.json")
+			writeDoctorBlocker(t, path, kind)
+			assertAudit59Doctor(t, l, 0, "WARN router: ", path, "routing is disabled until restored", "INFO profile home:")
+			stderr := captureStderr(t, func() { _, _ = l.controller().resolveLaunch("demo", false, false, nil) })
+			if !strings.Contains(stderr, "router disabled:") || !strings.Contains(stderr, path) {
+				t.Fatalf("launch omitted the router config warning: %s", stderr)
+			}
+		})
+	}
+}
+
+func TestDoctorWarnsAboutSettingsLockAudit59(t *testing.T) {
+	for _, tc := range []struct{ place, kind, reason string }{
+		{"cache", "garbage", "is not a writable directory"},
+		{"lock", "directory", "cannot be opened"},
+		{"lock", "fifo", "cannot be opened"},
+		{"lock", "link", "cannot be opened"},
+	} {
+		t.Run(tc.place+"/"+tc.kind, func(t *testing.T) {
+			l := audit59DoctorLauncher(t)
+			path := settingscompose.LockPath(filepath.Join(l.profileDirs, "demo"))
+			if tc.place == "cache" {
+				path = filepath.Dir(path)
+			}
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			writeDoctorBlocker(t, path, tc.kind)
+			assertAudit59Doctor(t, l, 0, "WARN profile settings lock: "+path+" "+tc.reason, "launch cannot refresh settings.json")
+		})
+	}
+}
+
+func TestDoctorWriterLockWarningOnProvisionedProfileAudit59(t *testing.T) {
+	l := audit59DoctorLauncher(t)
+	t.Cleanup(func() { store.ReleaseLive(l.profileDirs, "demo") })
+	if !store.SetupProfile(l.profileDirs, "demo", "provider", func(msg string) { t.Log(msg) }, func(msg string) { t.Error(msg) }) {
+		t.Fatal("could not provision profile")
+	}
+	path := paths.WriterLockPath(l.dir, "demo")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	writeDoctorBlocker(t, path, "fifo")
+	assertAudit59Doctor(t, l, 0, "WARN profile lock:", "affects set/rm/setup; remove what blocks "+path)
+}
+
+func assertAudit59Doctor(t *testing.T, l *launcher, wantRC int, want ...string) {
+	t.Helper()
+	out, rc := doctorOutput(t, l, "demo")
+	if rc != wantRC || strings.Contains(out, "OK ready:") != (wantRC == 0) {
+		t.Fatalf("doctor rc=%d (want %d):\n%s", rc, wantRC, out)
+	}
+	for _, row := range want {
+		if !strings.Contains(out, row) {
+			t.Errorf("doctor omitted %q:\n%s", row, out)
+		}
+	}
+}
+
+func writeDoctorBlocker(t *testing.T, path, kind string) {
+	t.Helper()
+	var err error
+	switch kind {
+	case "fifo":
+		err = syscall.Mkfifo(path, 0o600)
+	case "garbage":
+		err = os.WriteFile(path, []byte("{"), 0o600)
+	case "directory":
+		err = os.Mkdir(path, 0o700)
+	case "mode-000":
+		if os.Geteuid() == 0 {
+			t.Skip("root can read mode-000 files")
+		}
+		err = os.WriteFile(path, []byte(`{"enabled":true}`), 0)
+	case "link", "symlink":
+		err = os.Symlink(filepath.Join(t.TempDir(), "missing"), path)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertDoctorBlockerRemedy(t *testing.T, relative, path, out string) {
+	t.Helper()
+	switch relative {
+	case "run", ".locks":
+		if !strings.Contains(out, "remove it so ccmorph can create") {
+			t.Fatalf("doctor omitted the directory remedy: %s", out)
+		}
+	case "profiles/demo/history.jsonl":
+		want := "shared 'history.jsonl' collision at '" + path + "'; nothing moved — reconcile through its owning tool"
+		if !strings.Contains(out, want) {
+			t.Fatalf("doctor omitted the history collision: %s", out)
+		}
+	}
+	if relative == "profiles" && !strings.Contains(out, "remove "+path+" so the first launch can create the profile home: ccmorph run demo") {
+		t.Fatalf("doctor omitted the profile home remedy: %s", out)
+	}
+}
+
+func assertDoctorLaunchBlocker(t *testing.T, l *launcher, relative, path, out string) {
+	t.Helper()
+	if relative == "demo.conf" {
+		_, stderr, rc := capturePrepareOutput(t, func() int { return l.dispatch([]string{"run", "demo"}) })
+		want := path + " is not a regular file"
+		if rc != 1 || !strings.Contains(stderr, want) || !strings.Contains(out, want) {
+			t.Fatalf("run and doctor must identify the invalid config: rc=%d stderr=%q doctor=%q", rc, stderr, out)
+		}
+	}
+	if relative == "sub.conf" {
+		verb := "run"
+		_, stderr, rc := capturePrepareOutput(t, func() int { return l.dispatch([]string{verb, "demo"}) })
+		if rc != 1 || !strings.Contains(stderr, path) || !strings.Contains(stderr, "replace it with a regular file") {
+			t.Fatalf("%s should name the rejected symlink and remedy: rc=%d stderr=%q", verb, rc, stderr)
+		}
+	}
+}
+
+func TestListWarnsAboutBrokenProfileSettings(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, warning string
+		mode                os.FileMode
+	}{
+		{"absent", "", "", 0},
+		{"healthy", `{}`, "", 0o600},
+		{"malformed", `{`, "invalid JSON or not an object", 0o600},
+		{"unreadable", `{}`, "cannot read", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "unreadable" && os.Geteuid() == 0 {
+				t.Skip("root can read mode-000 files")
+			}
+			t.Setenv("HOME", t.TempDir())
+			l := testLauncher(t)
+			if err := l.writeConf("demo", "type=apikey\napi_key=fixture\n"); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(l.profileDirs, "demo", settingscompose.LayerFile)
+			if tc.body != "" {
+				if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(tc.body), tc.mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			out, stderr, rc := capturePrepareOutput(t, func() int { return l.verbs().list(nil) })
+			if rc != 0 || !strings.Contains(out, "demo") {
+				t.Fatalf("list lost the profile: rc=%d, stdout=%q, stderr=%q", rc, out, stderr)
+			}
+			if tc.warning == "" && stderr != "" || tc.warning != "" &&
+				(!strings.Contains(stderr, tc.warning) || !strings.Contains(stderr, path)) {
+				t.Fatalf("want warning %q for %s, got %q", tc.warning, path, stderr)
+			}
+		})
+	}
+}
+
 func TestDoctorReportsTheEnvironmentWhenTheDefaultIsEmpty(t *testing.T) {
 	state := t.TempDir()
 	if err := os.WriteFile(filepath.Join(state, "active"), nil, 0o600); err != nil {
@@ -431,10 +737,7 @@ func TestDoctorReportsTheEnvironmentWhenTheDefaultIsEmpty(t *testing.T) {
 	}
 }
 
-// doctor is read-only: it reads the default through the same read the launch
-// stands on, but the re-tighten to 0600 is readActive's write, not its own —
-// a doctor that tightened what it only read would break the promise
-// ARCHITECTURE.md makes for it.
+// Doctor must leave the active file untouched.
 func TestDoctorLeavesTheActiveFilesModeAlone(t *testing.T) {
 	state := t.TempDir()
 	active := filepath.Join(state, "active")
@@ -499,8 +802,8 @@ func TestDoctorWarnsWhenDaemonBinaryIsStale(t *testing.T) {
 	}
 
 	// A daemon on the current identity passes clean.
-	withProbeDaemon(t, util.DaemonHealth{
-		PID: 4242, Version: Version, Binary: util.CurrentCoreIdentity(),
+	withProbeDaemon(t, daemonclient.DaemonHealth{
+		PID: 4242, Version: Version, Binary: bridge.CurrentCoreIdentity(Version),
 	}, nil)
 	cur, curRC := doctorOutput(t, l, "prov")
 	if strings.Contains(cur, "daemon:") {
@@ -511,8 +814,8 @@ func TestDoctorWarnsWhenDaemonBinaryIsStale(t *testing.T) {
 	}
 
 	// The daemon's own flag: its binary was replaced on disk.
-	withProbeDaemon(t, util.DaemonHealth{
-		PID: 4242, Version: Version, Binary: util.CurrentCoreIdentity(), Outdated: true,
+	withProbeDaemon(t, daemonclient.DaemonHealth{
+		PID: 4242, Version: Version, Binary: bridge.CurrentCoreIdentity(Version), Outdated: true,
 	}, nil)
 	stale, staleRC := doctorOutput(t, l, "prov")
 	if !strings.Contains(stale, "WARN daemon:") {
@@ -526,8 +829,8 @@ func TestDoctorWarnsWhenDaemonBinaryIsStale(t *testing.T) {
 	}
 
 	// A daemon whose identity is strictly older than this command warns too.
-	withProbeDaemon(t, util.DaemonHealth{
-		PID: 4242, Version: Version, Binary: staleIdentity(t, util.CurrentCoreIdentity()),
+	withProbeDaemon(t, daemonclient.DaemonHealth{
+		PID: 4242, Version: Version, Binary: staleIdentity(t, bridge.CurrentCoreIdentity(Version)),
 	}, nil)
 	stale, staleRC = doctorOutput(t, l, "prov")
 	if !strings.Contains(stale, "WARN daemon:") {
@@ -547,14 +850,14 @@ func TestDoctorReportsDaemonStalenessWithoutAnyProfile(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	env := &launcher{dir: t.TempDir(), profileDirs: t.TempDir(), version: Version}
 
-	withProbeDaemon(t, util.DaemonHealth{}, errors.New("connect: no such file or directory"))
+	withProbeDaemon(t, daemonclient.DaemonHealth{}, errors.New("connect: no such file or directory"))
 	base, baseRC := doctorOutput(t, env, "")
 	if strings.Contains(base, "daemon:") {
 		t.Fatalf("doctor must not mention a daemon that is not running:\n%s", base)
 	}
 
-	withProbeDaemon(t, util.DaemonHealth{
-		PID: 4242, Version: Version, Binary: util.CurrentCoreIdentity(), Outdated: true,
+	withProbeDaemon(t, daemonclient.DaemonHealth{
+		PID: 4242, Version: Version, Binary: bridge.CurrentCoreIdentity(Version), Outdated: true,
 	}, nil)
 	warn, warnRC := doctorOutput(t, env, "")
 	if !strings.Contains(warn, "WARN daemon:") {
@@ -583,5 +886,103 @@ func TestDoctorReportsDaemonStalenessWithoutAnyProfile(t *testing.T) {
 	}
 	if rc != 1 {
 		t.Fatalf("the refusal's verdict must stay its own (1), got %d", rc)
+	}
+}
+
+func TestDoctorAndRunRejectAnUnreadableDefaultAudit57(t *testing.T) {
+	for _, tc := range []struct{ kind, reason string }{
+		{"mode-000", "permission denied"},
+		{"fifo", "not a regular file"},
+		{"directory", "not a regular file"},
+		{"symlink", "symlinked configuration"},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			l := testLauncher(t)
+			active := filepath.Join(l.dir, "active")
+			writeDoctorBlocker(t, active, tc.kind)
+			out, doctorRC := doctorOutput(t, l, "")
+			_, stderr, runRC := capturePrepareOutput(t, func() int { return l.dispatch([]string{"run"}) })
+			for _, msg := range []string{out, stderr} {
+				if !strings.Contains(msg, active) || !strings.Contains(strings.ToLower(msg), tc.reason) {
+					t.Fatalf("expected %q for %s, got %s", tc.reason, active, msg)
+				}
+			}
+			if doctorRC != 1 || runRC != 1 {
+				t.Fatalf("unusable default must fail: doctor=%d run=%d", doctorRC, runRC)
+			}
+			extraWrite(t, l.conf("other"), "type=sub\n", 0o600)
+			listing, stderr, rc := capturePrepareOutput(t, func() int { return l.verbs().list(nil) })
+			if rc != 0 || !strings.Contains(listing, "default is unreadable ("+active+")") || strings.Contains(listing, "no default set") {
+				t.Fatalf("list must name the unreadable default: rc=%d stdout=%q stderr=%q", rc, listing, stderr)
+			}
+			if tc.kind == "symlink" {
+				assertNamedLaunchBypassesActive(t, l, active)
+			}
+		})
+	}
+}
+
+func assertNamedLaunchBypassesActive(t *testing.T, l *launcher, active string) {
+	t.Helper()
+	out, _ := doctorOutput(t, l, "demo")
+	_, stderr, _ := capturePrepareOutput(t, func() int { return l.dispatch([]string{"run", "demo"}) })
+	for _, msg := range []string{out, stderr} {
+		if strings.Contains(msg, active) || !strings.Contains(msg, "no profile 'demo'") {
+			t.Fatalf("an explicit name must bypass active and reach profile validation: %s", msg)
+		}
+	}
+}
+
+func TestDoctorDaemonSocketAudit57(t *testing.T) {
+	for _, tc := range []struct {
+		kind    string
+		blocked bool
+	}{{"regular", true}, {"symlink", true}, {"socket", false}} {
+		t.Run(tc.kind, func(t *testing.T) {
+			l := testLauncher(t)
+			extraWrite(t, l.conf("other"), "type=sub\n", 0o600)
+			path := daemonclient.DaemonSocketPath(l.dir)
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Remove(path) })
+			switch tc.kind {
+			case "regular":
+				extraWrite(t, path, "not a socket", 0o600)
+			case "symlink":
+				if err := os.Symlink(filepath.Join(l.dir, "missing"), path); err != nil {
+					t.Fatal(err)
+				}
+			case "socket":
+				ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ln.SetUnlinkOnClose(false)
+				if err := ln.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			out, rc := doctorOutput(t, l, "demo")
+			if got := strings.Contains(out, "FAIL daemon socket: "+path); got != tc.blocked || rc != 1 || !paths.Lexists(path) {
+				t.Fatalf("doctor socket check (rc=%d, blocked=%t): %s", rc, tc.blocked, out)
+			}
+		})
+	}
+}
+
+func TestStoredClaudeOAuthExpiryDoesNotDiscardSignInAudit57(t *testing.T) {
+	for _, tc := range []struct {
+		expiry string
+		want   int64
+	}{{`"e"`, 0}, {`42`, 42}, {`"42"`, 42}, {`null`, 0}, {`{}`, 0}} {
+		t.Run(tc.expiry, func(t *testing.T) {
+			dir := t.TempDir()
+			extraWrite(t, filepath.Join(dir, ".credentials.json"), `{"claudeAiOauth":{"accessToken":"fixture","expiresAt":`+tc.expiry+`}}`, 0o600)
+			creds, err := util.ReadClaudeOAuth(dir, func(string, string) ([]byte, error) { return nil, os.ErrNotExist }, true)
+			if err != nil || creds.AccessToken != "fixture" || creds.ExpiresAt != tc.want {
+				t.Fatalf("expiry %s discarded or changed the sign-in: %+v, %v", tc.expiry, creds, err)
+			}
+		})
 	}
 }

@@ -161,6 +161,21 @@ def test_architecture_names_only_scripts_that_exist_issue_69():
 
 
 
+def test_architecture_names_the_daemon_startup_lock():
+    source = (ROOT / "util/daemonclient/daemonclient.go").read_text(encoding="utf-8")
+    lock = re.search(
+        r"^func DaemonLockPath\([^\n]*\) string \{\s*"
+        r'return filepath\.Join\(paths\.RunDir\(stateDir\),\s*"([^"/]+)"\)\s*\}',
+        source, re.M,
+    )
+    assert lock, "Could not extract the startup lock filename from DaemonLockPath"
+    expected = f"`<state>/run/{lock.group(1)}`"
+    architecture = ARCHITECTURE.read_text(encoding="utf-8")
+    row = re.search(r"^\| Gateway adapter daemon \(socket, lock, log\) \|.*$", architecture, re.M)
+    assert row and expected in row.group(), (
+        f"ARCHITECTURE.md's gateway daemon row must name the startup lock as {expected}")
+
+
 def test_security_tells_one_credential_storage_story_issue_262():
     """#262: SECURITY.md's table said the macOS key and token move to the login
     keychain while a later section denied any keychain integration — a reader
@@ -215,6 +230,33 @@ def test_docs_name_the_provider_type_and_its_dependency_issue_283():
         "the Profile types table in docs/guide.md leaves out `provider`")
     assert "cliproxyapi" in _flatten(profile_types.group(1)), (
         "the Profile types table does not say a provider profile needs cliproxyapi")
+
+
+def test_architecture_documents_profile_conf_contract_audit_15():
+    source = (ROOT / "profile/profile.go").read_text(encoding="utf-8")
+    common = re.search(r"\bcommon\s*=\s*\[\]string\{([^}]*)\}", source)
+    per_type = re.search(r"\bperType\s*=\s*map\[string\]\[\]string\{(.*?)^\s*\}", source, re.M | re.S)
+    validator = re.search(r"^func checkType\([^\n]*\{\n(.*?)^\}", source, re.M | re.S)
+    assert common and per_type and validator, "Could not locate the profile allowlists and type validator"
+
+    keys = set(re.findall(r'"([\w.*]+)"', common[1]))
+    keys.update(key for key, colon in re.findall(r'"([\w.*]+)"\s*(:?)', per_type[1]) if not colon)
+    cases = re.findall(r'^\s*case\s+("[^\n]+):', validator[1], re.M)
+    aliases = re.findall(r'^\s*if\s+f\["type"\]\s*==\s*"(\w+)"', validator[1], re.M)
+    types = set(re.findall(r'"(\w+)"', " ".join(cases))) | set(aliases)
+    assert keys and cases, "Could not extract the profile keys and types"
+
+    architecture = ARCHITECTURE.read_text(encoding="utf-8")
+    section = re.search(r"^## \d+\. Profile model\n(.*?)(?=^## |\Z)", architecture, re.M | re.S)
+    assert section, "ARCHITECTURE.md is missing the Profile model section"
+    type_table, separator, key_table = section[1].partition("| Key | Applies to | Meaning |")
+    assert separator, "Profile model is missing the conf key table"
+    for label, expected, table in (("types", types, type_table), ("keys", keys, key_table)):
+        documented = set(re.findall(r"^\| `([\w.*]+)` \|", table, re.M))
+        assert documented == expected, (
+            f"Profile model {label}: missing {sorted(expected - documented)}; "
+            f"not accepted by the parser {sorted(documented - expected)}"
+        )
 
 
 def test_docs_name_the_setting_effort_alone_issue_367():

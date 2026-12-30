@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/agymodel"
 )
 
 // The reply shape read live from the Antigravity CLI: two pools, each with a
@@ -180,7 +180,7 @@ func agyMarkerShapes() []agyMarkerShape {
 }
 
 func TestAgyMarkerShapesKeepMeasuredPoolsVisible(t *testing.T) {
-	models := util.ParseAgyModels([]byte(agyModelsReply))
+	models := agymodel.ParseAgyModels([]byte(agyModelsReply))
 	for _, c := range agyMarkerShapes() {
 		t.Run(c.name, func(t *testing.T) {
 			const reset = "2026-12-12T21:47:33Z"
@@ -232,7 +232,7 @@ func assertAgyDisplayWindows(t *testing.T, ws []Window, err error, want [][]stri
 // a pool that matches nothing, or carries no marker at all, names no models
 // it could pace — an error, never "every model".
 func TestAgyGroupModelsMatchesOnlyEffortSuffixedIds(t *testing.T) {
-	models := util.ParseAgyModels([]byte(agyModelsReply + "gemini-4-carbon-mini\tGemini 4 Carbon Mini\n"))
+	models := agymodel.ParseAgyModels([]byte(agyModelsReply + "gemini-4-carbon-mini\tGemini 4 Carbon Mini\n"))
 	got, err := agyGroupModels(agyGroup{Name: "Gemini Models", Description: "Models within this group: Gemini 4 Carbon, Gemini 4 Hydrogen"}, models)
 	if err != nil {
 		t.Fatalf("a pool with matching ids must resolve: %v", err)
@@ -241,14 +241,14 @@ func TestAgyGroupModelsMatchesOnlyEffortSuffixedIds(t *testing.T) {
 		t.Fatalf("group models = %v", got)
 	}
 	// When upstream already lists the bare id alongside effort-suffixed ids, do not duplicate it.
-	withBare := util.ParseAgyModels([]byte("model-alpha\tModel Alpha\nmodel-alpha-high\tModel Alpha (High)\nmodel-alpha-low\tModel Alpha (Low)\n"))
+	withBare := agymodel.ParseAgyModels([]byte("model-alpha\tModel Alpha\nmodel-alpha-high\tModel Alpha (High)\nmodel-alpha-low\tModel Alpha (Low)\n"))
 	gotBare, err := agyGroupModels(agyGroup{Name: "Alpha", Description: "Models within this group: Model Alpha"}, withBare)
 	if err != nil || !slices.Equal(gotBare, []string{"model-alpha", "model-alpha-high", "model-alpha-low"}) {
 		t.Fatalf("deduped bare+suffixed = %v err=%v", gotBare, err)
 	}
 	// Standalone model whose own ID ends in "-max" without a "(Max)" label or
 	// sibling effort variants must not synthesize a bogus bare base ID.
-	withStandaloneMax := util.ParseAgyModels([]byte("model-zeta-max\tModel Zeta Max\n"))
+	withStandaloneMax := agymodel.ParseAgyModels([]byte("model-zeta-max\tModel Zeta Max\n"))
 	gotMax, err := agyGroupModels(agyGroup{Name: "Zeta", Description: "Models within this group: Model Zeta Max"}, withStandaloneMax)
 	if err != nil || !slices.Equal(gotMax, []string{"model-zeta-max"}) {
 		t.Fatalf("standalone -max models = %v err=%v, want [model-zeta-max]", gotMax, err)
@@ -270,7 +270,7 @@ func TestAgyGroupModelsMatchesOnlyEffortSuffixedIds(t *testing.T) {
 }
 
 func TestAntigravityBlankMarkerMatchesNoServedModel(t *testing.T) {
-	models := util.ParseAgyModels([]byte(agyModelsReply))
+	models := agymodel.ParseAgyModels([]byte(agyModelsReply))
 	for _, c := range []struct{ name, list string }{
 		{"empty", ""},
 		{"whitespace", "   "},

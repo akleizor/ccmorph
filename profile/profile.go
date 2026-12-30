@@ -4,8 +4,10 @@
 package profile
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,11 +17,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // Lists are the env-key allowlists a conf is checked against; Defaults() builds
@@ -61,26 +65,9 @@ func Repair(err error, name string) string {
 // would rewrite it.
 func rmHint(name string) string {
 	if strings.HasPrefix(name, "-") {
-		return "ccmorph rm -- " + ShellWord(name)
+		return "ccmorph rm -- " + paths.ShellQuoteZshWord(name)
 	}
-	return "ccmorph rm " + ShellWord(name)
-}
-
-// shellSafeWord is a word a shell runs literally: no glob, quote or separator
-// rune needs quoting for it.
-var shellSafeWord = regexp.MustCompile(`^[A-Za-z0-9_@%+=:,./-]+$`)
-
-// ShellWord is a word as a printed command should carry it (GH-915): a word a
-// shell runs literally stays bare — every name the validator accepts is one —
-// and anything else is single-quoted so the line a listing prints can be
-// pasted back into bash or zsh unchanged. A leading `=` is quoted even though
-// the rune is safe elsewhere: zsh expands an unquoted `=word` to the command's
-// path, so `ccmorph rm =ls` would reach ccmorph as `/usr/bin/ls`.
-func ShellWord(s string) string {
-	if s != "" && s[0] != '=' && shellSafeWord.MatchString(s) {
-		return s
-	}
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+	return "ccmorph rm " + paths.ShellQuoteZshWord(name)
 }
 
 // OwnStateName reports whether name can spell private state of its own: a
@@ -115,15 +102,15 @@ var removed = map[string]string{
 	"role":           "role= was removed; pick the model with --model instead",
 }
 
-// Efforts is the one list of effort levels, lowest to highest: the conf
+// Efforts returns the one list of effort levels, lowest to highest: the conf
 // validator, the store's set, the pickers and the help all name it, so a level
 // here is a level everywhere (#264).
-var Efforts = []string{"low", "medium", "high", "xhigh", "max"}
+func Efforts() []string { return []string{"low", "medium", "high", "xhigh", "max"} }
 
 // EffortList names the accepted levels as prose — "low, medium, high, xhigh or
 // max" — for every refusal that names them.
 func EffortList() string {
-	ls := Efforts
+	ls := Efforts()
 	return strings.Join(ls[:len(ls)-1], ", ") + " or " + ls[len(ls)-1]
 }
 
@@ -177,9 +164,8 @@ func nameShape(s string) bool {
 }
 
 // ValidProfileName is the one gate for a profile name: [A-Za-z0-9_]+, at most
-// MaxNameLen bytes, never a reserved name in any case. Both names the packages
-// publish — ValidName here and ctxwindow.ValidProfileName — call it (#638), so
-// the shape the launcher writes and the shape the core reads cannot drift.
+// MaxNameLen bytes, never a reserved name in any case. The launcher and core
+// readers use this gate so their accepted names cannot drift (#638).
 func ValidProfileName(s string) bool {
 	return len(s) <= MaxNameLen && nameShape(s)
 }
@@ -260,7 +246,7 @@ func readConf(state, name string, secure bool, lists Lists, warn func(string), c
 			return nil, fail("cannot secure profile '%s'", name)
 		}
 	}
-	data, err := os.ReadFile(path)
+	data, err := paths.ReadRegularFile(path)
 	if err != nil {
 		return nil, fail("invalid profile file for '%s'", name)
 	}
@@ -284,7 +270,7 @@ func readConf(state, name string, secure bool, lists Lists, warn func(string), c
 		return nil, err
 	}
 	for _, k := range []string{"api_key", "token"} {
-		if ref := fields[k]; strings.HasPrefix(ref, "keychain:") {
+		if ref := fields[k]; IsKeychainRef(ref) {
 			secret, err := KeychainGet(ref)
 			if err != nil {
 				return nil, failRepair("set it again with: ccmorph config "+name,
@@ -319,15 +305,12 @@ func DuplicateKeyError(name, key string) error {
 func ParseConf(name, text string, each func(k, v string) error) error {
 	seen := map[string]bool{}
 	for _, line := range strings.Split(strings.TrimSuffix(text, "\n"), "\n") {
-		if line == "" || line[0] == '#' {
+		k, v, err := ParseConfLine(name, line)
+		if err != nil {
+			return err
+		}
+		if k == "" {
 			continue
-		}
-		k, v, ok := strings.Cut(line, "=")
-		if strings.Contains(line, "\r") || !ok {
-			return fail("malformed config for '%s'", name)
-		}
-		if k == "" || strings.ContainsAny(k, " \t\v\f") {
-			return fail("invalid key in '%s'", name)
 		}
 		if _, gone := removed[k]; seen[k] && !gone {
 			return DuplicateKeyError(name, k)
@@ -340,70 +323,159 @@ func ParseConf(name, text string, each func(k, v string) error) error {
 	return nil
 }
 
-func checkKey(name, k, v string, lists Lists) error {
-	switch {
-	case k == "type" || k == "email" || k == "token" || k == "base_url" || k == "api_key" || k == "model" ||
-		k == "adapter" || k == "tag" || k == "provider" || k == "context_discovered" || k == "window_sources" ||
-		k == "usage_route":
-	case k == "prepare_cmd":
-		if strings.TrimSpace(v) == "" {
-			return fail("prepare_cmd must not be empty")
-		}
-	case k == "excluded_models":
-		if v == "" || strings.ContainsAny(v, " \t\v\f") || strings.HasPrefix(v, ",") || strings.HasSuffix(v, ",") || strings.Contains(v, ",,") {
-			return fail("excluded_models must be comma-separated exact model IDs")
-		}
-	case k == "model_map":
-		if !ValidModelMap(v) {
-			return fail("model_map must be a JSON object of unique model IDs to model IDs, and no key may carry the [1m] suffix")
-		}
-	case k == "monthly_budget_usd":
-		if !budgetRE.MatchString(v) || !strings.ContainsAny(v, "123456789") {
-			return fail("monthly_budget_usd must be a positive number")
-		}
-	case k == "model_defaults":
-		if v != "1" {
-			return fail("invalid model defaults marker")
-		}
-	case k == "model_source":
-		if v != ModelSourceSettings {
-			return fail("invalid model source marker")
-		}
-	case k == "private":
-		if v != "1" {
-			return fail("private must be 1")
-		}
-	case k == "effort" || strings.HasPrefix(k, "effort."):
-		// A per-model level lives in the settings layer; a conf may carry one
-		// too (the seed writes "effort.<model>"), and the empty "effort." names
-		// no model at all.
-		if slices.Contains(Efforts, v) && k != "effort." {
-			break
-		}
-		if k == "effort" {
-			return failRepair("set a valid level with: ccmorph set "+name+" effort <level>, or delete it: ccmorph rm "+name,
-				"%s", effortMsg(name, v))
-		}
-		if k == "effort." {
-			return failRepair("remove the key 'effort.' from "+name+".conf, or delete it: ccmorph rm "+name,
-				"invalid effort key 'effort.' in '%s': effort must be %s", name, EffortList())
-		}
-		return failRepair("remove the key '"+k+"' from "+name+".conf, or delete it: ccmorph rm "+name,
+// ParseConfLine parses one profile line; empty lines and comments return an
+// empty key. ParseConf adds validation across lines, including duplicate keys.
+func ParseConfLine(name, line string) (key, value string, err error) {
+	if line == "" || line[0] == '#' {
+		return "", "", nil
+	}
+	k, v, ok := strings.Cut(line, "=")
+	if strings.Contains(line, "\r") || !ok {
+		return "", "", fail("malformed config for '%s'", name)
+	}
+	if k == "" || strings.ContainsAny(k, " \t\v\f") {
+		return "", "", fail("invalid key in '%s'", name)
+	}
+	return k, v, nil
+}
+
+var freeformKeys = map[string]bool{
+	"type":               true,
+	"email":              true,
+	"token":              true,
+	"base_url":           true,
+	"api_key":            true,
+	"model":              true,
+	"adapter":            true,
+	"tag":                true,
+	"provider":           true,
+	"context_discovered": true,
+	"window_sources":     true,
+	"usage_route":        true,
+}
+
+var scalarKeyValidators = map[string]func(string) error{
+	"prepare_cmd":        checkPrepareCmd,
+	"excluded_models":    checkExcludedModels,
+	"model_map":          checkModelMap,
+	"monthly_budget_usd": checkMonthlyBudget,
+	"model_defaults":     checkModelDefaults,
+	"model_source":       checkModelSource,
+	"private":            checkPrivate,
+}
+
+func checkPrepareCmd(v string) error {
+	if strings.TrimSpace(v) == "" {
+		return fail("prepare_cmd must not be empty")
+	}
+	return nil
+}
+
+func checkExcludedModels(v string) error {
+	if v == "" || strings.ContainsAny(v, " \t\v\f") || strings.HasPrefix(v, ",") || strings.HasSuffix(v, ",") || strings.Contains(v, ",,") {
+		return fail("excluded_models must be comma-separated exact model IDs")
+	}
+	return nil
+}
+
+func checkModelMap(v string) error {
+	if !ValidModelMap(v) {
+		return fail("model_map must be a JSON object of unique model IDs to model IDs, and no key may carry the [1m] suffix")
+	}
+	return nil
+}
+
+// ParseMonthlyBudget parses a finite, positive USD amount written as a plain decimal.
+func ParseMonthlyBudget(v string) (float64, error) {
+	const invalid = "monthly_budget_usd must be a positive number"
+	if !budgetRE.MatchString(v) || !strings.ContainsAny(v, "123456789") {
+		return 0, fail(invalid)
+	}
+	n, err := strconv.ParseFloat(v, 64)
+	if err != nil || math.IsInf(n, 0) || math.IsNaN(n) || n <= 0 {
+		return 0, fail(invalid)
+	}
+	return n, nil
+}
+
+func checkMonthlyBudget(v string) error {
+	_, err := ParseMonthlyBudget(v)
+	return err
+}
+
+func checkModelDefaults(v string) error {
+	if v != "1" {
+		return fail("invalid model defaults marker")
+	}
+	return nil
+}
+
+func checkModelSource(v string) error {
+	if v != ModelSourceSettings {
+		return fail("invalid model source marker")
+	}
+	return nil
+}
+
+func checkPrivate(v string) error {
+	if v != "1" {
+		return fail("private must be 1")
+	}
+	return nil
+}
+
+func checkEffortKey(name, k, v string) error {
+	// A per-model level lives in the settings layer; a conf may carry one
+	// too (the seed writes "effort.<model>"), and the empty "effort." names
+	// no model at all.
+	if slices.Contains(Efforts(), v) && k != "effort." {
+		return nil
+	}
+	if k == "effort" {
+		return failRepair("set a valid level with: ccmorph set "+name+" effort <level>, or delete it: ccmorph rm "+name,
 			"%s", effortMsg(name, v))
+	}
+	if k == "effort." {
+		return failRepair("remove the key 'effort.' from "+name+".conf, or delete it: ccmorph rm "+name,
+			"invalid effort key 'effort.' in '%s': effort must be %s", name, EffortList())
+	}
+	return failRepair("remove the key '"+k+"' from "+name+".conf, or delete it: ccmorph rm "+name,
+		"%s", effortMsg(name, v))
+}
+
+func checkEnvKey(name, k string, lists Lists) error {
+	if !lists.ProfileEnv[strings.TrimPrefix(k, "env.")] {
+		return fail("disallowed environment key '%s' in '%s'", k, name)
+	}
+	return nil
+}
+
+func checkContextWindowKey(name, k, v string) error {
+	m := strings.TrimPrefix(k, "context_window.")
+	if m == "" || strings.ContainsAny(m, "=\r\n") || !digits.MatchString(v) || strings.Trim(v, "0") == "" {
+		return fail("invalid context pin '%s' in '%s'", k, name)
+	}
+	return nil
+}
+
+func checkKey(name, k, v string, lists Lists) error {
+	if freeformKeys[k] {
+		return nil
+	}
+	if validate, ok := scalarKeyValidators[k]; ok {
+		return validate(v)
+	}
+	switch {
+	case k == "effort" || strings.HasPrefix(k, "effort."):
+		return checkEffortKey(name, k, v)
 	case strings.HasPrefix(k, "env."):
-		if !lists.ProfileEnv[strings.TrimPrefix(k, "env.")] {
-			return fail("disallowed environment key '%s' in '%s'", k, name)
-		}
+		return checkEnvKey(name, k, lists)
 	case strings.HasPrefix(k, "context_window."):
-		m := strings.TrimPrefix(k, "context_window.")
-		if m == "" || strings.ContainsAny(m, "=\r\n") || !digits.MatchString(v) || strings.Trim(v, "0") == "" {
-			return fail("invalid context pin '%s' in '%s'", k, name)
-		}
+		return checkContextWindowKey(name, k, v)
 	default:
 		return failRepair("remove the unknown key '"+k+"' from "+name+".conf, or delete it: ccmorph rm "+name,
 			"unknown key '%s' in '%s'", k, name)
 	}
-	return nil
 }
 
 func checkType(name string, f map[string]string, lists Lists) error {
@@ -483,36 +555,59 @@ func ValidModelMap(s string) bool {
 // KeychainService is the service every profile credential uses.
 const KeychainService = "ccmorph"
 
+// KeychainPrefix marks a profile credential stored in the macOS keychain.
+const KeychainPrefix = "keychain:"
+
 // LoginKeychainAccountPrefix distinguishes accounts explicitly stored in the
 // login keychain from legacy accounts resolved through the search list.
 const LoginKeychainAccountPrefix = "login."
 
+// CutKeychainRef reports whether v is a keychain reference and returns its account name.
+func CutKeychainRef(v string) (string, bool) {
+	account, ok := strings.CutPrefix(v, KeychainPrefix)
+	return account, ok && account != ""
+}
+
+// IsKeychainRef reports whether v starts with the keychain reference prefix.
+func IsKeychainRef(v string) bool {
+	return strings.HasPrefix(v, KeychainPrefix)
+}
+
+// IsLoginKeychainAccount reports whether a keychain account targets the login keychain.
+func IsLoginKeychainAccount(account string) bool {
+	return strings.HasPrefix(account, LoginKeychainAccountPrefix)
+}
+
 // IsLoginKeychainRef recognizes a reference written explicitly to the login keychain.
 func IsLoginKeychainRef(ref string) bool {
-	return strings.HasPrefix(ref, "keychain:"+LoginKeychainAccountPrefix)
+	account, ok := CutKeychainRef(ref)
+	return ok && IsLoginKeychainAccount(account)
 }
 
 const systemSecurity = "/usr/bin/security"
 
-type loginKeychainPaths struct {
-	mu    sync.Mutex
-	paths map[string]string
-}
+// KeychainTimeout bounds calls to the macOS security command for keychain access.
+const KeychainTimeout = 10 * time.Second
 
-var loginKeychains loginKeychainPaths
+var keychainTimeout = KeychainTimeout
 
-func (c *loginKeychainPaths) get(home string, resolve func() (string, error)) (string, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if path, ok := c.paths[home]; ok {
+var (
+	loginKeychainMu    sync.Mutex
+	loginKeychainPaths map[string]string
+)
+
+func cachedLoginKeychainPath(home string, resolve func() (string, error)) (string, error) {
+	loginKeychainMu.Lock()
+	defer loginKeychainMu.Unlock()
+	if path, ok := loginKeychainPaths[home]; ok {
 		return path, nil
 	}
 	path, err := resolve()
 	if err == nil {
-		if c.paths == nil {
-			c.paths = make(map[string]string)
+		if loginKeychainPaths == nil {
+			loginKeychainPaths = make(map[string]string)
 		}
-		c.paths[home] = path
+		loginKeychainPaths[home] = path
 	}
 	return path, err
 }
@@ -525,7 +620,7 @@ func LoginKeychainPath() (string, error) {
 		return "", err
 	}
 	if security == systemSecurity {
-		return loginKeychains.get(os.Getenv("HOME"), func() (string, error) {
+		return cachedLoginKeychainPath(os.Getenv("HOME"), func() (string, error) {
 			return readLoginKeychainPath(security)
 		})
 	}
@@ -533,7 +628,9 @@ func LoginKeychainPath() (string, error) {
 }
 
 func readLoginKeychainPath(security string) (string, error) {
-	out, err := exec.Command(security, "login-keychain").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), keychainTimeout)
+	defer cancel()
+	out, err := proc.RunOutput(ctx, security, "login-keychain")
 	if err != nil {
 		return "", err
 	}
@@ -549,16 +646,18 @@ func readLoginKeychainPath(security string) (string, error) {
 
 // KeychainGet returns the secret behind a keychain:<account> reference.
 func KeychainGet(ref string) (string, error) {
-	account := strings.TrimPrefix(ref, "keychain:")
+	account := strings.TrimPrefix(ref, KeychainPrefix)
 	args := []string{"find-generic-password", "-s", KeychainService, "-a", account, "-w"}
-	if strings.HasPrefix(account, LoginKeychainAccountPrefix) {
+	if IsLoginKeychainAccount(account) {
 		path, err := LoginKeychainPath()
 		if err != nil {
 			return "", err
 		}
 		args = append(args, path)
 	}
-	b, err := exec.Command("security", args...).Output()
+	ctx, cancel := context.WithTimeout(context.Background(), keychainTimeout)
+	defer cancel()
+	b, err := proc.RunOutput(ctx, "security", args...)
 	return strings.TrimSuffix(string(b), "\n"), err
 }
 

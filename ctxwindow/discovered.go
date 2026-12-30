@@ -153,13 +153,45 @@ func RouteKnown(fields map[string]string, model string) bool {
 	return Discovered{Values: DiscoveredValues(fields)}.RouteKnown(fields, model)
 }
 
+func mergeDiscoveredRecord(fields map[string]string, values map[string]int64, overwrite bool, sources map[string]obj, misses map[string]string) obj {
+	previous := ParseDiscovered(fields)
+	for model, value := range values {
+		if !ValidModel(model) || value <= 0 {
+			continue
+		}
+		_, hadValue := previous.Values[model]
+		if overwrite || !hadValue {
+			previous.Values[model] = value
+		}
+		tag, supplied := sources[model]
+		if _, hadTag := previous.Sources[model]; supplied && (overwrite || !hadTag) {
+			previous.Sources[model] = tag
+		} else if overwrite && !supplied {
+			delete(previous.Sources, model)
+		}
+	}
+	maps.Copy(previous.Misses, misses)
+	maps.DeleteFunc(previous.Sources, func(model string, _ obj) bool {
+		_, keep := previous.Values[model]
+		return !keep
+	})
+	for model := range previous.Values {
+		delete(previous.Misses, model)
+	}
+	record := obj{"route": RouteFingerprint(fields), "models": previous.Values}
+	if len(previous.Sources) > 0 {
+		record["sources"] = previous.Sources
+	}
+	if len(previous.Misses) > 0 {
+		record["misses"] = previous.Misses
+	}
+	return record
+}
+
 // SaveDiscoveredCtx also bounds lock acquisition and skips writes on cancellation.
 func SaveDiscoveredCtx(ctx context.Context, profile string, values map[string]int64, expected *Identity, overwrite bool,
 	sources map[string]obj, misses map[string]string) (saved bool, err error) {
-	if expected == nil {
-		return false, nil
-	}
-	if ctx.Err() != nil {
+	if expected == nil || ctx.Err() != nil {
 		return false, nil
 	}
 	ran, err := ProfileLockCtx(ctx, profile, func() error {
@@ -182,38 +214,7 @@ func SaveDiscoveredCtx(ctx context.Context, profile string, values map[string]in
 		if err != nil {
 			return err
 		}
-		fields := snap.Fields
-		previous := ParseDiscovered(fields)
-		for model, value := range values {
-			if !ValidModel(model) || value <= 0 {
-				continue
-			}
-			_, hadValue := previous.Values[model]
-			if overwrite || !hadValue {
-				previous.Values[model] = value
-			}
-			tag, supplied := sources[model]
-			if _, hadTag := previous.Sources[model]; supplied && (overwrite || !hadTag) {
-				previous.Sources[model] = tag
-			} else if overwrite && !supplied {
-				delete(previous.Sources, model)
-			}
-		}
-		maps.Copy(previous.Misses, misses)
-		maps.DeleteFunc(previous.Sources, func(model string, _ obj) bool {
-			_, keep := previous.Values[model]
-			return !keep
-		})
-		for model := range previous.Values {
-			delete(previous.Misses, model)
-		}
-		record := obj{"route": RouteFingerprint(fields), "models": previous.Values}
-		if len(previous.Sources) > 0 {
-			record["sources"] = previous.Sources
-		}
-		if len(previous.Misses) > 0 {
-			record["misses"] = previous.Misses
-		}
+		record := mergeDiscoveredRecord(snap.Fields, values, overwrite, sources, misses)
 		if ctx.Err() != nil {
 			return nil // the deadline landed while merging; write nothing
 		}
@@ -247,7 +248,7 @@ func writeDiscovered(conf, text string, record obj, expected *Identity) (bool, e
 // rewrite that changed only how the route is spelled.
 func Restamp(conf, old, new string) {
 	path := DiscoveredPath(conf)
-	data, err := os.ReadFile(path)
+	data, err := paths.ReadRegularFile(path)
 	if err != nil || old == new {
 		return
 	}

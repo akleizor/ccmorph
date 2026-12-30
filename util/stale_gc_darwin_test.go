@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"testing"
 	"time"
+
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // A sweep asks whether each private view's claude still runs, and each answer
@@ -50,10 +52,10 @@ func TestGCSweepValidatesTheKinfoLayoutOnce(t *testing.T) {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(d, privateOwner), []byte(strconv.Itoa(holder.Process.Pid)), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(d, paths.PrivateOwner), []byte(strconv.Itoa(holder.Process.Pid)), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(d, privateOwnerStart), []byte("1.000000"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(d, paths.PrivateOwnerStart), []byte("1.000000"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Chtimes(d, past, past); err != nil {
@@ -63,7 +65,7 @@ func TestGCSweepValidatesTheKinfoLayoutOnce(t *testing.T) {
 	}
 
 	selfReads = 0
-	GCStale(state, filepath.Join(root, "profiles"), tmp)
+	GCStale(state, filepath.Join(root, "profiles"), tmp, nil)
 
 	for _, d := range views {
 		if _, err := os.Stat(d); err == nil {

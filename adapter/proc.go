@@ -2,11 +2,16 @@ package adapter
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,7 +23,7 @@ import (
 
 	"github.com/akleizor/ccmorph/quirks"
 	"github.com/akleizor/ccmorph/shim"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/budget"
 	pidstate "github.com/akleizor/ccmorph/util/proc"
 )
 
@@ -27,59 +32,86 @@ func logf(format string, a ...any) {
 	fmt.Fprintf(os.Stderr, "ccmorph-adapter: %s\n", fmt.Sprintf(format, a...))
 }
 
-// Exit paths all go through exit so the cleanups (rendered state, restored
-// config) run on every one of them, like the Python atexit handlers. Only the
-// first caller exits; a concurrent one (a signal racing the supervisor) waits
-// for the process to end.
-var (
-	exitMu   sync.Mutex
-	cleanups []func()
-	exiting  atomic.Bool
-	exitFn   = os.Exit // swapped by unit tests
-)
-
-func atExit(fn func()) {
-	exitMu.Lock()
-	defer exitMu.Unlock()
-	cleanups = append(cleanups, fn)
+// adapterRun owns the exit status and the resources of one standalone launch.
+type adapterRun struct {
+	exitCh      chan int
+	signalCtx   context.Context
+	probeFailed bool // --print-config fell back to cached classification (GH-592)
+	stopping    atomic.Bool
+	exiting     atomic.Bool
+	cleanupMu   sync.Mutex
+	cleanups    []func()
 }
 
-func exit(code int) {
-	if !exiting.CompareAndSwap(false, true) {
-		select {}
-	}
-	exitMu.Lock()
-	fns := cleanups
-	cleanups = nil
-	exitMu.Unlock()
-	for i := len(fns) - 1; i >= 0; i-- {
-		fns[i]()
-	}
-	exitFn(code)
+func (run *adapterRun) atExit(fn func()) {
+	run.cleanupMu.Lock()
+	defer run.cleanupMu.Unlock()
+	run.cleanups = append(run.cleanups, fn)
 }
 
-func die(format string, a ...any) {
+// Only the launching goroutine registers cleanups; the watchdog can drain
+// them first. On a successful route update the rollback is no longer needed.
+func (run *adapterRun) discardLastCleanup() {
+	run.cleanupMu.Lock()
+	defer run.cleanupMu.Unlock()
+	if n := len(run.cleanups); n > 0 {
+		run.cleanups = run.cleanups[:n-1]
+	}
+}
+
+func (run *adapterRun) runCleanups() {
+	run.cleanupMu.Lock()
+	defer run.cleanupMu.Unlock()
+	for i := len(run.cleanups) - 1; i >= 0; i-- {
+		run.cleanups[i]()
+	}
+	run.cleanups = nil
+}
+
+type exitStatus int
+
+func (run *adapterRun) exit(code int) {
+	if run.exiting.CompareAndSwap(false, true) {
+		run.runCleanups()
+		if run.exitCh == nil {
+			panic(exitStatus(code))
+		}
+		run.exitCh <- code
+	}
+	runtime.Goexit()
+}
+
+func (run *adapterRun) signalContext() context.Context {
+	if run.signalCtx != nil {
+		return run.signalCtx
+	}
+	return context.Background()
+}
+
+func (run *adapterRun) shutdown(cleanup func()) func(int) {
+	var once sync.Once
+	return func(code int) {
+		once.Do(func() {
+			run.stopping.Store(true)
+			cleanup()
+			run.exit(code)
+		})
+		runtime.Goexit()
+	}
+}
+
+func (run *adapterRun) die(format string, a ...any) {
 	logf(format, a...)
-	exit(1)
+	run.exit(1)
 }
 
-// abortAfter bounds selected-model classification; it runs serially so cleanup
-// can unwind. The returned func disarms it.
-func abortAfter(d time.Duration, message string) func() {
+// abortAfter bounds selected-model classification. The returned func disarms it.
+func (run *adapterRun) abortAfter(d time.Duration, message string) func() {
 	t := time.AfterFunc(d, func() {
 		logf("%s", message)
-		exit(1)
+		run.exit(1)
 	})
 	return func() { t.Stop() }
-}
-
-func freePort() (int, error) {
-	l, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
-	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port, nil
 }
 
 // loopbackListenerExists is true when something would answer a connection to
@@ -128,8 +160,8 @@ var controlChars = regexp.MustCompile(`[\x00-\x1f\x7f]`)
 // 0600 file. Everything is judged through the one O_NOFOLLOW fd, so there is no
 // window between the check and the read. The token is a credential: every
 // message names the path, never the content.
-func readInboundToken(path string) string {
-	refuse := func(why string) { die("inbound token file %s: %s", path, why) }
+func (run *adapterRun) readInboundToken(path string) string {
+	refuse := func(why string) { run.die("inbound token file %s: %s", path, why) }
 	// O_NONBLOCK so a FIFO cannot hold the open forever; a symlink dies with ELOOP
 	// before any content is read.
 	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
@@ -278,7 +310,7 @@ func stopProcesses(procs ...*proc) {
 // gone the tether stops every child with the same TERM-then-KILL grace and
 // removes the state directory holding the credential.
 // One tether watches every child of its adapter (#29): the first call starts it
-// with the state dir, and every call hands it one more child pid on its stdin,
+// with the state dir, and every call registers one more child on its stdin,
 // so an adapter with a translator still costs one process, not two.
 var tether = tetherImpl
 
@@ -301,6 +333,7 @@ func WatchChild(pid int) error {
 }
 
 func watchChild(exe string, pid int, state string) error {
+	started, _ := pidstate.StartToken(pid)
 	tetherMu.Lock()
 	defer tetherMu.Unlock()
 	if tetherIn == nil {
@@ -324,6 +357,10 @@ func watchChild(exe string, pid int, state string) error {
 	}
 	// The pipe is close-on-exec, so no child inherits it: it reaches EOF only
 	// when the adapter itself goes.
+	if started != "" {
+		_, err := fmt.Fprintf(tetherIn, "%d %s\n", pid, started)
+		return err
+	}
 	_, err := fmt.Fprintf(tetherIn, "%d\n", pid)
 	return err
 }
@@ -336,7 +373,7 @@ func watchChild(exe string, pid int, state string) error {
 // it -- the split GH-580 ended, mirrored.
 func shimGetenv(env map[string]string) func(string) string {
 	return func(k string) string {
-		if util.IsTicketBudgetEnv(k) {
+		if budget.IsTicketBudgetEnv(k) {
 			return ""
 		}
 		if v, ok := env[k]; ok {
@@ -364,49 +401,92 @@ func startShim(o shim.Options, env map[string]string) (*proc, error) {
 	// The stock adapter never enters shim.Main, so closed-day compaction starts
 	// here too; its lock serializes this start against a report's (#513).
 	shim.MoveFlatRowsAsync()
-	p := &proc{done: make(chan struct{}), stop: func() { srv.Close() }}
-	go func() { srv.Serve(ln); close(p.done) }()
-	return p, nil
+	return serveShim(srv, ln, func() time.Duration { return defaultInstanceShutdownTimeout }, func(err error) {
+		logf("shim serve failed: %v", err)
+	}), nil
 }
 
-// Exit runs the registered cleanups, then exits with code.
-func Exit(code int) { exit(code) }
+// serveShim publishes exit only once both Serve and the drain have finished.
+func serveShim(srv *http.Server, ln net.Listener, timeout func() time.Duration, logErr func(error)) *proc {
+	p := &proc{done: make(chan struct{})}
+	drain := sync.OnceFunc(func() { _ = shim.Shutdown(srv, ln, timeout()) })
+	p.stop = func() {
+		drain()
+		<-p.done
+	}
+	go func() {
+		defer close(p.done)
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logErr(err)
+		}
+		drain()
+	}()
+	return p
+}
 
-// Tether is the `ccmorph-core tether <adapter-pid> <state-dir>` body. Its stdin
-// carries the pid of every child to watch, one per line, as the adapter starts
-// them.
-func Tether(args []string) {
+type trackedChild struct {
+	pid     int
+	started string
+}
+
+func (c trackedChild) alive() bool {
+	return pidstate.ParentAlive(c.pid, c.started, pidstate.StartToken)
+}
+
+func readTetherChildren(input io.Reader, mu *sync.Mutex, children *[]trackedChild, done chan<- struct{}) {
+	defer close(done)
+	s := bufio.NewScanner(input)
+	for s.Scan() {
+		fields := strings.Fields(s.Text())
+		if len(fields) == 0 {
+			continue
+		}
+		pid, err := strconv.Atoi(fields[0])
+		if err != nil || pid <= 0 {
+			continue
+		}
+		var started string
+		if len(fields) > 1 {
+			started = fields[1]
+		} else {
+			started, _ = pidstate.StartToken(pid)
+			if started == "" && pidstate.Probe(pid) == pidstate.Alive {
+				started, _ = pidstate.StartToken(pid)
+			}
+		}
+		if started == "" {
+			continue
+		}
+		mu.Lock()
+		*children = append(*children, trackedChild{pid: pid, started: started})
+		mu.Unlock()
+	}
+}
+
+// Tether is the `ccmorph-core tether <adapter-pid> <state-dir>` body. Stdin
+// carries each child's PID and, when available, its start token, one per line.
+func Tether(args []string) int {
+	return tetherFrom(args, os.Stdin)
+}
+
+func tetherFrom(args []string, input io.Reader) int {
 	if len(args) != 2 {
-		os.Exit(2)
+		return 2
 	}
 	adapter, _ := strconv.Atoi(args[0])
 	state := args[1]
 	var (
 		mu       sync.Mutex
-		children []int
+		children []trackedChild
 	)
 	// Pids arrive while the adapter runs; a pid it wrote just before dying is
 	// still in the pipe when the poll below notices it is gone.
 	read := make(chan struct{})
-	go func() {
-		s := bufio.NewScanner(os.Stdin)
-		for s.Scan() {
-			pid, err := strconv.Atoi(strings.TrimSpace(s.Text()))
-			if err == nil && pid > 0 {
-				mu.Lock()
-				children = append(children, pid)
-				mu.Unlock()
-			}
-		}
-		close(read)
-	}()
-	alive := func(pid int) bool { return pidstate.Probe(pid) == pidstate.Alive }
+	go readTetherChildren(input, &mu, &children, read)
 	for os.Getppid() == adapter {
 		time.Sleep(2 * time.Second)
-		// A child that exited on its own is never signalled later, when its pid
-		// (and some other process's) could have come around again.
 		mu.Lock()
-		children = slices.DeleteFunc(children, func(pid int) bool { return !alive(pid) })
+		children = slices.DeleteFunc(children, func(c trackedChild) bool { return !c.alive() })
 		mu.Unlock()
 	}
 	select {
@@ -414,26 +494,23 @@ func Tether(args []string) {
 	case <-time.After(2 * time.Second):
 	}
 	mu.Lock()
-	var live []int
-	for _, pid := range children {
-		if alive(pid) {
-			syscall.Kill(pid, syscall.SIGTERM)
-			live = append(live, pid)
+	var live []trackedChild
+	for _, c := range children {
+		if pidstate.SignalIfSame(c.pid, c.started, syscall.SIGTERM) {
+			live = append(live, c)
 		}
 	}
 	mu.Unlock()
-	// Every child was asked to stop at the same moment, so one deadline still
-	// gives each its own full grace.
+	// Every child gets the full grace period after TERM.
 	deadline := time.Now().Add(stopGrace)
-	for time.Now().Before(deadline) && slices.ContainsFunc(live, alive) {
+	for time.Now().Before(deadline) && slices.ContainsFunc(live, trackedChild.alive) {
 		time.Sleep(200 * time.Millisecond)
 	}
-	for _, pid := range live {
-		if alive(pid) {
-			syscall.Kill(pid, syscall.SIGKILL)
-		}
+	for _, c := range live {
+		pidstate.SignalIfSame(c.pid, c.started, syscall.SIGKILL)
 	}
 	if state != "" {
 		os.RemoveAll(state)
 	}
+	return 0
 }

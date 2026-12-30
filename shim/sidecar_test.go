@@ -377,7 +377,8 @@ func (s stallReader) Read(p []byte) (int, error) {
 func relay(t *testing.T, w http.ResponseWriter, in io.Reader, u *UsageSidecar) (readErr, writeErr error) {
 	t.Helper()
 	rq := &request{w: w, rc: http.NewResponseController(w)}
-	return NewServer("").relayStream(rq, &thinkingStream{r: bufio.NewReader(in)}, u, strp("m"), "")
+	x := &relayFlow{s: NewServer(""), rq: rq, relayRequest: relayRequest{requested: strp("m")}}
+	return x.relayStream(&thinkingStream{r: bufio.NewReader(in)}, u)
 }
 
 func TestClientDisconnectMidStreamIsSwallowed(t *testing.T) {
@@ -481,7 +482,7 @@ func relayRowsTo(t *testing.T, upstream string, bodies ...string) map[string]str
 	dir := stateHome(t)
 	s := NewServer(upstream)
 	n := 0
-	s.remote = &http.Client{Transport: roundTrip(func(*http.Request) *http.Response {
+	s.transport.remote = &http.Client{Transport: roundTrip(func(*http.Request) *http.Response {
 		n++
 		body := `{"id":"msg_lin_` + strconv.Itoa(n) + `","model":"m","usage":{"input_tokens":1,"cache_read_input_tokens":100}}`
 		return &http.Response{StatusCode: 200, Status: "200 OK",
@@ -491,7 +492,7 @@ func relayRowsTo(t *testing.T, upstream string, bodies ...string) map[string]str
 	})}
 	sum := sha256.Sum256([]byte("k"))
 	spec := `{"profile":"p","identity":"i","upstream":` + strconv.Quote(upstream) + `,"timeout":1,"key_sha256":"` + hex.EncodeToString(sum[:]) + `"}`
-	routes, err := newModelRoutes(spec, s.remote)
+	routes, err := newModelRoutes(spec, s.transport.remote)
 	if err != nil {
 		t.Fatal(err)
 	}

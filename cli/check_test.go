@@ -6,8 +6,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -20,7 +22,7 @@ func checkOutput(t *testing.T, l *launcher, args ...string) (string, string, int
 	}
 	old := os.Stderr
 	os.Stderr = w
-	out, rc := captureStdout(t, func() int { return l.doctorVerb(append([]string{"check"}, args...)) })
+	out, rc := captureStdout(t, func() int { return l.doctor().doctorVerb(append([]string{"check"}, args...)) })
 	os.Stderr = old
 	w.Close()
 	errText, _ := io.ReadAll(r)
@@ -75,5 +77,52 @@ func TestCheckRefusesAnUnknownProfileAsUsage(t *testing.T) {
 		if out, _, rc := checkOutput(t, l, args...); rc != 2 || out != "" {
 			t.Fatalf("%v: rc %d, stdout %q", args, rc, out)
 		}
+	}
+}
+
+func TestCheckLeavesRCEdge(t *testing.T) {
+	// net/http snapshots proxy settings on first use.
+	const child = "CCMORPH_TEST_CHECK_EDGE_CHILD"
+	if os.Getenv(child) == "" {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestCheckLeavesRCEdge$")
+		cmd.Env = append(os.Environ(), child+"=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("doctor child: %v\n%s", err, out)
+		}
+		return
+	}
+
+	const host = "doctor-check.invalid"
+	var edgeHits, hostHits atomic.Int32
+	edge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		edgeHits.Add(1)
+		http.Error(w, "edge must not receive the check", http.StatusBadGateway)
+	}))
+	t.Cleanup(edge.Close)
+	egress := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hostHits.Add(1)
+		if r.Method != http.MethodConnect || r.Host != host+":443" {
+			t.Errorf("unexpected proxy request: %s %s", r.Method, r.Host)
+		}
+		http.Error(w, "host egress test refusal", http.StatusForbidden)
+	}))
+	t.Cleanup(egress.Close)
+
+	t.Setenv("CCMORPH_EDGE_ROUTE_ENV", "ANTHROPIC_MODEL=edge-model")
+	t.Setenv("HTTPS_PROXY", edge.URL)
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+	state := t.TempDir()
+	for name, value := range map[string]string{
+		"gw.conf":  "type=apikey\n" + "api_key=" + "fixture-key\n" + "base_url=https://" + host + "\n",
+		"local.sh": "export HTTPS_PROXY=" + egress.URL + "\n",
+	} {
+		if err := os.WriteFile(filepath.Join(state, name), []byte(value), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, errText, rc := checkOutput(t, &launcher{dir: state, profileDirs: t.TempDir()}, "gw", "some-model", "--json")
+	if rc != 1 || edgeHits.Load() != 0 || hostHits.Load() != 1 {
+		t.Fatalf("rc %d, edge CONNECTs %d, host CONNECTs %d; stdout %s; stderr %s", rc, edgeHits.Load(), hostHits.Load(), out, errText)
 	}
 }

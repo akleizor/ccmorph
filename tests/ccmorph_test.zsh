@@ -41,6 +41,13 @@ readonly CCMORPH_SOURCE="$REPO_ROOT/tests/core_lib.zsh"
   print -u2 -- "no libexec/ccmorph-core: a checkout has none until 'make shim' builds it (needs Go)"
   exit 1
 }
+if [[ -f "$REPO_ROOT/Makefile" && -d "$REPO_ROOT/cmd/ccmorph-core" ]]; then
+  source "$SCRIPT_DIR/harness/ccmorph-launch.zsh" || exit 1
+  _ccm_ensure_test_core "$REPO_ROOT" || exit 1
+elif [[ ! -x "$REPO_ROOT/libexec/ccmorph-test-core" ]]; then
+  print -u2 -- "no executable libexec/ccmorph-test-core"
+  exit 1
+fi
 # The core's env-key lists, read once for every test (tests/core_helpers.zsh).
 # An empty answer refuses the run here, at the door: every sweep test iterates
 # these lists, so an empty one would run green checking nothing (#141).
@@ -48,7 +55,7 @@ readonly CCMORPH_SOURCE="$REPO_ROOT/tests/core_lib.zsh"
   local n v cache
   for n v in TUNING tuning PROFILE profile LAUNCH launch BACKEND backend MODEL_MAPPING mapping; do
     # One line, space-joined: a multi-line env value reads as extra variables to `env`.
-    export _CCM_TEST_KEYS_$n="${(j: :)${(f)"$(env -u _CCMORPH_DIR "$REPO_ROOT/libexec/ccmorph-core" cli main _env_keys $v)"}}"
+    export _CCM_TEST_KEYS_$n="${(j: :)${(f)"$(env -u _CCMORPH_DIR "$REPO_ROOT/libexec/ccmorph-test-core" cli main _env_keys $v)"}}"
     cache=_CCM_TEST_KEYS_$n
     [[ -n "${(P)cache:-}" ]] || {
       print -u2 -- "env-key list '$v' is empty: the core answered nothing — every sweep test would iterate zero keys and pass"
@@ -2305,7 +2312,7 @@ test_claude_subcommands_are_asked_for_never_hardcoded() {
     rc=1
   fi
 
-  # Option arity (#334) is TestOptionStep in util/launchflags_test.go.
+  # Option arity (#334) is TestOptionStep in cli/launchflags_test.go.
 
   # ccmorph's own verbs win over anything the binary also names, so a future Claude
   # Code `list` or `use` cannot steal a ccmorph command.
@@ -3347,7 +3354,7 @@ test_add_never_asks_how_to_reach_the_endpoint() {
     print -u2 -- 'FAIL: add must not prompt for how to reach the endpoint'
     rc=1
   fi
-  grep -q 'l.probeNudge(' "${add_go[3]}" || rc=1
+  grep -q 'probeNudge(' "${add_go[3]}" || rc=1
   if grep -q -- '-X POST' "${add_go[@]}"; then
     print -u2 -- 'add must not send inference probes'
     rc=1
@@ -4985,11 +4992,16 @@ test_hop_falls_back_when_the_target_cannot_serve_the_model() {
   export CCMORPH_RELAY_ID="$relay_id"
   mkdir -p "$HOME/.claude/projects/project"
 
-  local rc=0 actual
+  local rc=0 actual hop_out
   printf '%s\n' \
     '{"type":"assistant","isSidechain":false,"effort":"high","message":{"role":"assistant","model":"gpt-5.6-sol","content":[]}}' \
     > "$HOME/.claude/projects/project/unserved-session.jsonl"
-  hop_as_claude subacct >/dev/null || rc=1
+  hop_out="$(hop_as_claude subacct 2>&1)" || rc=1
+  if [[ "$hop_out" != *"gpt-5.6-sol"* || "$hop_out" != *"not served by"* || "$hop_out" != *"subacct"* || "$hop_out" != *"default model"* ]]; then
+    print -u2 -- \
+      "a hop dropping an unserved model must print the not-served fallback notice (INTENT.md promise 2)\n  output: ${(qqq)hop_out}"
+    rc=1
+  fi
   actual="$(<"$HOME/.config/ccmorph/.reswitch.$relay_id")"
   if [[ "$actual" != $'profile=subacct\nsession=unserved-session\neffort=high' ]]; then
     print -u2 -- \
@@ -5223,10 +5235,10 @@ test_hop_to_a_wrong_name_inside_claude_answers_in_one_line() {
 # A launch whose adapter readiness wait passes one second prints advisory
 # lines to the same stream as its status: "ccmorph: Starting adapter for
 # '<label>'…" at one second, then "ccmorph: Waiting for '<profile>' adapter
-# (Ns); Ctrl-C to cancel." every five after (util/adapter_start.go). Its reach
+# (Ns); Ctrl-C to cancel." every five after (cli/ops/adapter_start.go). Its reach
 # probe prints a third the same way once a gateway has gone unanswered past
 # its progress bound: "ccmorph: Checking '<name>' gateway (up to Ns); Ctrl-C
-# to cancel." (util/reach.go, cli/run.go). On a loaded host either wait
+# to cancel." (cli/ops/reach.go, cli/run_args.go). On a loaded host either wait
 # crosses its line routinely — the reason #766 raised the readiness limit —
 # so an exact comparison of launch output must not depend on either clock:
 # drop exactly those whole advisory lines and hold every other byte exact
@@ -5834,7 +5846,7 @@ test_one_models_listing_per_launch_is_shared() {
 
   # One launcher answers all three asks, so its memo is what is under test.
   local -a bodies
-  bodies=("${(@f)$( ( _ccm_launch_core --listing http://gw.invalid sk_a http://gw.invalid sk_a \
+  bodies=("${(@f)$( ( _ccm_stage_core --listing http://gw.invalid sk_a http://gw.invalid sk_a \
     http://gw.invalid sk_different ) )}")
   [[ -n "${bodies[1]:-}" && "${bodies[1]}" == "${bodies[2]:-}" ]] || {
     print -u2 -- "FAIL: a memoised listing must return the same body"
@@ -7250,6 +7262,8 @@ test_adapter_is_stopped_when_the_session_ends() {
 
   _ccm_launch -a gw prompt >/dev/null 2>&1
   local rc=0
+  local -i i
+  for (( i = 0; i < CCMORPH_TEST_HANG_TIMEOUT * 10; i++ )); do [[ -s "$HOME/adapter.stopped" ]] && break; sleep 0.1; done
   [[ -s "$HOME/adapter.stopped" ]] || {
     print -u2 -- 'adapter must be stopped when the launch returns'
     rc=1
@@ -12053,6 +12067,7 @@ install_model_window() {
   # anything unstubbed runs in the real compiled core.
   printf '%s\n' '#!/bin/sh' \
     'sub=$1; shift; here=$(dirname "$0"); stub=$sub' \
+    '[ "$sub" = daemon ] && exec python3 "'"$REPO_ROOT"'/tests/fake_daemon.py" "$0" "'"$REPO_ROOT"'/libexec/ccmorph-core" "$@"' \
     '[ "$sub" = adapter ] && stub=ccmorph-adapter' \
     '[ -x "$here/$stub" ] && exec "$here/$stub" "$@"' \
     "exec '$REPO_ROOT/libexec/ccmorph-core' \"\$sub\" \"\$@\"" \
@@ -13142,7 +13157,7 @@ test_a_launch_survives_a_settings_projection_it_cannot_write() {
     'gateway base URL must still reach Claude' || rc=1
   assert_contains "$actual" 'MODEL_ENV=bootstrap-model' \
     'the launch model must still reach Claude' || rc=1
-  assert_contains "$err" 'previously generated settings' \
+  assert_contains "$err" 'without generated settings' \
     'the degraded launch must say so' || rc=1
 
   rm -rf "$test_home"
@@ -13212,7 +13227,7 @@ test_a_launch_with_stale_settings_and_a_new_policy() {
   else
     # `carried` generates its settings with the policy in place first: the one
     # fallback that is still safe.
-    [[ "$kind" == carried ]] && ( _ccm_launch_core --project one proxy -- ) >/dev/null 2>&1
+    [[ "$kind" == carried ]] && ( _ccm_stage_core --project one proxy -- ) >/dev/null 2>&1
     rm -f "$dir/cache/.settings.lock"
     mkdir -p "$dir/cache/.settings.lock"
   fi
@@ -13729,7 +13744,7 @@ run_test test_every_credential_type_states_how_it_authenticates
 
 # Bootstrap must observe the projected rows, not race a background refresh.
 # The launch asks the gateway more than once: the reach probe first
-# (util/reach.go, a five-second bound), the key probe next (util/reach.go
+# (cli/ops/reach.go, a five-second bound), the key probe next (cli/run.go
 # probeListing), and the picker's own listing fetch later (LaunchListing).
 # Under load any request's stub exec can fail. A reach-probe failure does NOT
 # produce this test's failure: an unclassified failure is no cause and not
@@ -15849,18 +15864,19 @@ run_test test_the_suite_refuses_a_checkout_without_the_compiled_core
 # an empty answer fails the suite before any test iterates zero keys. It ran
 # inside an anonymous function, so its `return 1` only left that function:
 # sourcing continued, the arrays stayed empty, and a core that answered nothing
-# left the suite green (#141). The run must refuse at the door. The fixture is a
-# copy of the tree whose core answers `_env_keys` with nothing -- the simulated
-# empty list -- so sibling shards keep the real core. The filter matches no
-# test: with the door broken, the child would run zero tests and exit 0, which
-# is the green this regression exists to catch.
+# left the suite green (#141). The run must refuse at the door. Use a binary-only
+# fixture so a source build cannot replace the test core that returns empty keys.
+# The filter matches no test: with the door broken, the child would run zero
+# tests and exit 0, which is the green this regression exists to catch.
 test_the_suite_refuses_an_empty_env_key_list() {
   local rc=0 out st repo src_out src_st
   repo="$(mktemp -d)/repo"
-  # A worktree's .git is a file, so this copies the sources only.
-  cp -R "$REPO_ROOT" "$repo"
-  printf '%s\n' '#!/bin/sh' 'exit 0' > "$repo/libexec/ccmorph-core"
-  chmod +x "$repo/libexec/ccmorph-core"
+  mkdir -p "$repo/tests" "$repo/libexec"
+  cp -R "$SCRIPT_DIR/harness" "$repo/tests/"
+  cp "$SCRIPT_DIR/"{ccmorph_test,core_lib,core_helpers}.zsh "$repo/tests/"
+  cp "$REPO_ROOT/libexec/ccmorph-core" "$repo/libexec/"
+  printf '%s\n' '#!/bin/sh' 'exit 0' > "$repo/libexec/ccmorph-test-core"
+  chmod +x "$repo/libexec/ccmorph-test-core"
   out=$(CCMORPH_TEST_FILTER=no_such_test CCMORPH_TEST_SHARD=0/1 \
     zsh "$repo/tests/ccmorph_test.zsh" 2>&1)
   st=$?
@@ -15900,6 +15916,7 @@ test_the_suite_refuses_an_unexported_tmpdir_local() {
   repo="$(mktemp -d)/repo"
   # A worktree's .git is a file, so this copies the sources only.
   cp -R "$REPO_ROOT" "$repo"
+  local -x _CCM_TEST_CORE_BUILT_ROOT="${repo:A}"
   out=$(zsh "$repo/tests/ccmorph_test.zsh" 2>&1) || {
     print -ru2 -- "the unmodified fixture must exit 0: $out"
     rm -rf "$repo:h"

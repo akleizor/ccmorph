@@ -2,6 +2,7 @@ package acpbridge
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"net"
@@ -11,11 +12,10 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
-	"syscall"
 	"time"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 var (
@@ -23,8 +23,41 @@ var (
 	supersededIdleGrace     = 30 * time.Second
 )
 
+func ensureServeWorkDir(tmp string) string {
+	if tmp == "" {
+		return ""
+	}
+	w := filepath.Join(tmp, "work")
+	if os.MkdirAll(w, 0o700) != nil {
+		return ""
+	}
+	return w
+}
+
+func takeBridgeKey(b Backend) string {
+	key := os.Getenv("CCMORPH_BRIDGE_KEY")
+	if key == "" && b.LegacyKeyEnv != "" {
+		key = os.Getenv(b.LegacyKeyEnv)
+	}
+	_ = os.Unsetenv("CCMORPH_BRIDGE_KEY")
+	if b.LegacyKeyEnv != "" {
+		_ = os.Unsetenv(b.LegacyKeyEnv)
+	}
+	return key
+}
+
+func wantsSystemPromptAppend(b Backend) bool {
+	for _, env := range b.SystemPromptEnv {
+		if v, ok := os.LookupEnv(env); ok {
+			return strings.EqualFold(strings.TrimSpace(v), "append")
+		}
+	}
+	return false
+}
+
 // Serve runs `<driver> serve --port N --tmp <dir> [--<flag> path] [--bridge-state path]`.
-func Serve(b Backend, args []string) int {
+func (s *Server) Serve(args []string) int {
+	b := s.Backend
 	name := b.name() + "-serve"
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	port := fs.Int("port", 0, "loopback port (0 picks a free one)")
@@ -34,58 +67,36 @@ func Serve(b Backend, args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	workDir := ""
-	if *tmp != "" {
-		if w := filepath.Join(*tmp, "work"); os.MkdirAll(w, 0o700) == nil {
-			workDir = w
-		}
-	}
+	workDir := ensureServeWorkDir(*tmp)
 	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", *port))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, name+":", err)
 		return 1
 	}
+	sigCtx, stop := signal.NotifyContext(context.Background(), proc.TermSignals()...)
+	defer stop()
 	fmt.Printf("PORT=%d\n", ln.Addr().(*net.TCPAddr).Port)
 
-	key := os.Getenv("CCMORPH_BRIDGE_KEY")
-	if key == "" && b.LegacyKeyEnv != "" {
-		key = os.Getenv(b.LegacyKeyEnv)
-	}
-	_ = os.Unsetenv("CCMORPH_BRIDGE_KEY")
-	if b.LegacyKeyEnv != "" {
-		_ = os.Unsetenv(b.LegacyKeyEnv)
-	}
-
-	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer stop()
+	key := takeBridgeKey(b)
 	baseCtx, cancelAll := context.WithCancel(sigCtx)
 	defer cancelAll()
 
-	var prompt string
-	for _, env := range b.SystemPromptEnv {
-		if v, ok := os.LookupEnv(env); ok {
-			prompt = v
-			break
-		}
-	}
-	s := &Server{
-		Backend:            b,
-		Binary:             *bin,
-		Key:                key,
-		WorkDir:            workDir,
-		BinaryID:           util.CurrentCoreIdentity(),
-		AppendClientSystem: strings.EqualFold(strings.TrimSpace(prompt), "append"),
-	}
+	s.Binary = *bin
+	s.Key = key
+	s.WorkDir = workDir
+	s.BinaryID = bridge.CurrentCoreIdentity(s.Version)
+	s.AppendClientSystem = wantsSystemPromptAppend(b)
 	s.touchActivity()
 
-	var (
-		conns              sync.WaitGroup
-		bg                 sync.WaitGroup
-		supersededShutdown atomic.Bool
-	)
+	var conns, bg sync.WaitGroup
+	superseded := make(chan struct{})
 	defer func() {
-		if supersededShutdown.Load() && *tmp != "" && strings.Contains(filepath.Base(*tmp), util.BridgeScratchPrefix) {
-			_ = os.RemoveAll(*tmp)
+		select {
+		case <-superseded:
+			if strings.Contains(filepath.Base(*tmp), bridge.BridgeScratchPrefix) {
+				_ = os.RemoveAll(*tmp)
+			}
+		default:
 		}
 	}()
 	defer s.Close()
@@ -103,41 +114,66 @@ func Serve(b Backend, args []string) int {
 				conns.Done()
 			}
 		},
-		Handler: s.Handler(),
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
 	}
 
 	if *bridgeState != "" && *tmp != "" {
 		bg.Add(1)
 		go func() {
 			defer bg.Done()
-			watchSuperseded(baseCtx, *bridgeState, *tmp, s, srv, &supersededShutdown, cancelAll)
+			if watchSuperseded(baseCtx, *bridgeState, *tmp, s) {
+				close(superseded)
+			}
 		}()
 	}
 
-	bg.Add(1)
-	go func() {
-		defer bg.Done()
-		<-baseCtx.Done()
-		s.BeginShutdown()
-		_ = srv.Close()
-	}()
-
-	err = srv.Serve(ln)
-	failed := err != nil && err != http.ErrServerClosed
-	if failed {
-		cancelAll()
-		_ = srv.Close()
-	}
+	err = s.serveHTTP(baseCtx, superseded, srv, ln)
+	cancelAll()
 	conns.Wait()
 	bg.Wait()
-	if failed {
+	if err != nil {
 		fmt.Fprintln(os.Stderr, name+":", err)
 		return 1
 	}
 	return 0
 }
 
-func watchSuperseded(ctx context.Context, bridgeState, tmp string, s *Server, srv *http.Server, flag *atomic.Bool, cancelAll context.CancelFunc) {
+const signalShutdownTimeout = 2 * time.Second
+const supersededShutdownTimeout = 30 * time.Second
+
+func (s *Server) serveHTTP(ctx context.Context, superseded <-chan struct{}, srv *http.Server, ln net.Listener) error {
+	result := make(chan error, 1)
+	go func() { result <- srv.Serve(ln) }()
+	wait := signalShutdownTimeout
+	select {
+	case err := <-result:
+		return errors.Join(err, s.shutdownHTTP(srv, wait))
+	case <-ctx.Done():
+	case <-superseded:
+		wait = supersededShutdownTimeout
+	}
+	if err := s.shutdownHTTP(srv, wait); err != nil {
+		fmt.Fprintln(os.Stderr, s.Backend.name()+"-serve: shutdown:", err)
+	}
+	err := <-result
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
+func (s *Server) shutdownHTTP(srv *http.Server, wait time.Duration) error {
+	s.BeginShutdown()
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		return errors.Join(err, srv.Close())
+	}
+	return nil
+}
+
+func watchSuperseded(ctx context.Context, bridgeState, tmp string, s *Server) bool {
 	ticker := time.NewTicker(supersededCheckInterval)
 	defer ticker.Stop()
 	var seenOwn bool
@@ -145,15 +181,15 @@ func watchSuperseded(ctx context.Context, bridgeState, tmp string, s *Server, sr
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return false
 		case <-ticker.C:
-			recorded, ok := util.BridgeRecordedTmp(bridgeState)
+			recorded, ok := bridge.BridgeRecordedTmp(bridgeState)
 			if ok && recorded == tmp {
 				seenOwn = true
 				supersededAt = time.Time{}
 				continue
 			}
-			if !seenOwn || !ok || !util.BridgeHoldersFree(tmp) {
+			if !seenOwn || !ok || !bridge.BridgeHoldersFree(tmp) {
 				supersededAt = time.Time{}
 				continue
 			}
@@ -166,12 +202,7 @@ func watchSuperseded(ctx context.Context, bridgeState, tmp string, s *Server, sr
 				idleSince = lastActive
 			}
 			if inFlight == 0 && time.Since(idleSince) >= supersededIdleGrace {
-				flag.Store(true)
-				drainCtx, drainCancel := context.WithTimeout(context.Background(), 30*time.Second)
-				_ = srv.Shutdown(drainCtx)
-				drainCancel()
-				cancelAll()
-				return
+				return true
 			}
 		}
 	}

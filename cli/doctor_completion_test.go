@@ -16,10 +16,15 @@ import (
 // returns what it printed.
 func completionRow(t *testing.T, l *launcher) string {
 	t.Helper()
+	return completionRowWith(t, l, nil)
+}
+
+func completionRowWith(t *testing.T, l *launcher, probe func(string) (bool, bool)) string {
+	t.Helper()
 	old := os.Stdout
 	r, w, _ := os.Pipe()
 	os.Stdout = w
-	l.doctorCompletion()
+	l.doctor().doctorCompletionWith(probe)
 	w.Close()
 	os.Stdout = old
 	b, _ := io.ReadAll(r)
@@ -31,10 +36,15 @@ func completionRow(t *testing.T, l *launcher) string {
 // and returns what it printed.
 func completionHint(t *testing.T, l *launcher) string {
 	t.Helper()
+	return completionHintWith(t, l, nil)
+}
+
+func completionHintWith(t *testing.T, l *launcher, probe func(string) (bool, bool)) string {
+	t.Helper()
 	old := os.Stdout
 	r, w, _ := os.Pipe()
 	os.Stdout = w
-	l.doctorCompinit(l.doctorCompletion())
+	l.doctor().doctorCompinit(l.doctor().doctorCompletionWith(probe))
 	w.Close()
 	os.Stdout = old
 	b, _ := io.ReadAll(r)
@@ -131,21 +141,20 @@ func warmCompletionProbe(t *testing.T) (dump string, warmed time.Time) {
 	return dumps[0], st.ModTime()
 }
 
-// pinProbeBound answers the probe through its seam instead of a shell and
-// shortens its deadline to a millisecond no fork could beat (#929): from
-// here a verdict can only be the pinned answer's, never the clock's — where
-// the landed deadline, answering alone, read a warm-enough shell as a
-// timeout and printed the fail-safe row. Both are restored on cleanup.
-func pinProbeBound(t *testing.T) {
+// pinProbeBound returns an injected probe that answers bound instead of
+// running a shell and shortens its deadline to a millisecond no fork could beat
+// (#929): from here a verdict can only be the pinned answer's, never the
+// clock's — where the landed deadline, answering alone, read a warm-enough
+// shell as a timeout and printed the fail-safe row. The deadline is restored
+// on cleanup.
+func pinProbeBound(t *testing.T) func(string) (bool, bool) {
 	t.Helper()
-	answer := completionProbeAnswer
-	completionProbeAnswer = func(string) (bool, bool) { return true, true }
 	deadline := completionProbeDeadline
 	completionProbeDeadline = time.Millisecond
 	t.Cleanup(func() {
-		completionProbeAnswer = answer
 		completionProbeDeadline = deadline
 	})
+	return func(string) (bool, bool) { return true, true }
 }
 
 // TestDoctorCompletionSaysOnlyWhatANewZshStillMisses holds every state of a
@@ -315,8 +324,8 @@ func TestDoctorCompletionSaysOnlyWhatANewZshStillMisses(t *testing.T) {
 				// shell can start within, an answered shell still decides the
 				// row (#929 — on the landed code, where the deadline alone
 				// answered, this same pass printed the fail-safe advice row).
-				pinProbeBound(t)
-				if got := completionHint(t, l); got != "" {
+				probe := pinProbeBound(t)
+				if got := completionHintWith(t, l, probe); got != "" {
 					t.Fatalf("doctor row = %q with the answer pinned bound and the deadline at 1 ms, want silence: the answer, not the clock, decides", got)
 				}
 				return
@@ -458,17 +467,14 @@ func TestDoctorCompletionStaysSilentWhenZshAlreadyFindsIt(t *testing.T) {
 	t.Setenv("SHELL", "/bin/zsh")
 	t.Setenv("FPATH", "")
 
-	answer := completionProbeAnswer
-	completionProbeAnswer = func(string) (bool, bool) { return true, true }
-	t.Cleanup(func() { completionProbeAnswer = answer })
-	if got := completionRow(t, l); got != "" {
+	boundProbe := func(string) (bool, bool) { return true, true }
+	if got := completionRowWith(t, l, boundProbe); got != "" {
 		t.Errorf("probe says completion is bound: want no row, got %q", got)
 	}
-	completionProbeAnswer = func(string) (bool, bool) { return false, true }
-	if got := completionRow(t, l); !strings.Contains(got, "fpath=(") {
+	unboundProbe := func(string) (bool, bool) { return false, true }
+	if got := completionRowWith(t, l, unboundProbe); !strings.Contains(got, "fpath=(") {
 		t.Errorf("probe says completion is unbound: want the hint row, got %q", got)
 	}
-	completionProbeAnswer = answer
 
 	t.Setenv("SHELL", "/usr/bin/fish")
 	if got := completionRow(t, l); got != "" {
@@ -484,9 +490,7 @@ func TestDoctorCompletionStaysSilentWhenZshAlreadyFindsIt(t *testing.T) {
 // string joining, XDG_CONFIG_HOME read as zsh's :- reads it, and every
 // fpath-printing branch using it.
 func TestDoctorCompletionNamesTheDirectoryAsTheInstallerDoes(t *testing.T) {
-	probe := completionProbeAnswer
-	completionProbeAnswer = func(string) (bool, bool) { return false, false }
-	t.Cleanup(func() { completionProbeAnswer = probe })
+	probe := func(string) (bool, bool) { return false, false }
 
 	// installAt makes the install root and returns its site-functions path.
 	installAt := func(t *testing.T, root string) string {
@@ -518,7 +522,7 @@ func TestDoctorCompletionNamesTheDirectoryAsTheInstallerDoes(t *testing.T) {
 		t.Setenv("FPATH", "")
 		t.Setenv("SHELL", "/bin/zsh")
 		l := &launcher{libDir: filepath.Join(root, "lib")}
-		row := completionRow(t, l)
+		row := completionRowWith(t, l, probe)
 		spelled := home + "/.config/ccmorph/share/zsh/site-functions"
 		if !strings.Contains(row, fpath(spelled)) {
 			t.Fatalf("row %q does not print the configured path %q", row, spelled)
@@ -542,7 +546,7 @@ func TestDoctorCompletionNamesTheDirectoryAsTheInstallerDoes(t *testing.T) {
 		t.Setenv("FPATH", "")
 		t.Setenv("SHELL", "/bin/zsh")
 		l := &launcher{libDir: filepath.Join(root, "lib")} // the resolved path, as the walk finds it
-		row := completionRow(t, l)
+		row := completionRowWith(t, l, probe)
 		spelled := home + "/.config/ccmorph/share/zsh/site-functions"
 		if !strings.Contains(row, fpath(spelled)) {
 			t.Fatalf("row %q does not print the $HOME spelling %q", row, spelled)
@@ -565,7 +569,7 @@ func TestDoctorCompletionNamesTheDirectoryAsTheInstallerDoes(t *testing.T) {
 		t.Setenv("FPATH", "")
 		t.Setenv("SHELL", "/bin/zsh")
 		l := &launcher{libDir: filepath.Join(root, "lib")}
-		row := completionRow(t, l)
+		row := completionRowWith(t, l, probe)
 		spelled := xdg + "/ccmorph/share/zsh/site-functions"
 		if !strings.Contains(row, fpath(spelled)) {
 			t.Fatalf("row %q does not print the XDG spelling %q", row, spelled)
@@ -591,7 +595,7 @@ func TestDoctorCompletionNamesTheDirectoryAsTheInstallerDoes(t *testing.T) {
 		t.Setenv("FPATH", "")
 		t.Setenv("SHELL", "/bin/zsh")
 		l := &launcher{libDir: filepath.Join(root, "lib")}
-		row := completionRow(t, l)
+		row := completionRowWith(t, l, probe)
 		// install.sh prints print -r -- "fpath=(${(q)dir} \$fpath)": a backslash
 		// before each space, never single quotes.
 		want := "fpath=(" + strings.ReplaceAll(xdg, " ", "\\ ") + "/ccmorph/share/zsh/site-functions $fpath)"
@@ -613,7 +617,7 @@ func TestDoctorCompletionNamesTheDirectoryAsTheInstallerDoes(t *testing.T) {
 		t.Setenv("FPATH", "")
 		t.Setenv("SHELL", "/bin/zsh")
 		l := &launcher{libDir: filepath.Join(root, "lib")}
-		row := completionRow(t, l)
+		row := completionRowWith(t, l, probe)
 		if !strings.Contains(row, fpath(dir)) {
 			t.Fatalf("row %q does not keep the install's own path %q", row, dir)
 		}
@@ -628,7 +632,7 @@ func TestDoctorCompletionNamesTheDirectoryAsTheInstallerDoes(t *testing.T) {
 		t.Setenv("FPATH", "")
 		t.Setenv("SHELL", "/bin/zsh")
 		l := &launcher{libDir: filepath.Join(root, "lib")}
-		row := completionRow(t, l)
+		row := completionRowWith(t, l, probe)
 		if !strings.Contains(row, fpath(dir)) {
 			t.Fatalf("row %q does not keep the install's own path %q", row, dir)
 		}
@@ -650,7 +654,7 @@ func TestDoctorCompletionNamesTheDirectoryAsTheInstallerDoes(t *testing.T) {
 		t.Setenv("FPATH", "")
 		t.Setenv("SHELL", "/bin/zsh")
 		l := &launcher{libDir: filepath.Join(root, "lib")}
-		row := completionRow(t, l)
+		row := completionRowWith(t, l, probe)
 		spelled := home + "/.config/ccmorph/share/zsh/site-functions"
 		if !strings.Contains(row, fpath(spelled)) {
 			t.Fatalf("row %q does not print the joined spelling %q", row, spelled)
@@ -686,7 +690,7 @@ func TestDoctorCompletionNamesTheDirectoryAsTheInstallerDoes(t *testing.T) {
 					t.Fatal(err)
 				}
 				l := &launcher{libDir: filepath.Join(root, "lib")}
-				row := completionHint(t, l)
+				row := completionHintWith(t, l, probe)
 				if got := strings.Contains(row, line); got != tc.want {
 					t.Fatalf("row %q: fpath line printed = %v, want %v", row, got, tc.want)
 				}
@@ -700,9 +704,7 @@ func TestDoctorCompletionNamesTheDirectoryAsTheInstallerDoes(t *testing.T) {
 // never in doctor's single quotes, so the two lines a person compares read
 // the same.
 func TestDoctorCompletionQuotesTheInstallersOwnPathAsTheInstallerDoesIssue971(t *testing.T) {
-	probe := completionProbeAnswer
-	completionProbeAnswer = func(string) (bool, bool) { return false, false }
-	t.Cleanup(func() { completionProbeAnswer = probe })
+	probe := func(string) (bool, bool) { return false, false }
 	const tail = "/ccmorph/share/zsh/site-functions"
 	for _, tc := range []struct {
 		name string
@@ -731,7 +733,7 @@ func TestDoctorCompletionQuotesTheInstallersOwnPathAsTheInstallerDoesIssue971(t 
 			t.Setenv("ZDOTDIR", "")
 			t.Setenv("FPATH", "")
 			t.Setenv("SHELL", "/bin/zsh")
-			row := completionRow(t, l)
+			row := completionRowWith(t, l, probe)
 			// install.sh's ${(q)}: a backslash before each space; the temp
 			// directory above the case's own element carries none.
 			want := strings.ReplaceAll(config, " ", "\\ ") + tail

@@ -1,14 +1,17 @@
 package cli
 
 import (
+	"context"
 	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util"
 )
@@ -32,6 +35,31 @@ func gatewayProfileIn(t *testing.T, parent, name, conf string) (state, profiles 
 	return state, profiles
 }
 
+// attachLaunchTTY gives the picker a real terminal on fd 0. The CLI-only
+// isTTY seam controls progress and stderr; cli/ui probes stdin itself.
+func attachLaunchTTY(t *testing.T) {
+	t.Helper()
+	master, slave, err := openTestPTY()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { master.Close(); slave.Close() })
+	saved, err := syscall.Dup(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	syscall.CloseOnExec(saved)
+	t.Cleanup(func() {
+		if err := dupTestFD(saved, 0); err != nil {
+			t.Error(err)
+		}
+		syscall.Close(saved)
+	})
+	if err := dupTestFD(int(slave.Fd()), 0); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // launchAs runs one launch pass with isTTY answering terminal, and returns its
 // exit status and everything it wrote to stderr.
 func launchAs(t *testing.T, terminal bool, state, profiles, libexec, name string, argv []string) (int, string) {
@@ -45,8 +73,8 @@ func launchAs(t *testing.T, terminal bool, state, profiles, libexec, name string
 	}
 	savedErr := os.Stderr
 	os.Stderr = w
-	l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, launchEnv: profile.LaunchEnv, memo: map[string]string{}}
-	_, rc := l.launch(name, false, false, argv)
+	l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, env: envCfg{launchEnv: profile.LaunchEnv()}}
+	_, rc := l.controller().launch(name, false, false, argv)
 	w.Close()
 	os.Stderr = savedErr
 	out, _ := io.ReadAll(r)
@@ -116,6 +144,7 @@ func TestRunNamesARefusedGatewayTheSameWithAndWithoutATerminal(t *testing.T) {
 		log := filepath.Join(libexec, "calls.log")
 		os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte(
 			"#!/bin/sh\n{ for a do printf '%s\\n' \"$a\"; done; printf '.\\n'; } >> '"+log+"'\n"+
+				fakeDaemonExec(t, state)+
 				"if [ \"$1\" = adapter ]; then\n"+
 				"  echo \"ccmorph: 'gw260': adapter exited before readiness; session not started.\" >&2\n"+
 				"  exit 1\nfi\nexit 0\n"), 0o755)
@@ -135,8 +164,13 @@ func TestRunNamesARefusedGatewayTheSameWithAndWithoutATerminal(t *testing.T) {
 		outs[terminal], rcs[terminal] = out, rc
 	}
 	// The adapter's log sits in each launch's own state dir, named by its key.
+	// A slow run may also emit the adapter-start progress line (printed in both
+	// terminal and non-terminal modes by daemonclient) before the adapter
+	// refuses; strip it from both sides so load-dependent timing does not
+	// obscure the GH-260 exit-wording comparison.
 	key := regexp.MustCompile(`Log: \S+`)
 	for k := range outs {
+		outs[k] = strings.Replace(outs[k], "ccmorph: Starting adapter for 'gw260'…\n", "", 1)
 		outs[k] = key.ReplaceAllString(outs[k], "Log: -")
 	}
 	if outs[true] != outs[false] || rcs[true] != rcs[false] {
@@ -202,9 +236,9 @@ func TestRunProbeAsksTheRouteTheLaunchUses(t *testing.T) {
 	} {
 		var asked []string
 		saved := reachListing
-		reachListing = func(base, key, via string, strip []string, progress func()) util.Reach {
+		reachListing = func(ctx context.Context, base, key, via string, strip []string, progress func()) ops.Reach {
 			asked = append(asked, base+" "+key)
-			return util.Reach{}
+			return ops.Reach{}
 		}
 		state, profiles := gatewayProfile(t, "gwroute", conf)
 		libexec, _ := coreCalls(t)
@@ -223,9 +257,9 @@ func TestRunProbeSkipsALaunchThatOpensNoSessionAndHidesTheURLsCredential(t *test
 	t.Setenv("CCMORPH_SUBCOMMAND_LAUNCH", "0")
 	asked := 0
 	saved := reachListing
-	reachListing = func(base, key, via string, strip []string, progress func()) util.Reach {
+	reachListing = func(ctx context.Context, base, key, via string, strip []string, progress func()) ops.Reach {
 		asked++
-		return util.Reach{}
+		return ops.Reach{}
 	}
 	state, profiles := gatewayProfile(t, "gw650r", "type=apikey\nbase_url=http://127.0.0.1:9\napi_key=k")
 	libexec, _ := coreCalls(t)
@@ -275,9 +309,9 @@ func TestRunProbeAsksNothingWithARefusedKey(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	asked := 0
 	saved := reachListing
-	reachListing = func(base, key, via string, strip []string, progress func()) util.Reach {
+	reachListing = func(ctx context.Context, base, key, via string, strip []string, progress func()) ops.Reach {
 		asked++
-		return util.Reach{}
+		return ops.Reach{}
 	}
 	t.Cleanup(func() { reachListing = saved })
 	key := "sk-refused-260-fixture-key"

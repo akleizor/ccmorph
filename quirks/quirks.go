@@ -21,18 +21,19 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"os/exec"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/akleizor/ccmorph/shim"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 var (
-	headerName = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
-	cliVersion = regexp.MustCompile(`claude-cli/(\d+\.\d+\.\d+)`)
-	bareSemver = regexp.MustCompile(`^\s*(\d+\.\d+\.\d+)`)
+	headerName          = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
+	cliVersion          = regexp.MustCompile(`claude-cli/(\d+\.\d+\.\d+)`)
+	bareSemver          = regexp.MustCompile(`^\s*(\d+\.\d+\.\d+)`)
+	versionProbeTimeout = 5 * time.Second
 )
 
 // FromEnv builds the hooks from the profile env. A bad setting is an error the
@@ -88,9 +89,9 @@ func build(affinity, uaTemplate string) (shim.Hooks, error) {
 			return strings.ReplaceAll(uaTemplate, "{version}", m[1])
 		}
 		h.TranslatorUserAgent = func() string {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), versionProbeTimeout)
 			defer cancel()
-			out, err := exec.CommandContext(ctx, "claude", "--version").Output()
+			out, err := proc.RunOutput(ctx, "claude", "--version")
 			if err != nil {
 				return ""
 			}
@@ -131,16 +132,14 @@ func objectAt(b []byte, s shim.Span) []shim.Member {
 	if b[s.Start] != '{' {
 		return nil
 	}
-	ms, _ := shim.Object(b, s.Start)
-	return ms
+	return shim.Object(b, s.Start)
 }
 
 func arrayAt(b []byte, s shim.Span) []shim.Span {
 	if b[s.Start] != '[' {
 		return nil
 	}
-	es, _ := shim.Array(b, s.Start)
-	return es
+	return shim.Array(b, s.Start)
 }
 
 // topObject is the body's top-level members, or false when it is not an object.
@@ -152,8 +151,7 @@ func topObject(b []byte) ([]shim.Member, bool) {
 	if i >= len(b) || b[i] != '{' {
 		return nil, false
 	}
-	ms, _ := shim.Object(b, i)
-	return ms, true
+	return shim.Object(b, i), true
 }
 
 // --- dangling tool_reference -------------------------------------------------

@@ -26,13 +26,13 @@ Read the brief from words or stdin. task and --dry-run never run a worker.
   --cwd DIR --id ID --budget USD    worker directory, task tag and spend cap
   -- --mcp-config FILE              attach servers to the isolated worker`
 
-func status(c Config, refresh, jsonOut bool, out io.Writer) error {
-	r := Request{domain: "writing", preview: true, refresh: refresh, noJudge: true, effort: "medium"}
-	s, err := inventory(c, r, time.Now())
+func (rt routerRuntime) status(c Config, refresh, jsonOut bool, out io.Writer) error {
+	r := Request{domain: "writing", effort: "medium", mode: requestMode{preview: true, refresh: refresh, noJudge: true}}
+	s, err := rt.inventoryContext(context.Background(), c, r, time.Now())
 	if err != nil {
 		return err
 	}
-	r.snapshot = s
+	r.snap = s
 	d, _ := Decide(c, r)
 	if jsonOut {
 		return json.NewEncoder(out).Encode(object{"enabled": c.Enabled, "routes": s.routes, "pick": d.Pick, "notes": s.notes})
@@ -111,40 +111,194 @@ func configure(verb, name string, flags map[string]string) error {
 			return fmt.Errorf("set needs an option")
 		}
 		for k, v := range flags {
-			switch k {
-			case "--reserved", "--no-reserved", "--class":
-				if p == nil {
-					return fmt.Errorf("%s needs a profile", k)
-				}
-				if k != "--class" {
-					p["reserved"] = k == "--reserved"
-				} else if v == "auto" {
-					delete(p, "class")
-				} else if slices.Contains([]string{"api", "free", "subscription", "budget"}, v) {
-					p["class"] = v
-				} else {
-					return fmt.Errorf("invalid class %s", v)
-				}
-			case "--classifier":
-				if v == "off" {
-					delete(m, "classifier")
-					continue
-				}
-				n, model, _ := strings.Cut(v, ":")
-				if f, err := fields(n); err != nil || f["type"] != "apikey" {
-					return fmt.Errorf("expected API-key classifier profile")
-				}
-				m["classifier"] = judge{Profile: n, Model: model}
-			case "--benchmarks-file", "--benchmarks-url":
-				m[strings.ReplaceAll(k[2:], "-", "_")] = v
-			default:
-				section(m, "rulers")[k[8:]] = v
+			if err := applyConfigFlag(m, p, k, v); err != nil {
+				return err
 			}
 		}
 		return nil
 	})
 }
-func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+
+func applyConfigFlag(m, p object, k, v string) error {
+	switch k {
+	case "--reserved", "--no-reserved", "--class":
+		if p == nil {
+			return fmt.Errorf("%s needs a profile", k)
+		}
+		if k != "--class" {
+			p["reserved"] = k == "--reserved"
+		} else if v == "auto" {
+			delete(p, "class")
+		} else if slices.Contains([]string{"api", "free", "subscription", "budget"}, v) {
+			p["class"] = v
+		} else {
+			return fmt.Errorf("invalid class %s", v)
+		}
+	case "--classifier":
+		if v == "off" {
+			delete(m, "classifier")
+			return nil
+		}
+		n, model, _ := strings.Cut(v, ":")
+		if f, err := fields(n); err != nil || f["type"] != "apikey" {
+			return fmt.Errorf("expected API-key classifier profile")
+		}
+		m["classifier"] = judge{Profile: n, Model: model}
+	case "--benchmarks-file", "--benchmarks-url":
+		m[strings.ReplaceAll(k[2:], "-", "_")] = v
+	default:
+		section(m, "rulers")[k[8:]] = v
+	}
+	return nil
+}
+
+func unexpectedArg(v string) string {
+	if strings.HasPrefix(v, "-") {
+		return "unknown option '" + v + "'"
+	}
+	return "unexpected argument '" + v + "'"
+}
+
+func isRouterBoolFlag(verb, k string, task bool) bool {
+	return (task || verb == "status") && (k == "--refresh" || k == "--json") ||
+		task && (k == "--dry-run" || k == "--no-decider" || k == "--explain") ||
+		verb == "set" && (k == "--reserved" || k == "--no-reserved")
+}
+
+func isRouterValFlag(verb, k string, task bool, vals map[string]*string) bool {
+	return task && vals[k] != nil ||
+		verb == "set" && slices.Contains([]string{"--class", "--classifier", "--benchmarks-url", "--benchmarks-file", "--ruler"}, k)
+}
+
+func parseMainArgs(verb string, args []string) (job, map[string]string, string) {
+	var j job
+	task := verb == "task" || verb == "dispatch"
+	j.req.mode.preview = verb == "task"
+	flags := map[string]string{}
+	var words []string
+	var vals map[string]*string
+	if task {
+		vals = map[string]*string{"--domain": &j.req.domain, "--tier": &j.req.tier, "--lang": &j.req.lang, "--effort": &j.req.effort, "--ruler": &j.req.ruler,
+			"--profile": &j.req.profile, "--model": &j.req.model, "--family": &j.req.family, "--cwd": &j.cwd, "--id": &j.id, "--budget": &j.budget}
+	}
+	for len(args) > 0 {
+		k := args[0]
+		args = args[1:]
+		switch {
+		case k == "--" && verb == "dispatch":
+			j.args, args = args, nil
+		case !strings.HasPrefix(k, "-"):
+			if !task && (len(words) > 0 || !slices.Contains([]string{"set", "on", "off"}, verb)) {
+				return j, flags, unexpectedArg(k)
+			}
+			words = append(words, k)
+		case isRouterBoolFlag(verb, k, task):
+			flags[k] = "yes"
+		case isRouterValFlag(verb, k, task, vals):
+			if len(args) == 0 {
+				return j, flags, k + " needs a value"
+			}
+			v := args[0]
+			if args = args[1:]; strings.HasPrefix(v, "-") {
+				return j, flags, k + " needs a value, not the option '" + v + "'"
+			}
+			if msg := assignRouterValue(vals[k], flags, k, v); msg != "" {
+				return j, flags, msg
+			}
+		default:
+			return j, flags, unexpectedArg(k)
+		}
+	}
+	j.req.prompt = strings.Join(words, " ")
+	j.req.mode.refresh, j.req.mode.noJudge = flags["--refresh"] != "", flags["--no-decider"] != ""
+	return j, flags, ""
+}
+
+func assignRouterValue(dst *string, flags map[string]string, k, v string) string {
+	if dst != nil {
+		*dst = v
+		return ""
+	}
+	if k == "--ruler" {
+		id, model, ok := strings.Cut(v, "=")
+		if !ok {
+			return "expected KEY=MODEL"
+		}
+		flags["--ruler="+id] = model
+		return ""
+	}
+	flags[k] = v
+	return ""
+}
+
+func readStdinPrompt(stdin io.Reader) (string, error) {
+	if f, ok := stdin.(*os.File); ok && util.IsTerminal(int(f.Fd())) {
+		stdin = strings.NewReader("")
+	}
+	b, err := io.ReadAll(stdin)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(b)), nil
+}
+
+func (rt routerRuntime) runPreview(verb string, c Config, j job, jsonOut, explain bool, stdout, stderr io.Writer) int {
+	if verb == "dispatch" {
+		if _, _, _, _, _, err := prepareJob(j); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 2
+		}
+	}
+	d, err := rt.resolve(context.Background(), c, &j.req)
+	if jsonOut {
+		_ = json.NewEncoder(stdout).Encode(d)
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 3
+	}
+	if !jsonOut {
+		o := d.Pick
+		fmt.Fprintf(stdout, "→ %s · %s · effort %s · %s · %s · λ %.2f (%s)\n", o.Profile, o.Model, o.Effort, strings.TrimSuffix(j.req.domain+"/"+j.req.tier, "/"), o.Class, o.Lambda, cmp.Or(o.Window, o.Class))
+		if explain {
+			for _, a := range d.Shortlist {
+				fmt.Fprintf(stdout, "  %s · %s · λ %.2f (%s) · $%.4f\n", a.Profile, a.Model, a.Lambda, cmp.Or(a.Window, a.Class), a.Cost)
+			}
+			for _, reason := range d.Dropped {
+				fmt.Fprintln(stdout, "dropped:", reason)
+			}
+		}
+	}
+	return 0
+}
+
+func (rt routerRuntime) runTaskVerb(verb string, c Config, j job, flags map[string]string, stdin io.Reader, stdout, stderr io.Writer, bad func(string) int, fail func(error) int) int {
+	if j.req.prompt == "" {
+		p, err := readStdinPrompt(stdin)
+		if err != nil {
+			return fail(err)
+		}
+		j.req.prompt = p
+	}
+	if j.req.prompt == "" {
+		return bad(verb + " needs a task: give it as words or on stdin")
+	}
+	if err := directive(&j.req); err != nil {
+		return bad(err.Error())
+	}
+	j.req.mode.preview = j.req.mode.preview || flags["--dry-run"] != ""
+	if !j.req.mode.preview {
+		return rt.dispatch(c, j, stdout, stderr)
+	}
+	return rt.runPreview(verb, c, j, flags["--json"] != "", flags["--explain"] != "", stdout, stderr)
+}
+
+// Main runs a router command. A nil quotaInput restricts quota reads to the cache.
+func Main(args []string, stdin io.Reader, stdout, stderr io.Writer, quotaInput func([]string) string) int {
+	return newRouterRuntime(quotaInput).main(args, stdin, stdout, stderr)
+}
+
+func (rt routerRuntime) main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	bad := func(msg string) int {
 		fmt.Fprintf(stderr, "ccmorph: router: %s\nusage: %s\n", msg, Usage)
 		return 2
@@ -156,72 +310,22 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "ccmorph: router:", err)
 		return 1
 	}
-	unexpected := func(v string) int {
-		if strings.HasPrefix(v, "-") {
-			return bad("unknown option '" + v + "'")
-		}
-		return bad("unexpected argument '" + v + "'")
-	}
 	verb := "status"
 	if len(args) > 0 {
 		verb, args = args[0], args[1:]
 	}
 	if verb == "hook" && len(args) == 1 && slices.Contains([]string{"pre", "post", "fail", "stop", "stopfailure"}, args[0]) {
-		return fail(hook(args[0], stdin, stdout))
+		return fail(rt.hook(args[0], stdin, stdout))
 	}
-	var j job
-	task := verb == "task" || verb == "dispatch"
-	j.preview = verb == "task"
-	flags := map[string]string{}
-	var words []string
-	vals := map[string]*string{"--domain": &j.domain, "--tier": &j.tier, "--lang": &j.lang, "--effort": &j.effort, "--ruler": &j.ruler,
-		"--profile": &j.profile, "--model": &j.model, "--family": &j.family, "--cwd": &j.cwd, "--id": &j.id, "--budget": &j.budget}
-	for len(args) > 0 {
-		k := args[0]
-		args = args[1:]
-		switch {
-		case k == "--" && verb == "dispatch":
-			j.args, args = args, nil
-		case !strings.HasPrefix(k, "-"):
-			if !task && (len(words) > 0 || !slices.Contains([]string{"set", "on", "off"}, verb)) {
-				return unexpected(k)
-			}
-			words = append(words, k)
-		case (task || verb == "status") && (k == "--refresh" || k == "--json"),
-			task && (k == "--dry-run" || k == "--no-decider" || k == "--explain"),
-			verb == "set" && (k == "--reserved" || k == "--no-reserved"):
-			flags[k] = "yes"
-		case task && vals[k] != nil, verb == "set" && slices.Contains([]string{"--class", "--classifier", "--benchmarks-url", "--benchmarks-file", "--ruler"}, k):
-			if len(args) == 0 {
-				return bad(k + " needs a value")
-			}
-			v := args[0]
-			if args = args[1:]; strings.HasPrefix(v, "-") {
-				return bad(k + " needs a value, not the option '" + v + "'")
-			}
-			if task {
-				*vals[k] = v
-			} else if k == "--ruler" {
-				id, m, ok := strings.Cut(v, "=")
-				if !ok {
-					return bad("expected KEY=MODEL")
-				}
-				flags["--ruler="+id] = m
-			} else {
-				flags[k] = v
-			}
-		default:
-			return unexpected(k)
-		}
+	j, flags, badMsg := parseMainArgs(verb, args)
+	if badMsg != "" {
+		return bad(badMsg)
 	}
-	j.prompt = strings.Join(words, " ")
-	j.refresh, j.noJudge = flags["--refresh"] != "", flags["--no-decider"] != ""
-	jsonOut := flags["--json"] != ""
 	if verb == "on" || verb == "off" || verb == "set" {
-		if err := configure(verb, j.prompt, flags); err != nil {
+		if err := configure(verb, j.req.prompt, flags); err != nil {
 			return fail(err)
 		}
-		fmt.Fprintf(stdout, "Router %s. %s\n", verb, j.prompt)
+		fmt.Fprintf(stdout, "Router %s. %s\n", verb, j.req.prompt)
 		return 0
 	}
 	c, err := LoadConfig()
@@ -229,56 +333,10 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return fail(err)
 	}
 	if verb == "status" {
-		return fail(status(c, j.refresh, jsonOut, stdout))
+		return fail(rt.status(c, j.req.mode.refresh, flags["--json"] != "", stdout))
 	}
-	if !task {
-		return unexpected(verb)
+	if verb != "task" && verb != "dispatch" {
+		return bad(unexpectedArg(verb))
 	}
-	if j.prompt == "" {
-		if f, ok := stdin.(*os.File); ok && util.IsTerminal(int(f.Fd())) {
-			stdin = strings.NewReader("")
-		}
-		b, err := io.ReadAll(stdin)
-		if err != nil {
-			return fail(err)
-		}
-		j.prompt = strings.TrimSpace(string(b))
-	}
-	if j.prompt == "" {
-		return bad(verb + " needs a task: give it as words or on stdin")
-	}
-	if err := directive(&j.Request); err != nil {
-		return bad(err.Error())
-	}
-	j.preview = j.preview || flags["--dry-run"] != ""
-	if !j.preview {
-		return Dispatch(c, j, stdout, stderr)
-	}
-	if verb == "dispatch" {
-		if _, _, _, _, _, err := prepareJob(j); err != nil {
-			fmt.Fprintln(stderr, err)
-			return 2
-		}
-	}
-	d, err := Resolve(context.Background(), c, &j.Request)
-	if jsonOut {
-		_ = json.NewEncoder(stdout).Encode(d)
-	}
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 3
-	}
-	if !jsonOut {
-		o := d.Pick
-		fmt.Fprintf(stdout, "→ %s · %s · effort %s · %s · %s · λ %.2f (%s)\n", o.Profile, o.Model, o.Effort, strings.TrimSuffix(j.domain+"/"+j.tier, "/"), o.Class, o.Lambda, cmp.Or(o.Window, o.Class))
-		if flags["--explain"] != "" {
-			for _, a := range d.Shortlist {
-				fmt.Fprintf(stdout, "  %s · %s · λ %.2f (%s) · $%.4f\n", a.Profile, a.Model, a.Lambda, cmp.Or(a.Window, a.Class), a.Cost)
-			}
-			for _, reason := range d.Dropped {
-				fmt.Fprintln(stdout, "dropped:", reason)
-			}
-		}
-	}
-	return 0
+	return rt.runTaskVerb(verb, c, j, flags, stdin, stdout, stderr, bad, fail)
 }

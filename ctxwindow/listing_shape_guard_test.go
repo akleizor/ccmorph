@@ -19,7 +19,7 @@ import (
 var dataKeyOwners = map[string]string{
 	"ctxwindow/listing.go ListingShape":     "the shared verdict itself",
 	"agentproxy/edgebody.go slimResult":     "an image block's base64 data in a Remote Control event upload, not a /v1/models listing",
-	"acpbridge/prompt.go flattenContent":    "a document content block's text source.data in an Anthropic /v1/messages request, not a /v1/models listing",
+	"acpbridge/prompt.go flattenDocument":   "a document content block's text source.data in an Anthropic /v1/messages request, not a /v1/models listing",
 	"acpbridge/prompt.go attachBase64Media": "an image or document content block's base64 source.data in an Anthropic /v1/messages request, not a /v1/models listing",
 	"translator/gemini.go geminiImage":      "base64 source.data of a Messages image block, not a model listing",
 	"translator/codec.go imageURL":          "base64 source.data of a Messages image block, not a model listing",

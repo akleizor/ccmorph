@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/akleizor/ccmorph/adapter"
+	"github.com/akleizor/ccmorph/cli/ui"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/router"
 	"github.com/akleizor/ccmorph/util/paths"
@@ -45,7 +46,7 @@ func helpWidth() int {
 	if !isTTY(1) {
 		return 0
 	}
-	_, cols := winsize(1)
+	_, cols := ui.WindowSize(1)
 	if cols < 1 {
 		return 80
 	}
@@ -64,7 +65,7 @@ func wrapWords(text string, width int) []string {
 	}
 	lines, line := []string{}, words[0]
 	for _, word := range words[1:] {
-		if cells(line)+1+cells(word) <= width {
+		if ui.Cells(line)+1+ui.Cells(word) <= width {
 			line += " " + word
 			continue
 		}
@@ -84,11 +85,11 @@ func wrapBody(body string, width int) string {
 	for _, line := range strings.Split(body, "\n") {
 		text := strings.TrimLeft(line, " ")
 		indent := line[:len(line)-len(text)]
-		if cells(line) <= width {
+		if ui.Cells(line) <= width {
 			out = append(out, line)
 			continue
 		}
-		for _, wrapped := range wrapWords(text, width-cells(indent)) {
+		for _, wrapped := range wrapWords(text, width-ui.Cells(indent)) {
 			out = append(out, indent+wrapped)
 		}
 	}
@@ -116,16 +117,16 @@ func helpGrid(w int, label, desc string, width int) {
 	}
 }
 
-func (l *launcher) usage(topic string) int {
-	return l.usageAt(topic, helpWidth())
+func (flow *verbCLI) usage(topic string) int {
+	return flow.usageAt(topic, helpWidth())
 }
 
 // confDirSpelling is the state root as a help page spells a conf file's
 // directory: the root this launcher resolved, cleaned, spelled ~/… under the
 // home directory — so the default root spells itself ~/.config/ccmorph and
 // only a redirected one changes a page.
-func (l *launcher) confDirSpelling() string {
-	return paths.SpelledFromHome(l.dir)
+func (flow *verbCLI) confDirSpelling() string {
+	return paths.SpelledFromHome(flow.env.dir)
 }
 
 // profileTemplate is the profile.conf.example this install holds, spelled for a
@@ -133,11 +134,11 @@ func (l *launcher) confDirSpelling() string {
 // install.sh copies the template to that root on a clone or one-line install;
 // a Homebrew package and a source checkout keep the repository's tree, so it
 // is in share/ there.
-func (l *launcher) profileTemplate() string {
-	if l.libDir == "" {
+func (flow *verbCLI) profileTemplate() string {
+	if flow.env.libDir == "" {
 		return ""
 	}
-	root := filepath.Dir(filepath.Clean(l.libDir))
+	root := filepath.Dir(filepath.Clean(flow.env.libDir))
 	for _, p := range []string{
 		filepath.Join(root, "profile.conf.example"),
 		filepath.Join(root, "share", "profile.conf.example"),
@@ -151,9 +152,9 @@ func (l *launcher) profileTemplate() string {
 
 // templateNote ends the config page: where this install keeps the template that
 // lists every key a conf file may carry (#392).
-func (l *launcher) templateNote() string {
+func (flow *verbCLI) templateNote() string {
 	const lead = "Every key a profile's conf file may carry, including ones no menu offers, is\nlisted with what it does in "
-	if p := l.profileTemplate(); p != "" {
+	if p := flow.profileTemplate(); p != "" {
 		return lead + "this install's template:\n  " + p
 	}
 	return lead + "the template profile.conf.example, which this\ninstall is missing: reinstall ccmorph to restore it."
@@ -161,72 +162,14 @@ func (l *launcher) templateNote() string {
 
 // usageAt prints a help page wrapped to width columns (helpWidth). width 0 is
 // what a pipe receives: the authored lines, unwrapped.
-func (l *launcher) usageAt(topic string, width int) int {
-	help := func(k, t string) { helpGrid(32, k, t, width) }
-	head := func(s string) { fmt.Println("\n" + l.bold + s + l.reset) }
-	switch topic {
-	case "", "all":
-		// `all` is the same page with the rest of the vocabulary below the
-		// everyday groups, not the short page printed again inside it (#365).
-		all := topic == "all"
-		// Every row prints the command's own page synopsis (usageLine), so the
-		// list and the pages cannot drift apart again: GH-730 closed that gap
-		// for the router row, GH-1034 for the rest of the list, whose hand-
-		// copied spellings taught optional profiles as required. run is the one
-		// command shown per use instead: each row is one whole invocation whose
-		// brackets are true for that use, and the three together name every use
-		// a scanner of the list reads.
-		fmt.Println("ccmorph — Claude Code profile switcher")
-		fmt.Println("\nUsage: ccmorph <command> [arguments]")
-		head("Launch:")
-		help("ccmorph run", "Launch the default profile")
-		help("ccmorph run <profile>", "Use a profile for this session")
-		help("ccmorph run -i", "Choose a profile interactively")
-		help(usageLine("hop"), "Switch a running session, from inside Claude; without a profile it names the choices")
-		head("Profiles:")
-		help(usageLine("add"), "Add a profile: sign in with an account or token, or add an API key")
-		help(usageLine("list"), "See profiles and the default")
-		help(usageLine("quota"), "Plan usage and spend of every profile")
-		help(usageLine("use"), "Set the default without launching; no argument shows the current default")
-		help(usageLine("config"), "Change model, effort, or connection")
-		head("Troubleshooting:")
-		help(usageLine("inspect"), "Show effective settings and masking; no secrets")
-		help(usageLine("doctor"), "Check why a profile is not working; doctor check tests one model")
-		if all {
-			head("More commands:")
-			help(usageLine("models"), "List models; subcommands: price, context, probe")
-			help(usageLine("router"), "Spread subagents across profiles; off by default")
-			help(usageLine("serve"), "Serve local profiles over one Anthropic HTTP gateway")
-			help(usageLine("get"), "Read one profile field, or JSON without the stored key or token")
-			help(usageLine("set"), "Save a default; omit value to choose")
-			help(usageLine("login"), "Sign in again: a Claude account in its browser, a provider account in its own, or re-allow a refused API key")
-			help(usageLine("mv"), "Rename a profile")
-			help(usageLine("rm"), "Delete a profile and its private sign-in state")
-			help(usageLine("profile"), "Name the profile a session runs on")
-			help(usageLine("sessions"), "List live ccmorph sessions and their binary versions")
-			help(usageLine("reload"), "Reload one running session in place onto the installed binary")
-			help(usageLine("update"), "Update to the latest version, or to a branch or tag")
-			help(usageLine("uninstall"), "Remove the command; profiles stay")
-			head("Options:")
-			help("--home <dir>", "Use one self-contained root (config, state, claude); same as CCMORPH_HOME")
-		}
-		// The footer ends whichever page this is, once. Where to start is advice
-		// for a reader with no profile yet: one who has any is past it, and the
-		// example name might be a profile they already have (#365).
-		fmt.Println()
-		if len(l.confNames()) == 0 {
-			fmt.Println("Start here: ccmorph add work")
-		}
-		if !all {
-			fmt.Println("More commands: ccmorph help all")
-		}
-		fmt.Println("Command details: ccmorph help <command>")
-		fmt.Println("Version: ccmorph --version")
+func (flow *verbCLI) usageAt(topic string, width int) int {
+	if topic == "" || topic == "all" {
+		flow.printHelpIndex(topic == "all", width)
 		return 0
 	}
 	t, ok := usageTopics[topic]
 	if !ok {
-		l.err("unknown help topic '" + topic + "'. Run: ccmorph help all")
+		flow.env.err("unknown help topic '" + topic + "'. Run: ccmorph help all")
 		return 2
 	}
 	if u := usageLine(topic); width > 0 && len("Usage: "+u) > width {
@@ -246,8 +189,8 @@ func (l *launcher) usageAt(topic string, width int) int {
 			"  More sign-ins: browser and device-code sign-ins use cliproxyapi.",
 			"  Install it: " + adapter.ClipInstallStep() + ", then run: ccmorph add <profile>.",
 		}
-		if list, _ := addProvidersIn(l.dir); len(list) > 0 {
-			for _, group := range providerSignInHelpGroups(l.dir, list) {
+		if list, _ := addProvidersIn(flow.env.dir); len(list) > 0 {
+			for _, group := range providerSignInHelpGroups(flow.env.dir, list) {
 				lines = append(lines, "  "+group)
 			}
 		}
@@ -261,7 +204,7 @@ func (l *launcher) usageAt(topic string, width int) int {
 	// printed after the wrap below, so no terminal width can break it across
 	// lines or collapse the spaces inside it (GH-730).
 	settings := ""
-	if l.dir != "" {
+	if flow.env.dir != "" {
 		if topic == "router" {
 			// The router page names the settings file "router status" names,
 			// joined exactly as the router joins it — filepath.Join over the
@@ -270,17 +213,17 @@ func (l *launcher) usageAt(topic string, width int) int {
 			// the root, "." among them (GH-730).
 			if before, _, found := strings.Cut(body, "\n  ~/.config/ccmorph/router.json"); found {
 				body = before
-				settings = "  " + filepath.Join(filepath.Clean(l.dir), "router.json")
+				settings = "  " + filepath.Join(filepath.Clean(flow.env.dir), "router.json")
 			}
 		} else {
 			// Every other page keeps spelling a root under home ~/… (GH-384).
-			body = strings.ReplaceAll(body, "~/.config/ccmorph/", l.confDirSpelling()+"/")
+			body = strings.ReplaceAll(body, "~/.config/ccmorph/", flow.confDirSpelling()+"/")
 		}
 	}
 	// The template's path is the code's, not the state root's: added after the
 	// conf-dir rewrite, so a redirected root never rewrites it (#392).
 	if topic == "config" {
-		body += "\n\n" + l.templateNote()
+		body += "\n\n" + flow.templateNote()
 	}
 	fmt.Println(wrapBody(body, width))
 	if settings != "" {
@@ -290,6 +233,66 @@ func (l *launcher) usageAt(topic string, width int) int {
 		fmt.Println("\n" + wrapBody(pickerNote, width))
 	}
 	return 0
+}
+
+func (flow *verbCLI) printHelpIndex(all bool, width int) {
+	help := func(k, t string) { helpGrid(32, k, t, width) }
+	head := func(s string) { fmt.Println("\n" + flow.env.colors.bold + s + flow.env.colors.reset) }
+	// `all` is the same page with the rest of the vocabulary below the
+	// everyday groups, not the short page printed again inside it (#365).
+	// Every row prints the command's own page synopsis (usageLine), so the
+	// list and the pages cannot drift apart again: GH-730 closed that gap
+	// for the router row, GH-1034 for the rest of the list, whose hand-
+	// copied spellings taught optional profiles as required. run is the one
+	// command shown per use instead: each row is one whole invocation whose
+	// brackets are true for that use, and the three together name every use
+	// a scanner of the list reads.
+	fmt.Println("ccmorph — Claude Code profile switcher")
+	fmt.Println("\nUsage: ccmorph <command> [arguments]")
+	head("Launch:")
+	help("ccmorph run", "Launch the default profile")
+	help("ccmorph run <profile>", "Use a profile for this session")
+	help("ccmorph run -i", "Choose a profile interactively")
+	help(usageLine("hop"), "Switch a running session, from inside Claude; without a profile it names the choices")
+	head("Profiles:")
+	help(usageLine("add"), "Add a profile: sign in with an account or token, or add an API key")
+	help(usageLine("list"), "See profiles and the default")
+	help(usageLine("quota"), "Plan usage and spend of every profile")
+	help(usageLine("use"), "Set the default without launching; no argument shows the current default")
+	help(usageLine("config"), "Change model, effort, or connection")
+	head("Troubleshooting:")
+	help(usageLine("inspect"), "Show effective settings and masking; no secrets")
+	help(usageLine("doctor"), "Check why a profile is not working; doctor check tests one model")
+	if all {
+		head("More commands:")
+		help(usageLine("models"), "List models; subcommands: price, context, probe")
+		help(usageLine("router"), "Spread subagents across profiles; off by default")
+		help(usageLine("serve"), "Serve local profiles over one Anthropic HTTP gateway")
+		help(usageLine("get"), "Read one profile field, or JSON without the stored key or token")
+		help(usageLine("set"), "Save a default; omit value to choose")
+		help(usageLine("login"), "Sign in again: a Claude account in its browser, a provider account in its own, or re-allow a refused API key")
+		help(usageLine("mv"), "Rename a profile")
+		help(usageLine("rm"), "Delete a profile and its private sign-in state")
+		help(usageLine("profile"), "Name the profile a session runs on")
+		help(usageLine("sessions"), "List live ccmorph sessions and their binary versions")
+		help(usageLine("reload"), "Reload one running session in place onto the installed binary")
+		help(usageLine("update"), "Update to the latest version, or to a branch or tag")
+		help(usageLine("uninstall"), "Remove the command; profiles stay")
+		head("Options:")
+		help("--home <dir>", "Use one self-contained root (config, state, claude); same as CCMORPH_HOME")
+	}
+	// The footer ends whichever page this is, once. Where to start is advice
+	// for a reader with no profile yet: one who has any is past it, and the
+	// example name might be a profile they already have (#365).
+	fmt.Println()
+	if len(flow.env.profiles.confNames()) == 0 {
+		fmt.Println("Start here: ccmorph add work")
+	}
+	if !all {
+		fmt.Println("More commands: ccmorph help all")
+	}
+	fmt.Println("Command details: ccmorph help <command>")
+	fmt.Println("Version: ccmorph --version")
 }
 
 // pickerNote teaches a picker's keys. It ends only the pages whose command can
@@ -438,7 +441,7 @@ Subcommands:
 	"get": {"", `Read the default model or effort level that new sessions use; nothing changes.
 Omit the profile or the setting to choose it in a picker.
 The value is printed to stdout; name both in scripts.
-Effort: ` + strings.Join(profile.Efforts, ", ") + `. Available models come from the profile.
+Effort: ` + strings.Join(profile.Efforts(), ", ") + `. Available models come from the profile.
 base_url prints the endpoint; api_key prints the key or token (a secret).
 --json prints one object with profile, type, base_url, model, effort and
 tiers; it never carries the stored key or token.
@@ -463,7 +466,7 @@ With the profile omitted, a leading model or effort is the setting and the
 profile is chosen: one saved profile is selected, more open its picker.
 A profile named model or effort stays reachable by naming both words,
 the profile first: set model effort high.
-Effort: ` + strings.Join(profile.Efforts, ", ") + `. Available models come from the profile.`},
+Effort: ` + strings.Join(profile.Efforts(), ", ") + `. Available models come from the profile.`},
 	"login": {"ccmorph login [profile|-i]", `Sign in again: a Claude account profile with its browser login, a
 provider-backed profile with its own, or let Claude Code use an API-key
 profile's key again after it was refused. To replace an API key or token

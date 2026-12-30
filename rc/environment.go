@@ -11,19 +11,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/proc"
+	"github.com/akleizor/ccmorph/util/wire"
 )
-
-// ProxyEnvKeys returns the caller proxy environment keys stripped from RC
-// sessions (whose only proxy is the edge proxy) while preserved for adapter
-// launches.
-func ProxyEnvKeys() []string {
-	return []string{
-		"HTTP_PROXY", "http_proxy",
-		"HTTPS_PROXY", "https_proxy",
-		"ALL_PROXY", "all_proxy",
-	}
-}
 
 // RouteEnvKeys returns the behavioral endpoint flags carried from a route
 // profile into an RC session and exported via CCMORPH_EDGE_ROUTE_ENV so nested
@@ -45,8 +37,9 @@ const AdapterModelCapabilities = "-mid_conv_system,-mid_conv_tool_change,-per_tu
 // by RC sessions: each modelid tier env key plus ANTHROPIC_SMALL_FAST_MODEL
 // and CLAUDE_CODE_SUBAGENT_MODEL.
 func ModelEnvKeys() []string {
-	keys := make([]string, 0, len(modelid.TierWords)+2)
-	for _, tier := range modelid.TierWords {
+	words := modelid.TierWords()
+	keys := make([]string, 0, len(words)+2)
+	for _, tier := range words {
 		keys = append(keys, modelid.TierEnvKey(tier))
 	}
 	keys = append(keys, "ANTHROPIC_SMALL_FAST_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL")
@@ -54,15 +47,7 @@ func ModelEnvKeys() []string {
 }
 
 func isModelEnvKey(key string) bool {
-	if key == "ANTHROPIC_SMALL_FAST_MODEL" || key == "CLAUDE_CODE_SUBAGENT_MODEL" {
-		return true
-	}
-	for _, tier := range modelid.TierWords {
-		if key == modelid.TierEnvKey(tier) {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(ModelEnvKeys(), key)
 }
 
 func isRouteEnvKey(key string) bool {
@@ -70,25 +55,7 @@ func isRouteEnvKey(key string) bool {
 }
 
 func isProxyEnvKey(key string) bool {
-	return slices.Contains(ProxyEnvKeys(), key)
-}
-
-func isEnvIdent(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		isAlpha := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
-		isDigit := c >= '0' && c <= '9'
-		if i == 0 && !isAlpha {
-			return false
-		}
-		if !isAlpha && !isDigit {
-			return false
-		}
-	}
-	return true
+	return slices.Contains(profile.ProxyEnv(), key)
 }
 
 // CoreResult holds the captured output of one ccmorph-core invocation.
@@ -109,6 +76,7 @@ func defaultCoreRunner(ctx context.Context, corePath, argv0 string, args []strin
 		cmd.Args = append([]string{argv0}, args...)
 	}
 	cmd.Stdin = nil
+	proc.IsolateGracefulCmd(cmd, 3*time.Second)
 	if env != nil {
 		cmd.Env = env
 	}
@@ -116,6 +84,9 @@ func defaultCoreRunner(ctx context.Context, corePath, argv0 string, args []strin
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
+	if cmd.Process != nil {
+		proc.DrainGroup(cmd.Process.Pid, 0)
+	}
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
@@ -147,11 +118,10 @@ type profileJSONEntry struct {
 // It owns scoped caches (strip-env keys, profile JSON snapshots, and route
 // tier memos) with no package-level mutable globals.
 type EnvSession struct {
-	CorePath  string
-	StateRoot string
-	BaseEnv   []string
-	Runner    CoreRunner
-	Log       func(string)
+	CorePath string
+	BaseEnv  []string
+	Runner   CoreRunner
+	Log      func(string)
 
 	stripKeys      []string
 	stripLoaded    bool
@@ -162,16 +132,13 @@ type EnvSession struct {
 	unreadRoutes   map[string]bool
 }
 
-// NewEnvSession creates an EnvSession bound to rt's resolved CorePath and
-// StateRoot. A nil Runtime produces an unconfigured session suitable for tests
+// NewEnvSession creates an EnvSession bound to rt's resolved CorePath.
+// A nil Runtime produces an unconfigured session suitable for tests
 // that inject CorePath/Runner directly.
 func NewEnvSession(rt *Runtime) *EnvSession {
-	s := &EnvSession{}
+	s := &EnvSession{Runner: defaultCoreRunner}
 	if rt != nil {
 		s.CorePath = rt.CorePath
-		if rt.StateRoot != nil {
-			s.StateRoot = rt.StateRoot()
-		}
 	}
 	return s
 }
@@ -210,26 +177,26 @@ func (s *EnvSession) runCore(ctx context.Context, timeout time.Duration, argv0 s
 
 // StripEnv returns ccmorph's backend/credential key list (read once per
 // EnvSession from `ccmorph _backend_env` with CCMORPH_DOCTOR_READONLY=1 so
-// profile/envkeys.go remains the sole owner) plus ProxyEnvKeys.
+// profile/envkeys.go remains the sole owner) plus the proxy URL keys.
 func (s *EnvSession) StripEnv(ctx context.Context) ([]string, error) {
 	if s.stripLoaded {
 		return slices.Clone(s.stripKeys), nil
 	}
-	env := setEnvSliceKey(s.baseEnvSlice(), "CCMORPH_DOCTOR_READONLY", "1")
+	env := wire.WithEnvVar(s.baseEnvSlice(), "CCMORPH_DOCTOR_READONLY", "1")
 	res, err := s.runCore(ctx, 90*time.Second, "ccmorph", []string{"_backend_env", ""}, env)
 	if err != nil {
 		return nil, fmt.Errorf("ccmorph _backend_env failed: %w", err)
 	}
 	var names []string
 	for _, tok := range strings.Fields(res.Stdout) {
-		if isEnvIdent(tok) {
+		if wire.IsEnvName(tok) {
 			names = append(names, tok)
 		}
 	}
 	if res.ExitCode != 0 || len(names) == 0 {
 		return nil, fmt.Errorf("ccmorph _backend_env failed: %s", strings.TrimSpace(res.Stderr))
 	}
-	names = append(names, ProxyEnvKeys()...)
+	names = append(names, profile.ProxyEnv()...)
 	s.stripKeys = names
 	s.stripLoaded = true
 	return slices.Clone(names), nil
@@ -269,7 +236,7 @@ func (s *EnvSession) ResolveRoute(ctx context.Context, profileName string) (map[
 }
 
 // AdapterEnv filters base by removing backend/credential keys from StripEnv
-// while preserving ProxyEnvKeys so the adapter dials through the caller's proxy.
+// while preserving proxy URL keys so the adapter dials through the caller's proxy.
 func (s *EnvSession) AdapterEnv(ctx context.Context, base map[string]string) (map[string]string, error) {
 	strip, err := s.StripEnv(ctx)
 	if err != nil {
@@ -279,7 +246,7 @@ func (s *EnvSession) AdapterEnv(ctx context.Context, base map[string]string) (ma
 }
 
 // BuildAdapterEnv is the pure filter behind AdapterEnv: removes keys in
-// stripKeys unless the key is in ProxyEnvKeys.
+// stripKeys unless the key is a proxy URL key.
 func BuildAdapterEnv(base map[string]string, stripKeys []string) map[string]string {
 	stripSet := make(map[string]struct{}, len(stripKeys))
 	for _, k := range stripKeys {
@@ -390,26 +357,6 @@ func setDefaultEnv(env map[string]string, key, value string) {
 	if _, exists := env[key]; !exists {
 		env[key] = value
 	}
-}
-
-func setEnvSliceKey(env []string, key, value string) []string {
-	prefix := key + "="
-	out := make([]string, 0, len(env)+1)
-	replaced := false
-	for _, entry := range env {
-		if strings.HasPrefix(entry, prefix) {
-			if !replaced {
-				out = append(out, prefix+value)
-				replaced = true
-			}
-			continue
-		}
-		out = append(out, entry)
-	}
-	if !replaced {
-		out = append(out, prefix+value)
-	}
-	return out
 }
 
 func envMapToSlice(env map[string]string) []string {

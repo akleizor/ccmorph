@@ -24,7 +24,8 @@ import (
 
 	"github.com/akleizor/ccmorph/agentproxy"
 	"github.com/akleizor/ccmorph/profile"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/daemonclient"
+	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
@@ -33,24 +34,21 @@ const (
 	edgeReadyTimeout   = 20 * time.Second
 	edgeHealthInterval = 15 * time.Second
 	edgeDialTimeout    = 5 * time.Second
-	proxyStopGrace     = 5 * time.Second
+	proxyStopGrace     = 3 * time.Second // leave time to kill and reap before hostGrace expires
 	handoffTimeout     = 5 * time.Second // the proxy looks for handoffs every 500ms
 	startupPoll        = 100 * time.Millisecond
 )
 
-func nativeRuntime(stdout, stderr io.Writer) (*Runtime, error) {
+func nativeRuntime(coreVersion string, stderr io.Writer) (*Runtime, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return nil, err
 	}
-	rt, err := NewRuntime(exe, stdout, stderr)
+	rt, err := NewRuntime(exe, stderr)
 	if err != nil {
 		return nil, err
 	}
-	// ResolveInstall's defaults are relative to the legacy add-on. Native
-	// entrypoints already run inside the core, including when invoked by link.
-	rt.CorePath = exe
-	rt.ResolvedCore = (InstallPaths{CorePath: exe}).ResolvedCore()
+	rt.CoreVersion = coreVersion
 	return rt, nil
 }
 
@@ -83,86 +81,33 @@ func raiseNofile() error {
 	return nil
 }
 
-// Main runs the native ccmorph-rc entrypoint. On a successful host launch it
-// replaces itself with Claude, preserving the PID that owns the private edge.
-func Main(argv []string, stdout, stderr io.Writer) int {
-	if len(argv) >= 1 && (argv[0] == "--print-strip-env" || argv[0] == "--print-session-env" || argv[0] == "--print-route-env") {
-		rt, err := nativeRuntime(stdout, stderr)
-		if err != nil {
-			fmt.Fprintln(stderr, "ccmorph-rc:", err)
-			return RefusalExitCode
-		}
-		env := NewEnvSession(rt)
-		ctx := context.Background()
-		switch argv[0] {
-		case "--print-strip-env":
-			names, err := env.StripEnv(ctx)
-			if err != nil {
-				fmt.Fprintln(stderr, "ccmorph-rc:", err)
-				return RefusalExitCode
-			}
-			for _, n := range names {
-				fmt.Fprintln(stdout, n)
-			}
-			return 0
-		case "--print-route-env":
-			if len(argv) != 2 {
-				fmt.Fprintln(stderr, "ccmorph-rc: --print-route-env requires <route>")
-				return RefusalExitCode
-			}
-			routeEnv, err := env.ResolveRoute(ctx, argv[1])
-			if err != nil {
-				fmt.Fprintln(stderr, "ccmorph-rc:", err)
-				return RefusalExitCode
-			}
-			b, _ := json.Marshal(routeEnv)
-			fmt.Fprintln(stdout, string(b))
-			return 0
-		case "--print-session-env":
-			var routeEnv map[string]string
-			if len(argv) == 2 && strings.HasPrefix(argv[1], "{") {
-				if err := json.Unmarshal([]byte(argv[1]), &routeEnv); err != nil {
-					fmt.Fprintln(stderr, "ccmorph-rc:", err)
-					return RefusalExitCode
-				}
-			} else if len(argv) == 2 {
-				routeEnv, err = env.ResolveRoute(ctx, argv[1])
-				if err != nil {
-					fmt.Fprintln(stderr, "ccmorph-rc:", err)
-					return RefusalExitCode
-				}
-			} else {
-				fmt.Fprintln(stderr, "ccmorph-rc: --print-session-env requires <route|json>")
-				return RefusalExitCode
-			}
-			out, err := env.SessionEnv(ctx, envMap(env.baseEnvSlice()), routeEnv, false, nil)
-			if err != nil {
-				fmt.Fprintln(stderr, "ccmorph-rc:", err)
-				return RefusalExitCode
-			}
-			b, _ := json.Marshal(out)
-			fmt.Fprintln(stdout, string(b))
-			return 0
+func launcherSignalContext() (context.Context, context.CancelFunc) {
+	var signals []os.Signal
+	// Always subscribe to INT and TERM; leave other inherited ignores in place.
+	for _, sig := range proc.TermSignals() {
+		if sig == syscall.SIGINT || sig == syscall.SIGTERM || !signal.Ignored(sig) {
+			signals = append(signals, sig)
 		}
 	}
+	return signal.NotifyContext(context.Background(), signals...)
+}
+
+// Main runs the native ccmorph-rc entrypoint. On a successful host launch it
+// replaces itself with Claude, preserving the PID that owns the private edge.
+func Main(argv []string, coreVersion string, stdout, stderr io.Writer) int {
+	paths.AnchorRootEnv()
+	ctx, stop := launcherSignalContext()
+	defer stop()
 	args, err := ParseLauncherArgs(argv)
 	if err != nil {
 		return rcArgError(err, stdout, stderr)
 	}
-	rt, err := nativeRuntime(stdout, stderr)
+	rt, err := nativeRuntime(coreVersion, stderr)
 	if err != nil {
 		fmt.Fprintln(stderr, "ccmorph-rc:", err)
 		return RefusalExitCode
 	}
-	signals := []os.Signal{syscall.SIGTERM, syscall.SIGINT}
-	for _, sig := range []os.Signal{syscall.SIGHUP, syscall.SIGQUIT} {
-		if !signal.Ignored(sig) {
-			signals = append(signals, sig)
-		}
-	}
-	ctx, stop := signal.NotifyContext(context.Background(), signals...)
-	defer stop()
-	code, err := (&launcherSession{rt: rt, env: NewEnvSession(rt), bridge: newLogicalPath(rt.EdgesRoot()).parent().String()}).run(ctx, args)
+	code, err := (&launcherSession{rt: rt, env: NewEnvSession(rt), bridge: agentproxy.BridgeDir(rt.StateRoot())}).run(ctx, args)
 	if err != nil {
 		fmt.Fprintln(rt.Stderr, "ccmorph-rc:", err)
 		return RefusalExitCode
@@ -219,7 +164,7 @@ func (s *launcherSession) run(ctx context.Context, args LauncherArgs) (int, erro
 	args.RouteModels = args.RouteModels || p.Type == "provider"
 	overrides := ParseTierOverrides(args.Tiers)
 	if args.Edge {
-		// Keep the fixed port across restarts, including a rollback to Python.
+		// Keep the edge port stable and predictable across restarts.
 		port := 47100 + int(crc32.ChecksumIEEE([]byte(args.Route))%800)
 		return 0, s.serveEdge(ctx, args, overrides, port)
 	}
@@ -317,7 +262,7 @@ func (s *launcherSession) serveEdge(ctx context.Context, args LauncherArgs, over
 	}
 	defer proxy.stop()
 	port = edge.Port.Value
-	path := newLogicalPath(s.rt.EdgesRoot()).join(agentproxy.EdgeName(args.Route) + ".json").String()
+	path := agentproxy.EdgeRecordPath(s.rt.EdgesRoot(), args.Route)
 	if err := WriteStateRecord(path, edge, AtomicWriteOptions{MkdirMode: PrivateDirMode, Guard: ctx.Err}); err != nil {
 		return err
 	}
@@ -411,9 +356,12 @@ func (s *launcherSession) ownEdge(ctx context.Context, args LauncherArgs, overri
 		// Gateway routes lease the adapter from the single ccmorph daemon.
 		// Prewarm the lease so the detached edge-proxy acquires it quickly;
 		// the edge process itself holds the lease while it runs.
-		lease, ok := util.AcquireDaemonLease(s.rt.CorePath, s.rt.StateRoot(), filepath.Join(s.rt.StateRoot(), "profiles"), args.Route, p.Model, "subagent", os.Getpid(), s.rt.Stderr)
+		lease, ok := daemonclient.AcquireDaemonLeaseContext(ctx, s.rt.CorePath, s.rt.CoreVersion, s.rt.StateRoot(), filepath.Join(s.rt.StateRoot(), "profiles"), args.Route, p.Model, daemonclient.RoleSubagent, os.Getpid(), s.rt.Stderr)
 		if !ok {
-			return EdgeRecord{}, nil, fmt.Errorf("route profile %q: adapter did not start (see %s)", args.Route, util.DaemonLogPath(s.rt.StateRoot()))
+			if err := ctx.Err(); err != nil {
+				return EdgeRecord{}, nil, err
+			}
+			return EdgeRecord{}, nil, fmt.Errorf("route profile %q: adapter did not start (see %s)", args.Route, daemonclient.DaemonLogPath(s.rt.StateRoot()))
 		}
 		defer lease.Close()
 	}
@@ -421,7 +369,7 @@ func (s *launcherSession) ownEdge(ctx context.Context, args LauncherArgs, overri
 	if err := os.MkdirAll(s.bridge, PrivateDirMode); err != nil {
 		return EdgeRecord{}, nil, err
 	}
-	if err := s.sweepOrphans(); err != nil {
+	if err := s.sweepOrphans(ctx); err != nil {
 		return EdgeRecord{}, nil, err
 	}
 	started, _ := agentproxy.ProcStarted(os.Getpid())
@@ -443,14 +391,14 @@ func (s *launcherSession) ownEdge(ctx context.Context, args LauncherArgs, overri
 // direct-route edge can still take a daemon-backed handoff later. Only
 // leaseRoute selects whether the edge leases its initial upstream at startup.
 func (s *launcherSession) edgeDaemonEnv(proxyEnv map[string]string, model string, leaseRoute bool) {
-	proxyEnv["RC_DAEMON_CORE"] = s.rt.CorePath
-	proxyEnv["RC_DAEMON_STATE"] = s.rt.StateRoot()
-	proxyEnv["RC_DAEMON_PROFILES"] = filepath.Join(s.rt.StateRoot(), "profiles")
-	proxyEnv["RC_ROUTE_MODEL"] = model
+	proxyEnv[agentproxy.EdgeEnvDaemonCore] = s.rt.CorePath
+	proxyEnv[agentproxy.EdgeEnvDaemonState] = s.rt.StateRoot()
+	proxyEnv[agentproxy.EdgeEnvDaemonProfiles] = filepath.Join(s.rt.StateRoot(), "profiles")
+	proxyEnv[agentproxy.EdgeEnvRouteModel] = model
 	if leaseRoute {
-		proxyEnv["RC_DAEMON_LEASE"] = "1"
+		proxyEnv[agentproxy.EdgeEnvDaemonLease] = agentproxy.EdgeDaemonLeaseEnabled
 	} else {
-		delete(proxyEnv, "RC_DAEMON_LEASE")
+		delete(proxyEnv, agentproxy.EdgeEnvDaemonLease)
 	}
 }
 
@@ -472,21 +420,94 @@ func (s *launcherSession) resolveEndpoint(ctx context.Context, route string, own
 	return routeEnv, key, nil
 }
 
+type proxyReadyExpect struct {
+	agentproxy.EdgeReadinessExpect
+	ca      string
+	keyFile string
+}
+
+func writeTempKeyFile(dir, pattern, key string) (string, error) {
+	f, err := os.CreateTemp(dir, pattern)
+	if err != nil {
+		return "", err
+	}
+	_, writeErr := io.WriteString(f, key)
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		_ = os.Remove(f.Name())
+		return "", err
+	}
+	return f.Name(), nil
+}
+
+func (s *launcherSession) configureProxyEnv(env map[string]string, args LauncherArgs, pid int, started, upstream, keyPath string, tiers, models map[string]string) bool {
+	t, _ := json.Marshal(tiers)
+	m, _ := json.Marshal(models)
+	daemonMode := env[agentproxy.EdgeEnvDaemonLease] == agentproxy.EdgeDaemonLeaseEnabled
+	if daemonMode {
+		delete(env, agentproxy.EdgeEnvUpstream)
+	} else {
+		env[agentproxy.EdgeEnvUpstream] = upstream
+	}
+	env[agentproxy.EdgeEnvKeyFile] = keyPath
+	env[agentproxy.EdgeEnvParentPID], env[agentproxy.EdgeEnvParentStarted] = strconv.Itoa(pid), started
+	env[agentproxy.EdgeEnvTiers], env[agentproxy.EdgeEnvModelMap] = string(t), string(m)
+	env[agentproxy.EdgeEnvInference], env[agentproxy.EdgeEnvRouteProfile] = agentproxy.InferencePath(s.bridge), args.Route
+	delete(env, agentproxy.EdgeEnvLog)
+	if args.Debug {
+		env[agentproxy.EdgeEnvLog] = filepath.Join(s.bridge, "debug.log")
+	}
+	return daemonMode
+}
+
+func waitProxyReady(ctx context.Context, child *edgeProcess, readyPath string, want proxyReadyExpect) (int, string, error) {
+	wait, cancel := context.WithTimeout(ctx, edgeReadyTimeout)
+	defer cancel()
+	actualPort := want.Port
+	resolvedUpstream := want.Upstream
+	err := pollUntil(wait, child.done, func() (bool, error) {
+		b, _ := ReadRecordBytes(readyPath, MaxRecordBytes)
+		gotPort, gotUpstream, complete, err := agentproxy.ParseEdgeReadiness(b, want.EdgeReadinessExpect)
+		if !complete || err != nil {
+			return false, err
+		}
+		if !tcpAnswers(wait, loopback(gotPort), time.Second) {
+			return false, nil
+		}
+		if _, err := os.Stat(want.ca); err != nil {
+			return false, fmt.Errorf("proxy CA: %w", err)
+		}
+		if _, err := os.Stat(want.keyFile); !errors.Is(err, os.ErrNotExist) {
+			return false, errors.New("proxy did not consume the route key")
+		}
+		actualPort, resolvedUpstream = gotPort, gotUpstream
+		return true, nil
+	})
+	return actualPort, resolvedUpstream, err
+}
+
 func (s *launcherSession) startProxy(ctx context.Context, args LauncherArgs, port int, upstream, key, started string, env, tiers, models map[string]string) (rec EdgeRecord, proxy *edgeProcess, err error) {
 	if err := ctx.Err(); err != nil {
 		return rec, nil, err
 	}
+	core, err := exec.LookPath(s.rt.CorePath)
+	if err != nil {
+		return rec, nil, fmt.Errorf("proxy binary: %w", err)
+	}
+	info, err := os.Stat(core)
+	if err != nil {
+		return rec, nil, fmt.Errorf("proxy binary: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return rec, nil, fmt.Errorf("proxy binary %q is not a regular file", core)
+	}
 	pid := os.Getpid()
-	keyFile, err := os.CreateTemp(s.bridge, fmt.Sprintf("route-key.%d.%s.*", pid, agentproxy.StartTag(started)))
+	tag := agentproxy.StartTag(started)
+	keyPath, err := writeTempKeyFile(s.bridge, agentproxy.RouteKeyTempPattern(pid, tag), key)
 	if err != nil {
 		return rec, nil, err
 	}
-	defer os.Remove(keyFile.Name())
-	_, writeErr := io.WriteString(keyFile, key)
-	if err := errors.Join(writeErr, keyFile.Close()); err != nil {
-		return rec, nil, err
-	}
-	ready, err := os.CreateTemp(s.bridge, fmt.Sprintf("proxy-ready.%d.%s.*", pid, agentproxy.StartTag(started)))
+	defer os.Remove(keyPath)
+	ready, err := os.CreateTemp(s.bridge, agentproxy.ProxyReadyTempPattern(pid, tag))
 	if err != nil {
 		return rec, nil, err
 	}
@@ -495,30 +516,15 @@ func (s *launcherSession) startProxy(ctx context.Context, args LauncherArgs, por
 	if err := os.MkdirAll(s.rt.LogRoot(), PrivateDirMode); err != nil {
 		return rec, nil, err
 	}
-	log, err := os.OpenFile(newLogicalPath(s.rt.LogRoot()).join("proxy-"+agentproxy.EdgeName(args.Route)+".log").String(), os.O_CREATE|os.O_APPEND|os.O_WRONLY, PrivateFileMode)
+	log, err := paths.OpenRegularFile(filepath.Join(s.rt.LogRoot(), "proxy-"+agentproxy.EdgeName(args.Route)+".log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, PrivateFileMode)
 	if err != nil {
 		return rec, nil, err
 	}
 	defer log.Close()
-	caDir := newLogicalPath(s.bridge).join("edge-ca")
-	ca := caDir.join("ca.pem").String()
-	t, _ := json.Marshal(tiers)
-	m, _ := json.Marshal(models)
-	daemonMode := env["RC_DAEMON_LEASE"] == "1"
-	if daemonMode {
-		delete(env, "RC_UPSTREAM")
-	} else {
-		env["RC_UPSTREAM"] = upstream
-	}
-	env["RC_KEY_FILE"] = keyFile.Name()
-	env["RC_PARENT_PID"], env["RC_PARENT_STARTED"] = strconv.Itoa(pid), started
-	env["RC_TIERS"], env["RC_MODEL_MAP"] = string(t), string(m)
-	env["RC_INFERENCE"], env["RC_ROUTE_PROFILE"] = InferencePath(s.bridge), args.Route
-	delete(env, "RC_LOG")
-	if args.Debug {
-		env["RC_LOG"] = newLogicalPath(s.bridge).join("debug.log").String()
-	}
-	cmd := exec.Command(s.rt.CorePath, "edge-proxy", "--listen", loopback(port), "--ca-dir", caDir.String())
+	ca := agentproxy.BridgeCAPath(s.bridge)
+	caDir := filepath.Dir(ca)
+	daemonMode := s.configureProxyEnv(env, args, pid, started, upstream, keyPath, tiers, models)
+	cmd := exec.Command(core, "edge-proxy", "--listen", loopback(port), "--ca-dir", caDir)
 	cmd.Env, cmd.Stdout, cmd.Stderr = envMapToSlice(env), ready, log
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
@@ -528,52 +534,18 @@ func (s *launcherSession) startProxy(ctx context.Context, args LauncherArgs, por
 	go func() { _ = cmd.Wait(); close(child.done) }()
 	defer func() {
 		if err != nil {
-			_ = os.Remove(keyFile.Name())
+			_ = os.Remove(keyPath)
 			child.stop()
 		}
 	}()
-	wait, cancel := context.WithTimeout(ctx, edgeReadyTimeout)
-	defer cancel()
-	resolvedUpstream := upstream
-	err = pollUntil(wait, child.done, func() (bool, error) {
-		b, _ := ReadRecordBytes(ready.Name(), MaxRecordBytes)
-		line, rest, ok := strings.Cut(string(b), "\n")
-		if !ok {
-			return false, nil
-		}
-		var childPID, actualPort int
-		if n, _ := fmt.Sscanf(line, "READY pid=%d port=%d", &childPID, &actualPort); n != 2 ||
-			childPID != cmd.Process.Pid || actualPort < 1 || actualPort > 65535 || (port != 0 && port != actualPort) {
-			return false, errors.New("proxy gave an invalid readiness line")
-		}
-		if daemonMode {
-			upLine, _, ok := strings.Cut(rest, "\n")
-			if !ok {
-				return false, nil
-			}
-			got, isUp := strings.CutPrefix(upLine, "UPSTREAM ")
-			u, err := url.Parse(got)
-			if !isUp || err != nil || u.Host == "" {
-				return false, errors.New("proxy gave an invalid upstream line")
-			}
-			resolvedUpstream = got
-		}
-		if !tcpAnswers(wait, loopback(actualPort), time.Second) {
-			return false, nil
-		}
-		if _, err := os.Stat(ca); err != nil {
-			return false, fmt.Errorf("proxy CA: %w", err)
-		}
-		if _, err := os.Stat(keyFile.Name()); !errors.Is(err, os.ErrNotExist) {
-			return false, errors.New("proxy did not consume the route key")
-		}
-		port = actualPort
-		return true, nil
+	actualPort, resolvedUpstream, err := waitProxyReady(ctx, child, ready.Name(), proxyReadyExpect{
+		EdgeReadinessExpect: agentproxy.EdgeReadinessExpect{PID: cmd.Process.Pid, Port: port, DaemonMode: daemonMode, Upstream: upstream},
+		ca:                  ca, keyFile: keyPath,
 	})
 	if err != nil {
 		return rec, nil, fmt.Errorf("proxy startup: %w (see %s)", err, log.Name())
 	}
-	return EdgeRecord{PID: Some(pid), Port: Some(port), CA: Some(ca), Upstream: Some(resolvedUpstream),
+	return EdgeRecord{PID: Some(pid), Port: Some(actualPort), CA: Some(ca), Upstream: Some(resolvedUpstream),
 		Route: Some(args.Route), Tiers: Some(TierMap(tiers)), ModelMap: Some(ModelMap(models))}, child, nil
 }
 
@@ -601,8 +573,8 @@ func pollUntil(ctx context.Context, childDone <-chan struct{}, ready func() (boo
 	}
 }
 
-func (s *launcherSession) sweepOrphans() error {
-	unlock, err := SwitchLock(s.bridge)
+func (s *launcherSession) sweepOrphans(ctx context.Context) error {
+	unlock, err := SwitchLock(ctx, s.bridge)
 	if err != nil {
 		return err
 	}
@@ -612,79 +584,220 @@ func (s *launcherSession) sweepOrphans() error {
 		return err
 	}
 	for _, e := range entries {
-		name := e.Name()
-		path := newLogicalPath(s.bridge).join(name).String()
-		if strings.HasPrefix(name, "switch-") && strings.HasSuffix(name, ".tmp") && !e.IsDir() {
-			// Under SwitchLock no switch is mid-stage, so any switch-*.tmp is a crashed key orphan.
-			_ = os.Remove(path)
-			continue
+		s.sweepBridgeEntry(e)
+	}
+	return nil
+}
+
+func (s *launcherSession) sweepBridgeEntry(e os.DirEntry) {
+	name := e.Name()
+	path := filepath.Join(s.bridge, name)
+	if agentproxy.IsSwitchTempFile(name) && !e.IsDir() {
+		// Under SwitchLock no switch is mid-stage, so any switch-*.tmp is a crashed key orphan.
+		_ = os.Remove(path)
+		return
+	}
+	if _, ok := agentproxy.SwitchProfile(name); ok {
+		sweepStaleSwitchJSON(path)
+		return
+	}
+	sweepPIDArtifact(e, path)
+}
+
+func sweepStaleSwitchJSON(path string) {
+	b, err := ReadRecordBytes(path, MaxRecordBytes)
+	if err != nil {
+		return
+	}
+	rec, decodeErr := DecodeHandoffRecord(b)
+	pid := rec.Edge.Value
+	if now, ok := agentproxy.ProcStarted(pid); decodeErr != nil || pid <= 0 || proc.Probe(pid) == proc.Gone || (ok && now != rec.EdgeStarted.Value) {
+		_ = os.Remove(path)
+	}
+}
+
+func sweepPIDArtifact(e os.DirEntry, path string) {
+	pid, tag := agentproxy.ParsePIDArtifact(e.Name())
+	if pid == 0 || e.IsDir() {
+		return
+	}
+	if pidArtifactGone(pid, tag) {
+		_ = os.Remove(path)
+	}
+}
+
+func pidArtifactGone(pid int, tag string) bool {
+	gone := proc.Probe(pid) == proc.Gone
+	if tag != "" {
+		if now, ok := agentproxy.ProcStarted(pid); ok {
+			return agentproxy.StartTag(now) != tag
 		}
-		if strings.HasPrefix(name, "switch-") && strings.HasSuffix(name, ".json") {
-			b, err := ReadRecordBytes(path, MaxRecordBytes)
-			if err != nil {
-				continue
-			}
-			rec, decodeErr := DecodeHandoffRecord(b)
-			pid := rec.Edge.Value
-			if now, ok := agentproxy.ProcStarted(pid); decodeErr != nil || pid <= 0 || proc.Probe(pid) == proc.Gone || (ok && now != rec.EdgeStarted.Value) {
-				_ = os.Remove(path)
-			}
-			continue
+	}
+	return gone
+}
+
+type switchHandoffs struct {
+	publish []func() error
+	cleanup []func()
+	owner   int
+	started string
+}
+
+func (h switchHandoffs) close() {
+	for _, fn := range h.cleanup {
+		fn()
+	}
+}
+
+func validateSwitchRoute(args LauncherArgs, account string) error {
+	parts := strings.Split(args.Route, ",")
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return fmt.Errorf("invalid inference profile list %q", args.Route)
 		}
-		parts := strings.SplitN(name, ".", 4)
-		if len(parts) < 3 || !slices.Contains([]string{"route-key", "proxy-ready", "held", "served", "taken"}, parts[0]) {
-			continue
+		if len(parts) > 1 && (p == wordAccount || p == account) {
+			return fmt.Errorf("%q cannot be combined in a fallback chain", p)
 		}
-		pid, err := strconv.Atoi(parts[1])
-		if err != nil || pid <= 0 || e.IsDir() {
-			continue
+	}
+	if args.Rehand && len(parts) > 1 {
+		return errors.New("--rehand takes a single profile")
+	}
+	return nil
+}
+
+func (s *launcherSession) acquireSwitchTarget(ctx context.Context, args LauncherArgs) (string, *int, error) {
+	if args.Session != "" {
+		path, err := SessionInferencePath(s.bridge, args.Session)
+		if err != nil {
+			return "", nil, errors.New(strings.TrimPrefix(err.Error(), "ccmorph-rc: "))
 		}
-		gone := proc.Probe(pid) == proc.Gone
-		hasTag := len(parts) == 4 && parts[2] != "unknown" &&
-			((parts[0] == "route-key" || parts[0] == "proxy-ready") ||
-				(parts[0] == "taken" && strings.HasSuffix(parts[3], ".json") && len(parts[2]) == 16))
-		if hasTag {
-			if _, hexErr := hex.DecodeString(parts[2]); hexErr == nil {
-				if now, ok := agentproxy.ProcStarted(pid); ok {
-					gone = agentproxy.StartTag(now) != parts[2]
-				}
-			}
+		return path, nil, nil
+	}
+	path := agentproxy.InferencePath(s.bridge)
+	if args.Rehand {
+		return path, nil, nil
+	}
+	n, err := TakeTicket(ctx, path)
+	if err != nil {
+		return "", nil, err
+	}
+	return path, &n, nil
+}
+
+func (s *launcherSession) prepareSwitchHandoffs(ctx context.Context, targets []string, account string) (switchHandoffs, error) {
+	if len(targets) == 0 {
+		return switchHandoffs{}, nil
+	}
+	n, edge := agentproxy.SwitchEdge(s.rt.EdgesRoot())
+	if n != 1 {
+		return switchHandoffs{}, fmt.Errorf("--switch needs exactly one live shared edge, found %d", n)
+	}
+	if edge == nil {
+		return switchHandoffs{}, errors.New("the start of the live shared edge cannot be read; nothing was switched")
+	}
+	res := switchHandoffs{
+		owner:   int(edge["pid"].(float64)),
+		started: edge["started"].(string),
+	}
+	for _, target := range targets {
+		write, cleanup, err := s.prepareHandoff(ctx, target, account, res.owner, res.started)
+		if err != nil {
+			res.close()
+			return switchHandoffs{}, err
 		}
-		if gone {
-			_ = os.Remove(path)
+		if cleanup != nil {
+			res.cleanup = append(res.cleanup, cleanup)
+		}
+		if write != nil {
+			res.publish = append(res.publish, write)
+		}
+	}
+	return res, nil
+}
+
+func (s *launcherSession) writeAccountTiers(ctx context.Context, account string) error {
+	tiers, ok := s.env.GetTiers(ctx, account)
+	if !ok {
+		tiers = map[string]string{}
+	}
+	return WriteStateRecord(agentproxy.AccountTiersPath(s.bridge),
+		accountTierRecord(tiers), AtomicWriteOptions{Guard: ctx.Err})
+}
+
+func publishSwitchHandoffs(targets []string, handoffs switchHandoffs) error {
+	if len(targets) > 0 {
+		if now, ok := agentproxy.ProcStarted(handoffs.owner); !ok || now != handoffs.started {
+			return errors.New("shared edge was replaced while this switch ran")
+		}
+	}
+	for _, write := range handoffs.publish {
+		if err := write(); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-func (s *launcherSession) switchRoute(ctx context.Context, args LauncherArgs, account string) (int, error) {
-	parts := strings.Split(args.Route, ",")
-	for _, p := range parts {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			return 0, fmt.Errorf("invalid inference profile list %q", args.Route)
+func (s *launcherSession) commitSwitch(ctx context.Context, args LauncherArgs, account, path, word string, ticket *int, targets []string, handoffs switchHandoffs) error {
+	unlock, err := SwitchLock(ctx, s.bridge)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if ticket != nil {
+		late, err := Overtaken(ctx, *ticket, path)
+		if err != nil {
+			return err
 		}
-		if len(parts) > 1 && (p == wordAccount || p == account) {
-			return 0, fmt.Errorf("%q cannot be combined in a fallback chain", p)
+		if late {
+			return s.overtaken(path, word)
 		}
 	}
-	if args.Rehand && len(parts) > 1 {
-		return 0, errors.New("--rehand takes a single profile")
+	if word == wordAccount {
+		if err := s.writeAccountTiers(ctx, account); err != nil {
+			return err
+		}
 	}
-	path := InferencePath(s.bridge)
-	var ticket *int
+	if err := publishSwitchHandoffs(targets, handoffs); err != nil {
+		return err
+	}
+	if args.Rehand {
+		fmt.Fprintf(s.rt.Stderr, "ccmorph-rc: the live edge's proxy holds %q again\n", args.Route)
+		return nil
+	}
+	return s.landSwitch(ctx, args, path, word, ticket)
+}
+
+func (s *launcherSession) landSwitch(ctx context.Context, args LauncherArgs, path, word string, ticket *int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	landed, err := Land(ctx, word, ticket, path)
+	if err != nil {
+		return err
+	}
+	if !landed {
+		return s.overtaken(path, word)
+	}
+	who := "every host's"
 	if args.Session != "" {
-		var err error
-		path, err = SessionInferencePath(s.bridge, args.Session)
-		if err != nil {
-			return 0, errors.New(strings.TrimPrefix(err.Error(), "ccmorph-rc: "))
-		}
-	} else if !args.Rehand {
-		n, err := TakeTicket(path)
-		if err != nil {
-			return 0, err
-		}
-		ticket = &n
+		who = "session " + args.Session + "'s"
+	}
+	fmt.Fprintf(s.rt.Stderr, "ccmorph-rc: %s inference now goes to %q from the next turn\n", who, args.Route)
+	return nil
+}
+
+func (s *launcherSession) switchRoute(ctx context.Context, args LauncherArgs, account string) (int, error) {
+	if err := validateSwitchRoute(args, account); err != nil {
+		return 0, err
+	}
+	path, ticket, err := s.acquireSwitchTarget(ctx, args)
+	if err != nil {
+		return 0, err
 	}
 	word := InferenceWord(s.rt.EdgesRoot(), args.Route, account)
 	targets := ChainTargets(word)
@@ -694,85 +807,12 @@ func (s *launcherSession) switchRoute(ctx context.Context, args LauncherArgs, ac
 	}
 	// Resolve the endpoints before taking the publish lock. A later switch
 	// that needs no sidecar must be able to land while this one starts it.
-	var publish []func() error
-	var owner int
-	var started string
-	if len(targets) > 0 {
-		n, edge := agentproxy.SwitchEdge(s.rt.EdgesRoot())
-		if n != 1 {
-			return 0, fmt.Errorf("--switch needs exactly one live shared edge, found %d", n)
-		}
-		if edge == nil {
-			return 0, errors.New("the start of the live shared edge cannot be read; nothing was switched")
-		}
-		owner, started = int(edge["pid"].(float64)), edge["started"].(string)
-		for _, target := range targets {
-			write, err := s.prepareHandoff(ctx, target, account, owner, started)
-			if err != nil {
-				return 0, err
-			}
-			if write != nil {
-				publish = append(publish, write)
-			}
-		}
-	}
-	unlock, err := SwitchLock(s.bridge)
+	handoffs, err := s.prepareSwitchHandoffs(ctx, targets, account)
 	if err != nil {
 		return 0, err
 	}
-	defer unlock()
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	if ticket != nil {
-		late, err := Overtaken(*ticket, path)
-		if err != nil {
-			return 0, err
-		}
-		if late {
-			return 0, s.overtaken(path, word)
-		}
-	}
-	if word == wordAccount {
-		tiers, ok := s.env.GetTiers(ctx, account)
-		if !ok {
-			tiers = map[string]string{}
-		}
-		if err := WriteStateRecord(newLogicalPath(s.bridge).join("account-tiers.json").String(),
-			accountTierRecord(tiers), AtomicWriteOptions{Guard: ctx.Err}); err != nil {
-			return 0, err
-		}
-	}
-	if len(targets) > 0 {
-		if now, ok := agentproxy.ProcStarted(owner); !ok || now != started {
-			return 0, errors.New("shared edge was replaced while this switch ran")
-		}
-	}
-	for _, write := range publish {
-		if err := write(); err != nil {
-			return 0, err
-		}
-	}
-	if args.Rehand {
-		fmt.Fprintf(s.rt.Stderr, "ccmorph-rc: the live edge's proxy holds %q again\n", args.Route)
-		return 0, nil
-	}
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	landed, err := Land(word, ticket, path)
-	if err != nil {
-		return 0, err
-	}
-	if !landed {
-		return 0, s.overtaken(path, word)
-	}
-	who := "every host's"
-	if args.Session != "" {
-		who = "session " + args.Session + "'s"
-	}
-	fmt.Fprintf(s.rt.Stderr, "ccmorph-rc: %s inference now goes to %q from the next turn\n", who, args.Route)
-	return 0, nil
+	defer handoffs.close()
+	return 0, s.commitSwitch(ctx, args, account, path, word, ticket, targets, handoffs)
 }
 
 type accountTierRecord TierMap
@@ -790,79 +830,117 @@ func (s *launcherSession) overtaken(path, word string) error {
 }
 
 func (s *launcherSession) heldID(target string, owner int, started string) string {
-	held, err := ReadStateRecord[HeldRecord](newLogicalPath(s.bridge).join(fmt.Sprintf("held.%d.json", owner)).String())
+	held, err := ReadStateRecord[HeldRecord](agentproxy.HeldPath(s.bridge, owner))
 	if err != nil || held.Edge.Value != owner || held.EdgeStarted.Value != started {
 		return ""
 	}
 	return held.Profiles.Value[target].Value
 }
 
-func (s *launcherSession) prepareHandoff(ctx context.Context, target, account string, owner int, started string) (func() error, error) {
-	p, err := ReadProfile(s.rt.StateRoot(), target)
-	if err != nil {
-		return nil, err
-	}
-	if p.Type == "sub" {
-		return nil, fmt.Errorf("%q is a Claude account profile, but the hosts sign in as %q", target, account)
-	}
-	tiers, tiersOK := s.env.GetTiers(ctx, target)
-	models, _ := s.env.GetModelMap(ctx, target)
-	if models == nil {
-		models = map[string]string{}
-	}
-	upPath := newLogicalPath(s.bridge).join("up-" + agentproxy.EdgeName(target) + ".json").String()
+func (s *launcherSession) handoffCurrent(upPath, target string, owner int, started, core string, tiers map[string]string, tiersOK bool, models map[string]string) bool {
 	// A readable ledger alone does not mean the current proxy took the handoff.
-	core := ""
-	if p.BridgeCoreStamped {
-		core = (InstallPaths{CorePath: s.rt.CorePath}).CoreStamp()
+	idHeld := s.heldID(target, owner, started)
+	if idHeld == "" {
+		return false
 	}
 	up, _ := ReadStateRecord[UpRecord](upPath)
-	idHeld := s.heldID(target, owner, started)
-	if idHeld != "" && up.Hand.Value == idHeld && up.Edge.Value == owner && up.EdgeStarted.Value == started &&
-		(up.Tiers.Value != nil) == tiersOK && maps.Equal(up.Tiers.Value, tiers) && maps.Equal(up.ModelMap.Value, models) &&
-		(core == "" || up.Core.Value == core) && UpstreamListening(up.Upstream.Value) {
-		return nil, nil
+	if up.Hand.Value != idHeld || up.Edge.Value != owner || up.EdgeStarted.Value != started {
+		return false
 	}
+	if (up.Tiers.Value != nil) != tiersOK || !maps.Equal(up.Tiers.Value, tiers) || !maps.Equal(up.ModelMap.Value, models) {
+		return false
+	}
+	if core != "" && up.Core.Value != core {
+		return false
+	}
+	return UpstreamListening(up.Upstream.Value)
+}
+
+func (s *launcherSession) buildHandoffRecord(ctx context.Context, target, model string, owner int, started string) (HandoffRecord, *daemonclient.DaemonLease, error) {
 	routeEnv, key, err := s.resolveEndpoint(ctx, target, owner, started)
 	if err != nil {
-		return nil, err
+		return HandoffRecord{}, nil, err
 	}
 	upstream, direct, err := NewAdapterSession(s.rt).ProviderEndpoint(target, routeEnv)
 	if err != nil {
-		return nil, err
+		return HandoffRecord{}, nil, err
 	}
-	hand := HandoffRecord{Key: Some(key), Tiers: Some(PinnedTiers(routeEnv)),
-		ModelMap: Some(PinnedModelMap(routeEnv)), Edge: Some(owner), EdgeStarted: Some(started)}
-	var prewarm *util.DaemonLease
+	hand := HandoffRecord{
+		Key:         Some(key),
+		Tiers:       Some(PinnedTiers(routeEnv)),
+		ModelMap:    Some(PinnedModelMap(routeEnv)),
+		Edge:        Some(owner),
+		EdgeStarted: Some(started),
+	}
+	var prewarm *daemonclient.DaemonLease
 	if direct {
 		hand.Upstream = Some(upstream)
 	} else {
 		// Gateway routes lease the adapter from the single ccmorph daemon. The
 		// lease is prewarmed here so the edge's Take is fast; the edge process
 		// acquires and holds its own lease when it takes the handoff.
-		lease, ok := util.AcquireDaemonLease(s.rt.CorePath, s.rt.StateRoot(), filepath.Join(s.rt.StateRoot(), "profiles"), target, p.Model, "subagent", owner, s.rt.Stderr)
+		lease, ok := daemonclient.AcquireDaemonLeaseContext(ctx, s.rt.CorePath, s.rt.CoreVersion, s.rt.StateRoot(), filepath.Join(s.rt.StateRoot(), "profiles"), target, model, daemonclient.RoleSubagent, owner, s.rt.Stderr)
 		if !ok {
-			return nil, fmt.Errorf("route profile %q: adapter did not start (see %s)", target, util.DaemonLogPath(s.rt.StateRoot()))
+			if err := ctx.Err(); err != nil {
+				return HandoffRecord{}, nil, err
+			}
+			return HandoffRecord{}, nil, fmt.Errorf("route profile %q: adapter did not start (see %s)", target, daemonclient.DaemonLogPath(s.rt.StateRoot()))
 		}
 		prewarm = lease
-		upstream = "http://127.0.0.1:" + lease.Port
-		hand.Upstream = Some(upstream)
+		hand.Upstream = Some("http://127.0.0.1:" + lease.Port)
 		hand.Daemon = Some(true)
-		hand.Model = Some(p.Model)
+		hand.Model = Some(model)
 	}
 	var token [8]byte
 	if _, err := rand.Read(token[:]); err != nil {
 		if prewarm != nil {
 			prewarm.Close()
 		}
-		return nil, err
+		return HandoffRecord{}, nil, err
 	}
-	id := hex.EncodeToString(token[:])
-	hand.ID = Some(id)
-	up = UpRecord{Edge: Some(owner), EdgeStarted: Some(started), Upstream: Some(upstream),
-		Tiers: Some(TierMap(tiers)), ModelMap: Some(ModelMap(models)), Hand: Some(id)}
+	hand.ID = Some(hex.EncodeToString(token[:]))
+	return hand, prewarm, nil
+}
+
+func (s *launcherSession) prepareHandoff(ctx context.Context, target, account string, owner int, started string) (func() error, func(), error) {
+	p, err := ReadProfile(s.rt.StateRoot(), target)
+	if err != nil {
+		return nil, nil, err
+	}
+	if p.Type == "sub" {
+		return nil, nil, fmt.Errorf("%q is a Claude account profile, but the hosts sign in as %q", target, account)
+	}
+	tiers, tiersOK := s.env.GetTiers(ctx, target)
+	models, _ := s.env.GetModelMap(ctx, target)
+	if models == nil {
+		models = map[string]string{}
+	}
+	upPath := filepath.Join(s.bridge, "up-"+agentproxy.EdgeName(target)+".json")
+	core := ""
+	if p.BridgeCoreStamped {
+		core = CoreStamp(s.rt.CorePath)
+	}
+	if s.handoffCurrent(upPath, target, owner, started, core, tiers, tiersOK, models) {
+		return nil, nil, nil
+	}
+	hand, prewarm, err := s.buildHandoffRecord(ctx, target, p.Model, owner, started)
+	if err != nil {
+		return nil, nil, err
+	}
+	up := UpRecord{
+		Edge:        Some(owner),
+		EdgeStarted: Some(started),
+		Upstream:    hand.Upstream,
+		Tiers:       Some(TierMap(tiers)),
+		ModelMap:    Some(ModelMap(models)),
+		Hand:        hand.ID,
+	}
 	if core != "" {
 		up.Core = Some(core)
+	}
+	var cleanup func()
+	if prewarm != nil {
+		cleanup = prewarm.Close
 	}
 	return func() error {
 		if prewarm != nil {
@@ -875,11 +953,11 @@ func (s *launcherSession) prepareHandoff(ctx context.Context, target, account st
 			return err
 		}
 		return WriteStateRecord(upPath, up, AtomicWriteOptions{})
-	}, nil
+	}, cleanup, nil
 }
 
 func (s *launcherSession) deliverHandoff(ctx context.Context, target string, hand HandoffRecord) error {
-	path := newLogicalPath(s.bridge).join("switch-" + target + ".json").String()
+	path := agentproxy.SwitchPath(s.bridge, target)
 	if err := WriteHandoffRecord(path, hand, AtomicWriteOptions{Guard: ctx.Err}); err != nil {
 		return err
 	}

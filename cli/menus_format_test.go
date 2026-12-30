@@ -11,7 +11,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/cli/ops"
+	"github.com/akleizor/ccmorph/cli/ui"
 	"github.com/akleizor/ccmorph/util/modelid"
 )
 
@@ -24,10 +25,10 @@ func TestModelRowsJoinsOneTabbedLinePerGatewayModel(t *testing.T) {
 	if got := modelRows(nil); got != "" {
 		t.Errorf("modelRows(nil) = %q, want the empty text", got)
 	}
-	if got := modelRows([]util.ModelRow{}); got != "" {
+	if got := modelRows([]ops.ModelRow{}); got != "" {
 		t.Errorf("modelRows(no rows) = %q, want the empty text", got)
 	}
-	rows := []util.ModelRow{{ID: "a", Label: "Alpha"}, {ID: "b", Label: ""}, {ID: "c", Label: "owner/c"}}
+	rows := []ops.ModelRow{{ID: "a", Label: "Alpha"}, {ID: "b", Label: ""}, {ID: "c", Label: "owner/c"}}
 	if got, want := modelRows(rows), "a\tAlpha\nb\t\nc\towner/c"; got != want {
 		t.Errorf("modelRows(...) = %q, want %q", got, want)
 	}
@@ -40,11 +41,12 @@ func TestModelRowsJoinsOneTabbedLinePerGatewayModel(t *testing.T) {
 // spelled out for the words the store carries today.
 func TestNativeAliasesOffersExactlyTheTierWords(t *testing.T) {
 	t.Parallel()
-	rows := splitRows(nativeAliases())
-	if len(rows) != len(modelid.TierWords) {
-		t.Fatalf("the picker offers %d aliases, the store resolves %d", len(rows), len(modelid.TierWords))
+	rows := ui.SplitRows(nativeAliases())
+	words := modelid.TierWords()
+	if len(rows) != len(words) {
+		t.Fatalf("the picker offers %d aliases, the store resolves %d", len(rows), len(words))
 	}
-	for i, w := range modelid.TierWords {
+	for i, w := range words {
 		want := w + "\tClaude Code " + strings.ToUpper(w[:1]) + w[1:] + " alias"
 		if rows[i] != want {
 			t.Errorf("the alias for %q is %q, want %q", w, rows[i], want)

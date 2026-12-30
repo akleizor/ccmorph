@@ -74,7 +74,7 @@ func TestSSEFlushBoundaries(t *testing.T) {
 				src = &unmaskStream{src: src, m: testMasker(t, "")}
 			}
 			rq := &request{w: w, rc: http.NewResponseController(w)}
-			readErr, writeErr := NewServer("").relayStream(rq, src, nil, nil, "")
+			readErr, writeErr := (&relayFlow{s: NewServer(""), rq: rq}).relayStream(src, nil)
 			var wantErr error
 			if tc.nextErr != io.EOF {
 				wantErr = tc.nextErr
@@ -102,7 +102,7 @@ func BenchmarkSSEBatchFlush(b *testing.B) {
 		w := &sseFlushRecorder{ResponseRecorder: httptest.NewRecorder()}
 		rq := &request{w: w, rc: http.NewResponseController(w)}
 		src := &thinkingStream{r: bufio.NewReader(strings.NewReader(burst))}
-		if readErr, writeErr := s.relayStream(rq, src, nil, nil, ""); readErr != nil || writeErr != nil {
+		if readErr, writeErr := (&relayFlow{s: s, rq: rq}).relayStream(src, nil); readErr != nil || writeErr != nil {
 			b.Fatal(readErr, writeErr)
 		}
 		totalFlushes += w.flushes

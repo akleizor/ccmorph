@@ -2,23 +2,26 @@ package shim
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/akleizor/ccmorph/netroute"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/budget"
 	"github.com/akleizor/ccmorph/util/proc"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
-func die(msg string) {
+func fail(msg string) int {
 	fmt.Fprintln(os.Stderr, msg)
-	os.Exit(1)
+	return 1
 }
 
 // listenFn binds the shim's loopback port; a test may replace it to build a
@@ -29,8 +32,8 @@ var listenFn = net.Listen
 type Options struct {
 	Port                                        int
 	Target                                      string
-	Budget                                      *util.TicketBudget // direct paid boundary
-	Guarded                                     bool               // translated front; allowance lives downstream
+	Budget                                      *budget.TicketBudget // direct paid boundary
+	Guarded                                     bool                 // translated front; allowance lives downstream
 	PreserveIDs, RandomDeviceID, RetryTransport bool
 	EnsureModel                                 func(ctx context.Context, model string) error // in-process model preparation
 }
@@ -42,26 +45,19 @@ func Listen(h Hooks, o Options, getenv func(string) string) (*http.Server, net.L
 	var err error
 	s := NewServer(o.Target)
 	s.Hooks = h
-	if s.Stall, err = util.EnvSeconds(getenv, "CCMORPH_STALL_TIMEOUT", 0); err != nil {
+	if s.transport.Stall, err = wire.EnvSeconds(getenv, "CCMORPH_STALL_TIMEOUT", 0); err != nil {
 		return nil, nil, fmt.Errorf("shim: %w", err)
 	}
-	if s.RetryBase, err = util.EnvSeconds(getenv, "CCMORPH_RETRY_BASE", 0.5); err != nil {
+	if s.transport.RetryBase, err = wire.EnvSeconds(getenv, "CCMORPH_RETRY_BASE", 0.5); err != nil {
 		return nil, nil, fmt.Errorf("shim: %w", err)
 	}
-	s.Upstream = netroute.Parse(getenv("CCMORPH_UPSTREAM_PROXY"))
-	b := o.Budget
-	if b == nil && !o.Guarded {
-		if b, err = util.ParseTicketBudgetFromGetenv(getenv); err != nil {
-			return nil, nil, fmt.Errorf("shim: %w", err)
-		}
+	s.transport.Upstream = netroute.Parse(getenv("CCMORPH_UPSTREAM_PROXY"))
+	if err := configureListenBudget(s, o, getenv); err != nil {
+		return nil, nil, err
 	}
-	if b != nil {
-		s.Budget = NewLaunchAllowance(b)
-	}
-	s.Guarded = o.Guarded || b != nil
 	s.setClients()
 	if spec := getenv("CCMORPH_MODEL_ROUTE"); spec != "" {
-		if s.Routes, err = newModelRoutes(spec, s.remote); err != nil {
+		if s.Routes, err = newModelRoutes(spec, s.transport.remote); err != nil {
 			return nil, nil, fmt.Errorf("shim: %w", err)
 		}
 		if o.EnsureModel != nil {
@@ -75,73 +71,105 @@ func Listen(h Hooks, o Options, getenv func(string) string) (*http.Server, net.L
 		}
 		s.Inbound = in
 	}
-	switch v := strings.TrimSpace(getenv("CCMORPH_MASK")); v {
-	case "", "0", "off":
-	case "1", "on":
-		key, err := maskKey()
-		if err != nil {
-			return nil, nil, fmt.Errorf("gateway-shim: masking key: %w", err)
-		}
-		if s.mask, err = newMasker(key, getenv("CCMORPH_MASK_COMMANDS")); err != nil {
-			return nil, nil, fmt.Errorf("gateway-shim: %w", err)
-		}
-	default:
-		return nil, nil, fmt.Errorf("gateway-shim: CCMORPH_MASK must be 1 or 0, got %q", v)
+	if err := configureListenMask(s, getenv); err != nil {
+		return nil, nil, err
 	}
-	s.PreserveIDs, s.RandomDeviceID, s.RetryTransport = o.PreserveIDs, o.RandomDeviceID, o.RetryTransport
-	s.KeepAdvisor = util.EngineBool(getenv("CCMORPH_KEEP_ADVISOR"))
-	if s.RetryTransport {
-		s.Breaker = NewBreaker()
+	s.policy.PreserveIDs, s.policy.RandomDeviceID, s.policy.RetryTransport = o.PreserveIDs, o.RandomDeviceID, o.RetryTransport
+	s.policy.KeepAdvisor = wire.EngineBool(getenv("CCMORPH_KEEP_ADVISOR"))
+	if s.policy.RetryTransport {
+		s.policy.Breaker = NewBreaker()
 	}
 	// Loopback only; no reverse lookup of the name (it can stall startup on macOS).
 	ln, err := listenFn("tcp4", "127.0.0.1:"+strconv.Itoa(o.Port))
 	if err != nil {
 		return nil, nil, fmt.Errorf("shim: %w", err)
 	}
-	srv := &http.Server{Handler: s, ErrorLog: nil}
+	srv := netroute.NewServer(http.Handler(s), 0)
 	srv.RegisterOnShutdown(s.CloseIdleConnections)
 	return srv, ln, nil
+}
+
+func configureListenBudget(s *Server, o Options, getenv func(string) string) error {
+	b := o.Budget
+	if b == nil && !o.Guarded {
+		var err error
+		if b, err = budget.ParseTicketBudgetFromGetenv(getenv); err != nil {
+			return fmt.Errorf("shim: %w", err)
+		}
+	}
+	if b != nil {
+		s.policy.Budget = NewLaunchAllowance(b)
+	}
+	s.policy.Guarded = o.Guarded || b != nil
+	return nil
+}
+
+func configureListenMask(s *Server, getenv func(string) string) error {
+	switch v := strings.TrimSpace(getenv("CCMORPH_MASK")); v {
+	case "", "0", "off":
+		return nil
+	case "1", "on":
+		key, err := maskKey()
+		if err != nil {
+			return fmt.Errorf("gateway-shim: masking key: %w", err)
+		}
+		if s.mask, err = newMasker(key, getenv("CCMORPH_MASK_COMMANDS")); err != nil {
+			return fmt.Errorf("gateway-shim: %w", err)
+		}
+		return nil
+	default:
+		return fmt.Errorf("gateway-shim: CCMORPH_MASK must be 1 or 0, got %q", v)
+	}
 }
 
 var pidRE = regexp.MustCompile(`^[0-9]+$`)
 
 // Main is the shim's command line: `<port> <target> [flags]`, or the report,
-// outcome and translator-user-agent subcommands. A private main supplies its
-// Hooks; the stock binary passes none.
-func Main(h Hooks) {
+// outcome subcommands. The caller supplies its Hooks.
+func Main(h Hooks) int {
 	argv := os.Args
 	if len(argv) > 1 {
 		switch argv[1] {
 		case "report":
-			rest := argv[2:]
-			days := -1.0
-			if len(rest) == 0 {
-				days = 1
-			} else if len(rest) == 2 && rest[0] == "--days" {
-				if f, err := strconv.ParseFloat(strings.TrimSpace(rest[1]), 64); err == nil {
-					days = f
-				}
-			}
-			if !(days > 0) {
-				die(fmt.Sprintf("usage: %s report [--days N]", argv[0]))
-			}
-			report(days)
-			return
+			return runReport(argv)
 		case "outcome":
 			if len(argv) != 4 {
-				die(fmt.Sprintf("usage: %s outcome <task> accepted|rejected|escalated|parked", argv[0]))
+				return fail(fmt.Sprintf("usage: %s outcome <task> accepted|rejected|escalated|parked", argv[0]))
 			}
-			recordOutcome(argv[2], argv[3])
-			return
-		case "translator-user-agent":
-			if h.TranslatorUserAgent != nil {
-				fmt.Println(h.TranslatorUserAgent())
-			} else {
-				fmt.Println()
+			if err := recordOutcome(argv[2], argv[3]); err != nil {
+				return fail(err.Error())
 			}
-			return
+			return 0
 		}
 	}
+	return runShim(h, argv)
+}
+
+func runReport(argv []string) int {
+	rest := argv[2:]
+	days := -1.0
+	if len(rest) == 0 {
+		days = 1
+	} else if len(rest) == 2 && rest[0] == "--days" {
+		if f, err := strconv.ParseFloat(strings.TrimSpace(rest[1]), 64); err == nil {
+			days = f
+		}
+	}
+	if !(days > 0) {
+		return fail(fmt.Sprintf("usage: %s report [--days N]", argv[0]))
+	}
+	if err := report(days); err != nil {
+		return fail(err.Error())
+	}
+	return 0
+}
+
+type shimArgs struct {
+	options   Options
+	parentPID []string
+}
+
+func parseShimArgs(argv []string) (shimArgs, string) {
 	// Flags are position-free so the "<port> <target>" call form keeps working.
 	var args []string
 	flags := map[string]bool{}
@@ -164,38 +192,90 @@ func Main(h Hooks) {
 		}
 	}
 	if unknown || len(args) != 2 || len(parentPID) > 1 || (len(parentPID) == 1 && !pidRE.MatchString(parentPID[0])) {
-		die(fmt.Sprintf("usage: %s <port> <target> [--preserve-tool-ids] [--random-device-id] "+
-			"[--retry-transport] [--parent-pid=<pid>]", argv[0]))
+		return shimArgs{}, fmt.Sprintf("usage: %s <port> <target> [--preserve-tool-ids] [--random-device-id] "+
+			"[--retry-transport] [--parent-pid=<pid>]", argv[0])
 	}
 	port, err := strconv.Atoi(strings.TrimSpace(args[0]))
 	if err != nil {
-		die(fmt.Sprintf("shim: invalid port %q", args[0]))
+		return shimArgs{}, fmt.Sprintf("shim: invalid port %q", args[0])
 	}
-	budget, err := util.ParseTicketBudget(os.LookupEnv)
+	return shimArgs{
+		options: Options{Port: port, Target: args[1], PreserveIDs: flags["--preserve-tool-ids"],
+			RandomDeviceID: flags["--random-device-id"], RetryTransport: flags["--retry-transport"]},
+		parentPID: parentPID,
+	}, ""
+}
+
+func runShim(h Hooks, argv []string) int {
+	args, msg := parseShimArgs(argv)
+	if msg != "" {
+		return fail(msg)
+	}
+	tb, err := budget.ParseTicketBudget(os.LookupEnv)
 	if err != nil {
-		die(err.Error())
+		return fail(err.Error())
 	}
-	srv, ln, err := Listen(h, Options{Budget: budget, Port: port, Target: args[1], PreserveIDs: flags["--preserve-tool-ids"],
-		RandomDeviceID: flags["--random-device-id"], RetryTransport: flags["--retry-transport"]}, os.Getenv)
+	args.options.Budget = tb
+	srv, ln, err := Listen(h, args.options, os.Getenv)
 	if err != nil {
-		die(err.Error())
+		return fail(err.Error())
 	}
-	if len(parentPID) == 1 {
-		// ccmorph-adapter's contract: die with the launcher even under SIGKILL,
-		// which no in-process cleanup can cover. An orphan has nothing to flush.
-		watched, _ := strconv.Atoi(parentPID[0])
-		go func() {
-			for {
-				time.Sleep(2 * time.Second)
-				if proc.Probe(watched) != proc.Alive {
-					os.Exit(0)
-				}
-			}
-		}()
-	}
+	ctx, stop := signal.NotifyContext(context.Background(), proc.TermSignals()...)
+	defer stop()
+	parentGone := watchShimParent(ctx, args.parentPID)
 	// Every shim start runs closed-day compaction in the background, so it
 	// never waits on a manual report (#513).
 	MoveFlatRowsAsync()
-	fmt.Printf("shim :%d -> %s\n", ln.Addr().(*net.TCPAddr).Port, args[1])
-	die(srv.Serve(ln).Error())
+	fmt.Printf("shim :%d -> %s\n", ln.Addr().(*net.TCPAddr).Port, args.options.Target)
+	result := make(chan error, 1)
+	go func() { result <- srv.Serve(ln) }()
+	select {
+	case err := <-result:
+		return fail(errors.Join(err, Shutdown(srv, ln, shimShutdownTimeout)).Error())
+	case <-ctx.Done():
+	case <-parentGone:
+	}
+	stopErr := Shutdown(srv, ln, shimShutdownTimeout)
+	if err := <-result; !errors.Is(err, http.ErrServerClosed) {
+		return fail(errors.Join(err, stopErr).Error())
+	}
+	if stopErr != nil {
+		fmt.Fprintln(os.Stderr, "shim:", stopErr)
+	}
+	return 0
+}
+
+// An orphan must exit promptly even if a stream is still open.
+const shimShutdownTimeout = 500 * time.Millisecond
+
+// Shutdown cancels model preparation, drains active HTTP requests, and joins
+// any preparation still stopping its process group after a forced close.
+func Shutdown(srv *http.Server, ln net.Listener, timeout time.Duration) error {
+	s, _ := srv.Handler.(*Server)
+	if s != nil && s.Routes != nil {
+		s.Routes.life.cancel()
+	}
+	err := netroute.Shutdown(srv, timeout)
+	_ = ln.Close()
+	if s != nil {
+		s.Routes.Close()
+		s.CloseIdleConnections()
+	}
+	return err
+}
+
+func watchShimParent(ctx context.Context, parentPID []string) <-chan struct{} {
+	return watchShimParentWithStart(ctx, parentPID, proc.StartToken)
+}
+
+func watchShimParentWithStart(ctx context.Context, parentPID []string, readStart func(int) (string, bool)) <-chan struct{} {
+	if len(parentPID) != 1 {
+		return nil
+	}
+	parentGone := make(chan struct{})
+	// Die with the launcher even under SIGKILL, which no in-process cleanup can cover.
+	watched, _ := strconv.Atoi(parentPID[0])
+	started, _ := readStart(watched)
+	go proc.WatchParent(watched, started, readStart, 2*time.Second, ctx.Done(), func() { close(parentGone) })
+	return parentGone
 }

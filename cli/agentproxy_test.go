@@ -1,17 +1,27 @@
 package cli
 
 import (
-	"github.com/akleizor/ccmorph/util"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/akleizor/ccmorph/adapter"
 	"github.com/akleizor/ccmorph/agentproxy"
+	"github.com/akleizor/ccmorph/cli/gatewayd"
+	"github.com/akleizor/ccmorph/util/daemonclient"
+	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
@@ -69,13 +79,14 @@ func gatewayHopFixture(t *testing.T) (*launcher, *agentHop, string) {
 	}
 	bin := t.TempDir()
 	core := filepath.Join(bin, "ccmorph-core")
-	script := "#!/bin/sh\nif [ \"$1\" = util ]; then export CCMORPH_TEST_HOLD_USERS=1; exec " + shellQuote(coreCopy(t)) + " \"$@\"; fi\n" +
+	script := "#!/bin/sh\n" + fakeDaemonExec(t, state) +
+		"if [ \"$1\" = util ]; then export CCMORPH_TEST_HOLD_USERS=1; exec " + paths.ShellSingleQuote(coreCopy(t)) + " \"$@\"; fi\n" +
 		"trap 'kill $!; exit 0' TERM; echo PORT=$$; sleep 60 & wait\n"
 	if err := os.WriteFile(core, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	l := &launcher{dir: state, profileDirs: profiles, libexec: bin}
-	h := &agentHop{targets: map[string]*target{}}
+	h := &agentHop{}
 	t.Cleanup(h.stop)
 	return l, h, conf
 }
@@ -91,13 +102,24 @@ type idleClock struct {
 	arms []idleArm
 }
 
-func (c *idleClock) install(h *agentHop, idle time.Duration) {
-	h.idleAfter = idle
-	h.idleNow = func() time.Time { return c.now }
-	h.idleAfterFunc = func(d time.Duration, fn func()) *time.Timer {
-		c.arms = append(c.arms, idleArm{d: d, fn: fn})
-		return nil
+func (c *idleClock) config(idle time.Duration) gatewayd.TargetCacheConfig {
+	return gatewayd.TargetCacheConfig{
+		GatewayIdle: idle,
+		Now:         func() time.Time { return c.now },
+		AfterFunc: func(d time.Duration, fn func()) *time.Timer {
+			c.arms = append(c.arms, idleArm{d: d, fn: fn})
+			return nil
+		},
 	}
+}
+
+func fakeAdapterPID(t *testing.T, target agentproxy.Target) int {
+	t.Helper()
+	pid, err := strconv.Atoi(target.Base.Port()) // the fixture publishes $$ as PORT
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pid
 }
 
 func (c *idleClock) last(t *testing.T) idleArm {
@@ -123,21 +145,14 @@ func TestAnIdleSubagentAdapterIsReleasedAndReacquired(t *testing.T) {
 	l, h, _ := gatewayHopFixture(t)
 	clk := &idleClock{now: time.Unix(1000, 0)}
 	const idleFor = 10 * time.Minute
-	clk.install(h, idleFor)
-	resolve := h.resolver(l)
+	resolve := h.targetResolver(l.runtimeEnv(), clk.config(idleFor))
 	pick := agentproxy.Pick{Word: "gw", Model: "m1", Strict: true}
 
 	t1, err := resolve(pick)
 	if err != nil {
 		t.Fatalf("first resolve: %v", err)
 	}
-	h.mu.Lock()
-	if len(h.adapters) != 1 || h.targets["gw"] == nil {
-		h.mu.Unlock()
-		t.Fatalf("first resolve: adapters=%d targets=%d", len(h.adapters), len(h.targets))
-	}
-	firstPID := h.adapters[0].PID
-	h.mu.Unlock()
+	firstPID := fakeAdapterPID(t, t1)
 	if proc.Probe(firstPID) != proc.Alive {
 		t.Fatal("the subagent adapter is not alive while the request is active")
 	}
@@ -161,23 +176,12 @@ func TestAnIdleSubagentAdapterIsReleasedAndReacquired(t *testing.T) {
 	if next := clk.last(t); next.d != time.Second {
 		t.Fatalf("early idle wake re-armed for %v, want 1s", next.d)
 	}
-	h.mu.Lock()
-	cached := h.targets["gw"] != nil
-	nHold := len(h.adapters)
-	h.mu.Unlock()
-	if !cached || nHold != 1 || proc.Probe(firstPID) != proc.Alive {
-		t.Fatalf("released before the idle period elapsed: cached=%v adapters=%d", cached, nHold)
+	if proc.Probe(firstPID) != proc.Alive {
+		t.Fatal("adapter released before the idle period elapsed")
 	}
 
 	clk.now = clk.now.Add(time.Second)
 	clk.last(t).fn()
-	h.mu.Lock()
-	cached = h.targets["gw"] != nil
-	nHold = len(h.adapters)
-	h.mu.Unlock()
-	if cached || nHold != 0 {
-		t.Fatalf("idle release left state: cached=%v adapters=%d", cached, nHold)
-	}
 	if !waitGone(firstPID) {
 		t.Fatalf("released adapter %d still runs", firstPID)
 	}
@@ -187,15 +191,9 @@ func TestAnIdleSubagentAdapterIsReleasedAndReacquired(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolve after idle release: %v", err)
 	}
-	h.mu.Lock()
-	reacquired := len(h.adapters) == 1 && h.targets["gw"] != nil
-	newPID := 0
-	if len(h.adapters) == 1 {
-		newPID = h.adapters[0].PID
-	}
-	h.mu.Unlock()
-	if !reacquired || newPID == firstPID || proc.Probe(newPID) != proc.Alive {
-		t.Fatalf("re-acquisition did not start a fresh adapter: reacquired=%v pid=%d old=%d", reacquired, newPID, firstPID)
+	newPID := fakeAdapterPID(t, t3)
+	if newPID == firstPID || proc.Probe(newPID) != proc.Alive {
+		t.Fatalf("re-acquisition did not start a fresh adapter: pid=%d old=%d", newPID, firstPID)
 	}
 	t3.Release()
 }
@@ -204,44 +202,28 @@ func TestAnActiveSubagentAdapterIsNotReleasedWhileInFlight(t *testing.T) {
 	l, h, _ := gatewayHopFixture(t)
 	clk := &idleClock{now: time.Unix(2000, 0)}
 	const idleFor = time.Minute
-	clk.install(h, idleFor)
-	resolve := h.resolver(l)
+	resolve := h.targetResolver(l.runtimeEnv(), clk.config(idleFor))
 	pick := agentproxy.Pick{Word: "gw", Model: "m1", Strict: true}
 
 	t1, err := resolve(pick)
 	if err != nil {
 		t.Fatalf("first resolve: %v", err)
 	}
-	h.mu.Lock()
-	pid := h.adapters[0].PID
-	h.mu.Unlock()
+	pid := fakeAdapterPID(t, t1)
 	t1.Release()
 
 	t2, err := resolve(pick)
 	if err != nil {
 		t.Fatalf("resolve with pending idle timer: %v", err)
 	}
-	h.mu.Lock()
-	target := h.targets["gw"]
-	inFlight := 0
-	if target != nil {
-		inFlight = target.inFlight
+	if got := fakeAdapterPID(t, t2); got != pid {
+		t.Fatalf("adapter changed on a second use: %d -> %d", pid, got)
 	}
-	nHold := len(h.adapters)
-	h.mu.Unlock()
-	if target == nil || inFlight != 1 || nHold != 1 {
-		t.Fatalf("pending idle timer lost the target or hold: target=%v inFlight=%d adapters=%d", target != nil, inFlight, nHold)
-	}
-
-	// The armed timer fires past the first use's deadline while t2 is active.
+	// The armed callback races with cancellation while t2 is active.
 	clk.now = clk.now.Add(idleFor + time.Minute)
 	clk.last(t).fn()
-	h.mu.Lock()
-	stillCached := h.targets["gw"] == target
-	stillHeld := !target.released && len(h.adapters) == 1
-	h.mu.Unlock()
-	if !stillCached || !stillHeld || proc.Probe(pid) != proc.Alive {
-		t.Fatalf("idle timer released an in-flight target: cached=%v held=%v", stillCached, stillHeld)
+	if proc.Probe(pid) != proc.Alive {
+		t.Fatal("idle timer released an in-flight target")
 	}
 
 	// Once the in-flight request completes, a fresh idle window releases it.
@@ -252,12 +234,8 @@ func TestAnActiveSubagentAdapterIsNotReleasedWhileInFlight(t *testing.T) {
 	}
 	clk.now = releasedAt.Add(idleFor)
 	clk.last(t).fn()
-	h.mu.Lock()
-	stillCached = h.targets["gw"] != nil
-	nHold = len(h.adapters)
-	h.mu.Unlock()
-	if stillCached || nHold != 0 || !waitGone(pid) {
-		t.Fatalf("after drain and idle window: cached=%v adapters=%d", stillCached, nHold)
+	if !waitGone(pid) {
+		t.Fatalf("adapter %d still runs after drain and idle window", pid)
 	}
 }
 
@@ -265,41 +243,119 @@ func TestSessionExitReleasesAdapterWithPendingIdleTimer(t *testing.T) {
 	l, h, _ := gatewayHopFixture(t)
 	clk := &idleClock{now: time.Unix(3000, 0)}
 	const idleFor = time.Minute
-	clk.install(h, idleFor)
-	resolve := h.resolver(l)
+	resolve := h.targetResolver(l.runtimeEnv(), clk.config(idleFor))
 
 	tg, err := resolve(agentproxy.Pick{Word: "gw", Model: "m1", Strict: true})
 	if err != nil {
 		t.Fatalf("resolve: %v", err)
 	}
-	h.mu.Lock()
-	pid := h.adapters[0].PID
-	h.mu.Unlock()
+	pid := fakeAdapterPID(t, tg)
 	tg.Release()
 	pending := clk.last(t)
 	before := len(clk.arms)
 
 	h.stop()
-	h.mu.Lock()
-	nAdapters, nBridges := len(h.adapters), len(h.bridges)
-	e := h.targets["gw"]
-	released := e != nil && e.released
-	h.mu.Unlock()
-	if nAdapters != 0 || nBridges != 0 || !released {
-		t.Fatalf("stop left holds: adapters=%d bridges=%d released=%v", nAdapters, nBridges, released)
-	}
 	if !waitGone(pid) {
 		t.Fatalf("adapter %d still runs after stop", pid)
 	}
 	// A timer that fired after stop must not touch the stopped hop.
 	clk.now = clk.now.Add(idleFor)
 	pending.fn()
-	h.mu.Lock()
-	afterE := h.targets["gw"]
-	afterAdapters := len(h.adapters)
-	h.mu.Unlock()
-	if len(clk.arms) != before || afterE != e || afterAdapters != 0 {
-		t.Fatalf("stale idle callback changed stopped hop: arms %d->%d target=%v adapters=%d", before, len(clk.arms), afterE == e, afterAdapters)
+	if _, err := resolve(agentproxy.Pick{Word: "gw", Model: "m1"}); len(clk.arms) != before || err == nil {
+		t.Fatalf("stale idle callback changed stopped hop: arms %d->%d err=%v", before, len(clk.arms), err)
+	}
+}
+
+func TestAgentHopStopJoinsActiveTargetReleaseAudit23(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: started\n\n")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer upstream.Close()
+	base, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := t.TempDir()
+	if err := os.WriteFile(filepath.Join(state, "gw.conf"), []byte("type=apikey\nbase_url="+upstream.URL+"\napi_key=k\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	idleArmed, released := make(chan struct{}), make(chan struct{})
+	h := &agentHop{}
+	resolve := h.targetResolver((&launcher{dir: state}).runtimeEnv(), gatewayd.TargetCacheConfig{
+		Gateway: func(_ context.Context, target agentproxy.Target, _ agentproxy.Pick) (agentproxy.Target, func() bool, error) {
+			target.Base = base
+			return target, func() bool { return false }, nil
+		},
+		AfterFunc: func(time.Duration, func()) *time.Timer {
+			close(idleArmed)
+			return nil
+		},
+	})
+	ca, err := agentproxy.LoadCA(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := agentproxy.Start(ca, agentproxy.Options{Dir: t.TempDir(), Origin: base, Logf: t.Logf,
+		Resolve: func(pick agentproxy.Pick) (agentproxy.Target, error) {
+			target, err := resolve(pick)
+			if err == nil {
+				release := target.Release
+				target.Release = func() {
+					time.Sleep(250 * time.Millisecond)
+					release()
+					close(released)
+				}
+			}
+			return target, err
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.p = p
+	defer h.stop()
+
+	marker := agentproxy.NewPinMarker()
+	if err := agentproxy.LeaveMarkedPick(p.Dir, "s1", marker, agentproxy.Pick{Word: "gw", Model: "m1"}); err != nil {
+		t.Fatal(err)
+	}
+	prompt, err := json.Marshal(agentproxy.AppendPinMarker("keep streaming", marker))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodPost, "http://127.0.0.1:"+strconv.Itoa(p.Port())+"/v1/messages",
+		strings.NewReader(`{"model":"m1","messages":[{"role":"user","content":`+string(prompt)+`}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set(agentproxy.AgentHeader, "a1")
+	req.Header.Set(agentproxy.SessionHeader, "s1")
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || h.targets.InFlight() != 1 {
+		t.Fatalf("expected one active borrower, status = %s, borrowers = %d", resp.Status, h.targets.InFlight())
+	}
+
+	h.stop()
+	select {
+	case <-released:
+	default:
+		t.Fatal("hop stopped before the active borrower released its target")
+	}
+	select {
+	case <-idleArmed:
+	default:
+		t.Fatal("cache closed before the borrower returned its target")
+	}
+	if _, err := io.Copy(io.Discard, resp.Body); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("active stream was not force-closed: %v", err)
 	}
 }
 
@@ -316,18 +372,18 @@ func TestAgentHopStopWaitsForOriginWatch(t *testing.T) {
 	releaseRefresh := make(chan struct{})
 	refreshWriteErr := make(chan error, 1)
 
-	l := &launcher{daemonLease: util.NewDaemonLease(0, "", lost, nil)}
+	l := &launcher{adapter: adapterState{lease: daemonclient.NewDaemonLease(0, "", lost, nil)}}
 	h := &agentHop{
 		run:    runDir,
 		stopCh: make(chan struct{}),
-		originRefresh: func(*url.URL) (*url.URL, error) {
+		origin: agentOrigin{refresh: func(*url.URL) (*url.URL, error) {
 			close(inRefresh)
 			<-releaseRefresh
 			refreshWriteErr <- os.WriteFile(filepath.Join(runDir, "bash-env.sh"), []byte("# ok\n"), 0o600)
 			return nil, nil
-		},
+		}},
 	}
-	h.startOriginWatch(l)
+	h.startOriginWatch(l.runner().routes)
 	close(lost)
 	<-inRefresh
 
@@ -357,5 +413,271 @@ func TestAgentHopStopWaitsForOriginWatch(t *testing.T) {
 	}
 	if _, err := os.Stat(runDir); !os.IsNotExist(err) {
 		t.Fatalf("h.run still exists after stop(): err=%v", err)
+	}
+}
+
+func startHopTestDaemon(t *testing.T, ports map[string]int) (state, profiles, libexec string) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	state = filepath.Join(home, ".config", "ccmorph")
+	profiles = filepath.Join(state, "profiles")
+	libexec = t.TempDir()
+	for _, d := range []string{state, profiles} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("CCMORPH_DIR", state)
+	t.Setenv("CCMORPH_AGENT_PROXY", "")
+	if err := os.WriteFile(filepath.Join(state, "router.json"), []byte(`{"enabled":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name := range ports {
+		conf := "type=apikey\nbase_url=https://" + name + ".invalid\napi_key=sk-" + name + "\nmodel=m1\n"
+		if err := os.WriteFile(filepath.Join(state, name+".conf"), []byte(conf), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(state, "native.conf"), []byte("type=token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	coreScript := "#!/bin/sh\nif [ \"$1\" = util ] && [ \"$2\" = claude-session ]; then\n  if [ -n \"$HOP_ENV_DUMP\" ] && [ -r \"$7\" ]; then tr '\\0' '\\n' < \"$7\" > \"$HOP_ENV_DUMP\"; fi\n  sleep 0.1\nfi\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte(coreScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srv := newDaemonServer(state, profiles, true, func(string, ...any) {})
+	srv.startInst = func(opts adapter.InstanceOptions) (*adapter.Instance, error) {
+		return &adapter.Instance{Profile: opts.Profile, Port: ports[opts.Profile]}, nil
+	}
+	if err := srv.StartControl(); err != nil {
+		t.Fatalf("StartControl: %v", err)
+	}
+	t.Cleanup(func() {
+		srv.Close()
+		<-srv.Done()
+	})
+	return state, profiles, libexec
+}
+
+func waitDaemonSessionProfile(t *testing.T, stateDir string, pid int, want string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if got := daemonclient.DaemonSessionProfile(stateDir, pid); got == want {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("daemon session for pid %d = %q, want %q (all=%v)", pid, daemonclient.DaemonSessionProfile(stateDir, pid), want, daemonclient.DaemonSessions(stateDir))
+}
+
+// TestRunLaunchHopStopsOriginWatchBeforeAdapterRebind verifies that runLaunch
+// stops the previous pass's agentHop (joining startOriginWatch) as soon as
+// runClaude returns, so hopping to native or another gateway never lets the
+// old watcher race adapterStop() and re-acquire or clobber the new session.
+func TestRunLaunchHopStopsOriginWatchBeforeAdapterRebind(t *testing.T) {
+	const (
+		portA = 41001
+		portB = 41002
+	)
+	for _, tc := range []struct {
+		name         string
+		target       string
+		needsAdapter bool
+		wantPort     string
+		wantProfile  string
+	}{
+		{name: "gateway-to-native", target: "native", needsAdapter: false, wantPort: "", wantProfile: ""},
+		{name: "gateway-to-gateway", target: "b", needsAdapter: true, wantPort: strconv.Itoa(portB), wantProfile: "b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state, profiles, libexec := startHopTestDaemon(t, map[string]int{"a": portA, "b": portB})
+			envDump := filepath.Join(t.TempDir(), "pass1.env")
+			t.Setenv("HOP_ENV_DUMP", envDump)
+
+			pid := os.Getpid()
+			t.Setenv("_CCMORPH_DIR", state)
+			t.Setenv("_CCMORPH_PROFILE_DIRS", profiles)
+			t.Setenv("_CCMORPH_LIBEXEC_DIR", libexec)
+			t.Setenv("_CCMORPH_LAUNCHER_PID", strconv.Itoa(pid))
+			flow := newLauncherFromEnv()
+			defer flow.session.stopHelpers()
+
+			planA := launchPlan{
+				name:         "a",
+				opensSession: true,
+				needsAdapter: true,
+				penv:         []string{"ANTHROPIC_BASE_URL=https://a.invalid", "ANTHROPIC_API_KEY=sk-a"},
+				model:        launchPlanModel{defaultID: "m1"},
+				relayFile:    filepath.Join(t.TempDir(), "relay-a"),
+			}
+			if _, rc := flow.runLaunch(&planA); rc != 0 {
+				t.Fatalf("pass 1 (a) rc = %d, want 0", rc)
+			}
+			flow.session.proxy.state.mu.Lock()
+			leakedAgents := flow.session.proxy.state.agents
+			flow.session.proxy.state.mu.Unlock()
+			if leakedAgents != nil {
+				t.Fatal("pass 1 left agentHop active after runClaude returned")
+			}
+			seen, err := os.ReadFile(envDump)
+			if err != nil || !strings.Contains(string(seen), "CCMORPH_AGENT_PROXY=") {
+				t.Fatalf("pass 1 did not start agentHop (env=%q, err=%v)", string(seen), err)
+			}
+
+			var planNext launchPlan
+			if tc.needsAdapter {
+				planNext = launchPlan{
+					name:         tc.target,
+					opensSession: true,
+					needsAdapter: true,
+					penv:         []string{"ANTHROPIC_BASE_URL=https://b.invalid", "ANTHROPIC_API_KEY=sk-b"},
+					model:        launchPlanModel{defaultID: "m1"},
+					relayFile:    filepath.Join(t.TempDir(), "relay-b"),
+				}
+			} else {
+				planNext = launchPlan{
+					name:         tc.target,
+					opensSession: true,
+					needsAdapter: false,
+					penv:         []string{"CLAUDE_CODE_OAUTH_TOKEN=tok-native"},
+					relayFile:    filepath.Join(t.TempDir(), "relay-native"),
+				}
+			}
+			if _, rc := flow.runLaunch(&planNext); rc != 0 {
+				t.Fatalf("pass 2 (%s) rc = %d, want 0", tc.target, rc)
+			}
+
+			flow.session.routes.mu.Lock()
+			gotProfile := flow.session.routes.adapter.profile
+			gotPort := flow.session.routes.adapter.port
+			flow.session.routes.mu.Unlock()
+			if gotProfile != tc.wantProfile || gotPort != tc.wantPort {
+				t.Fatalf("post-hop adapter = (%q, %q), want (%q, %q)", gotProfile, gotPort, tc.wantProfile, tc.wantPort)
+			}
+			waitDaemonSessionProfile(t, state, pid, tc.wantProfile)
+
+			flow.session.stopHelpers()
+			waitDaemonSessionProfile(t, state, pid, "")
+		})
+	}
+}
+
+func TestAdapterStartClosesDisplacedLease(t *testing.T) {
+	state, profiles, libexec := startHopTestDaemon(t, map[string]int{"a": 41011, "b": 41012})
+	pid := os.Getpid()
+	l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, launcherPID: pid}
+	routes := l.runner().routes
+	defer routes.adapterStop()
+
+	if !routes.adapterStart("a", "m1") {
+		t.Fatal("adapterStart(a) failed")
+	}
+	waitDaemonSessionProfile(t, state, pid, "a")
+
+	if !routes.adapterStart("b", "m1") {
+		t.Fatal("adapterStart(b) failed")
+	}
+	waitDaemonSessionProfile(t, state, pid, "b")
+
+	routes.adapterStop()
+	waitDaemonSessionProfile(t, state, pid, "")
+}
+
+// TestAgentHopStopCancelsInFlightOriginAcquire verifies that agentHop.stop()
+// cancels an in-flight AcquireDaemonLeaseContext inside startOriginWatch and
+// returns promptly even when the replacement adapter takes a long time to start.
+func TestAgentHopStopCancelsInFlightOriginAcquire(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	state := filepath.Join(home, ".config", "ccmorph")
+	profiles := filepath.Join(state, "profiles")
+	libexec := t.TempDir()
+	for _, d := range []string{state, profiles} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(state, "a.conf"), []byte("type=apikey\nbase_url=https://a.invalid\napi_key=sk-a\nmodel=m1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	inStart := make(chan struct{})
+	releaseStart := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-releaseStart:
+		default:
+			close(releaseStart)
+		}
+	})
+	srv := newDaemonServer(state, profiles, true, func(string, ...any) {})
+	srv.startInst = func(opts adapter.InstanceOptions) (*adapter.Instance, error) {
+		select {
+		case <-inStart:
+		default:
+			close(inStart)
+		}
+		<-releaseStart
+		return &adapter.Instance{Profile: opts.Profile, Port: 41099}, nil
+	}
+	if err := srv.StartControl(); err != nil {
+		t.Fatalf("StartControl: %v", err)
+	}
+	t.Cleanup(func() {
+		select {
+		case <-releaseStart:
+		default:
+			close(releaseStart)
+		}
+		srv.Close()
+		<-srv.Done()
+	})
+
+	lost := make(chan struct{})
+	l := &launcher{
+		dir: state, profileDirs: profiles, libexec: libexec, launcherPID: os.Getpid(),
+		adapter: adapterState{
+			profile:   "a",
+			modelHint: "m1",
+			lease:     daemonclient.NewDaemonLease(0, "41000", lost, nil),
+		},
+	}
+	routes := l.runner().routes
+	ctx, cancel := context.WithCancel(context.Background())
+	h := &agentHop{
+		run:    filepath.Join(t.TempDir(), "run"),
+		stopCh: make(chan struct{}),
+		ctx:    ctx,
+		cancel: cancel,
+	}
+	if err := os.MkdirAll(h.run, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	initial, _ := url.Parse("http://127.0.0.1:41000")
+	h.origin.refresh = h.originRefresher(routes, "a", initial)
+	h.startOriginWatch(routes)
+
+	close(lost)
+	select {
+	case <-inStart:
+	case <-time.After(3 * time.Second):
+		t.Fatal("origin watcher did not reach blocked daemon StartInst")
+	}
+
+	stopDone := make(chan struct{})
+	go func() {
+		h.stop()
+		close(stopDone)
+	}()
+	select {
+	case <-stopDone:
+	case <-time.After(1 * time.Second):
+		t.Fatal("agentHop.stop blocked waiting on in-flight origin AcquireDaemonLease")
 	}
 }

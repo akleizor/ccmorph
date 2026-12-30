@@ -206,8 +206,8 @@ func bareDataField(stripped []byte) bool {
 	return bytes.Equal(stripped, field[:len(field)-1])
 }
 
-func intField(d *doc, key string) (int, bool) {
-	sp, ok := d.last(key)
+func blockIndex(d *doc) (int, bool) {
+	sp, ok := d.last("index")
 	if !ok {
 		return 0, false
 	}
@@ -222,33 +222,7 @@ func intField(d *doc, key string) (int, bool) {
 func (t *thinkingStream) feed(line []byte) {
 	stripped := bytes.TrimRight(line, "\r\n")
 	if len(stripped) == 0 {
-		switch {
-		case t.emptyData:
-			// The event ended with no data payload (only empty data lines, or
-			// none at all). No client
-			// can parse "" as JSON (issue #689: llmgate heartbeats arrived as
-			// "event: content_block_delta" + "data:" and Claude Code died on
-			// the unparsable chunk), so the event carries nothing and the
-			// relay drops it whole: pending holds its header lines and its
-			// empty data line, and this blank line goes with them, so the
-			// bytes read exactly as a stream that never emitted it. The
-			// filter authors no empty data line itself — its one self-written
-			// event carries JSON — so it is the upstream gateway's, and the
-			// verbatim relay is what delivered it. Empty events are never
-			// terminal (a terminal event's data is JSON), and a held thinking
-			// start keeps waiting for its next real data event.
-			t.pending = nil
-		case t.swallowBlank:
-			t.swallowBlank = false
-			t.pending = nil
-		case t.heldTail != nil:
-			t.absorbHeld(t.heldTail, line, nil)
-			t.heldTail = nil
-		default:
-			t.out = append(append(t.out, t.pending...), line)
-			t.pending = nil
-		}
-		t.hadData, t.emptyData = false, false
+		t.feedBlank(line)
 		return
 	}
 	if t.swallowBlank {
@@ -268,37 +242,90 @@ func (t *thinkingStream) feed(line []byte) {
 		t.pending = append(t.pending, line)
 		return
 	}
+	t.feedData(line, bareData)
+}
+
+// feedBlank closes the current event at its blank line.
+func (t *thinkingStream) feedBlank(line []byte) {
+	switch {
+	case t.emptyData:
+		// The event ended with no data payload (only empty data lines, or
+		// none at all). No client
+		// can parse "" as JSON (issue #689: llmgate heartbeats arrived as
+		// "event: content_block_delta" + "data:" and Claude Code died on
+		// the unparsable chunk), so the event carries nothing and the
+		// relay drops it whole: pending holds its header lines and its
+		// empty data line, and this blank line goes with them, so the
+		// bytes read exactly as a stream that never emitted it. The
+		// filter authors no empty data line itself — its one self-written
+		// event carries JSON — so it is the upstream gateway's, and the
+		// verbatim relay is what delivered it. Empty events are never
+		// terminal (a terminal event's data is JSON), and a held thinking
+		// start keeps waiting for its next real data event.
+		t.pending = nil
+	case t.swallowBlank:
+		t.swallowBlank = false
+		t.pending = nil
+	case t.heldTail != nil:
+		t.absorbHeld(t.heldTail, line, nil)
+		t.heldTail = nil
+	default:
+		t.out = append(append(t.out, t.pending...), line)
+		t.pending = nil
+	}
+	t.hadData, t.emptyData = false, false
+}
+
+// needsParse reports whether a data payload must be parsed to decide this
+// line: held blocks or a pending drop read every event, and only block-start
+// and message-start events carry the fields the filter reads.
+func (t *thinkingStream) needsParse(payload []byte) bool {
+	return len(t.held) > 0 || (len(t.dropped) > 0 && bytes.Contains(payload, []byte(`"index"`))) ||
+		bytes.Contains(payload, []byte(`"content_block_start"`)) || bytes.Contains(payload, []byte(`"message_start"`))
+}
+
+// startBlock handles a content_block_start payload: a text block marks the
+// message as having text, an empty thinking block is held when it is unsigned
+// or text has been seen. It returns true when the line was absorbed into a
+// held block, false when it relays normally.
+func (t *thinkingStream) startBlock(line []byte, obj *doc) bool {
+	idx, ok := blockIndex(obj)
+	if !ok {
+		return false
+	}
+	cb, ok := obj.last("content_block")
+	if !ok {
+		return false
+	}
+	switch {
+	case isTextBlock(obj.b, cb):
+		t.seenText = true
+	case emptyThinking(obj.b, cb):
+		signed := hasSignature(obj.b, cb)
+		if !signed || t.seenText {
+			hb := &heldThinking{index: idx, signed: signed}
+			t.held = append(t.held, hb)
+			t.absorbHeld(hb, line, obj)
+			return true
+		}
+	}
+	return false
+}
+
+// feedData handles a data (or bare "data") line of the current event.
+func (t *thinkingStream) feedData(line []byte, bareData bool) {
 	var payload []byte
 	if !bareData {
 		_, payload, _, _ = dataPayload(line)
 	}
-	if len(payload) == 0 && !t.hadData {
-		// Possibly an empty event: the blank line decides, so buffer this
-		// line with the header lines instead of relaying it. If a data line
-		// with a payload follows before the blank, the event is not empty —
-		// SSE joins data lines with newlines, so this line only adds JSON
-		// whitespace around the payload — and everything releases in order.
-		t.pending = append(t.pending, line)
-		t.emptyData = true
-		return
-	}
-	if len(payload) == 0 && t.hadData && t.heldTail != nil {
-		t.heldTail.lines = append(t.heldTail.lines, heldLine{line: line})
+	if len(payload) == 0 && t.bufferEmptyData(line) {
 		return
 	}
 	// A payload line makes the event real; an empty line after one is just a
 	// continuation of it (valid trailing whitespace) and relays as any data
 	// line below — swallowing either would merge the event into the next.
 	t.hadData, t.emptyData = true, false
-	var obj *doc
-	if len(t.held) > 0 || (len(t.dropped) > 0 && bytes.Contains(payload, []byte(`"index"`))) ||
-		bytes.Contains(payload, []byte(`"content_block_start"`)) || bytes.Contains(payload, []byte(`"message_start"`)) {
-		obj = parseDoc(payload)
-	}
-	kind := ""
-	if obj != nil {
-		kind, _ = obj.str("type")
-	}
+	obj, kind := t.parseEventType(payload)
 	if len(t.held) > 0 {
 		t.heldTail = nil
 		if t.handleHeld(kind, line, obj) {
@@ -308,27 +335,42 @@ func (t *thinkingStream) feed(line []byte) {
 	if obj != nil && kind == "message_start" {
 		t.seenText = false
 	}
-	if obj != nil && kind == "content_block_start" {
-		if idx, ok := intField(obj, "index"); ok {
-			if cb, ok := obj.last("content_block"); ok {
-				switch {
-				case isTextBlock(obj.b, cb):
-					t.seenText = true
-				case emptyThinking(obj.b, cb):
-					signed := hasSignature(obj.b, cb)
-					if !signed || t.seenText {
-						hb := &heldThinking{index: idx, signed: signed}
-						t.held = append(t.held, hb)
-						t.absorbHeld(hb, line, obj)
-						return
-					}
-				}
-			}
-		}
+	if obj != nil && kind == "content_block_start" && t.startBlock(line, obj) {
+		return
 	}
 	t.out = append(t.out, t.pending...)
 	t.pending = nil
 	t.out = append(t.out, t.reindex(line, obj))
+}
+
+func (t *thinkingStream) bufferEmptyData(line []byte) bool {
+	if !t.hadData {
+		// Possibly an empty event: the blank line decides, so buffer this line
+		// with the header lines instead of relaying it. If a data line with a
+		// payload follows before the blank, the event is not empty — SSE joins
+		// data lines with newlines, so this line only adds JSON whitespace
+		// around the payload — and everything releases in order.
+		t.pending = append(t.pending, line)
+		t.emptyData = true
+		return true
+	}
+	if t.heldTail != nil {
+		t.heldTail.lines = append(t.heldTail.lines, heldLine{line: line})
+		return true
+	}
+	return false
+}
+
+func (t *thinkingStream) parseEventType(payload []byte) (*doc, string) {
+	if !t.needsParse(payload) {
+		return nil, ""
+	}
+	obj := parseDoc(payload)
+	if obj == nil {
+		return nil, ""
+	}
+	kind, _ := obj.str("type")
+	return obj, kind
 }
 
 // handleHeld decides the fate of held empty thinking block(s): unsigned empty
@@ -353,78 +395,111 @@ func (t *thinkingStream) handleHeld(kind string, line []byte, obj *doc) bool {
 		t.out = append(t.out, line)
 		return true
 	case "content_block_delta":
-		if !last.closed {
-			if idx, ok := intField(obj, "index"); ok && idx == last.index {
-				if dsp, ok := obj.last("delta"); ok && obj.b[dsp.Start] == '{' {
-					d := docAt(obj.b, dsp)
-					dt, _ := d.str("type")
-					switch dt {
-					case "signature_delta":
-						if sig, ok := d.str("signature"); ok && sig != "" {
-							last.signed = true
-							if !t.seenText {
-								t.releaseHeld()
-								return false
-							}
-						}
-						t.absorbHeld(last, line, obj)
-						return true
-					case "thinking_delta":
-						if th, ok := d.str("thinking"); !ok || th == "" {
-							if !t.seenText {
-								t.releaseHeld()
-								return false
-							}
-							t.absorbHeld(last, line, obj)
-							return true
-						}
-					}
-				}
-			}
+		if t.heldDelta(last, line, obj) {
+			return true
 		}
-		t.releaseHeld()
-		return false
 	case "content_block_stop":
-		if !last.closed {
-			if idx, ok := intField(obj, "index"); ok && idx == last.index {
-				if !last.signed {
-					t.dropped = append(t.dropped, last.index)
-					t.held = t.held[:len(t.held)-1]
-					t.pending = nil
-					t.swallowBlank = true
-					return true
-				}
-				if !t.seenText {
-					t.releaseHeld()
-					return false
-				}
-				last.closed = true
-				t.absorbHeld(last, line, obj)
-				return true
-			}
+		if t.heldStop(last, line, obj) {
+			return true
 		}
-		t.releaseHeld()
-		return false
 	case "message_delta", "message_stop", "error":
 		t.finishHeld()
 		return false
 	case "content_block_start":
-		if last.closed && t.seenText {
-			if idx, ok := intField(obj, "index"); ok {
-				if cb, ok := obj.last("content_block"); ok && emptyThinking(obj.b, cb) {
-					hb := &heldThinking{index: idx, signed: hasSignature(obj.b, cb)}
-					t.held = append(t.held, hb)
-					t.absorbHeld(hb, line, obj)
-					return true
-				}
-			}
+		if t.heldStart(last, line, obj) {
+			return true
 		}
-		t.releaseHeld()
-		return false
-	default:
-		t.releaseHeld()
+	}
+	t.releaseHeld()
+	return false
+}
+
+// heldDelta decides a content_block_delta aimed at the last held block: a
+// signature or empty-thinking delta joins the hold, a real delta ends it.
+// It returns true when the line was absorbed; false means the caller
+// releases the held blocks and relays the line.
+func (t *thinkingStream) heldDelta(last *heldThinking, line []byte, obj *doc) bool {
+	if last.closed {
 		return false
 	}
+	idx, ok := blockIndex(obj)
+	if !ok || idx != last.index {
+		return false
+	}
+	dsp, ok := obj.last("delta")
+	if !ok || obj.b[dsp.Start] != '{' {
+		return false
+	}
+	d := docAt(obj.b, dsp)
+	dt, _ := d.str("type")
+	switch dt {
+	case "signature_delta":
+		if sig, ok := d.str("signature"); ok && sig != "" {
+			last.signed = true
+			if !t.seenText {
+				return false
+			}
+		}
+		t.absorbHeld(last, line, obj)
+		return true
+	case "thinking_delta":
+		if th, ok := d.str("thinking"); !ok || th == "" {
+			if !t.seenText {
+				return false
+			}
+			t.absorbHeld(last, line, obj)
+			return true
+		}
+	}
+	return false
+}
+
+// heldStop decides a content_block_stop aimed at the last held block: an
+// unsigned block drops, a signed one holds while text is pending and closes
+// after it. It returns true when the line was absorbed or the block dropped;
+// false means the caller releases the held blocks and relays the line.
+func (t *thinkingStream) heldStop(last *heldThinking, line []byte, obj *doc) bool {
+	if last.closed {
+		return false
+	}
+	idx, ok := blockIndex(obj)
+	if !ok || idx != last.index {
+		return false
+	}
+	if !last.signed {
+		t.dropped = append(t.dropped, last.index)
+		t.held = t.held[:len(t.held)-1]
+		t.pending = nil
+		t.swallowBlank = true
+		return true
+	}
+	if !t.seenText {
+		return false
+	}
+	last.closed = true
+	t.absorbHeld(last, line, obj)
+	return true
+}
+
+// heldStart handles a content_block_start after a closed held block: another
+// empty thinking block starts its own hold. It returns true when the line was
+// absorbed; false means the caller releases the held blocks and relays the line.
+func (t *thinkingStream) heldStart(last *heldThinking, line []byte, obj *doc) bool {
+	if !last.closed || !t.seenText {
+		return false
+	}
+	idx, ok := blockIndex(obj)
+	if !ok {
+		return false
+	}
+	cb, ok := obj.last("content_block")
+	if !ok || !emptyThinking(obj.b, cb) {
+		return false
+	}
+	hb := &heldThinking{index: idx, signed: hasSignature(obj.b, cb)}
+	t.held = append(t.held, hb)
+	t.absorbHeld(hb, line, obj)
+	return true
 }
 
 func (t *thinkingStream) absorbHeld(hb *heldThinking, line []byte, obj *doc) {
@@ -476,7 +551,7 @@ func (t *thinkingStream) reindex(line []byte, obj *doc) []byte {
 	if len(t.dropped) == 0 || obj == nil {
 		return line
 	}
-	idx, ok := intField(obj, "index")
+	idx, ok := blockIndex(obj)
 	if !ok {
 		return line
 	}
@@ -498,44 +573,64 @@ func (t *thinkingStream) reindex(line []byte, obj *doc) []byte {
 // relayStream batches flushes across ready lines, never leaving writes pending
 // across a potentially blocking read. It returns on EOF, a terminal event,
 // or a read or write error.
-func (s *Server) relayStream(rq *request, t lineSource, sidecar *UsageSidecar, requested *string, answerAs string) (readErr, writeErr error) {
-	var rec *record
-	needles := parseNeedles
-	if sidecar != nil || answerAs != "" {
-		needles = captureNeedles
+func (x *relayFlow) relayStream(t lineSource, sidecar *UsageSidecar) (readErr, writeErr error) {
+	sr := &streamRelay{s: x.s, rq: x.rq, t: t, sidecar: sidecar, requested: x.requested, answerAs: x.answerAs, needles: parseNeedles}
+	if sidecar != nil || x.answerAs != "" {
+		sr.needles = captureNeedles
 	}
-	dirty := false
-	flush := func() error {
-		if !dirty {
-			return nil
-		}
-		dirty = false
-		return rq.flush()
-	}
-	write := func(b []byte) error {
-		if _, err := rq.w.Write(b); err != nil {
-			return err
-		}
-		dirty = true
+	return sr.run()
+}
+
+// streamRelay is one relayStream run: the line source, the flush-batching
+// write state, and the capture the widening needles enable.
+type streamRelay struct {
+	s         *Server
+	t         lineSource
+	rq        *request
+	sidecar   *UsageSidecar
+	requested *string
+	answerAs  string
+	needles   [][]byte
+	rec       *record
+	dirty     bool
+}
+
+func (sr *streamRelay) flush() error {
+	if !sr.dirty {
 		return nil
 	}
+	sr.dirty = false
+	return sr.rq.flush()
+}
+
+func (sr *streamRelay) write(b []byte) error {
+	if _, err := sr.rq.w.Write(b); err != nil {
+		return err
+	}
+	sr.dirty = true
+	return nil
+}
+
+// run is the relay loop: read one line, relay it — rewriting and parsing only
+// the events the needles flag — and stop on EOF or a terminal event.
+func (sr *streamRelay) run() (readErr, writeErr error) {
 	for {
-		if dirty && !t.hasBuffered() {
-			if err := flush(); err != nil {
+		if sr.dirty && !sr.t.hasBuffered() {
+			if err := sr.flush(); err != nil {
 				return nil, err
 			}
 		}
-		line, err := t.readline()
+		line, err := sr.t.readline()
 		if err != nil {
 			// Upstream EOF, including a truncated stream with no message_stop.
 			if errors.Is(err, io.EOF) {
 				err = nil
 			}
-			return err, flush()
+			return err, sr.flush()
 		}
 		prefix, payload, eol, isData := dataPayload(line)
 		if !isData || bytes.Equal(bytes.TrimRight(line, "\r\n"), []byte("data: [DONE]")) {
-			if err := write(line); err != nil {
+			if err := sr.write(line); err != nil {
 				return nil, err
 			}
 			continue
@@ -544,66 +639,85 @@ func (s *Server) relayStream(rq *request, t lineSource, sidecar *UsageSidecar, r
 		// neither tool_use ids nor message_stop. A substring scan skips the
 		// parse for ~95%+ of events; any event holding a needle is parsed, even
 		// if the match is in text content (a wasted parse, harmless).
-		if !containsAny(payload, needles) {
-			if err := write(line); err != nil {
+		if !containsAny(payload, sr.needles) {
+			if err := sr.write(line); err != nil {
 				return nil, err
 			}
 			continue
 		}
-		if out, changed := s.rewrite(payload, answerAs, false, rq.preserveIDs); changed {
-			// Rewrite the data line in place: same "data:" prefix, same
-			// terminator. The blank line that closes the SSE event is a
-			// separate line and still arrives on the next read.
-			payload = out
-			line = append(append(append(make([]byte, 0, len(prefix)+len(out)+len(eol)), prefix...), out...), eol...)
-		}
-		if err := write(line); err != nil {
+		terminal, err := sr.relayPayload(line, prefix, payload, eol)
+		if err != nil {
 			return nil, err
-		}
-		d := parseDoc(payload)
-		kind := ""
-		if d != nil {
-			kind, _ = d.str("type")
-		}
-		// Terminal events end without another read. Relay any remaining fields
-		// in the event, adding its closing blank line if it has not arrived.
-		terminal := terminalEvent(kind)
-		if terminal {
-			lines, cut := t.inHand()
-			for _, rest := range lines {
-				if err := write(rest); err != nil {
-					return nil, err
-				}
-				if len(bytes.TrimRight(rest, "\r\n")) == 0 {
-					eol = nil
-					break
-				}
-			}
-			if len(eol) > 0 {
-				if name := terminalName(cut, kind, eol); name != nil {
-					if err := write(name); err != nil {
-						return nil, err
-					}
-				}
-				if err := write(eol); err != nil {
-					return nil, err
-				}
-			}
-		}
-		// Flush ahead of capture, which can write to disk, and before ending
-		// the reply on a terminal event.
-		if terminal || sidecar != nil {
-			if err := flush(); err != nil {
-				return nil, err
-			}
-		}
-		if sidecar != nil {
-			rec = sidecar.observe(d, rec, requested)
 		}
 		if terminal {
 			return nil, nil
 		}
 	}
+}
+
+// relayPayload relays one data line that passed the pre-filter: it rewrites
+// ids in place, writes the line, finishes a terminal event, and observes
+// usage for the sidecar. terminal reports whether the event ends the reply.
+func (sr *streamRelay) relayPayload(line, prefix, payload, eol []byte) (terminal bool, err error) {
+	if out, changed := sr.s.rewrite(payload, sr.answerAs, false, sr.rq.preserveIDs); changed {
+		// Rewrite the data line in place: same "data:" prefix, same
+		// terminator. The blank line that closes the SSE event is a
+		// separate line and still arrives on the next read.
+		payload = out
+		line = append(append(append(make([]byte, 0, len(prefix)+len(out)+len(eol)), prefix...), out...), eol...)
+	}
+	if err := sr.write(line); err != nil {
+		return false, err
+	}
+	d := parseDoc(payload)
+	kind := ""
+	if d != nil {
+		kind, _ = d.str("type")
+	}
+	terminal = terminalEvent(kind)
+	// Terminal events end without another read. Relay any remaining fields
+	// in the event, adding its closing blank line if it has not arrived.
+	if terminal {
+		if err := relayTail(sr.t, kind, eol, sr.write); err != nil {
+			return false, err
+		}
+	}
+	// Flush ahead of capture, which can write to disk, and before ending
+	// the reply on a terminal event.
+	if terminal || sr.sidecar != nil {
+		if err := sr.flush(); err != nil {
+			return false, err
+		}
+	}
+	if sr.sidecar != nil {
+		sr.rec = sr.sidecar.observe(d, sr.rec, sr.requested)
+	}
+	return terminal, nil
+}
+
+// relayTail writes what the terminal event still owes the client: every field
+// line already in hand until the event's blank line, else the terminator (and
+// the event name, when cut is the start of it; see terminalName).
+func relayTail(t lineSource, kind string, eol []byte, write func([]byte) error) error {
+	lines, cut := t.inHand()
+	for _, rest := range lines {
+		if err := write(rest); err != nil {
+			return err
+		}
+		if len(bytes.TrimRight(rest, "\r\n")) == 0 {
+			eol = nil
+			break
+		}
+	}
+	if len(eol) == 0 {
+		return nil
+	}
+	if name := terminalName(cut, kind, eol); name != nil {
+		if err := write(name); err != nil {
+			return err
+		}
+	}
+	return write(eol)
 }
 
 func containsAny(b []byte, needles [][]byte) bool {

@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/shim"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/budget"
 )
 
 func TestBudgetGateBlocksOverCapAndReloadsLive(t *testing.T) {
@@ -100,6 +100,137 @@ func TestBudgetGateBlocksOverCapAndReloadsLive(t *testing.T) {
 	resp3.Body.Close()
 	if resp3.StatusCode != http.StatusOK || upstreamHits.Load() != 2 {
 		t.Fatalf("after raising cap: status=%d hits=%d", resp3.StatusCode, upstreamHits.Load())
+	}
+}
+
+func TestBudgetGateChecksPlainPositiveDecimals(t *testing.T) {
+	confDir := t.TempDir()
+	for _, tc := range []struct {
+		raw   string
+		limit float64
+	}{
+		{"1e3", 0}, {"+5", 0}, {"1_0", 0}, {"0", 0}, {"0.0", 0}, {"-1", 0}, {"NaN", 0}, {"Inf", 0},
+		{"5", 5}, {"12.50", 12.5}, {"0.25", 0.25},
+	} {
+		t.Run(tc.raw, func(t *testing.T) {
+			conf := []byte("type=token\nmonthly_budget_usd=" + tc.raw + "\n")
+			if err := os.WriteFile(filepath.Join(confDir, "capped.conf"), conf, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			gate := &BudgetGate{ConfDir: confDir, ReadSpend: func(string) (float64, error) { return 0, nil }}
+			limit, _, exceeded, err := gate.Check("capped")
+			invalid := tc.limit == 0
+			if limit != tc.limit || exceeded != invalid || (err != nil) != invalid {
+				t.Fatalf("limit=%v exceeded=%v err=%v; want limit=%v exceeded=%v and error=%v", limit, exceeded, err, tc.limit, invalid, invalid)
+			}
+		})
+	}
+}
+
+func TestBudgetGateBlocksInferenceWhenFirstConfigReadFails(t *testing.T) {
+	confDir := t.TempDir()
+	path := filepath.Join(confDir, "capped.conf")
+	if err := os.WriteFile(path, []byte("monthly_budget_usd =5\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var hits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+	origin, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, err := LoadCA(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := Start(ca, Options{Dir: t.TempDir(), Profile: "capped", Origin: origin, ConfDir: confDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	endpoint := fmt.Sprintf("http://127.0.0.1:%d/v1/messages", p.Port())
+	resp, err := http.Post(endpoint, "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusServiceUnavailable || hits.Load() != 0 || !bytes.Contains(body, []byte("cannot verify the monthly budget")) {
+		t.Fatalf("status=%d hits=%d body=%s err=%v; want 503 and no upstream calls", resp.StatusCode, hits.Load(), body, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	resp, err = http.Post(endpoint, "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || hits.Load() != 1 {
+		t.Fatalf("missing config: status=%d hits=%d, want one successful upstream call", resp.StatusCode, hits.Load())
+	}
+}
+
+func TestBudgetGateRetainsLastGoodCapOnReloadError(t *testing.T) {
+	for _, tc := range []struct {
+		name, conf, wantErr string
+	}{
+		{"duplicate cap", "monthly_budget_usd=5\nmonthly_budget_usd=500\n", "duplicate key"},
+		{"whitespace in key", "monthly_budget_usd =5\n", "invalid key"},
+		{"invalid cap", "monthly_budget_usd=NaN\n", "positive number"},
+		{"empty cap", "monthly_budget_usd=\n", "positive number"},
+		{"unreadable conf", "", "permission denied"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "capped.conf")
+			write := func(conf string) {
+				t.Helper()
+				if err := os.WriteFile(path, []byte(conf), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			gate := NewBudgetGate(dir)
+			gate.ReadSpend = func(string) (float64, error) { return 6, nil }
+			write("monthly_budget_usd=5\n")
+			if limit, spent, exceeded, err := gate.Check("capped"); limit != 5 || spent != 6 || !exceeded || err != nil {
+				t.Fatalf("initial check = (%v, %v, %v, %v), want ($5, $6, true, nil)", limit, spent, exceeded, err)
+			}
+			if tc.conf != "" {
+				write(tc.conf)
+			} else {
+				if os.Geteuid() == 0 {
+					t.Skip("root can read mode 0000 files")
+				}
+				if err := os.Chmod(path, 0); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					if err := os.Chmod(path, 0o600); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+			if limit, spent, exceeded, err := gate.Check("capped"); limit != 5 || spent != 6 || !exceeded || err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("failed reload = (%v, %v, %v, %v), want ($5, $6, true, %q)", limit, spent, exceeded, err, tc.wantErr)
+			}
+			if limit, spent, exceeded, err := NewBudgetGate(dir).Check("capped"); limit != 0 || spent != 0 || !exceeded || err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("failed first read = (%v, %v, %v, %v), want no known cap and a refusal with %q", limit, spent, exceeded, err, tc.wantErr)
+			}
+
+			// A successful reload without a cap is an intentional removal.
+			if err := os.Chmod(path, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			write("type=token\n")
+			if limit, _, exceeded, err := gate.Check("capped"); limit != 0 || exceeded || err != nil {
+				t.Fatalf("removed cap = (%v, %v, %v), want uncapped", limit, exceeded, err)
+			}
+		})
 	}
 }
 
@@ -217,9 +348,9 @@ data: {"type":"message_stop"}
 		t.Fatal(err)
 	}
 	gate := NewBudgetGate(t.TempDir())
-	gate.ReadLimit = func(string, string) (float64, bool) { return 1, true }
+	gate.ReadLimit = func(string, string) (float64, bool, error) { return 1, true, nil }
 	gate.ReadSpend = func(string) (float64, error) { return 0, nil }
-	p, err := Start(ca, Options{Dir: t.TempDir(), Origin: origin, Profile: "p", Budget: gate, Ticket: shim.NewLaunchAllowance(&util.TicketBudget{Remaining: 10, Reserve: 10})})
+	p, err := Start(ca, Options{Dir: t.TempDir(), Origin: origin, Profile: "p", Budget: gate, Ticket: shim.NewLaunchAllowance(&budget.TicketBudget{Remaining: 10, Reserve: 10})})
 	if err != nil {
 		t.Fatal(err)
 	}

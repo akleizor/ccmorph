@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 func exportReceiptJSON(id, stamp string, usage string) string {
@@ -26,7 +26,7 @@ func exportReceiptJSON(id, stamp string, usage string) string {
 func exportOnce(t *testing.T, store, output string) (exportStats, error) {
 	t.Helper()
 	t.Setenv("TZ", "UTC")
-	return runExport(store, output, time.Time{})
+	return runExport(store, output, time.Time{}, nil)
 }
 
 // The export counts and prices a turn the way quota's month read does: the
@@ -48,7 +48,7 @@ func TestExportCountsAResponseTheWayQuotaDoes(t *testing.T) {
 	}
 	// quota's key for the row is the first half of the export's requestId.
 	q := decodeRow([]byte(row))
-	sum := sha256.Sum256([]byte(util.ResponseKey("r1", "2026-10-16T01:00:00Z", "")))
+	sum := sha256.Sum256([]byte(wire.ResponseKey("r1", "2026-10-16T01:00:00Z", "")))
 	if q == nil || q.Key != hex.EncodeToString(sum[:16]) || q.Cost != 1.5 || q.Estimated {
 		t.Fatalf("quota row = %+v", q)
 	}
@@ -213,7 +213,7 @@ func TestExportNeverUndoesAnotherRunsDay(t *testing.T) {
 				t.Fatal(err)
 			}
 			raced := 0
-			exportHook = func(step string) {
+			onStep := func(step string) {
 				if step != "listed" || raced > 0 {
 					return
 				}
@@ -226,9 +226,9 @@ func TestExportNeverUndoesAnotherRunsDay(t *testing.T) {
 				later := time.Date(2026, 10, 18, 3, 0, 0, 0, time.UTC)
 				os.Chtimes(stale, later, later)
 			}
-			t.Cleanup(func() { exportHook = nil })
 
-			stats, err := exportOnce(t, store, out)
+			t.Setenv("TZ", "UTC")
+			stats, err := runExport(store, out, time.Time{}, onStep)
 			if err != nil || raced != 1 || stats.Rows != 1 {
 				t.Fatalf("stats = %+v, err = %v, raced = %d", stats, err, raced)
 			}
@@ -307,11 +307,12 @@ func TestFullHistoryConsumersDoNotMemoizeArchives(t *testing.T) {
 			writeSpendFixture(t, filepath.Join(store, "2026-10-16", "c.json"), row("c", "2026-10-16", "0.3"))
 			writeSpendFixture(t, filepath.Join(store, "flat.json"), row("d", "2026-10-17", "0.4"))
 			writeSpendFixture(t, filepath.Join(store, "duplicate.json"), a)
-			oldSettle, oldLoaded := paths.ArchiveSettle, paths.UsageArchiveLoaded
-			paths.ArchiveSettle = 0
-			loads := map[string]int{}
-			paths.UsageArchiveLoaded = func(p string) { loads[p]++ }
-			t.Cleanup(func() { paths.ArchiveSettle, paths.UsageArchiveLoaded = oldSettle, oldLoaded })
+			past := time.Now().Add(-paths.ArchiveSettle - time.Second)
+			for _, archive := range archives {
+				if err := os.Chtimes(archive, past, past); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if consumer == "task spend" {
 				got, err := TaskSpendUSD("build")
 				if err != nil || got != 1 {
@@ -351,14 +352,12 @@ func TestFullHistoryConsumersDoNotMemoizeArchives(t *testing.T) {
 				}
 			}
 			for _, archive := range archives {
-				if loads[archive] != 1 {
-					t.Fatalf("initial loads[%s] = %d", archive, loads[archive])
-				}
-				if rows, err := paths.ReadUsageArchive(archive); err != nil || len(rows) != 1 {
+				loads := 0
+				if rows, err := paths.ReadUsageArchiveObserved(archive, func(string) { loads++ }); err != nil || len(rows) != 1 {
 					t.Fatalf("rows=%v err=%v", rows, err)
 				}
-				if loads[archive] != 2 {
-					t.Fatalf("cached read reused scan's memo for %s: loads=%d", archive, loads[archive])
+				if loads != 1 {
+					t.Fatalf("cached read reused scan's memo for %s: loads=%d", archive, loads)
 				}
 			}
 		})

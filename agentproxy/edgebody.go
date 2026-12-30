@@ -15,6 +15,8 @@ import (
 
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // What the Remote Control edge does to a request body: which model it names
@@ -25,7 +27,7 @@ import (
 // the tier's env key (modelid.TierEnvKey), which only covers the bare alias. The phone's
 // model picker sends the full id (claude-fable-5-1), so the proxy pins the
 // whole family.
-var claudeFamily = regexp.MustCompile(`^claude-(` + strings.Join(modelid.TierWords, "|") + `)-\d`)
+var claudeFamily = regexp.MustCompile(`^claude-(` + strings.Join(modelid.TierWords(), "|") + `)-\d`)
 
 // mappedModel is the exact-ID override a profile's model_map sends model to,
 // "" when none matches. Checked before family-tier pinning so an explicit
@@ -61,7 +63,7 @@ func routeAliases(model string, routeTiers map[string]string) []string {
 		return nil
 	}
 	var out []string
-	for _, a := range modelid.TierWords {
+	for _, a := range modelid.TierWords() {
 		if v := modelid.TrimWindowMarker(routeTiers[a]); v != "" && v == model {
 			out = append(out, a)
 		}
@@ -136,27 +138,10 @@ func (r modelRule) served(model string) string {
 	return ""
 }
 
-// Known foreign reasoning markers: a signature that names its producer (an
-// adapter's fixed placeholder, a legacy translator's carrier for another backend's
-// thought state) and that no endpoint but that producer can verify.
-const (
-	placeholderSignature = "agy-thought"
-	carrierSignature     = "cliproxy-reasoning-details:"
-)
-
-// foreignThinking is whether a thinking block's signature is one of those
-// markers.
+// foreignThinking is whether a thinking block's signature is a known foreign
+// reasoning marker (placeholder or legacy carrier).
 func foreignThinking(signature string) bool {
-	return signature == placeholderSignature || strings.HasPrefix(signature, carrierSignature)
-}
-
-// placeholderBlock is a turn's content when every block was removed: neither
-// API accepts an empty message, and a text placeholder keeps the turn's place.
-func placeholderBlock() *ordjson.Obj {
-	o := ordjson.New()
-	o.Set("type", "text")
-	o.Set("text", ".")
-	return o
+	return signature == wire.AgyThoughtSignature || strings.HasPrefix(signature, wire.CliproxyReasoningPrefix)
 }
 
 // stripThinking removes reasoning blocks from assistant turns and reports
@@ -280,23 +265,15 @@ func filled(v any) bool {
 func slimPayload(payload *ordjson.Obj, shrink shrinker) bool {
 	changed := false
 	kind, _ := str(payload, "type")
-	if resp := child(payload, "response"); kind == "control_response" && resp != nil {
-		if listing := child(resp, "response"); listing != nil {
-			for _, key := range []string{"commands", "agents"} {
-				for _, item := range list(listing, key) {
-					if m, ok := item.(*ordjson.Obj); ok && del(m, "description") {
-						changed = true
-					}
-				}
-			}
-		}
+	if kind == "control_response" {
+		changed = slimControlResponse(payload)
 	}
 	var content []any
 	if msg := child(payload, "message"); msg != nil {
 		content = list(msg, "content")
 	}
 	if kind == "assistant" {
-		if del(payload, "wire_tool_inputs") {
+		if payload.Delete("wire_tool_inputs") {
 			changed = true
 		}
 		for _, b := range content {
@@ -307,35 +284,61 @@ func slimPayload(payload *ordjson.Obj, shrink shrinker) bool {
 		}
 	}
 	if kind == "user" {
-		for _, b := range content {
-			m, ok := b.(*ordjson.Obj)
-			if !ok {
-				continue
-			}
-			if t, _ := str(m, "type"); t != "tool_result" {
-				continue
-			}
-			// A tool_result written without `content` has always gained it (as
-			// null); a present one is rewritten only when slimming changed it.
-			_, has := m.Get("content")
-			slimmed, c := slimResult(field(m, "content"), shrink)
-			if !has || c {
-				m.Set("content", slimmed)
+		return slimUserPayload(payload, content, shrink) || changed
+	}
+	return changed
+}
+
+func slimControlResponse(payload *ordjson.Obj) bool {
+	resp := child(payload, "response")
+	if resp == nil {
+		return false
+	}
+	listing := child(resp, "response")
+	if listing == nil {
+		return false
+	}
+	changed := false
+	for _, key := range []string{"commands", "agents"} {
+		for _, item := range list(listing, key) {
+			if m, ok := item.(*ordjson.Obj); ok && m.Delete("description") {
 				changed = true
 			}
 		}
-		switch r := field(payload, "tool_use_result").(type) {
-		case *ordjson.Obj:
-			for _, k := range duplicateOutput {
-				if del(r, k) {
-					changed = true
-				}
-			}
-		case string:
-			if c, ok := cut(r); ok {
-				payload.Set("tool_use_result", c)
+	}
+	return changed
+}
+
+func slimUserPayload(payload *ordjson.Obj, content []any, shrink shrinker) bool {
+	changed := false
+	for _, b := range content {
+		m, ok := b.(*ordjson.Obj)
+		if !ok {
+			continue
+		}
+		if t, _ := str(m, "type"); t != "tool_result" {
+			continue
+		}
+		// A tool_result written without `content` has always gained it (as
+		// null); a present one is rewritten only when slimming changed it.
+		_, has := m.Get("content")
+		slimmed, c := slimResult(field(m, "content"), shrink)
+		if !has || c {
+			m.Set("content", slimmed)
+			changed = true
+		}
+	}
+	switch r := field(payload, "tool_use_result").(type) {
+	case *ordjson.Obj:
+		for _, k := range duplicateOutput {
+			if r.Delete(k) {
 				changed = true
 			}
+		}
+	case string:
+		if c, ok := cut(r); ok {
+			payload.Set("tool_use_result", c)
+			changed = true
 		}
 	}
 	return changed
@@ -391,7 +394,7 @@ func sipsShrink(ctx context.Context, data, _ string) (string, string, bool) {
 	}
 	defer os.RemoveAll(tmp)
 	src, dst := filepath.Join(tmp, "in"), filepath.Join(tmp, "out.jpg")
-	if os.WriteFile(src, raw, 0o600) != nil {
+	if paths.AtomicWrite(paths.WriteIn{Path: src, Data: raw, Mode: 0o600}) != nil {
 		return "", "", false
 	}
 	cmd := exec.CommandContext(ctx, sips, "-s", "format", "jpeg", "-s", "formatOptions", "70", "-Z", "1000", src, "--out", dst)
@@ -399,7 +402,7 @@ func sipsShrink(ctx context.Context, data, _ string) (string, string, bool) {
 	if cmd.Run() != nil || ctx.Err() != nil {
 		return "", "", false
 	}
-	out, err := os.ReadFile(dst)
+	out, err := paths.ReadRegularFile(dst)
 	if err != nil {
 		return "", "", false
 	}

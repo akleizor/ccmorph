@@ -3,13 +3,14 @@ package cli
 import (
 	"strings"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/cli/ops"
+	"github.com/akleizor/ccmorph/cli/ui"
 	"github.com/akleizor/ccmorph/util/modelid"
 )
 
 // modelRows is the picker's text for gateway models: one
 // "<id>\t<owner or display name>" per line.
-func modelRows(rows []util.ModelRow) string {
+func modelRows(rows []ops.ModelRow) string {
 	lines := make([]string, len(rows))
 	for i, r := range rows {
 		lines[i] = r.ID + "\t" + r.Label
@@ -22,8 +23,9 @@ func modelRows(rows []util.ModelRow) string {
 // Built from modelid.TierWords, so the picker cannot offer a word the store does
 // not resolve and cannot miss one it does (#539).
 func nativeAliases() string {
-	rows := make([]string, len(modelid.TierWords))
-	for i, w := range modelid.TierWords {
+	words := modelid.TierWords()
+	rows := make([]string, len(words))
+	for i, w := range words {
 		rows[i] = w + "\tClaude Code " + title(w) + " alias"
 	}
 	return strings.Join(rows, "\n")
@@ -51,12 +53,12 @@ func menuRows(slot, current, typ, base, rows string, keep, custom bool) []string
 	if keep {
 		shown := current
 		if shown == "" {
-			shown = unsavedLabel(slot, typ, base)
+			shown = ui.UnsavedLabel(slot, ops.Maskable(typ, base))
 		}
 		menu = append(menu, "@keep\tKeep "+shown)
 	}
-	for _, row := range splitRows(rows) {
-		value := rowID(row)
+	for _, row := range ui.SplitRows(rows) {
+		value := ui.RowID(row)
 		if value == current {
 			continue
 		}

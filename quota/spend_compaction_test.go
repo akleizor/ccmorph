@@ -129,7 +129,7 @@ func TestQuotaSpendArchiveMixedStoreTotals(t *testing.T) {
 
 func TestQuotaSpendAutomaticallyCompactsOneClosedDay(t *testing.T) {
 	useClock(t, time.Date(2026, 10, 21, 0, 30, 0, 0, time.FixedZone("east", 8*60*60)))
-	compactUsage = autoCompact
+	compactUsage = shim.CompactUsage
 	state := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", state)
 	usage := filepath.Join(state, "ccmorph", "usage")
@@ -444,7 +444,7 @@ func TestQuotaSpendUnreadableLeftoverFolderAnswersFromArchive(t *testing.T) {
 // month still answers, and the refusal does not block the days after it.
 func TestQuotaSpendAutoCompactionLogsFailure(t *testing.T) {
 	useClock(t, time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC))
-	compactUsage = autoCompact
+	compactUsage = shim.CompactUsage
 	state := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", state)
 	usage := filepath.Join(state, "ccmorph", "usage")
@@ -695,15 +695,14 @@ func TestQuotaSpendMemoMutexIsFreeDuringTheRead(t *testing.T) {
 	writeSpendFixture(t, filepath.Join(usage, "2026-10-18", "a.json"),
 		spendArchiveReceipt("a", "turn", "2026-10-18T09:00:00Z", 1, 10))
 	tallyMemo.key = ""
-	beforeFlat = func() {
+	obs := withBeforeFlat(func() {
 		if !tallyMemo.TryLock() {
 			t.Error("the memo mutex was held across the store read")
 			return
 		}
 		tallyMemo.Unlock()
-	}
-	t.Cleanup(func() { beforeFlat = nil })
-	if e := spendEntry("gw", ""); e.Error != "" || e.Spend == nil {
+	})
+	if e := obs.spendEntry("gw", ""); e.Error != "" || e.Spend == nil {
 		t.Fatalf("read failed: %+v", e)
 	}
 }
@@ -719,14 +718,13 @@ func TestQuotaSpendConcurrentProfilesShareOneRead(t *testing.T) {
 		spendArchiveReceipt("a", "turn", "2026-10-18T09:00:00Z", 1, 10))
 	tallyMemo.key = ""
 	var reads int32
-	beforeFlat = func() { atomic.AddInt32(&reads, 1) }
-	t.Cleanup(func() { beforeFlat = nil })
+	obs := withBeforeFlat(func() { atomic.AddInt32(&reads, 1) })
 	var wg sync.WaitGroup
 	for _, name := range []string{"gw", "other"} {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if e := spendEntry(name, ""); e.Error != "" || e.Spend == nil {
+			if e := obs.spendEntry(name, ""); e.Error != "" || e.Spend == nil {
 				t.Errorf("profile %s: %+v", name, e)
 			}
 		}()
@@ -751,22 +749,23 @@ func TestQuotaSpendReadsEachArchiveOncePerPass(t *testing.T) {
 			"a.json": spendArchiveReceipt("a"+day, "turn"+day, day+"T09:00:00Z", 1, 10),
 		})
 	}
-	var loads int32
-	archiveReads = func() { atomic.AddInt32(&loads, 1) }
-	t.Cleanup(func() { archiveReads = nil })
+	loads := map[string]int{}
+	read := withArchiveObserved(func(path string) { loads[filepath.Base(path)]++ })
 	tallyMemo.key = ""
-	if e := spendEntry("gw", ""); e.Error != "" || e.Spend == nil || e.Spend.MonthUSD != 2 {
-		t.Fatalf("cold read: %+v", e)
+	if by, err := read.monthTallies(usage, now()); err != nil || by["gw"].MonthUSD != 2 {
+		t.Fatalf("cold read: %v, %v", by, err)
 	}
-	if got := atomic.LoadInt32(&loads); got > 2 {
-		t.Fatalf("a cold pass loaded %d archive generations for two days, want at most one per day", got)
+	for _, day := range []string{"2026-10-17.jsonl", "2026-10-18.jsonl"} {
+		if loads[day] != 1 {
+			t.Fatalf("cold reads of %s: %d, want 1", day, loads[day])
+		}
 	}
-	atomic.StoreInt32(&loads, 0)
-	if e := spendEntry("gw", ""); e.Error != "" || e.Spend == nil || e.Spend.MonthUSD != 2 {
-		t.Fatalf("unchanged read: %+v", e)
+	clear(loads)
+	if by, err := read.monthTallies(usage, now()); err != nil || by["gw"].MonthUSD != 2 {
+		t.Fatalf("unchanged read: %v, %v", by, err)
 	}
-	if got := atomic.LoadInt32(&loads); got != 0 {
-		t.Fatalf("an unchanged pass loaded %d archive generations, want none", got)
+	if len(loads) != 0 {
+		t.Fatalf("an unchanged pass loaded archives %v, want none", loads)
 	}
 }
 

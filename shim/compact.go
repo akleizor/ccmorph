@@ -51,7 +51,7 @@ func (b CompactBudget) spent() bool {
 // reads.
 func (b CompactBudget) overBudget(dir string) bool {
 	if b.MaxFiles > 0 {
-		if f, err := os.Open(dir); err == nil {
+		if f, err := paths.OpenDir(dir); err == nil {
 			names, _ := f.Readdirnames(b.MaxFiles + 1)
 			f.Close()
 			if len(names) > b.MaxFiles {
@@ -108,9 +108,12 @@ func CompactUsageWithin(base string, now time.Time, limit int, budget CompactBud
 		if budget.spent() {
 			break
 		}
-		lock, lerr := tryLockFile(filepath.Join(base, ".move.lock"), true)
-		if lerr != nil {
+		lock, lerr := paths.UsageStoreLockWithin(base, true, 0)
+		if errors.Is(lerr, paths.ErrUsageStoreBusy) {
 			break
+		}
+		if lerr != nil {
+			return count, lerr
 		}
 		changed, err := compactDay(filepath.Join(base, entry.Name()), budget)
 		_ = lock.Close()
@@ -138,7 +141,7 @@ func closedDay(name, before string) bool {
 }
 
 func hasUncompactedClosedDays(base string, now time.Time) bool {
-	dir, err := os.Open(base)
+	dir, err := paths.OpenDir(base)
 	if err != nil {
 		return false
 	}
@@ -188,7 +191,6 @@ func compactUsageBackground(base string, now time.Time) {
 	_, _ = lock.WriteAt([]byte("1"), 0)
 }
 
-// UsageCompactMain is ccmorph-core usage-compact, with no arguments.
 // DayError is one day a compaction walk could not rebuild: the day, and why.
 type DayError struct {
 	Day string
@@ -215,6 +217,7 @@ func CompactFailures(err error) []error {
 	return []error{err}
 }
 
+// UsageCompactMain is ccmorph-core usage-compact.
 func UsageCompactMain(args []string, stdout, stderr io.Writer) int {
 	if len(args) != 0 {
 		fmt.Fprintln(stderr, "usage: ccmorph-core usage-compact")
@@ -246,11 +249,7 @@ func UsageCompactMain(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// compactPublished is the boundary before the independent reread; tests corrupt
-// the actual published bytes here, never the verification result.
-var compactPublished = func(string) {}
-
-func compactDay(dir string, budget CompactBudget) (changed bool, err error) {
+func compactDay(dir string, budget CompactBudget) (bool, error) {
 	if budget.overBudget(dir) {
 		return false, nil
 	}
@@ -265,21 +264,15 @@ func compactDay(dir string, budget CompactBudget) (changed bool, err error) {
 	if err != nil {
 		return false, err
 	}
-	archived, err := paths.ReadUsageArchiveUncached(archivePath)
+	archived, err := readCompactionArchive(archivePath, folder)
 	if err != nil {
-		if recoverErr := recoverFirstArchive(archivePath, folder); recoverErr != nil {
-			return false, errors.Join(err, recoverErr)
-		}
-		archived, err = paths.ReadUsageArchiveUncached(archivePath)
-		if err != nil {
-			return false, err
-		}
+		return false, err
 	}
 	if len(folder) == 0 {
 		removeDayDir(dir)
 		return false, nil
 	}
-	rows, dropped, multiline := mergeDayRows(dir, archived, folder)
+	rows, dropped, multiline := mergeDayRows(archived, folder)
 	if multiline {
 		// A receipt split over lines is still a row every reader counts from
 		// the folder; the archive's one-line format cannot hold its bytes.
@@ -290,37 +283,14 @@ func compactDay(dir string, budget CompactBudget) (changed bool, err error) {
 	}
 	publish := !equalGenerations(archived, rows)
 	if publish {
-		// Roll back a failed publication/verification while every folder row remains.
-		verifiedPublication := false
-		defer func() {
-			if err == nil || verifiedPublication || !publish {
-				return
-			}
-			if archived != nil {
-				active, _ := paths.ReadUsageArchiveUncached(archivePath)
-				err = errors.Join(err, writeUsageArchiveWithPrevious(archivePath, archived, active))
-			} else {
-				for _, path := range []string{archivePath, archivePath + ".idx"} {
-					if e := os.Remove(path); e != nil && !errors.Is(e, os.ErrNotExist) {
-						err = errors.Join(err, e)
-					}
-				}
-				err = errors.Join(err, syncUsageDir(filepath.Dir(dir)))
-			}
-		}()
-		if err = writeUsageArchiveWithPrevious(archivePath, rows, archived); err != nil {
+		if err := publishCompactedDay(archivePath, rows, archived); err != nil {
 			return false, err
 		}
-		compactPublished(archivePath)
-		verified, verr := paths.ReadUsageArchiveUncached(archivePath)
-		if verr != nil {
-			return false, verr
-		}
-		if !equalGenerations(rows, verified) {
-			return false, fmt.Errorf("%s: archive byte or identity verification failed", dir)
-		}
-		verifiedPublication = true
 	}
+	return finishCompactedDay(dir, budget, folder, rows, dropped, publish)
+}
+
+func finishCompactedDay(dir string, budget CompactBudget, folder, rows, dropped []paths.UsageArchiveRow, publish bool) (bool, error) {
 	// A folder that moved while this pass published belongs to a later pass.
 	current, err := readUsageFolder(dir, budget)
 	if errors.Is(err, errOverBudget) {
@@ -334,6 +304,56 @@ func compactDay(dir string, budget CompactBudget) (changed bool, err error) {
 	if !equalGenerations(folder, current) {
 		return publish, fmt.Errorf("%s: folder changed during compaction", dir)
 	}
+	return removeCompactedRows(dir, budget, folder, rows, dropped, publish)
+}
+
+func readCompactionArchive(archivePath string, folder []paths.UsageArchiveRow) ([]paths.UsageArchiveRow, error) {
+	archived, err := paths.ReadUsageArchiveUncached(archivePath)
+	if err != nil {
+		if recoverErr := recoverFirstArchive(archivePath, folder); recoverErr != nil {
+			return nil, errors.Join(err, recoverErr)
+		}
+		archived, err = paths.ReadUsageArchiveUncached(archivePath)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return archived, nil
+}
+
+func publishCompactedDay(path string, rows, previous []paths.UsageArchiveRow) error {
+	if err := writeUsageArchiveWithPrevious(path, rows, previous); err != nil {
+		return rollbackCompactedDay(path, previous, err)
+	}
+	return verifyCompactedDay(path, rows, previous)
+}
+
+func verifyCompactedDay(path string, rows, previous []paths.UsageArchiveRow) error {
+	verified, err := paths.ReadUsageArchiveUncached(path)
+	if err == nil && !equalGenerations(rows, verified) {
+		err = fmt.Errorf("%s: archive byte or identity verification failed", path)
+	}
+	if err != nil {
+		return rollbackCompactedDay(path, previous, err)
+	}
+	return nil
+}
+
+// Roll back while every folder row remains.
+func rollbackCompactedDay(path string, previous []paths.UsageArchiveRow, err error) error {
+	if previous != nil {
+		active, _ := paths.ReadUsageArchiveUncached(path)
+		return errors.Join(err, writeUsageArchiveWithPrevious(path, previous, active))
+	}
+	for _, file := range []string{path, path + ".idx"} {
+		if e := os.Remove(file); e != nil && !errors.Is(e, os.ErrNotExist) {
+			err = errors.Join(err, e)
+		}
+	}
+	return errors.Join(err, syncUsageDir(filepath.Dir(path)))
+}
+
+func removeCompactedRows(dir string, budget CompactBudget, folder, rows, dropped []paths.UsageArchiveRow, publish bool) (bool, error) {
 	// Publication is durable and verified. Remove only rows the archive now
 	// holds under their name: a row the archive refused stays where readers
 	// still see it. A failed unlink leaves the verified archive plus its source
@@ -350,7 +370,7 @@ func compactDay(dir string, budget CompactBudget) (changed bool, err error) {
 			return publish || unlinked > 0, syncUsageDir(dir)
 		}
 		data, ok := holding[row.Name]
-		if !ok || (!bytes.Equal(data, row.Data) && !sameNamedUsage(data, row.Data)) {
+		if !ok || (!bytes.Equal(data, row.Data) && !paths.SameNamedRows(data, row.Data)) {
 			continue
 		}
 		if err := remove(filepath.Join(dir, row.Name)); err != nil {
@@ -358,9 +378,21 @@ func compactDay(dir string, budget CompactBudget) (changed bool, err error) {
 		}
 		unlinked++
 	}
-	// A row no reader counts — zero bytes from a crash inside the writer's
-	// claim, a truncated write, anything that is not one JSON object — leaves
-	// the folder so the day can close, and its bytes are the record of it.
+	unlinked += dropUnreadableRows(dir, budget, dropped)
+	if err := syncUsageDir(dir); err != nil {
+		return true, err
+	}
+	if err := removeDayDir(dir); err != nil {
+		return true, err
+	}
+	return publish || unlinked > 0, syncUsageDir(filepath.Dir(dir))
+}
+
+// A row no reader counts — zero bytes from a crash inside the writer's claim,
+// a truncated write, anything that is not one JSON object — leaves the folder
+// so the day can close, and its bytes are the record of it.
+func dropUnreadableRows(dir string, budget CompactBudget, dropped []paths.UsageArchiveRow) int {
+	unlinked := 0
 	for _, row := range dropped {
 		if budget.spent() {
 			break
@@ -376,13 +408,7 @@ func compactDay(dir string, budget CompactBudget) (changed bool, err error) {
 		fmt.Fprintf(os.Stderr, "usage-compact: dropped %s, a row no reader counts (%d bytes); kept at %s\n", filepath.Join(dir, row.Name), len(row.Data), kept)
 		unlinked++
 	}
-	if err := syncUsageDir(dir); err != nil {
-		return true, err
-	}
-	if err := removeDayDir(dir); err != nil {
-		return true, err
-	}
-	return publish || unlinked > 0, syncUsageDir(filepath.Dir(dir))
+	return unlinked
 }
 
 func removeDayDir(dir string) error {
@@ -406,7 +432,7 @@ func removeDayDir(dir string) error {
 // dropped; a multiline receipt, which readers count but one archive line
 // cannot hold, stays in the folder and sets multiline. The rows are
 // name-sorted for the hash-bound publication.
-func mergeDayRows(dir string, archived, folder []paths.UsageArchiveRow) (rows, dropped []paths.UsageArchiveRow, multiline bool) {
+func mergeDayRows(archived, folder []paths.UsageArchiveRow) (rows, dropped []paths.UsageArchiveRow, multiline bool) {
 	merged := make(map[string]paths.UsageArchiveRow, len(archived)+len(folder))
 	for _, row := range archived {
 		merged[row.Name] = row
@@ -422,7 +448,7 @@ func mergeDayRows(dir string, archived, folder []paths.UsageArchiveRow) (rows, d
 			continue
 		}
 		if old, ok := merged[row.Name]; ok {
-			if !sameNamedUsage(old.Data, row.Data) {
+			if !paths.SameNamedRows(old.Data, row.Data) {
 				// The archive name is internal; conflicting identities remain two
 				// turns, as in every reader's keep-both. The archived copy keeps
 				// its bytes and stamp under a derived spill-style name.
@@ -537,7 +563,7 @@ func writeUsageArchiveWithPrevious(path string, rows, previous []paths.UsageArch
 }
 
 func syncUsageDir(dir string) error {
-	f, err := os.Open(dir)
+	f, err := paths.OpenDir(dir)
 	if err != nil {
 		return err
 	}
@@ -570,39 +596,47 @@ func readUsageFolder(dir string, budget CompactBudget) ([]paths.UsageArchiveRow,
 		if budget.spent() {
 			return nil, errOverBudget
 		}
-		// OpenRegular never waits on the open: a FIFO under a receipt's name
-		// would otherwise hold this pass, and the store's exclusive lock, until
-		// a writer appeared (INTENT 8, #654). Not a regular file fails the day,
-		// which the walk names and passes over.
-		f, info, err := paths.OpenRegular(filepath.Join(dir, entry.Name()))
+		row, err := readUsageFolderRow(dir, entry.Name(), budget, total)
 		if err != nil {
-			return nil, fmt.Errorf("%s: invalid receipt file %s: %w", dir, entry.Name(), err)
+			return nil, err
 		}
-		if st, ok := info.Sys().(*syscall.Stat_t); !ok || st.Nlink > 1 {
-			f.Close()
-			return nil, errUsageHardlinks
-		}
-		var r io.Reader = f
-		if budget.MaxBytes > 0 {
-			left := budget.MaxBytes - total
-			if info.Size() > left {
-				f.Close()
-				return nil, errOverBudget
-			}
-			r = io.LimitReader(f, left+1)
-		}
-		data, err := io.ReadAll(r)
-		cerr := f.Close()
-		if err != nil || cerr != nil {
-			return nil, errors.Join(err, cerr)
-		}
-		total += int64(len(data))
-		if budget.MaxBytes > 0 && total > budget.MaxBytes {
-			return nil, errOverBudget
-		}
-		rows = append(rows, paths.UsageArchiveRow{Name: entry.Name(), MTimeNS: info.ModTime().UnixNano(), Data: data})
+		total += int64(len(row.Data))
+		rows = append(rows, row)
 	}
 	return rows, nil
+}
+
+func readUsageFolderRow(dir, name string, budget CompactBudget, total int64) (paths.UsageArchiveRow, error) {
+	// OpenRegular never waits on the open: a FIFO under a receipt's name would
+	// otherwise hold this pass, and the store's exclusive lock, until a writer
+	// appeared (INTENT 8, #654). Not a regular file fails the day, which the
+	// walk names and passes over.
+	f, info, err := paths.OpenRegular(filepath.Join(dir, name))
+	if err != nil {
+		return paths.UsageArchiveRow{}, fmt.Errorf("%s: invalid receipt file %s: %w", dir, name, err)
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); !ok || st.Nlink > 1 {
+		f.Close()
+		return paths.UsageArchiveRow{}, errUsageHardlinks
+	}
+	var r io.Reader = f
+	if budget.MaxBytes > 0 {
+		left := budget.MaxBytes - total
+		if info.Size() > left {
+			f.Close()
+			return paths.UsageArchiveRow{}, errOverBudget
+		}
+		r = io.LimitReader(f, left+1)
+	}
+	data, err := io.ReadAll(r)
+	cerr := f.Close()
+	if err != nil || cerr != nil {
+		return paths.UsageArchiveRow{}, errors.Join(err, cerr)
+	}
+	if budget.MaxBytes > 0 && total+int64(len(data)) > budget.MaxBytes {
+		return paths.UsageArchiveRow{}, errOverBudget
+	}
+	return paths.UsageArchiveRow{Name: name, MTimeNS: info.ModTime().UnixNano(), Data: data}, nil
 }
 
 // A killed first publication can rebuild only from a complete, unchanged source
@@ -650,11 +684,4 @@ func recoverFirstArchive(path string, folder []paths.UsageArchiveRow) error {
 		return err
 	}
 	return syncUsageDir(filepath.Dir(path))
-}
-
-// sameNamedUsage is util/paths.SameNamedRows — the one merge rule every
-// reader of the store shares, so a compaction can never merge rows a reader
-// would have kept apart, or keep apart rows a reader would merge (#654).
-func sameNamedUsage(a, b []byte) bool {
-	return paths.SameNamedRows(a, b)
 }

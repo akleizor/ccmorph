@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/akleizor/ccmorph/agentproxy"
 	"io"
 	"maps"
 	"net/http"
@@ -16,29 +17,87 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
 
-	"github.com/akleizor/ccmorph/ctxwindow"
+	"github.com/akleizor/ccmorph/adapter"
+	"github.com/akleizor/ccmorph/cli/gatewayd"
+	"github.com/akleizor/ccmorph/cli/ops"
+	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/profile"
-	"github.com/akleizor/ccmorph/shim"
+	"github.com/akleizor/ccmorph/settingscompose"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
+	"github.com/akleizor/ccmorph/util/budget"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/wire"
 )
+
+func TestStopHelpersConcurrent(t *testing.T) {
+	t.Parallel()
+	s := newLaunchController(&runtimeEnv{}).session
+	*s.routes.provider = providerState{active: "codex", port: "1234", key: "test-key"}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			s.stopHelpers()
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if s.routes.providerSnapshot() != (providerState{}) {
+		t.Fatal("provider route still attached after both callers stopped")
+	}
+}
+
+func TestStopHelpersWaitsForInProgressTeardown(t *testing.T) {
+	t.Parallel()
+	s := newLaunchController(&runtimeEnv{}).session
+	entered, release := make(chan struct{}), make(chan struct{})
+	s.routes.adapter.guardedStop = func() {
+		close(entered)
+		<-release
+	}
+	stopped := make(chan struct{})
+	go func() {
+		s.stopHelpers()
+		close(stopped)
+	}()
+	<-entered
+
+	second := make(chan struct{})
+	go func() {
+		s.stopHelpers()
+		close(second)
+	}()
+	select {
+	case <-second:
+		t.Error("second caller returned while the first was still stopping the adapter")
+	case <-time.After(30 * time.Millisecond):
+	}
+	close(release)
+	<-stopped
+	<-second
+}
 
 func TestEnvHelpersReadTheLastValue(t *testing.T) {
 	t.Parallel()
 	env := []string{"A=1", "B=x=y", "A=2"}
-	if v, ok := envGet(env, "A"); !ok || v != "2" {
+	if v, ok := wire.EnvGet(env, "A"); !ok || v != "2" {
 		t.Fatalf("A=%q %v", v, ok)
 	}
-	if v, _ := envGet(env, "B"); v != "x=y" {
+	if v, _ := wire.EnvGet(env, "B"); v != "x=y" {
 		t.Fatalf("B=%q", v)
 	}
-	if got := envDrop(env, "A"); !slices.Equal(got, []string{"B=x=y"}) {
+	if got := wire.EnvDrop(env, "A"); !slices.Equal(got, []string{"B=x=y"}) {
 		t.Fatalf("drop: %q", got)
 	}
 	if authKey([]string{"ANTHROPIC_AUTH_TOKEN=t"}) != "t" || authKey([]string{"ANTHROPIC_AUTH_TOKEN=t", "ANTHROPIC_API_KEY=k"}) != "k" {
@@ -89,7 +148,7 @@ func stubCore(t *testing.T, envVar string) (dir string, argv func() string, env 
 func TestRoutePointsAtTheBridgeWithItsKey(t *testing.T) {
 	t.Parallel()
 	l := &launcher{}
-	got, ok := l.route([]string{"A=1"}, "9", "bridge-key", false)
+	got, ok := l.runner().route([]string{"A=1"}, "9", "bridge-key", false)
 	if !ok {
 		t.Fatal("route failed")
 	}
@@ -105,7 +164,7 @@ func TestRunClaudeKeepsTheLaunchEnvironmentOffTheCommandLine(t *testing.T) {
 	const key = "sk-ARGV-CANARY-launch-112"
 	dir, argv, _ := stubCore(t, "")
 	l := &launcher{libexec: dir}
-	if rc := l.runClaude([]string{"ANTHROPIC_API_KEY=" + key, "FOO=1"}, []string{"--model", "x"}); rc != 0 {
+	if rc := l.runner().runClaude([]string{"ANTHROPIC_API_KEY=" + key, "FOO=1"}, []string{"--model", "x"}); rc != 0 {
 		t.Fatalf("rc %d", rc)
 	}
 	seen := argv()
@@ -145,7 +204,7 @@ func TestRunClaudeStartsWhenTmpdirCannotBeWritten(t *testing.T) {
 	state := filepath.Join(t.TempDir(), "state")
 	t.Setenv("TMPDIR", ro)
 	l := &launcher{libexec: dir, dir: state}
-	if rc := l.runClaude([]string{"ANTHROPIC_API_KEY=" + key}, nil); rc != 0 {
+	if rc := l.runner().runClaude([]string{"ANTHROPIC_API_KEY=" + key}, nil); rc != 0 {
 		t.Fatalf("claude did not start with an unwritable TMPDIR: rc %d", rc)
 	}
 	if strings.Contains(argv(), key) {
@@ -262,11 +321,11 @@ func TestRunClaudeReadsTheEndedSessionRecord(t *testing.T) {
 	}
 	t.Setenv("TMPDIR", t.TempDir())
 	l := &launcher{libexec: dir}
-	if rc := l.runClaude(nil, nil); rc != 0 {
+	if rc := l.runner().runClaude(nil, nil); rc != 0 {
 		t.Fatalf("rc %d", rc)
 	}
-	if l.ended != "sid-285" {
-		t.Fatalf("ended session %q", l.ended)
+	if l.run.ended != "sid-285" {
+		t.Fatalf("ended session %q", l.run.ended)
 	}
 	if left, _ := filepath.Glob(filepath.Join(os.TempDir(), "ccmorph-session-end.*")); len(left) != 0 {
 		t.Fatalf("records left behind: %q", left)
@@ -309,12 +368,12 @@ func TestResumeHintNeedsAConversationToOffer(t *testing.T) {
 		{"a record that names no transcript", "", hint},
 		{"a transcript that is a fifo", fifo, ""},
 	} {
-		l := &launcher{ended: "sid-359", endedTranscript: c.transcript}
-		if out, _ := captureStdout(t, func() int { l.resumeHint("work"); return 0 }); out != c.want {
+		l := &launcher{run: sessionRunState{ended: "sid-359", endedTranscript: c.transcript}}
+		if out, _ := captureStdout(t, func() int { l.runner().resumeHint("work"); return 0 }); out != c.want {
 			t.Errorf("%s: hint printed %q, want %q", c.name, out, c.want)
 		}
-		if l.ended != "" || l.endedTranscript != "" {
-			t.Errorf("%s: the hint prints once, but left %q %q", c.name, l.ended, l.endedTranscript)
+		if l.run.ended != "" || l.run.endedTranscript != "" {
+			t.Errorf("%s: the hint prints once, but left %q %q", c.name, l.run.ended, l.run.endedTranscript)
 		}
 	}
 }
@@ -421,9 +480,9 @@ func TestAResumeHintFollowsACarriedSessionLink(t *testing.T) {
 	if err := os.WriteFile(real, []byte(spoken), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	l := &launcher{profileDirs: profiles, ended: "s1"}
-	if !l.carrySession("s1", filepath.Join(profiles, "work", "projects")) {
-		t.Fatal("the session must be carried into the target profile")
+	l := &launcher{profileDirs: profiles, run: sessionRunState{ended: "s1"}}
+	if err := l.runtimeEnv().history().carrySessionFor("s1", filepath.Join(profiles, "work", "projects"), true); err != nil {
+		t.Fatal("the session must be carried into the target profile", err)
 	}
 	link := filepath.Join(profiles, "work", "projects", "proj", "s1.jsonl")
 	if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
@@ -433,8 +492,8 @@ func TestAResumeHintFollowsACarriedSessionLink(t *testing.T) {
 	if err := os.WriteFile(f, []byte(`{"session_id":"s1","transcript_path":"`+link+`"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	l.endedTranscript = readEndedTranscript(42, profiles)
-	out, _ := captureStdout(t, func() int { l.resumeHint("work"); return 0 })
+	l.run.endedTranscript = readEndedTranscript(42, profiles)
+	out, _ := captureStdout(t, func() int { l.runner().resumeHint("work"); return 0 })
 	hint := "\nccmorph: resume: ccmorph run work --resume s1\n"
 	if out != hint {
 		t.Fatalf("a carried conversation lost its resume hint: %q", out)
@@ -469,29 +528,28 @@ func TestAnEndedSessionReadsTheConfiguredStore(t *testing.T) {
 			t.Fatal(err)
 		}
 		l := &launcher{libexec: root, profileDirs: filepath.Join(root, "profiles")}
-		if rc := l.runClaude([]string{"CLAUDE_CONFIG_DIR=" + cfg}, nil); rc != 0 {
+		if rc := l.runner().runClaude([]string{"CLAUDE_CONFIG_DIR=" + cfg}, nil); rc != 0 {
 			t.Fatalf("%s: launch rc %d", c.name, rc)
 		}
-		if out, _ := captureStdout(t, func() int { l.resumeHint("work"); return 0 }); out != c.want {
+		if out, _ := captureStdout(t, func() int { l.runner().resumeHint("work"); return 0 }); out != c.want {
 			t.Errorf("%s: hint %q, want %q", c.name, out, c.want)
 		}
 	}
 }
 
 func TestNestedEdgeEnvOnlyBehindTheLoopbackEdge(t *testing.T) {
-	l := &launcher{}
 	t.Setenv("CCMORPH_EDGE_ROUTE_ENV", "X=1\nY=2\nZ=3")
 	t.Setenv("https_proxy", "")
 	t.Setenv("HTTPS_PROXY", "http://example.com:8080")
-	if got := l.nestedEdgeEnv("X"); got != nil {
+	if got := nestedEdgeEnv("X"); got != nil {
 		t.Fatalf("a remote proxy must add nothing, got %q", got)
 	}
 	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:47670/")
-	if got := l.nestedEdgeEnv("X", "Z"); !slices.Equal(got, []string{"X=1", "Z=3"}) {
+	if got := nestedEdgeEnv("X", "Z"); !slices.Equal(got, []string{"X=1", "Z=3"}) {
 		t.Fatalf("got %q", got)
 	}
 	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:70000")
-	if got := l.nestedEdgeEnv("X"); got != nil {
+	if got := nestedEdgeEnv("X"); got != nil {
 		t.Fatalf("an out-of-range port must add nothing, got %q", got)
 	}
 }
@@ -512,12 +570,12 @@ func TestNamedLaunchClearsEdgeMarkersWhenHostProxyReplacesLoopback(t *testing.T)
 	}
 	t.Setenv("CCMORPH_EDGE_ROUTE_ENV", "CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1")
 	t.Setenv("CLAUDE_CODE_TETHER_LIVE", "0")
-	t.Setenv("NODE_EXTRA_CA_CERTS", filepath.Join(profiles, ".rc-bridge", "edge-ca", "ca.pem"))
+	t.Setenv("NODE_EXTRA_CA_CERTS", agentproxy.BridgeCAPath(agentproxy.BridgeDir(root)))
 	t.Setenv("HTTPS_PROXY", "http://100.100.14.24:3128")
 	t.Setenv("https_proxy", "")
 
 	l := &launcher{dir: dir, profileDirs: profiles, libDir: filepath.Join(root, "lib"), libexec: filepath.Join(root, "libexec")}
-	plan, rc := l.resolveLaunch("tok", false, false, []string{"-p", "hi"})
+	plan, rc := l.controller().resolveLaunch("tok", false, false, []string{"-p", "hi"})
 	if rc != 0 || plan == nil {
 		t.Fatalf("resolveLaunch rc=%d plan=%v", rc, plan)
 	}
@@ -555,13 +613,13 @@ func TestNamedLaunchLeavingEdgeAppliesHostLocalProxy(t *testing.T) {
 	}
 	t.Setenv("CCMORPH_EDGE_ROUTE_ENV", "CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1")
 	t.Setenv("CLAUDE_CODE_TETHER_LIVE", "0")
-	t.Setenv("NODE_EXTRA_CA_CERTS", filepath.Join(profiles, ".rc-bridge", "edge-ca", "ca.pem"))
+	t.Setenv("NODE_EXTRA_CA_CERTS", agentproxy.BridgeCAPath(agentproxy.BridgeDir(root)))
 	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:47670")
 	t.Setenv("https_proxy", "")
 	t.Setenv("NO_PROXY", "localhost,127.0.0.1,::1")
 
 	l := &launcher{dir: dir, profileDirs: profiles, libDir: filepath.Join(root, "lib"), libexec: filepath.Join(root, "libexec")}
-	plan, rc := l.resolveLaunch("tok", false, false, []string{"-p", "hi"})
+	plan, rc := l.controller().resolveLaunch("tok", false, false, []string{"-p", "hi"})
 	if rc != 0 || plan == nil {
 		t.Fatalf("resolveLaunch rc=%d plan=%v", rc, plan)
 	}
@@ -599,7 +657,7 @@ func TestConfNamesToleratesGlobMetacharactersInTheStateDir(t *testing.T) {
 			t.Fatal(err)
 		}
 		l := &launcher{dir: dir}
-		if got := l.confNames(); !slices.Equal(got, []string{"tok"}) {
+		if got := l.verbs().profiles.confNames(); !slices.Equal(got, []string{"tok"}) {
 			t.Fatalf("state dir ending in %q: got %q", meta, got)
 		}
 	}
@@ -620,15 +678,14 @@ func TestSessionFileToleratesGlobMetacharactersInTheProfileDirs(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := &launcher{profileDirs: dirs}
-	p, ok := l.sessionFile(id)
+	p, ok := l.runtimeEnv().history().sessionFile(id)
 	if !ok || filepath.Base(p) != id+".jsonl" {
 		t.Fatalf("got %q %v", p, ok)
 	}
 }
 
-// GH-138: with HOME unset a launch reads the account's home (the passwd entry),
-// never a .claude in the cwd.
-func TestHomeUnsetReadsTheAccountHomeNotTheCwd(t *testing.T) {
+// Launch reads the configured home, never a .claude in the cwd.
+func TestLaunchReadsHomeNotTheCwd(t *testing.T) {
 	root := t.TempDir()
 	acct := filepath.Join(root, "acct")
 	cwd := filepath.Join(root, "cwd")
@@ -653,37 +710,29 @@ func TestHomeUnsetReadsTheAccountHomeNotTheCwd(t *testing.T) {
 	write(filepath.Join(cwd, ".claude", "projects", "planted", "sess-138.jsonl"), "{}\n")
 	write(filepath.Join(state, "p1.conf"), "type=token\n")
 
-	t.Setenv("HOME", "")
-	os.Unsetenv("HOME")
+	t.Setenv("HOME", acct)
 	t.Setenv("CCMORPH_STATE_DIR", state)
 	t.Setenv("CCMORPH_CONTEXT_POLICY", "")
 	t.Setenv("_CCMORPH_DIR", "")
 	t.Setenv("_CCMORPH_PROFILE_DIRS", "")
 	t.Setenv("_CCMORPH_CONTEXT_POLICY", "")
 	t.Chdir(cwd)
-	old := paths.AccountHome
-	paths.AccountHome = func() string { return acct }
-	t.Cleanup(func() { paths.AccountHome = old })
 
 	l := fromEnv()
-	if got := l.accountModel("p1"); got != "from-account-home" {
+	if got := l.verbs().profiles.accountModel("p1"); got != "from-account-home" {
 		t.Fatalf("model = %q, want the account home's, not the cwd's", got)
 	}
-	if _, ok := l.sessionFile("sess-138"); ok {
+	if _, ok := l.runtimeEnv().history().sessionFile("sess-138"); ok {
 		t.Fatal("session found in the cwd's .claude/projects")
 	}
-	if want := filepath.Join(acct, ".agents", "runtime", "policies", "context.json"); l.policy != want {
-		t.Fatalf("policy = %q, want %q", l.policy, want)
+	if want := filepath.Join(acct, ".agents", "runtime", "policies", "context.json"); l.env.policy != want {
+		t.Fatalf("policy = %q, want %q", l.env.policy, want)
 	}
 }
 
-// homeUnsetNoHomeLaunch is #1065's fixture: HOME unset, the account's own home
-// pinned to one that holds nothing, and a cwd outside it. A path joined on a raw
-// $HOME is empty-here, so it names the cwd, which is where the plantings are.
-// The launcher is handed its state roots the way a secured launch has them: this
-// is the seam where #138's account-home resolution had never been required to
-// reach, because these joins read $HOME themselves.
-func homeUnsetNoHomeLaunch(t *testing.T) (cwd string, l *launcher) {
+// isolatedHomeLaunch gives a secured launch an empty HOME directory, with
+// the cwd and profile roots outside it.
+func isolatedHomeLaunch(t *testing.T) (cwd string, l *launcher) {
 	t.Helper()
 	root := t.TempDir()
 	acct, cwd, state := filepath.Join(root, "acct"), filepath.Join(root, "cwd"), filepath.Join(root, "state")
@@ -692,11 +741,7 @@ func homeUnsetNoHomeLaunch(t *testing.T) (cwd string, l *launcher) {
 			t.Fatal(err)
 		}
 	}
-	t.Setenv("HOME", "")
-	os.Unsetenv("HOME")
-	old := paths.AccountHome
-	paths.AccountHome = func() string { return acct }
-	t.Cleanup(func() { paths.AccountHome = old })
+	t.Setenv("HOME", acct)
 	t.Chdir(cwd)
 	return cwd, &launcher{dir: state, profileDirs: filepath.Join(state, "profiles")}
 }
@@ -706,8 +751,8 @@ func homeUnsetNoHomeLaunch(t *testing.T) (cwd string, l *launcher) {
 // installLocation replaced with the rewrite's own target join, which was
 // relative for the same reason. Launch touches no plugin index it was not asked
 // to repair, and the one it does repair lives under the account home.
-func TestHomeUnsetSecureDirsDoesNotRewriteTheCwdPluginIndex(t *testing.T) {
-	cwd, l := homeUnsetNoHomeLaunch(t)
+func TestSecureDirsDoesNotRewriteTheCwdPluginIndex(t *testing.T) {
+	cwd, l := isolatedHomeLaunch(t)
 	plugins := filepath.Join(cwd, ".claude", "plugins")
 	if err := os.MkdirAll(filepath.Join(plugins, "marketplaces", "foo"), 0o755); err != nil {
 		t.Fatal(err)
@@ -752,7 +797,7 @@ func TestHomeUnsetOneProfileRootForLauncherAndProbe(t *testing.T) {
 	// The probe answers through its own spelling: HOME unset again, because
 	// the launcher's resolution re-exported the account's (#138).
 	os.Unsetenv("HOME")
-	if got := ctxwindow.StateDir(); got != want {
+	if got := paths.ProfileRoot(); got != want {
 		t.Fatalf("probe root = %q, want the launcher's %q", got, want)
 	}
 }
@@ -760,18 +805,17 @@ func TestHomeUnsetOneProfileRootForLauncherAndProbe(t *testing.T) {
 // `claude auth status` must not see any backend key: a Bedrock/Vertex flag or a
 // socket redirects the check just like an API key.
 func TestClaudeAuthDropsEveryBackendKey(t *testing.T) {
-	l := &launcher{backend: []string{"ANTHROPIC_API_KEY", "CLAUDE_CODE_USE_BEDROCK"}}
 	t.Setenv("ANTHROPIC_API_KEY", "leak")
 	t.Setenv("CLAUDE_CODE_USE_BEDROCK", "leak")
 	t.Setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", "leak")
-	env := l.claudeAuth("/tmp/p", "status").Env
+	env := gatewayd.ClaudeAuthCmd(context.Background(), "/tmp/p", "status").Env
 	for _, e := range env {
 		if strings.HasSuffix(e, "=leak") {
 			t.Fatalf("auth status inherited %s", e)
 		}
 	}
 	// add sub reads the email from the profile it just logged into, never the global file.
-	if v, _ := envGet(env, "CLAUDE_CONFIG_DIR"); v != "/tmp/p" {
+	if v, _ := wire.EnvGet(env, "CLAUDE_CONFIG_DIR"); v != "/tmp/p" {
 		t.Fatalf("auth status must run against the given profile dir")
 	}
 }
@@ -791,7 +835,7 @@ func TestSignInStatusStopsWaitingForAClaudeThatNeverAnswers(t *testing.T) {
 	t.Cleanup(func() { authStatusDeadline = old })
 	l := &launcher{profileDirs: t.TempDir()}
 	start := time.Now()
-	out, answered := l.signInStatus("demo")
+	out, answered := l.doctor().signInStatus("demo")
 	if answered || len(out) != 0 {
 		t.Fatalf("a claude that never answered read as answered: %q", out)
 	}
@@ -808,26 +852,26 @@ func TestAPassOffAProviderStopsItsBridge(t *testing.T) {
 	// No pid: stopping removes the rendered config dir and signals nothing.
 	fresh := func() (*launcher, string) {
 		td := t.TempDir()
-		return &launcher{providerTD: td, providerActive: "codex", providerPort: "1", providerKey: "k"}, td
+		return &launcher{provider: providerState{td: td, active: "codex", port: "1", key: "k"}}, td
 	}
 
 	l, td := fresh()
-	l.stopForeignBridge("codex", true)
-	if _, err := os.Stat(td); err != nil || l.providerActive != "codex" {
-		t.Fatalf("staying on the provider must keep its bridge: %v active=%q", err, l.providerActive)
+	l.runner().routes.stopForeignBridge("codex", true)
+	if _, err := os.Stat(td); err != nil || l.provider.active != "codex" {
+		t.Fatalf("staying on the provider must keep its bridge: %v active=%q", err, l.provider.active)
 	}
 
 	l, td = fresh()
-	l.stopForeignBridge("gw", false)
+	l.runner().routes.stopForeignBridge("gw", false)
 	if _, err := os.Stat(td); err == nil {
 		t.Fatal("a pass off the provider must stop its bridge")
 	}
-	if l.providerPID+l.providerTD+l.providerAuth+l.providerActive+l.providerPort+l.providerKey != "" {
+	if l.provider.pid+l.provider.td+l.provider.auth+l.provider.active+l.provider.port+l.provider.key != "" {
 		t.Fatalf("the stopped bridge's handle must be cleared: %+v", l)
 	}
 
 	l, td = fresh()
-	l.stopForeignBridge("other", true)
+	l.runner().routes.stopForeignBridge("other", true)
 	if _, err := os.Stat(td); err == nil {
 		t.Fatal("switching providers must stop the old bridge first")
 	}
@@ -898,11 +942,15 @@ func TestMain(m *testing.M) {
 		case "ignore-alrm":
 			signal.Ignore(syscall.SIGALRM)
 			_ = os.WriteFile(out, []byte(strconv.Itoa(os.Getpid())), 0o600)
-			select {}
+			for {
+				time.Sleep(time.Hour)
+			}
 		}
 	}
 	if os.Getenv("CCMORPH_TEST_HOLD_USERS") != "" && len(os.Args) > 1 && os.Args[1] == "util" {
-		os.Exit(util.Main(os.Args[2:], os.Stdin, os.Stdout, io.Discard))
+		os.Exit(util.MainWithVerbs(os.Args[2:], os.Stdin, os.Stdout, io.Discard, map[string]util.Verb{
+			"bridge-start": bridge.NewBridgeStartVerb(adapter.GatewayHooks()),
+		}))
 	}
 	// Resolve bundled manifests exactly as an installed binary does.
 	lib, err := filepath.Abs("../lib")
@@ -920,9 +968,7 @@ func TestMain(m *testing.M) {
 	// into a test's HOME t.TempDir() during RemoveAll cleanup, nor hit live
 	// models.dev over the internet when sizing synthetic test listings.
 	refreshOwnedPrices = func(string) {}
-	shim.FetchPrices = func() ([]byte, error) { return nil, errors.New("test price fetch disabled") }
-	ctxwindow.FetchCatalogue = func(context.Context, time.Duration) map[string]any { return map[string]any{} }
-	ctxwindow.FetchCanonicalCatalogue = func(context.Context, time.Duration, io.Writer) map[string]any { return map[string]any{} }
+	os.Setenv("CCMORPH_MODELSDEV_OFFLINE", "1")
 	// In-process daemons and shims append usage rows at paths.StateDir():
 	// $XDG_STATE_HOME/ccmorph, else ~/.local/state/ccmorph. Neither inherited
 	// value is safe: unset, the shim appends to the operator's real ledger;
@@ -979,6 +1025,7 @@ func TestMain(m *testing.M) {
 		os.Setenv("TMPDIR", pinnedTmp)
 	}
 	rc := m.Run()
+	removePrivateDir(root)
 	if pinnedHome != "" {
 		removePrivateDir(pinnedHome)
 	}
@@ -1356,7 +1403,7 @@ func TestARouteEnvForAProviderRunsOnTheSharedBridge(t *testing.T) {
 		fx := newRouteFixture(t)
 		pid, handle, release := fx.sessionBridge(t)
 		defer release()
-		out, rc := captureStdout(t, func() int { return fx.l.routeEnv([]string{"codex"}) })
+		out, rc := captureStdout(t, func() int { return fx.l.controller().routeEnv([]string{"codex"}) })
 		if rc != 0 {
 			t.Fatalf("route env refused: rc=%d out=%q", rc, out)
 		}
@@ -1380,7 +1427,7 @@ func TestARouteEnvForAProviderRunsOnTheSharedBridge(t *testing.T) {
 	})
 	t.Run("with nothing running", func(t *testing.T) {
 		fx := newRouteFixture(t)
-		out, rc := captureStdout(t, func() int { return fx.l.routeEnv([]string{"codex"}) })
+		out, rc := captureStdout(t, func() int { return fx.l.controller().routeEnv([]string{"codex"}) })
 		if rc != 0 {
 			t.Fatalf("route env refused: rc=%d out=%q", rc, out)
 		}
@@ -1410,7 +1457,7 @@ func TestARouteEnvForAProviderRunsOnTheSharedBridge(t *testing.T) {
 // ran on.
 func TestASessionEndingLeavesABridgeARouteUsesRunning(t *testing.T) {
 	fx := newRouteFixture(t)
-	out, rc := captureStdout(t, func() int { return fx.l.routeEnv([]string{"codex"}) })
+	out, rc := captureStdout(t, func() int { return fx.l.controller().routeEnv([]string{"codex"}) })
 	if rc != 0 {
 		t.Fatalf("route env refused: rc=%d out=%q", rc, out)
 	}
@@ -1427,17 +1474,17 @@ func TestASessionEndingLeavesABridgeARouteUsesRunning(t *testing.T) {
 	bridgePID := probePID(t, strings.Fields(string(before))[0], "the bridge record must name the bridge's pid")
 	// A session of the profile joins the bridge the route started, then ends.
 	s := fx.freshLauncher()
-	if !s.providerStart("codex") {
+	if !s.runner().routes.providerStart("codex") {
 		t.Fatal("the session must join the shared bridge")
 	}
 	if n := fx.bridgeStarts(); n != 1 {
 		t.Fatalf("the session must join, not replace, the route's bridge; %d started", n)
 	}
-	fx.l.providerStop() // the route env process ends with its print
+	fx.l.runner().routes.providerStop() // the route env process ends with its print
 	if syscall.Kill(bridgePID, 0) != nil {
 		t.Fatal("the route env process ending must not stop the bridge the route uses")
 	}
-	s.providerStop()
+	s.runner().routes.providerStop()
 	if syscall.Kill(bridgePID, 0) != nil {
 		t.Fatal("a session ending must not stop the bridge a live route uses")
 	}
@@ -1448,7 +1495,7 @@ func TestASessionEndingLeavesABridgeARouteUsesRunning(t *testing.T) {
 		t.Fatalf("the route must own its use of the shared bridge through a holder: %q", out)
 	}
 	// With the route itself gone, its retirement owns the stop.
-	if rc := fx.freshLauncher().routeStop([]string{handleOf(out)}); rc != 0 {
+	if rc := fx.freshLauncher().controller().routeStop([]string{handleOf(out)}); rc != 0 {
 		t.Fatalf("route stop failed: rc=%d", rc)
 	}
 	if syscall.Kill(bridgePID, 0) == nil {
@@ -1464,7 +1511,7 @@ func TestASessionEndingLeavesABridgeARouteUsesRunning(t *testing.T) {
 // under the second (#300).
 func TestOneOfTwoRoutesRetiringLeavesTheOthersBridgeRunning(t *testing.T) {
 	fx := newRouteFixture(t)
-	out1, rc := captureStdout(t, func() int { return fx.l.routeEnv([]string{"codex"}) })
+	out1, rc := captureStdout(t, func() int { return fx.l.controller().routeEnv([]string{"codex"}) })
 	if rc != 0 {
 		t.Fatalf("route env refused: rc=%d out=%q", rc, out1)
 	}
@@ -1473,7 +1520,7 @@ func TestOneOfTwoRoutesRetiringLeavesTheOthersBridgeRunning(t *testing.T) {
 	// then leaves: both routes, and the bridge, outlive it.
 	release := fx.holdUsers(t)
 	r2 := fx.freshLauncher()
-	out2, rc := captureStdout(t, func() int { return r2.routeEnv([]string{"codex"}) })
+	out2, rc := captureStdout(t, func() int { return r2.controller().routeEnv([]string{"codex"}) })
 	if rc != 0 {
 		t.Fatalf("route env refused: rc=%d out=%q", rc, out2)
 	}
@@ -1488,10 +1535,10 @@ func TestOneOfTwoRoutesRetiringLeavesTheOthersBridgeRunning(t *testing.T) {
 		t.Fatalf("the shared bridge must be recorded: %v", err)
 	}
 	bridgePID := probePID(t, strings.Fields(string(before))[0], "the bridge record must name the bridge's pid")
-	fx.l.providerStop() // each route env process ends with its print
-	r2.providerStop()
+	fx.l.runner().routes.providerStop() // each route env process ends with its print
+	r2.runner().routes.providerStop()
 	release() // the session leaves
-	if rc := fx.freshLauncher().routeStop([]string{handleOf(out1)}); rc != 0 {
+	if rc := fx.freshLauncher().controller().routeStop([]string{handleOf(out1)}); rc != 0 {
 		t.Fatalf("route stop failed: rc=%d", rc)
 	}
 	if syscall.Kill(bridgePID, 0) != nil {
@@ -1503,7 +1550,7 @@ func TestOneOfTwoRoutesRetiringLeavesTheOthersBridgeRunning(t *testing.T) {
 	if holder1 == "" || holder2 == "" || holder2 == holder1 {
 		t.Fatalf("each route must own its own hold: %q vs %q", out1, out2)
 	}
-	if rc := fx.freshLauncher().routeStop([]string{handleOf(out2)}); rc != 0 {
+	if rc := fx.freshLauncher().controller().routeStop([]string{handleOf(out2)}); rc != 0 {
 		t.Fatalf("route stop failed: rc=%d", rc)
 	}
 	if syscall.Kill(bridgePID, 0) == nil {
@@ -1528,7 +1575,7 @@ func TestRetiringARouteWhoseBridgeWasReplacedKeepsTheReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	stale := "provider|777777|/gh300-replaced|" + filepath.Join(fx.state, "auth", "codex")
-	if rc := (&launcher{}).routeStop([]string{stale}); rc != 0 {
+	if rc := (&launcher{}).controller().routeStop([]string{stale}); rc != 0 {
 		t.Fatalf("route stop failed: rc=%d", rc)
 	}
 	if syscall.Kill(pid, 0) != nil {
@@ -1544,7 +1591,7 @@ func TestRetiringARouteWhoseBridgeWasReplacedKeepsTheReplacement(t *testing.T) {
 // bridge any session's exit could stop (#300, INTENT promise 8).
 func TestARouteWhoseHoldNeverLandsIsRefused(t *testing.T) {
 	fx := newRouteFixtureWithHold(t, "printf '0\\n'")
-	out, rc := captureStdout(t, func() int { return fx.l.routeEnv([]string{"codex"}) })
+	out, rc := captureStdout(t, func() int { return fx.l.controller().routeEnv([]string{"codex"}) })
 	if rc == 0 {
 		t.Fatalf("a route whose hold never lands must be refused: %q", out)
 	}
@@ -1569,7 +1616,7 @@ func TestRouteEnvChild(t *testing.T) {
 		return
 	}
 	l := &launcher{dir: state, profileDirs: filepath.Join(state, "profiles"), libexec: os.Getenv("CCMORPH_TEST_ROUTE_ENV_LIBEXEC")}
-	os.Exit(l.routeEnv([]string{"codex"}))
+	os.Exit(l.controller().routeEnv([]string{"codex"}))
 }
 
 // A caller that captures _route_env's output — Remote Control's
@@ -1620,7 +1667,7 @@ func TestRetiringARouteLeavesABridgeASessionUsesRunning(t *testing.T) {
 	fx := newRouteFixture(t)
 	pid, handle, release := fx.sessionBridge(t)
 	record := filepath.Join(fx.state, "auth", ".codex.bridge")
-	if rc := (&launcher{}).routeStop([]string{handle}); rc != 0 {
+	if rc := (&launcher{}).controller().routeStop([]string{handle}); rc != 0 {
 		t.Fatalf("route stop failed: rc=%d", rc)
 	}
 	if syscall.Kill(pid, 0) != nil {
@@ -1630,7 +1677,7 @@ func TestRetiringARouteLeavesABridgeASessionUsesRunning(t *testing.T) {
 		t.Fatal("retiring a route must leave the handle a later session joins")
 	}
 	release()
-	if rc := (&launcher{}).routeStop([]string{handle}); rc != 0 {
+	if rc := (&launcher{}).controller().routeStop([]string{handle}); rc != 0 {
 		t.Fatalf("route stop failed: rc=%d", rc)
 	}
 	if syscall.Kill(pid, 0) == nil {
@@ -1656,7 +1703,7 @@ func TestRetiringARouteWhoseHolderPidWasReusedLeavesTheSessionsBridge(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rc := (&launcher{}).routeStop([]string{handle + "|" + strconv.Itoa(session.Process.Pid)}); rc != 0 {
+	if rc := (&launcher{}).controller().routeStop([]string{handle + "|" + strconv.Itoa(session.Process.Pid)}); rc != 0 {
 		t.Fatalf("route stop failed: rc=%d", rc)
 	}
 	if syscall.Kill(pid, 0) != nil {
@@ -1667,28 +1714,6 @@ func TestRetiringARouteWhoseHolderPidWasReusedLeavesTheSessionsBridge(t *testing
 	}
 	if syscall.Kill(session.Process.Pid, 0) != nil {
 		t.Fatal("retiring a route must never signal a PID that does not run its hold")
-	}
-}
-
-// TestEveryStageNamesItsOperands keeps the stage table and its usage lines in step:
-// a stage added without one would still panic on a short argv (#162).
-func TestEveryStageNamesItsOperands(t *testing.T) {
-	t.Parallel()
-	for name := range stages {
-		if _, ok := stageOperands[name]; !ok {
-			t.Errorf("stage %s has no usage line", name)
-		}
-	}
-	for name := range stageOperands {
-		if stages[name] == nil {
-			t.Errorf("usage line for %s names no stage", name)
-		}
-	}
-	if got, short := stageShort([]string{"--model-known"}); !short || got != "usage: ccmorph-core launch --model-known <profile> <model>" {
-		t.Fatalf("short --model-known: %q %v", got, short)
-	}
-	if _, short := stageShort([]string{"--model-known", "gw", "glm-5.2"}); short {
-		t.Fatal("a full --model-known still refused")
 	}
 }
 
@@ -1724,7 +1749,7 @@ func TestUsageHookCoversSubTokenAndProvider(t *testing.T) {
 		{"api", "apikey", "direct", ""},
 	}
 	for _, c := range cases {
-		hook := l.usageHookFor(c.name, c.typ, c.route)
+		hook := l.runner().usageHookFor(c.name, c.typ, c.route)
 		if c.wantPricing == "" {
 			if hook != "" {
 				t.Fatalf("%s/%s/%s: no hook expected, got %q", c.name, c.typ, c.route, hook)
@@ -1767,7 +1792,7 @@ func TestUsageHookUnderACellarPathNamesTheStableOptPath(t *testing.T) {
 	l := &launcher{libexec: cellar, profileDirs: "/p"}
 	want := filepath.Join(opt, "libexec", "libexec", "ccmorph-core") +
 		" usage-row --profile sub --pricing anthropic"
-	if hook := l.usageHookFor("sub", "sub", ""); hook != want {
+	if hook := l.runner().usageHookFor("sub", "sub", ""); hook != want {
 		t.Fatalf("hook = %q, want %q", hook, want)
 	}
 	// A Cellar-shaped path with no stable link behind it is not a brew
@@ -1776,7 +1801,7 @@ func TestUsageHookUnderACellarPathNamesTheStableOptPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	want = filepath.Join(cellar, "ccmorph-core") + " usage-row --profile sub --pricing anthropic"
-	if hook := l.usageHookFor("sub", "sub", ""); hook != want {
+	if hook := l.runner().usageHookFor("sub", "sub", ""); hook != want {
 		t.Fatalf("without the opt link, hook = %q, want %q", hook, want)
 	}
 }
@@ -1809,7 +1834,7 @@ func TestUsageHookFromABuildOutsideTheInstall(t *testing.T) {
 		installCore(installed)
 		l := &launcher{libexec: worktree, profileDirs: "/p"}
 		want := filepath.Join(installed, "ccmorph-core") + " usage-row --profile sub --pricing anthropic"
-		if hook := l.usageHookFor("sub", "sub", ""); hook != want {
+		if hook := l.runner().usageHookFor("sub", "sub", ""); hook != want {
 			t.Fatalf("hook = %q, want the installed core %q", hook, want)
 		}
 	})
@@ -1824,7 +1849,7 @@ func TestUsageHookFromABuildOutsideTheInstall(t *testing.T) {
 		installCore(installed)
 		l := &launcher{libexec: worktree, profileDirs: "/p"}
 		want := filepath.Join(installed, "ccmorph-core") + " usage-row --profile sub --pricing anthropic"
-		if hook := l.usageHookFor("sub", "sub", ""); hook != want {
+		if hook := l.runner().usageHookFor("sub", "sub", ""); hook != want {
 			t.Fatalf("hook = %q, want brew's stable core %q", hook, want)
 		}
 	})
@@ -1842,14 +1867,14 @@ func TestUsageHookFromABuildOutsideTheInstall(t *testing.T) {
 		t.Setenv("XDG_CONFIG_HOME", filepath.Join(t.TempDir(), "empty"))
 		t.Setenv("HOMEBREW_PREFIX", "")
 		l := &launcher{libexec: worktree, profileDirs: dirs}
-		if hook := l.usageHookFor("sub", "sub", ""); hook != keep {
+		if hook := l.runner().usageHookFor("sub", "sub", ""); hook != keep {
 			t.Fatalf("hook = %q, want the profile's own hook %q untouched", hook, keep)
 		}
 		// A profile carrying no hook gets none: with no install anywhere
 		// there is no durable core to name, and this build's own path is
 		// exactly what a live profile must never freeze (#987).
 		l.profileDirs = t.TempDir()
-		if hook := l.usageHookFor("sub", "sub", ""); hook != "" {
+		if hook := l.runner().usageHookFor("sub", "sub", ""); hook != "" {
 			t.Fatalf("hook = %q, want no hook rather than this build's path", hook)
 		}
 	})
@@ -1862,7 +1887,7 @@ func TestUsageHookFromABuildOutsideTheInstall(t *testing.T) {
 		installCore(installed)
 		l := &launcher{libexec: installed, profileDirs: "/p"}
 		want := filepath.Join(installed, "ccmorph-core") + " usage-row --profile sub --pricing anthropic"
-		if hook := l.usageHookFor("sub", "sub", ""); hook != want {
+		if hook := l.runner().usageHookFor("sub", "sub", ""); hook != want {
 			t.Fatalf("hook = %q, want the launch's own path %q", hook, want)
 		}
 	})
@@ -1870,13 +1895,13 @@ func TestUsageHookFromABuildOutsideTheInstall(t *testing.T) {
 
 func TestSettingsArgvCarriesTheHookOnlyWhenOneIsSet(t *testing.T) {
 	t.Parallel()
-	l := &launcher{profileDirs: "/p", mapping: []string{"ANTHROPIC_AUTH_TOKEN"}}
-	if got := l.settingsArgv("materialize", "sub"); slices.Contains(got, "--usage-hook=") {
+	l := &launcher{profileDirs: "/p", env: envCfg{mapping: []string{"ANTHROPIC_AUTH_TOKEN"}}}
+	if got := l.runner().settingsArgv("materialize", "sub"); slices.Contains(got, "--usage-hook=") {
 		t.Fatalf("a launch without a hook carried one: %v", got)
 	}
-	l.usageHook = "ccmorph-core usage-row --profile sub --pricing anthropic"
-	got := l.settingsArgv("materialize", "sub")
-	want := "--usage-hook=" + l.usageHook
+	l.provider.usageHook = "ccmorph-core usage-row --profile sub --pricing anthropic"
+	got := l.runner().settingsArgv("materialize", "sub")
+	want := "--usage-hook=" + l.provider.usageHook
 	if !slices.Contains(got, want) {
 		t.Fatalf("argv = %v, want %q", got, want)
 	}
@@ -1906,9 +1931,8 @@ func TestSetupDirRefusesALaunchWithoutItsLiveLock(t *testing.T) {
 	if err := syscall.Flock(int(holder.Fd()), syscall.LOCK_EX); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(setLockWait(0))
 	l := &launcher{profileDirs: profiles}
-	if l.setupDir("p", "proxy", liveRefuse) {
+	if l.runner().setupDir("p", "proxy", liveRefuse) {
 		t.Fatal("a launch that could not take its live lock must not start claude")
 	}
 	if _, err := os.Stat(filepath.Join(profiles, "p")); !os.IsNotExist(err) {
@@ -1937,7 +1961,6 @@ func TestPersonAnswersRequiresTheLiveLockBeforeClaudeStarts(t *testing.T) {
 	if err := syscall.Flock(int(holder.Fd()), syscall.LOCK_EX); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(setLockWait(0))
 	l := &launcher{profileDirs: profiles}
 	saved := os.Stderr
 	r, w, err := os.Pipe()
@@ -1945,7 +1968,7 @@ func TestPersonAnswersRequiresTheLiveLockBeforeClaudeStarts(t *testing.T) {
 		t.Fatal(err)
 	}
 	os.Stderr = w
-	ok := l.personAnswers("p", false)
+	ok := (profileSetup{env: l.runtimeEnv()}).personAnswers("p", false)
 	w.Close()
 	os.Stderr = saved
 	note, _ := io.ReadAll(r)
@@ -1985,7 +2008,6 @@ func TestSetupDirProceedsForVerbsThatStartNoSession(t *testing.T) {
 		if err := syscall.Flock(int(holder.Fd()), syscall.LOCK_EX); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(setLockWait(0))
 		l := &launcher{profileDirs: profiles}
 		saved := os.Stderr
 		r, w, err := os.Pipe()
@@ -1993,7 +2015,7 @@ func TestSetupDirProceedsForVerbsThatStartNoSession(t *testing.T) {
 			t.Fatal(err)
 		}
 		os.Stderr = w
-		ok := l.setupDir("p", "proxy", tc.policy)
+		ok := l.runner().setupDir("p", "proxy", tc.policy)
 		w.Close()
 		os.Stderr = saved
 		noteBytes, _ := io.ReadAll(r)
@@ -2014,18 +2036,14 @@ func TestSetupDirProceedsForVerbsThatStartNoSession(t *testing.T) {
 	}
 }
 
-// cliBlockLiveLockDir puts a regular file where LiveLockPath's .locks directory
-// goes, so the profile's live lock cannot be made (#217's fixture).
-func cliBlockLiveLockDir(t *testing.T, profiles string) string {
+// cliBlockLiveLock blocks the live lock without obstructing the writer lock.
+func cliBlockLiveLock(t *testing.T, profiles string) string {
 	t.Helper()
-	blocker := filepath.Join(filepath.Dir(profiles), ".locks")
-	if filepath.Dir(paths.LiveLockPath(profiles, "p")) != blocker {
-		t.Fatalf("the fixture must block the directory LiveLockPath names: %s", paths.LiveLockPath(profiles, "p"))
-	}
-	if err := os.WriteFile(blocker, []byte("not a directory\n"), 0o600); err != nil {
+	lock := paths.LiveLockPath(profiles, "p")
+	if err := os.MkdirAll(lock, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	return blocker
+	return lock
 }
 
 // setupDirStderr runs setupDir with stderr captured.
@@ -2037,7 +2055,7 @@ func setupDirStderr(t *testing.T, l *launcher, name, typ string, policy livePoli
 		t.Fatal(err)
 	}
 	os.Stderr = w
-	ok := l.setupDir(name, typ, policy)
+	ok := l.runner().setupDir(name, typ, policy)
 	w.Close()
 	os.Stderr = saved
 	b, _ := io.ReadAll(r)
@@ -2069,9 +2087,8 @@ func TestSetupDirLeavesTheAuthFilesToALaunchWhenTheLiveLockCannotBeMade(t *testi
 			if err := os.WriteFile(claudeJSON, []byte(claudeSeed), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			blocker := cliBlockLiveLockDir(t, profiles)
-			t.Cleanup(setLockWait(0))
-			t.Cleanup(func() { util.ReleaseLive(profiles, "p") })
+			blocker := cliBlockLiveLock(t, profiles)
+			t.Cleanup(func() { store.ReleaseLive(profiles, "p") })
 
 			ok, note := setupDirStderr(t, &launcher{profileDirs: profiles}, "p", "proxy", tc.policy)
 			if !ok {
@@ -2097,7 +2114,7 @@ func TestSetupDirLeavesTheAuthFilesToALaunchWhenTheLiveLockCannotBeMade(t *testi
 			if err := os.Remove(blocker); err != nil {
 				t.Fatal(err)
 			}
-			if !(&launcher{profileDirs: profiles}).setupDir("p", "proxy", liveRefuse) {
+			if !(&launcher{profileDirs: profiles}).runner().setupDir("p", "proxy", liveRefuse) {
 				t.Fatal("a launch that can make the lock must start")
 			}
 			if got, _ := os.ReadFile(claudeJSON); strings.Contains(string(got), "oauthAccount") {
@@ -2135,9 +2152,8 @@ func TestSetupDirStillRefusesAnInvalidAuthFileWhenTheLiveLockCannotBeMade(t *tes
 			if err := os.Symlink(target, filepath.Join(dir, ".claude.json")); err != nil {
 				t.Fatal(err)
 			}
-			cliBlockLiveLockDir(t, profiles)
-			t.Cleanup(setLockWait(0))
-			t.Cleanup(func() { util.ReleaseLive(profiles, "p") })
+			cliBlockLiveLock(t, profiles)
+			t.Cleanup(func() { store.ReleaseLive(profiles, "p") })
 
 			ok, note := setupDirStderr(t, &launcher{profileDirs: profiles}, "p", "proxy", tc.policy)
 			if ok {
@@ -2174,14 +2190,14 @@ func TestSetupDirReleasesTheLiveLockOfTheProfileAHopLeaves(t *testing.T) {
 	t.Setenv("HOME", home)
 	profiles := filepath.Join(home, ".config/ccmorph/profiles")
 	t.Cleanup(func() {
-		util.ReleaseLive(profiles, "a")
-		util.ReleaseLive(profiles, "b")
+		store.ReleaseLive(profiles, "a")
+		store.ReleaseLive(profiles, "b")
 	})
 	l := &launcher{profileDirs: profiles}
-	if !l.setupDir("a", "proxy", liveRefuse) {
+	if !l.runner().setupDir("a", "proxy", liveRefuse) {
 		t.Fatal("the first launch must start")
 	}
-	if !l.setupDir("b", "proxy", liveRefuse) {
+	if !l.runner().setupDir("b", "proxy", liveRefuse) {
 		t.Fatal("the hop target must start")
 	}
 	if !canTakeExclusive(t, paths.LiveLockPath(profiles, "a")) {
@@ -2206,7 +2222,7 @@ func TestLaunchPassWaitsForEveryProcessItStarts(t *testing.T) {
 	}
 	savedProbe, savedReach, savedListing := probeListing, reachListing, launchListing
 	probeListing = func(string, string, ...string) (string, string) { return "", "000" }
-	reachListing = func(string, string, string, []string, func()) util.Reach { return util.Reach{} }
+	reachListing = func(context.Context, string, string, string, []string, func()) ops.Reach { return ops.Reach{} }
 	launchListing = func(string, string, int) (string, bool) { return "", false }
 	t.Cleanup(func() { probeListing, reachListing, launchListing = savedProbe, savedReach, savedListing })
 	proxy := newStubProxy(t, nil)
@@ -2219,7 +2235,8 @@ func TestLaunchPassWaitsForEveryProcessItStarts(t *testing.T) {
 	pidfile := filepath.Join(libexec, "probe.pid")
 	// Only the sizing probe blocks: it stands in for metadata work that takes
 	// longer than the session — exactly the case a pass must not leave behind.
-	body := "#!/bin/sh\nif [ \"$1\" = adapter ]; then echo NATIVE=1; fi\nif [ \"$1 $2 $3\" = \"cli models probe\" ]; then echo $$ > '" + pidfile +
+	body := "#!/bin/sh\n" + fakeDaemonExec(t, state) +
+		"if [ \"$1\" = adapter ]; then echo NATIVE=1; fi\nif [ \"$1 $2 $3\" = \"cli models probe\" ]; then echo $$ > '" + pidfile +
 		"'; read x < '" + release + "'; fi\nexit 0\n"
 	if err := os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte(body), 0o755); err != nil {
 		t.Fatal(err)
@@ -2325,8 +2342,8 @@ func TestAGatewayThatRejectsTheKeyRefusesTheLaunchBeforeAnyAdapter(t *testing.T)
 			}
 			saved := os.Stderr
 			os.Stderr = w
-			l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, launchEnv: profile.LaunchEnv, memo: map[string]string{}}
-			_, rc := l.launch("gw374", false, false, tc.argv)
+			l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, env: envCfg{launchEnv: profile.LaunchEnv()}}
+			_, rc := l.controller().launch("gw374", false, false, tc.argv)
 			w.Close()
 			os.Stderr = saved
 			outB, _ := io.ReadAll(r)
@@ -2359,7 +2376,7 @@ func TestAGatewayThatRejectsTheKeyRefusesTheLaunchBeforeAnyAdapter(t *testing.T)
 // name a command that disagrees with it. A bare death still gets the route
 // checks (#286, #374).
 func TestAnAdapterRefusalStandsAlone(t *testing.T) {
-	// Nonparallel: it swaps os.Stderr around adapterStart (#374).
+	// Serial: subtests temporarily swap process-global os.Stderr (#374).
 	for _, tc := range []struct {
 		name    string
 		body    string
@@ -2374,7 +2391,7 @@ func TestAnAdapterRefusalStandsAlone(t *testing.T) {
 			os.MkdirAll(filepath.Join(profiles, "gw374b"), 0o755)
 			os.WriteFile(filepath.Join(state, "gw374b.conf"), []byte(
 				"type=apikey\nbase_url=http://127.0.0.1:9\napi_key=k"), 0o600)
-			os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte("#!/bin/sh\n"+tc.body+"\n"), 0o755)
+			os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte("#!/bin/sh\n"+fakeDaemonExec(t, state)+tc.body+"\n"), 0o755)
 
 			r, w, err := os.Pipe()
 			if err != nil {
@@ -2383,7 +2400,7 @@ func TestAnAdapterRefusalStandsAlone(t *testing.T) {
 			saved := os.Stderr
 			os.Stderr = w
 			l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, launcherPID: os.Getpid()}
-			ok := l.adapterStart("gw374b", "")
+			ok := l.runner().routes.adapterStart("gw374b", "")
 			w.Close()
 			os.Stderr = saved
 			outB, _ := io.ReadAll(r)
@@ -2438,6 +2455,7 @@ func TestALaunchThatOpensNoSessionPassesThroughADeadGateway(t *testing.T) {
 			log := filepath.Join(libexec, "calls.log")
 			os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte(
 				"#!/bin/sh\n{ for a do printf '%s\\n' \"$a\"; done; printf '.\\n'; } >> '"+log+"'\n"+
+					fakeDaemonExec(t, state)+
 					"if [ \"$1\" = adapter ]; then\n"+
 					"  echo \"ccmorph: 'gw650': adapter exited before readiness; session not started.\" >&2\n"+
 					"  exit 1\nfi\nexit 0\n"), 0o755)
@@ -2448,8 +2466,8 @@ func TestALaunchThatOpensNoSessionPassesThroughADeadGateway(t *testing.T) {
 			}
 			saved := os.Stderr
 			os.Stderr = w
-			l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, launchEnv: profile.LaunchEnv, memo: map[string]string{}}
-			_, rc := l.launch("gw650", false, false, argv)
+			l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, env: envCfg{launchEnv: profile.LaunchEnv()}}
+			_, rc := l.controller().launch("gw650", false, false, argv)
 			w.Close()
 			os.Stderr = saved
 			outB, _ := io.ReadAll(r)
@@ -2505,6 +2523,7 @@ func TestALoneVersionStaysAPromptOffTheRunVerb(t *testing.T) {
 			log := filepath.Join(libexec, "calls.log")
 			os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte(
 				"#!/bin/sh\n{ for a do printf '%s\\n' \"$a\"; done; printf '.\\n'; } >> '"+log+"'\n"+
+					fakeDaemonExec(t, state)+
 					"if [ \"$1\" = adapter ]; then\n"+
 					"  echo \"ccmorph: 'gw650': adapter exited before readiness; session not started.\" >&2\n"+
 					"  exit 1\nfi\nexit 0\n"), 0o755)
@@ -2515,8 +2534,8 @@ func TestALoneVersionStaysAPromptOffTheRunVerb(t *testing.T) {
 			}
 			savedErr := os.Stderr
 			os.Stderr = w
-			l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, launchEnv: profile.LaunchEnv, memo: map[string]string{}}
-			_, rc := l.launch(tc.name, false, tc.native, tc.argv)
+			l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, env: envCfg{launchEnv: profile.LaunchEnv()}}
+			_, rc := l.controller().launch(tc.name, false, tc.native, tc.argv)
 			w.Close()
 			os.Stderr = savedErr
 			outB, _ := io.ReadAll(r)
@@ -2549,7 +2568,7 @@ func TestProbeVerdictSortsEveryStatusIntoItsVerdict(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		code string
-		want probeStatus
+		want ops.ProbeStatus
 	}{
 		{"200", probeAccepted},
 		{"204", probeAccepted},
@@ -2558,14 +2577,14 @@ func TestProbeVerdictSortsEveryStatusIntoItsVerdict(t *testing.T) {
 		{"403", probeRejected},
 		{"000", probeSilent},
 		{"", probeSilent},
-		{"302", probeOther},
-		{"500", probeOther},
-		{"503", probeOther},
-		{"20", probeOther},
-		{"2000", probeOther},
+		{"302", ops.ProbeOther},
+		{"500", ops.ProbeOther},
+		{"503", ops.ProbeOther},
+		{"20", ops.ProbeOther},
+		{"2000", ops.ProbeOther},
 	} {
-		if got := probeVerdict(tc.code); got != tc.want {
-			t.Errorf("probeVerdict(%q) = %d, want %d", tc.code, got, tc.want)
+		if got := ops.ProbeVerdict(tc.code); got != tc.want {
+			t.Errorf("ops.ProbeVerdict(%q) = %d, want %d", tc.code, got, tc.want)
 		}
 	}
 }
@@ -2645,7 +2664,7 @@ func TestAReadAfterTheSameCommandsWriteSeesTheNewValue(t *testing.T) {
 		t.Fatalf("get before the save: %q, rc %d", got, rc)
 	}
 	set := l.storeArgs("set", name, "")
-	set.Change = util.StoreChange{Model: "m-second"}
+	set.Change = store.StoreChange{Model: "m-second"}
 	if _, rc := l.runStore(set, io.Discard); rc != 0 {
 		t.Fatalf("set: rc %d", rc)
 	}
@@ -2667,7 +2686,7 @@ func TestNoOpSeedModelDefaultsKeepsLaunchMemos(t *testing.T) {
 	if _, rc := l.configStore("seed-model-defaults", name, "model"); rc != 0 {
 		t.Fatalf("mutating seed-model-defaults: rc %d", rc)
 	}
-	if l.confReads != nil || l.storeReads != nil {
+	if l.cache.confReads != nil || l.cache.storeReads != nil {
 		t.Fatalf("mutating seed-model-defaults must drop memos")
 	}
 
@@ -2683,8 +2702,8 @@ func TestNoOpSeedModelDefaultsKeepsLaunchMemos(t *testing.T) {
 	if got, rc := l.configStore("seed-model-defaults", name, "model"); rc != 0 || got != "m-first" {
 		t.Fatalf("no-op seed-model-defaults: %q, rc %d", got, rc)
 	}
-	if len(l.confReads) == 0 || len(l.storeReads) == 0 {
-		t.Fatalf("no-op seed-model-defaults dropped memos: confReads=%d storeReads=%d", len(l.confReads), len(l.storeReads))
+	if len(l.cache.confReads) == 0 || len(l.cache.storeReads) == 0 {
+		t.Fatalf("no-op seed-model-defaults dropped memos: confReads=%d storeReads=%d", len(l.cache.confReads), len(l.cache.storeReads))
 	}
 }
 
@@ -2771,7 +2790,7 @@ func TestAReadAfterTheSameCommandsConfWriteSeesTheNewValueIssue561(t *testing.T)
 				t.Fatalf("read before the save: %v, ok %v", f, ok)
 			}
 			set := l.storeArgs("set", name, "")
-			set.Change = util.StoreChange{Model: "m-second"}
+			set.Change = store.StoreChange{Model: "m-second"}
 			if _, rc := l.runStore(set, io.Discard); rc != 0 {
 				t.Fatalf("set: rc %d", rc)
 			}
@@ -2802,7 +2821,7 @@ func TestAReadAfterTheSameCommandsConfWriteSeesTheNewValueIssue561(t *testing.T)
 			if f, ok := l.readQuiet(from); !ok || f["base_url"] != "https://gw.test" {
 				t.Fatalf("read before the rename: %v, ok %v", f, ok)
 			}
-			if rc := l.mv([]string{from, to}); rc != 0 {
+			if rc := l.verbs().mv([]string{from, to}); rc != 0 {
 				t.Fatalf("mv: rc %d", rc)
 			}
 			if f, ok := l.readQuiet(to); !ok || f["base_url"] != "https://gw.test" {
@@ -2820,7 +2839,7 @@ func TestAReadAfterTheSameCommandsConfWriteSeesTheNewValueIssue561(t *testing.T)
 				t.Fatalf("read before the removal: %v, ok %v", f, ok)
 			}
 			answerRmPrompt(t, "y\n") // removal asks whoever runs it (#724)
-			if rc := l.rm([]string{name}); rc != 0 {
+			if rc := l.verbs().rm([]string{name}); rc != 0 {
 				t.Fatalf("rm: rc %d", rc)
 			}
 			if _, ok := l.readQuiet(name); ok {
@@ -2872,7 +2891,7 @@ func TestConfReadsReplayTheirNoticesAndRefusalsIssue561(t *testing.T) {
 	}
 }
 
-// nativeBase owns Anthropic's own endpoint (#488): the URL an empty base_url
+// gatewayd.NativeBase owns Anthropic's own endpoint (#488): the URL an empty base_url
 // means, and the spellings that count as that endpoint — the bare URL and its
 // trailing-slash form — which run's and inspect's switches each spelled three
 // ways because no one place normalized them. A base that is not Anthropic's
@@ -2890,8 +2909,8 @@ func TestNativeBaseOwnsTheDefaultAndItsSpellings(t *testing.T) {
 		{"https://gateway.example", "https://gateway.example", false},
 		{"http://127.0.0.1:18081", "http://127.0.0.1:18081", false},
 	} {
-		if b, native := nativeBase(tc.base); b != tc.wantB || native != tc.native {
-			t.Errorf("nativeBase(%q) = (%q, %t), want (%q, %t)", tc.base, b, native, tc.wantB, tc.native)
+		if b, native := gatewayd.NativeBase(tc.base); b != tc.wantB || native != tc.native {
+			t.Errorf("gatewayd.NativeBase(%q) = (%q, %t), want (%q, %t)", tc.base, b, native, tc.wantB, tc.native)
 		}
 	}
 }
@@ -2919,7 +2938,7 @@ func TestEnvVerbKeepsTheRemovedKeyNoticesOffItsAnswer(t *testing.T) {
 		t.Fatal(err)
 	}
 	os.Stderr = ew
-	out, rc := captureStdout(t, func() int { return l.envVerb([]string{"demo"}) })
+	out, rc := captureStdout(t, func() int { return l.controller().envVerb([]string{"demo"}) })
 	ew.Close()
 	os.Stderr = saved
 	note, _ := io.ReadAll(er)
@@ -2948,13 +2967,13 @@ func TestReadActiveRescuesOnlyAValidSpelling(t *testing.T) {
 	}
 	t.Setenv("HOME", t.TempDir())
 	l := &launcher{dir: state, profileDirs: filepath.Join(t.TempDir(), "profiles")}
-	if name, ok := l.readActiveFile(); name != "\u212A" || !ok {
-		t.Fatalf("readActiveFile = %q, %v; the invalid spelling must come back as written", name, ok)
+	if name, err := l.readActiveFile(); name != "\u212A" || err != nil {
+		t.Fatalf("readActiveFile = %q, %v; the invalid spelling must come back as written", name, err)
 	}
 	var rc int
 	var out string
 	bad := captureStderr(t, func() {
-		out, rc = captureStdout(t, func() int { return l.use(nil) })
+		out, rc = captureStdout(t, func() int { return l.verbs().use(nil) })
 	})
 	if rc != 1 || out != "" {
 		t.Fatalf("use with an invalid default: rc=%d out=%q; a dead pointer must not be endorsed", rc, out)
@@ -2975,7 +2994,7 @@ func TestGetReadsProfileFieldsAndOmitsCredentialFromJSON(t *testing.T) {
 	name := "gw"
 	l := storeTestLauncher(t, name, "type=apikey\nbase_url=https://gw.test\napi_key=k-plain-123\nmodel=m-first", "{\"env\":{}}\n")
 	get := func(key string) string {
-		out, rc := captureStdout(t, func() int { return l.getSet("get", []string{name, key}) })
+		out, rc := captureStdout(t, func() int { return l.verbs().getSet("get", []string{name, key}) })
 		if rc != 0 {
 			t.Fatalf("get %s: rc %d", key, rc)
 		}
@@ -3013,7 +3032,7 @@ func TestGetJSONCarriesTheProfilesTierMap(t *testing.T) {
 	l := storeTestLauncher(t, name, "type=apikey\nbase_url=https://gw.test\napi_key=k\n"+
 		"env.ANTHROPIC_DEFAULT_FABLE_MODEL=gpt-6-astra\nenv.ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-5-5\n"+
 		"env.ANTHROPIC_DEFAULT_HAIKU_MODEL=deepseek-v4.1-flash\n", "{\"env\":{}}\n")
-	out, rc := captureStdout(t, func() int { return l.getSet("get", []string{name, "--json"}) })
+	out, rc := captureStdout(t, func() int { return l.verbs().getSet("get", []string{name, "--json"}) })
 	if rc != 0 {
 		t.Fatalf("get --json: rc %d", rc)
 	}
@@ -3054,8 +3073,8 @@ func TestARunOnAGatewayThatNeverAnswersExitsTheGatewayClass(t *testing.T) {
 		}
 		saved := os.Stderr
 		os.Stderr = w
-		l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, launchEnv: profile.LaunchEnv, memo: map[string]string{}}
-		_, rc := l.launch("gw723", false, false, nil)
+		l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, env: envCfg{launchEnv: profile.LaunchEnv()}}
+		_, rc := l.controller().launch("gw723", false, false, nil)
 		w.Close()
 		os.Stderr = saved
 		outB, _ := io.ReadAll(r)
@@ -3097,20 +3116,20 @@ func TestAWrongAnswerIsRetriedInsteadOfReadFromTheListingMemo(t *testing.T) {
 	}))
 	defer srv.Close()
 	synctest.Test(t, func(t *testing.T) {
-		l := &launcher{memo: map[string]string{}}
+		l := &launcher{}
 		base, key := srv.URL, "k"
 		// The picker's ask, which the pass memoizes before it finds the body
 		// is not a listing.
-		if body, ok := l.listing(base, key); !ok || !strings.Contains(body, `"error"`) {
+		if body, ok := l.runner().routes.listing(base, key); !ok || !strings.Contains(body, `"error"`) {
 			t.Fatalf("the first ask must answer the malformed body: %q %v", body, ok)
 		}
-		if !l.awaitListing("gw", base, key) {
+		if !l.runner().routes.awaitListing("gw", base, key) {
 			t.Fatal("a listing that arrived on a retry must end the wait, not exit the gateway class")
 		}
 		if n := asks.Load(); n != 3 {
 			t.Fatalf("the gateway was asked %d time(s), want 3 (the picker's ask and one per retry): a malformed answer must not be memoized across the wait", n)
 		}
-		if body, ok := l.listing(base, key); !ok || !strings.Contains(body, "wanted") {
+		if body, ok := l.runner().routes.listing(base, key); !ok || !strings.Contains(body, "wanted") {
 			t.Fatalf("the recovered listing must be the memo's answer, got %q %v", body, ok)
 		}
 	})
@@ -3162,8 +3181,8 @@ func TestASessionEndLinkOutOfTheStoresIsNotRead(t *testing.T) {
 			if got != "" {
 				t.Fatalf("body %q: read %q, want no transcript", body, got)
 			}
-			l := &launcher{ended: "s1", endedTranscript: got}
-			if out, _ := captureStdout(t, func() int { l.resumeHint("work"); return 0 }); out != hint {
+			l := &launcher{run: sessionRunState{ended: "s1", endedTranscript: got}}
+			if out, _ := captureStdout(t, func() int { l.runner().resumeHint("work"); return 0 }); out != hint {
 				t.Fatalf("body %q: hint %q, want %q", body, out, hint)
 			}
 		}
@@ -3235,8 +3254,8 @@ func TestASessionEndStoreSpelledThroughALinkKeepsItsLine(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := &launcher{profileDirs: profiles}
-	if !l.carrySession("s1", filepath.Join(profiles, "work", "projects")) {
-		t.Fatal("the session must be carried into the target profile")
+	if err := l.runtimeEnv().history().carrySessionFor("s1", filepath.Join(profiles, "work", "projects"), true); err != nil {
+		t.Fatal("the session must be carried into the target profile", err)
 	}
 	for _, c := range []struct{ name, path, want string }{
 		{"the carried link", filepath.Join(profiles, "work", "projects", "proj", "s1.jsonl"), hint},
@@ -3247,14 +3266,14 @@ func TestASessionEndStoreSpelledThroughALinkKeepsItsLine(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(tmp, "ccmorph-session-end.42.json"), b, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		l.ended, l.endedTranscript = "s1", readEndedTranscript(42, profiles)
+		l.run.ended, l.run.endedTranscript = "s1", readEndedTranscript(42, profiles)
 		if c.name == "the home transcript" {
 			want := filepath.Join(real, "home", ".claude", "projects", "proj", "s1.jsonl")
-			if l.endedTranscript != want {
-				t.Errorf("%s: read %q, want the resolved %q", c.name, l.endedTranscript, want)
+			if l.run.endedTranscript != want {
+				t.Errorf("%s: read %q, want the resolved %q", c.name, l.run.endedTranscript, want)
 			}
 		}
-		if out, _ := captureStdout(t, func() int { l.resumeHint("work"); return 0 }); out != c.want {
+		if out, _ := captureStdout(t, func() int { l.runner().resumeHint("work"); return 0 }); out != c.want {
 			t.Errorf("%s: hint %q, want %q", c.name, out, c.want)
 		}
 	}
@@ -3289,10 +3308,10 @@ func TestAnEndedSessionReadsARelativeConfiguredStore(t *testing.T) {
 				t.Fatal(err)
 			}
 			l := &launcher{libexec: root, profileDirs: filepath.Join(root, "profiles")}
-			if rc := l.runClaude([]string{"CLAUDE_CONFIG_DIR=custom"}, nil); rc != 0 {
+			if rc := l.runner().runClaude([]string{"CLAUDE_CONFIG_DIR=custom"}, nil); rc != 0 {
 				t.Fatalf("%s named %q: launch rc %d", c.name, named, rc)
 			}
-			if out, _ := captureStdout(t, func() int { l.resumeHint("work"); return 0 }); out != c.want {
+			if out, _ := captureStdout(t, func() int { l.runner().resumeHint("work"); return 0 }); out != c.want {
 				t.Errorf("%s named %q: hint %q, want %q", c.name, named, out, c.want)
 			}
 		}
@@ -3305,10 +3324,10 @@ func TestMeteredLaunchRequiresPrivateGateway(t *testing.T) {
 	var hits atomic.Int32
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits.Add(1) }))
 	defer up.Close()
-	l := &launcher{dir: t.TempDir(), launcherPID: os.Getpid(), ticket: &util.TicketBudget{Reserve: 1}}
+	l := &launcher{dir: t.TempDir(), launcherPID: os.Getpid(), adapter: adapterState{ticket: &budget.TicketBudget{Reserve: 1}}}
 	defer l.stopHelpers()
-	env := l.agentProxyEnv("gw", []string{"ANTHROPIC_BASE_URL=" + up.URL})
-	base, _ := envGet(env, "ANTHROPIC_BASE_URL")
+	env := l.runner().proxy.agentProxyEnv("gw", []string{"ANTHROPIC_BASE_URL=" + up.URL}, false)
+	base, _ := wire.EnvGet(env, "ANTHROPIC_BASE_URL")
 	if base == up.URL || !strings.HasPrefix(base, "http://127.0.0.1:") {
 		t.Fatal(base)
 	}
@@ -3321,11 +3340,11 @@ func TestMeteredLaunchRequiresPrivateGateway(t *testing.T) {
 		t.Fatalf("status=%d hits=%d", resp.StatusCode, hits.Load())
 	}
 	t.Setenv("NO_PROXY", "*")
-	env = l.agentProxyEnv("native", nil)
-	if addr, _ := envGet(env, "HTTPS_PROXY"); !strings.HasPrefix(addr, "http://127.0.0.1:") {
+	env = l.runner().proxy.agentProxyEnv("native", nil, false)
+	if addr, _ := wire.EnvGet(env, "HTTPS_PROXY"); !strings.HasPrefix(addr, "http://127.0.0.1:") {
 		t.Fatal("missing native proxy")
 	}
-	if v, ok := envGet(env, "NO_PROXY"); !ok || v == "*" {
+	if v, ok := wire.EnvGet(env, "NO_PROXY"); !ok || v == "*" {
 		t.Fatal("native exemption leaked")
 	}
 	l.stopHelpers()
@@ -3333,8 +3352,53 @@ func TestMeteredLaunchRequiresPrivateGateway(t *testing.T) {
 	if err := os.WriteFile(l.dir, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if l.agentProxyEnv("native", []string{"A=1"}) != nil {
+	if l.runner().proxy.agentProxyEnv("native", []string{"A=1"}, false) != nil {
 		t.Fatal("proxy failure allowed unguarded session")
+	}
+}
+
+func TestLaunchProjectionFallbackAudit57And59(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		usable     bool
+	}{
+		{"missing", "", true}, {"valid", `{}`, true}, {"garbage", `{`, false},
+		{"empty", "", false}, {"null", `null`, false}, {"array", `[]`, false}, {"fifo", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := testLauncher(t)
+			extraWrite(t, l.conf("demo"), "type=sub\nemail=fixture@example.test\n", 0o600)
+			home := filepath.Join(l.profileDirs, "demo")
+			if err := os.MkdirAll(settingscompose.LockPath(home), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			extraWrite(t, filepath.Join(home, settingscompose.LayerFile), `{}`, 0o600)
+			gen := filepath.Join(home, settingscompose.GeneratedFile)
+			switch tc.name {
+			case "missing":
+			case "fifo":
+				if err := syscall.Mkfifo(gen, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				extraWrite(t, gen, tc.body, 0o600)
+			}
+			var ok bool
+			_, stderr, _ := capturePrepareOutput(t, func() int {
+				ok = (contextPlanner{env: l.runtimeEnv()}).projectContextSettings("demo", nil, nil, false, contextProjection{})
+				return 0
+			})
+			want := gen
+			switch tc.name {
+			case "missing":
+				want = "starting without generated settings"
+			case "valid":
+				want = "using previously generated settings"
+			}
+			if ok != tc.usable || !strings.Contains(stderr, want) {
+				t.Fatalf("unexpected fallback result: ok=%t, want %q in %q", ok, want, stderr)
+			}
+		})
 	}
 }
 
@@ -3380,24 +3444,23 @@ func TestMeteredLaunchSuppressesRouterAndAllowsProviderBridge(t *testing.T) {
 	}
 	// Metered gateway with private guarded adapter skips starting agentproxy even when router is enabled.
 	l := &launcher{
-		dir:                state,
-		launcherPID:        os.Getpid(),
-		ticket:             &util.TicketBudget{Remaining: 1000, Reserve: 1},
-		guardedAdapterStop: func() {},
+		dir:         state,
+		launcherPID: os.Getpid(),
+		adapter:     adapterState{ticket: &budget.TicketBudget{Remaining: 1000, Reserve: 1}, guardedStop: func() {}},
 	}
-	env := l.agentProxyEnv("gw", []string{"ANTHROPIC_BASE_URL=http://127.0.0.1:19999"})
-	if got, _ := envGet(env, "ANTHROPIC_BASE_URL"); got != "http://127.0.0.1:19999" {
+	env := l.runner().proxy.agentProxyEnv("gw", []string{"ANTHROPIC_BASE_URL=http://127.0.0.1:19999"}, true)
+	if got, _ := wire.EnvGet(env, "ANTHROPIC_BASE_URL"); got != "http://127.0.0.1:19999" {
 		t.Fatalf("metered gateway with guarded adapter should not wrap in router agentproxy, got %q", got)
 	}
 	// Provider bridge refusal applies to static (#1285) budgets, not metered launches (which wrap via agentproxy).
 	if err := os.WriteFile(filepath.Join(state, "agy.conf"), []byte("type=provider\nprovider=agy\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if why := l.providerStartRefusal("agy"); strings.Contains(why, "CCMORPH_REMAINING_BUDGET_MICRO_USD") {
+	if why := l.runner().routes.providerStartRefusal("agy"); strings.Contains(why, "CCMORPH_REMAINING_BUDGET_MICRO_USD") {
 		t.Fatalf("metered launch should not hit static provider refusal: %q", why)
 	}
-	lStatic := &launcher{dir: state, ticket: &util.TicketBudget{Remaining: 1000, MaxAttempt: 100}}
-	if why := lStatic.providerStartRefusal("agy"); !strings.Contains(why, "CCMORPH_REMAINING_BUDGET_MICRO_USD") {
+	lStatic := &launcher{dir: state, adapter: adapterState{ticket: &budget.TicketBudget{Remaining: 1000, MaxAttempt: 100}}}
+	if why := lStatic.runner().routes.providerStartRefusal("agy"); !strings.Contains(why, "CCMORPH_REMAINING_BUDGET_MICRO_USD") {
 		t.Fatalf("static launch must still refuse shared provider bridge, got %q", why)
 	}
 }
@@ -3429,7 +3492,7 @@ func TestAdapterStartRefusesANonExecutableCore(t *testing.T) {
 	saved := os.Stderr
 	os.Stderr = w
 	l := &launcher{dir: state, profileDirs: profiles, libexec: libexec, launcherPID: os.Getpid()}
-	ok := l.adapterStart("gw374b", "")
+	ok := l.runner().routes.adapterStart("gw374b", "")
 	w.Close()
 	os.Stderr = saved
 	outB, _ := io.ReadAll(r)

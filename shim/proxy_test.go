@@ -80,7 +80,7 @@ func TestShimDialsTheUpstreamThroughTheProfileProxy(t *testing.T) {
 		}
 		return ""
 	})
-	dials := recordDials(t, s.remote.Transport.(*http.Transport))
+	dials := recordDials(t, s.transport.remote.Transport.(*http.Transport))
 
 	rec := httptest.NewRecorder()
 	// Origin-form, as a client sends to the shim: an absolute target would make
@@ -88,7 +88,7 @@ func TestShimDialsTheUpstreamThroughTheProfileProxy(t *testing.T) {
 	s.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/complete", strings.NewReader("{}")))
 	if got := dials(); len(got) != 1 || got[0] != "bridge.invalid:3128" {
 		t.Fatalf("the session's request dialed %v; want the profile proxy (upstream %v, answer %d: %s)",
-			got, s.Upstream, rec.Code, rec.Body.String())
+			got, s.transport.Upstream, rec.Code, rec.Body.String())
 	}
 }
 
@@ -110,7 +110,7 @@ func TestShimTakesTheProfileProxyOverInheritedNoProxy(t *testing.T) {
 				}
 				return ""
 			})
-			dials := recordDials(t, s.remote.Transport.(*http.Transport))
+			dials := recordDials(t, s.transport.remote.Transport.(*http.Transport))
 
 			s.ServeHTTP(httptest.NewRecorder(),
 				httptest.NewRequest("POST", "/v1/complete", strings.NewReader("{}")))
@@ -132,7 +132,7 @@ func TestShimNeverSendsALoopbackTargetThroughTheProfileProxy(t *testing.T) {
 		}
 		return ""
 	})
-	dials := recordDials(t, s.loopback.Transport.(*http.Transport))
+	dials := recordDials(t, s.transport.loopback.Transport.(*http.Transport))
 
 	s.ServeHTTP(httptest.NewRecorder(),
 		httptest.NewRequest("POST", "/v1/complete", strings.NewReader("{}")))
@@ -150,8 +150,8 @@ func TestShimTakesOnlyAParsableUpstreamProxy(t *testing.T) {
 		}
 		return ""
 	})
-	if s.Upstream != nil {
-		t.Fatalf("an unparsable knob became the upstream route: %v", s.Upstream)
+	if s.transport.Upstream != nil {
+		t.Fatalf("an unparsable knob became the upstream route: %v", s.transport.Upstream)
 	}
 }
 

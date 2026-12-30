@@ -52,7 +52,7 @@ func TestArgsLauncherGrammar(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ParseLauncherArgs: %v", err)
 		}
-		want := LauncherArgs{Route: "route-a", RouteSet: true}
+		want := LauncherArgs{Route: "route-a"}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("got %+v, want %+v", got, want)
 		}
@@ -66,7 +66,7 @@ func TestArgsLauncherGrammar(t *testing.T) {
 			t.Fatalf("ParseLauncherArgs: %v", err)
 		}
 		want := LauncherArgs{
-			Route: "route-a", RouteSet: true, Account: "acct", AccountSet: true,
+			Route: "route-a", Account: "acct", AccountSet: true,
 			Debug: true, RouteModels: true, Tiers: []string{"opus=claude-opus"},
 			Edge: true, Switch: true, Rehand: true,
 		}
@@ -78,7 +78,7 @@ func TestArgsLauncherGrammar(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ParseLauncherArgs probe: %v", err)
 		}
-		want = LauncherArgs{Route: "route-b", RouteSet: true, Probe: true}
+		want = LauncherArgs{Route: "route-b", Probe: true}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("probe got %+v, want %+v", got, want)
 		}
@@ -89,7 +89,7 @@ func TestArgsLauncherGrammar(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ParseLauncherArgs: %v", err)
 		}
-		want := LauncherArgs{Route: "route-c", RouteSet: true, Switch: true, Session: "cse_123", SessionSet: true}
+		want := LauncherArgs{Route: "route-c", Switch: true, Session: "cse_123", SessionSet: true}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("got %+v, want %+v", got, want)
 		}
@@ -112,7 +112,7 @@ func TestArgsLauncherGrammar(t *testing.T) {
 			t.Fatalf("ParseLauncherArgs: %v", err)
 		}
 		want := LauncherArgs{
-			Route: "route", RouteSet: true, Account: "acct", AccountSet: true,
+			Route: "route", Account: "acct", AccountSet: true,
 			Debug: true, RouteModels: true, Switch: true, Probe: true,
 		}
 		if !reflect.DeepEqual(got, want) {
@@ -120,32 +120,14 @@ func TestArgsLauncherGrammar(t *testing.T) {
 		}
 	})
 
-	t.Run("explicit empty values and negative numbers", func(t *testing.T) {
-		got, err := ParseLauncherArgs([]string{"--as=", "--session=", "--switch", "route"})
-		if err != nil {
-			t.Fatalf("ParseLauncherArgs: %v", err)
-		}
-		want := LauncherArgs{Route: "route", RouteSet: true, AccountSet: true, SessionSet: true, Switch: true}
-		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("got %+v, want %+v", got, want)
-		}
-
-		got, err = ParseLauncherArgs([]string{"--as", "-5", "-5"})
+	t.Run("negative numbers", func(t *testing.T) {
+		got, err := ParseLauncherArgs([]string{"--as", "-5", "-5"})
 		if err != nil {
 			t.Fatalf("ParseLauncherArgs negative: %v", err)
 		}
-		want = LauncherArgs{Route: "-5", RouteSet: true, Account: "-5", AccountSet: true}
+		want := LauncherArgs{Route: "-5", Account: "-5", AccountSet: true}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("negative got %+v, want %+v", got, want)
-		}
-
-		got, err = ParseLauncherArgs([]string{""})
-		if err != nil {
-			t.Fatalf("ParseLauncherArgs empty route: %v", err)
-		}
-		want = LauncherArgs{Route: "", RouteSet: true}
-		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("empty route got %+v, want %+v", got, want)
 		}
 	})
 
@@ -155,7 +137,7 @@ func TestArgsLauncherGrammar(t *testing.T) {
 			t.Fatalf("ParseLauncherArgs: %v", err)
 		}
 		want := LauncherArgs{
-			Route: "route", RouteSet: true, Switch: true,
+			Route: "route", Switch: true,
 			Passthrough: []string{"--help", "--bogus", "x", "--", "y"},
 		}
 		if !reflect.DeepEqual(got, want) {
@@ -179,6 +161,8 @@ func TestArgsLauncherGrammar(t *testing.T) {
 			msg  string
 		}{
 			{[]string{}, "the route profile is required"},
+			{[]string{""}, "the route profile is required"},
+			{[]string{"", "route"}, "unrecognized arguments: route"},
 			{[]string{"--", "--help"}, "the route profile is required"},
 			{[]string{"--bogus", "val"}, "unrecognized arguments: --bogus"},
 			{[]string{"route1", "--bogus", "route2"}, "unrecognized arguments: --bogus route2"},
@@ -192,10 +176,12 @@ func TestArgsLauncherGrammar(t *testing.T) {
 			{[]string{"-hh=foo"}, "argument -h/--help: ignored explicit argument 'foo'"},
 			{[]string{"-h=foo=bar"}, "argument -h/--help: ignored explicit argument 'foo=bar'"},
 			{[]string{"-h-x"}, "argument -h/--help: ignored explicit argument '-x'"},
+			{[]string{"--as=", "route"}, "--as requires an account profile"},
 			{[]string{"--as"}, "argument --as: expected one argument"},
 			{[]string{"--as", "-x", "route"}, "argument --as: expected one argument"},
 			{[]string{"--as", "-h", "route"}, "argument --as: expected one argument"},
 			{[]string{"--tie"}, "argument --tier: expected one argument"},
+			{[]string{"--session=", "--switch", "route"}, "--session requires a session id"},
 			{[]string{"--session", "x", "route"}, "--session goes with --switch"},
 			{[]string{"--session", "x"}, "the route profile is required"},
 			{[]string{"--rehand", "route"}, "--rehand goes with --switch, for every host's word"},
@@ -240,6 +226,7 @@ func TestArgsUnswitch(t *testing.T) {
 			id   string
 		}{
 			{[]string{"--unswitch", "../escape", "--session", "x"}, "../escape"},
+			{[]string{"--unswitch="}, ""},
 			{[]string{"--unswitch=bad/id"}, "bad/id"},
 			{[]string{"--unswitch=-lead"}, "-lead"},
 			{[]string{"--un", "a.b"}, "a.b"},
@@ -256,11 +243,6 @@ func TestArgsUnswitch(t *testing.T) {
 		}
 		_, err := ParseLauncherArgs([]string{"--unswitch", "-lead"})
 		argsWantUsageError(t, err, ProgramLauncher, "argument --unswitch: expected one argument")
-	})
-
-	t.Run("empty unswitch is falsy and needs a route", func(t *testing.T) {
-		_, err := ParseLauncherArgs([]string{"--unswitch="})
-		argsWantUsageError(t, err, ProgramLauncher, "the route profile is required")
 	})
 
 	t.Run("session id validation", func(t *testing.T) {
@@ -325,15 +307,13 @@ func TestArgsTierOverrides(t *testing.T) {
 		"opus=last[1m]",
 		"mark=not[1m]suffix",
 		"upper=claude-opus[1M]",
-		"mixed=claude-haiku[1M]",
 	})
 	want := map[string]string{
 		"opus":   "last",
 		"sonnet": "claude-sonnet",
 		"multi":  "a=b=c",
 		"mark":   "not[1m]suffix",
-		"upper":  "claude-opus[1M]",
-		"mixed":  "claude-haiku[1M]",
+		"upper":  "claude-opus",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("ParseTierOverrides = %v, want %v", got, want)
@@ -347,15 +327,10 @@ func TestArgsHostsGrammar(t *testing.T) {
 			want HostsArgs
 		}{
 			{[]string{}, HostsArgs{}},
-			{[]string{"--config", "/tmp/hosts"}, HostsArgs{Config: "/tmp/hosts", ConfigSet: true}},
-			{[]string{"--config=/tmp/hosts"}, HostsArgs{Config: "/tmp/hosts", ConfigSet: true}},
-			{[]string{"--co", "/tmp/hosts"}, HostsArgs{Config: "/tmp/hosts", ConfigSet: true}},
-			{[]string{"--config", "a", "--config", "b"}, HostsArgs{Config: "b", ConfigSet: true}},
-			{[]string{"--list-sessions"}, HostsArgs{ListSessions: true}},
-			{[]string{"--list"}, HostsArgs{ListSessions: true}},
-			{[]string{"--session-titles"}, HostsArgs{SessionTitles: true}},
-			{[]string{"--s"}, HostsArgs{SessionTitles: true}},
-			{[]string{"--config", "/tmp/x", "--list-sessions"}, HostsArgs{Config: "/tmp/x", ConfigSet: true, ListSessions: true}},
+			{[]string{"--config", "/tmp/hosts"}, HostsArgs{Config: "/tmp/hosts"}},
+			{[]string{"--config=/tmp/hosts"}, HostsArgs{Config: "/tmp/hosts"}},
+			{[]string{"--co", "/tmp/hosts"}, HostsArgs{Config: "/tmp/hosts"}},
+			{[]string{"--config", "a", "--config", "b"}, HostsArgs{Config: "b"}},
 		}
 		for _, tc := range cases {
 			got, err := ParseHostsArgs(tc.argv)
@@ -386,15 +361,15 @@ func TestArgsHostsGrammar(t *testing.T) {
 			{[]string{"--config", "--"}, "argument --config: expected one argument"},
 			{[]string{"--config", "--list-sessions"}, "argument --config: expected one argument"},
 			{[]string{"--config", "-h"}, "argument --config: expected one argument"},
-			{[]string{"--config", ""}, "argument --config: requires a path"},
-			{[]string{"--config="}, "argument --config: requires a path"},
+			{[]string{"--config", ""}, "--config requires a file path"},
+			{[]string{"--config="}, "--config requires a file path"},
 			{[]string{"--config", "-5"}, "argument --config: -5 is a flag, not a path"},
 			{[]string{"--config=-5"}, "argument --config: -5 is a flag, not a path"},
 			{[]string{"--config", "-"}, "argument --config: - is a flag, not a path"},
 			{[]string{"--config=--verbose"}, "argument --config: --verbose is a flag, not a path"},
 			{[]string{"--config", "-h"}, "argument --config: expected one argument"},
-			{[]string{"--list-sessions=1"}, "argument --list-sessions: ignored explicit argument '1'"},
-			{[]string{"--session-titles=x"}, "argument --session-titles: ignored explicit argument 'x'"},
+			{[]string{"--list-sessions"}, "unrecognized arguments: --list-sessions"},
+			{[]string{"--session-titles"}, "unrecognized arguments: --session-titles"},
 			{[]string{"--help=x"}, "argument -h/--help: ignored explicit argument 'x'"},
 			{[]string{"-h=foo"}, "argument -h/--help: ignored explicit argument 'foo'"},
 			{[]string{"-hh=foo"}, "argument -h/--help: ignored explicit argument 'foo'"},
@@ -403,9 +378,6 @@ func TestArgsHostsGrammar(t *testing.T) {
 			{[]string{"--"}, "unrecognized arguments: --"},
 			{[]string{"--", "--config", "foo"}, "unrecognized arguments: -- --config foo"},
 			{[]string{"--config", "a", "--", "--list-sessions"}, "unrecognized arguments: -- --list-sessions"},
-			{[]string{"--list-sessions", "--session-titles"}, "--list-sessions and --session-titles cannot be combined"},
-			{[]string{"--list-sessions", "--session-titles", "--bogus"}, "unrecognized arguments: --bogus"},
-			{[]string{"--s", "--l"}, "--list-sessions and --session-titles cannot be combined"},
 		}
 		for _, tc := range cases {
 			_, err := ParseHostsArgs(tc.argv)
@@ -527,10 +499,10 @@ func TestArgsOptionBeforeSpaceRule(t *testing.T) {
 		}
 	})
 	t.Run("hosts follows the same order", func(t *testing.T) {
-		for _, next := range []string{"-h x", "--list-sessions=1 z", "--l y"} {
+		for _, next := range []string{"-h x", "--config=1 z", "--x y"} {
 			_, err := ParseHostsArgs([]string{"--config", next})
 			var ue *UsageError
-			if next == "--l y" {
+			if next == "--x y" {
 				if err == nil || errors.As(err, &ue) && ue.Message == "argument --config: expected one argument" {
 					t.Errorf("--config %q = %v; want a path refusal, not an option", next, err)
 				}

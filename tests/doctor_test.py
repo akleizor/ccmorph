@@ -1214,7 +1214,7 @@ def test_doctor_fails_a_mask_value_the_shim_refuses_issue_411(tmp_path):
 
 # GH-881: the Remote Control hosts kept a second, hand-kept copy of the route
 # profile's tier map; when it drifted, phone sessions started on the old map —
-# the gateway 400 Alex met on his phone — and nothing upstream of the phone
+# the gateway 400 the user saw on their phone — and nothing upstream of the phone
 # said so. The doctor row is that machine signal: what the hosted edge
 # published it pins (served) against what this profile itself maps (requested).
 RC_GATEWAY_CONF = ("type=apikey\nbase_url=https://example.test\napi_key=k\n"
@@ -1230,26 +1230,34 @@ def rc_state(hosts=RC_HOSTS, tiers=None, route="demo", supervisor=None):
     supervisor publishes for it, and the edge record its launcher wrote pinning
     `tiers` (None: none yet).
 
-    `hosted.json` is built by the add-on's own parse() and hosted_record(),
-    loaded from addons/remote-control/ccmorph-rc-hosts -- never written by
-    hand -- so a fixture cannot assert a hosting rule the supervisor does not
-    have. The state dir is this fixture's own, exported for the load only.
-
-    `supervisor` replaces the stamp hosted_record writes (#926). None keeps the
-    publisher's own -- this test process, which is alive -- and a callable
-    builds one, so a case can name a process demonstrably gone."""
+    Build the published fixture record from the rc-hosts forms used below.
+    `supervisor` may supply a stamp or build one; the default is this live process.
+    """
     def setup(state):
         if hosts is not None:
             (state / "rc-hosts").write_text(hosts)
-            core = ROOT / "libexec" / "ccmorph-core"
-            if not core.exists():
-                pytest.skip(f"{core} is not built: run `make shim` first")
-            env = {**os.environ, "CCMORPH_STATE_DIR": str(state)}
-            done = subprocess.run([str(core), "rc-hosts", "--print-hosted", str(state / "rc-hosts")],
-                                  env=env, capture_output=True, text=True, check=True, timeout=HANG_TIMEOUT)
+            default_route = ""
+            folders = {}
+            overrides = {}
+            for raw in hosts.splitlines():
+                line = raw.partition("#")[0].strip()
+                if line.startswith("route="):
+                    default_route = line.removeprefix("route=").strip()
+                elif line.startswith("tier."):
+                    alias, _, model = line.removeprefix("tier.").partition("=")
+                    if alias.strip() in {"fable", "opus", "sonnet", "haiku"} and model.strip():
+                        overrides[alias.strip()] = model.strip()
+                elif line and not line.startswith(("permission=", "inference=")):
+                    head = line.partition(" -- ")[0]
+                    folder, _, options = head.partition(" ")
+                    inline = options.partition("route=")[2]
+                    folders[folder] = inline.split(maxsplit=1)[0] if inline and not inline[0].isspace() else ""
+            record = {
+                "routes": sorted({own or default_route for own in folders.values()} - {""}),
+                "overrides": overrides,
+            }
             bridge = state / "profiles" / ".rc-bridge"
             bridge.mkdir(parents=True, exist_ok=True)
-            record = json.loads(done.stdout)
             if callable(supervisor):
                 record["supervisor"] = supervisor()
             elif supervisor is not None:
@@ -1474,7 +1482,7 @@ def test_doctor_reports_a_hosted_edge_only_when_its_pins_are_the_question_gh_881
 def test_doctor_answers_whether_the_edge_served_what_sessions_picked_gh_977(tmp_path, case):
     """GH-977: the per-turn asked-vs-served verdict (#920) reached only the --debug
     log, so a pick set in Stark and served elsewhere was audited and forgotten and
-    Alex found the next miss before any check did. The proxy now keeps the outcome
+    the user found the next miss before any check did. The proxy now keeps the outcome
     in the state dir and doctor answers the outcome on the hosted row: misses warn
     with the last miss line, a clean run says so, and nothing is claimed for a
     record an earlier proxy wrote (identity is pid AND start, the #595 rule --

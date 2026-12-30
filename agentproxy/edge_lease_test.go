@@ -1,11 +1,13 @@
 package agentproxy
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -18,13 +20,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/budget"
+	"github.com/akleizor/ccmorph/util/daemonclient"
 )
 
 type stubDaemonLease struct {
 	mu     sync.Mutex
 	closed bool
 }
+
+func (l *stubDaemonLease) Lost() <-chan struct{} { return nil }
 
 func (l *stubDaemonLease) Dead() bool {
 	l.mu.Lock()
@@ -48,7 +53,7 @@ func cleanEdgeEnv(base []string, extra ...string) []string {
 		"ALL_PROXY": true, "all_proxy": true, "NO_PROXY": true, "no_proxy": true,
 	}
 	out := make([]string, 0, len(base)+len(extra))
-	for _, kv := range util.WithoutTicketBudget(base) {
+	for _, kv := range budget.WithoutTicketBudget(base) {
 		k, _, _ := strings.Cut(kv, "=")
 		if strings.HasPrefix(k, "RC_") || skip[k] {
 			continue
@@ -68,7 +73,7 @@ func TestDirectEdgeGatewayHandoffThroughStubLeaseService(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		e.leaseFn = func(profile, model string) (string, lease, error) {
+		e.handoffs.leaseFn = func(_ context.Context, profile, model string) (string, lease, error) {
 			l := &stubDaemonLease{}
 			mu.Lock()
 			calls = append(calls, leaseCall{profile, model})
@@ -129,12 +134,12 @@ func TestAcquireRouteLeaseWithoutCapability(t *testing.T) {
 	if err != nil || upstream != "" {
 		t.Fatalf("AcquireRouteLease without capability = (%q, %v), want empty and nil", upstream, err)
 	}
-	if _, _, err := e.acquireLease("gw", "m"); err == nil || !strings.Contains(err.Error(), "no daemon lease capability") {
+	if _, _, err := e.handoffs.acquireLease(context.Background(), "gw", "m"); err == nil || !strings.Contains(err.Error(), "no daemon lease capability") {
 		t.Fatalf("acquireLease without capability error = %v", err)
 	}
 	e = NewEdge(&Edge{Daemon: &DaemonConfig{Core: "core"}})
 	e.Daemon = nil
-	if _, _, err := e.acquireLease("gw", "m"); err == nil || !strings.Contains(err.Error(), "no daemon lease capability") {
+	if _, _, err := e.handoffs.acquireLease(context.Background(), "gw", "m"); err == nil || !strings.Contains(err.Error(), "no daemon lease capability") {
 		t.Fatalf("acquireLease after losing daemon config error = %v", err)
 	}
 }
@@ -153,7 +158,7 @@ func TestDaemonHandoffWithoutLeaseCapability(t *testing.T) {
 		var log syncBuf
 		e.Log = &log
 		write(t, filepath.Join(bridge, "switch-gw.json"), daemonHandoff("h-gw", 502, "start-502"))
-		e.Take("gw")
+		e.handoffs.take(e, "gw")
 		if !strings.Contains(log.String(), "handoff gw:") || !strings.Contains(log.String(), "no daemon lease capability") {
 			t.Fatalf("handoff did not log a normal lease error: %q", log.String())
 		}
@@ -170,9 +175,9 @@ func TestDaemonHandoffWithoutLeaseCapability(t *testing.T) {
 		var log syncBuf
 		e.Log = &log
 		write(t, filepath.Join(bridge, "switch-ok.json"), handoff("http://127.0.0.1:60211", "ok-key", "h-ok", 503, "start-503"))
-		e.Take("ok")
+		e.handoffs.take(e, "ok")
 		write(t, filepath.Join(bridge, "switch-gw.json"), daemonHandoff("h-gw", 503, "start-503"))
-		e.Take("gw")
+		e.handoffs.take(e, "gw")
 		if !strings.Contains(log.String(), "handoff gw:") || !strings.Contains(log.String(), "no daemon lease capability") {
 			t.Fatalf("handoff did not log a normal lease error: %q", log.String())
 		}
@@ -195,7 +200,7 @@ type edgeRequest struct {
 
 func TestEdgeMainDirectRouteStartsWithoutLeasing(t *testing.T) {
 	if os.Getenv("EDGE_DIRECT_NO_LEASE_PROCESS") == "1" {
-		os.Exit(EdgeMain(strings.Split(os.Getenv("EDGE_DIRECT_NO_LEASE_ARGS"), " "), os.Stdout, os.Stderr))
+		os.Exit(EdgeMain(strings.Split(os.Getenv("EDGE_DIRECT_NO_LEASE_ARGS"), " "), "", os.Stdout, os.Stderr))
 	}
 	isolateEdgeMainEnv(t)
 	directCh := make(chan edgeRequest, 4)
@@ -348,7 +353,7 @@ func TestEdgeMainDirectRouteRequiresUpstreamWithDaemonCapability(t *testing.T) {
 	t.Setenv("RC_UPSTREAM", "")
 	t.Setenv("RC_KEY_FILE", keyFile)
 	var errs syncBuf
-	if code := EdgeMain([]string{"--listen", "127.0.0.1:0"}, io.Discard, &errs); code != 1 {
+	if code := EdgeMain([]string{"--listen", "127.0.0.1:0"}, "", io.Discard, &errs); code != 1 {
 		t.Fatalf("EdgeMain exit = %d, want 1; stderr %q", code, errs.String())
 	}
 	if !strings.Contains(errs.String(), "RC_UPSTREAM is not a URL") {
@@ -371,7 +376,7 @@ func TestEdgeMainLeaseFlagRequiresDaemonCapability(t *testing.T) {
 	t.Setenv("RC_UPSTREAM", "http://127.0.0.1:9")
 	t.Setenv("RC_KEY_FILE", keyFile)
 	var errs syncBuf
-	if code := EdgeMain([]string{"--listen", "127.0.0.1:0"}, io.Discard, &errs); code != 1 {
+	if code := EdgeMain([]string{"--listen", "127.0.0.1:0"}, "", io.Discard, &errs); code != 1 {
 		t.Fatalf("EdgeMain exit = %d, want 1; stderr %q", code, errs.String())
 	}
 	if !strings.Contains(errs.String(), "RC_DAEMON_LEASE requires RC_DAEMON_CORE") {
@@ -379,6 +384,100 @@ func TestEdgeMainLeaseFlagRequiresDaemonCapability(t *testing.T) {
 	}
 	if _, err := os.Stat(keyFile); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the key file stayed after a refused start: %v", err)
+	}
+}
+
+func TestEdgeStopCancelsInFlightHandoffLease(t *testing.T) {
+	state, err := os.MkdirTemp("", "edges")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(state) })
+	sock := daemonclient.DaemonSocketPath(state)
+	if err := os.MkdirAll(filepath.Dir(sock), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inLease := make(chan struct{})
+	releaseLease := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(daemonclient.DaemonHealth{PID: os.Getpid(), Supervised: true})
+	})
+	mux.HandleFunc("/lease", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-inLease:
+		default:
+			close(inLease)
+		}
+		select {
+		case <-releaseLease:
+		case <-r.Context().Done():
+		}
+	})
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() {
+		close(releaseLease)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if srv.Shutdown(ctx) != nil {
+			_ = srv.Close()
+		}
+		_ = ln.Close()
+	})
+
+	bridgeDir := t.TempDir()
+	e := NewEdge(&Edge{
+		Inference:     filepath.Join(bridgeDir, "inference"),
+		Parent:        os.Getpid(),
+		ParentStarted: "edge-stop-cancel",
+		Daemon: &DaemonConfig{
+			Core:         "/nonexistent/core",
+			StateDir:     state,
+			Profiles:     filepath.Join(state, "profiles"),
+			RouteProfile: "gw",
+		},
+	})
+	hand, _ := json.Marshal(map[string]any{
+		"upstream": "http://127.0.0.1:1", "key": "gw-secret-key",
+		"id": "h-cancel", "edge": os.Getpid(), "edge_started": "edge-stop-cancel",
+		"daemon": true, "model": "m1",
+	})
+	write(t, filepath.Join(bridgeDir, "switch-gw.json"), hand)
+
+	takeDone := make(chan struct{})
+	go func() {
+		e.handoffs.take(e, "gw")
+		close(takeDone)
+	}()
+	select {
+	case <-inLease:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Edge.Take did not reach blocked daemon /lease")
+	}
+
+	stopDone := make(chan struct{})
+	go func() {
+		e.Stop()
+		close(stopDone)
+	}()
+	select {
+	case <-stopDone:
+	case <-time.After(1 * time.Second):
+		t.Fatal("Edge.Stop blocked waiting on in-flight handoff daemon lease")
+	}
+	select {
+	case <-takeDone:
+	case <-time.After(1 * time.Second):
+		t.Fatal("Edge.Take did not return after Edge.Stop canceled lease")
+	}
+	taken, _ := filepath.Glob(filepath.Join(bridgeDir, "taken.*"))
+	if len(taken) != 0 {
+		t.Fatalf("taken.* key files left behind after Stop: %v", taken)
 	}
 }
 
@@ -407,7 +506,7 @@ func TestEdgeMainLeaseFlagLeasesFromDaemon(t *testing.T) {
 	t.Setenv("RC_UPSTREAM", "")
 	t.Setenv("RC_KEY_FILE", keyFile)
 	var errs syncBuf
-	if code := EdgeMain([]string{"--listen", "127.0.0.1:0", "--ca-dir", filepath.Join(state, "ca")}, io.Discard, &errs); code != 1 {
+	if code := EdgeMain([]string{"--listen", "127.0.0.1:0", "--ca-dir", filepath.Join(state, "ca")}, "", io.Discard, &errs); code != 1 {
 		t.Fatalf("EdgeMain exit = %d, want 1; stderr %q", code, errs.String())
 	}
 	if _, err := os.Stat(marker); err != nil {

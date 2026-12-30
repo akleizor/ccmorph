@@ -2,10 +2,13 @@ package rc
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -14,6 +17,11 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
+
+	"github.com/akleizor/ccmorph/util/daemonclient"
+
+	"github.com/akleizor/ccmorph/agentproxy"
 )
 
 func shortLauncherSession(t *testing.T) *launcherSession {
@@ -24,12 +32,12 @@ func shortLauncherSession(t *testing.T) *launcherSession {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(state) })
 	t.Setenv("CCMORPH_STATE_DIR", state)
-	rt, err := nativeRuntime(io.Discard, io.Discard)
+	rt, err := nativeRuntime("", io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
 	env := NewEnvSession(rt)
-	bridge := filepath.Dir(rt.EdgesRoot())
+	bridge := agentproxy.BridgeDir(rt.StateRoot())
 	if err := os.MkdirAll(bridge, PrivateDirMode); err != nil {
 		t.Fatal(err)
 	}
@@ -286,4 +294,162 @@ func TestStartProxyLeasesUpstreamOnlyWithLeaseFlag(t *testing.T) {
 	if v, ok := got["RC_UPSTREAM"]; ok {
 		t.Fatalf("leased proxy also received RC_UPSTREAM=%q", v)
 	}
+}
+
+func startBlockedLeaseDaemon(t *testing.T, stateDir string) <-chan struct{} {
+	t.Helper()
+	sock := daemonclient.DaemonSocketPath(stateDir)
+	if err := os.MkdirAll(filepath.Dir(sock), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inLease := make(chan struct{})
+	release := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(daemonclient.DaemonHealth{PID: os.Getpid(), Supervised: true})
+	})
+	mux.HandleFunc("/lease", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-inLease:
+		default:
+			close(inLease)
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	})
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() {
+		close(release)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if srv.Shutdown(ctx) != nil {
+			_ = srv.Close()
+		}
+		_ = ln.Close()
+	})
+	return inLease
+}
+
+func setupGatewayCancelSession(t *testing.T) (*launcherSession, <-chan struct{}) {
+	t.Helper()
+	s := shortLauncherSession(t)
+	state := s.rt.StateRoot()
+	launcherWriteFile(t, filepath.Join(state, "gw.conf"), "type=apikey\nbase_url=https://gw.invalid\napi_key=sk-gw\nmodel=m1\n", PrivateFileMode)
+	s.env.Runner = func(_ context.Context, _, _ string, args []string, _ []string) (CoreResult, error) {
+		switch args[0] {
+		case "_route_env":
+			return CoreResult{Stdout: "ANTHROPIC_API_KEY=" + launcherEndpointKey + "\nANTHROPIC_BASE_URL=https://gw.invalid\n"}, nil
+		case "_backend_env":
+			return CoreResult{Stdout: "ANTHROPIC_API_KEY\nANTHROPIC_BASE_URL\n"}, nil
+		}
+		return CoreResult{}, fmt.Errorf("unhandled core call: %q", args)
+	}
+	return s, startBlockedLeaseDaemon(t, state)
+}
+
+func TestOwnEdgeAndBuildHandoffCancelBlockedLease(t *testing.T) {
+	t.Run("ownEdge", func(t *testing.T) {
+		s, inLease := setupGatewayCancelSession(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := s.ownEdge(ctx, LauncherArgs{Route: "gw"}, nil, 0)
+			done <- err
+		}()
+		select {
+		case <-inLease:
+		case err := <-done:
+			t.Fatalf("ownEdge returned early before /lease: %v", err)
+		case <-time.After(3 * time.Second):
+			t.Fatal("ownEdge did not reach blocked daemon /lease")
+		}
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("ownEdge err = %v, want context.Canceled", err)
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("ownEdge did not abort promptly on context cancel")
+		}
+	})
+
+	t.Run("buildHandoffRecord", func(t *testing.T) {
+		s, inLease := setupGatewayCancelSession(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			_, lease, err := s.buildHandoffRecord(ctx, "gw", "m1", os.Getpid(), "started")
+			if lease != nil {
+				lease.Close()
+			}
+			done <- err
+		}()
+		select {
+		case <-inLease:
+		case err := <-done:
+			t.Fatalf("buildHandoffRecord returned early before /lease: %v", err)
+		case <-time.After(3 * time.Second):
+			t.Fatal("buildHandoffRecord did not reach blocked daemon /lease")
+		}
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("buildHandoffRecord err = %v, want context.Canceled", err)
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("buildHandoffRecord did not abort promptly on context cancel")
+		}
+	})
+}
+
+func TestSweepOrphansAndCommitSwitchCancelOnHeldSwitchLock(t *testing.T) {
+	s := shortLauncherSession(t)
+	unlock, err := SwitchLock(context.Background(), s.bridge)
+	if err != nil {
+		t.Fatalf("SwitchLock holder: %v", err)
+	}
+	defer unlock()
+
+	t.Run("sweepOrphans", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- s.sweepOrphans(ctx) }()
+		time.Sleep(40 * time.Millisecond)
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("sweepOrphans err = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("sweepOrphans did not abort when .switch.lock was held")
+		}
+	})
+
+	t.Run("commitSwitch", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- s.commitSwitch(ctx, LauncherArgs{Route: "acct"}, "acct", agentproxy.InferencePath(s.bridge), "account", nil, nil, switchHandoffs{})
+		}()
+		time.Sleep(40 * time.Millisecond)
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("commitSwitch err = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("commitSwitch did not abort when .switch.lock was held")
+		}
+	})
 }

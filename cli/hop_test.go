@@ -16,8 +16,8 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/adapter"
+	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/profile"
-	"github.com/akleizor/ccmorph/util"
 )
 
 // hopFixture is the state a joined gateway session shows `ccmorph hop`: gw is
@@ -70,7 +70,7 @@ func hopRun(t *testing.T, l *launcher, args ...string) (int, string) {
 	}
 	saved := os.Stdout
 	os.Stdout = w
-	rc := l.hop(args)
+	rc := (hopFlow{env: l.runtimeEnv(), routes: l.runner().routes}).hop(args)
 	w.Close()
 	os.Stdout = saved
 	out, _ := io.ReadAll(r)
@@ -197,7 +197,7 @@ func hopGateRun(t *testing.T, l *launcher, name string) (bool, string) {
 	}
 	saved := os.Stderr
 	os.Stderr = w
-	passed := l.hopCheck(name, f)
+	passed := (hopFlow{env: l.runtimeEnv(), routes: l.runner().routes}).hopCheck(name, f)
 	w.Close()
 	os.Stderr = saved
 	out, _ := io.ReadAll(r)
@@ -231,25 +231,25 @@ func TestHopGatewayWaitsForTheDestinationsOwnAnswer(t *testing.T) {
 	const progress = "ccmorph: connecting to 'gwto' (up to 1s, Ctrl-C to cancel)\n"
 	for _, c := range []struct {
 		name    string
-		answer  util.GatewayVerdict
+		answer  ops.GatewayVerdict
 		want    bool
 		says    []string
 		silent  bool // the wait said nothing: the answer came at once
 		ordered bool // the progress line came before the refusal
 	}{
-		{"an endpoint that answers", util.GatewayVerdict{Code: 200}, true, nil, true, false},
-		{"an endpoint that answers with an error page", util.GatewayVerdict{Code: 404}, true, nil, true, false},
-		{"a key the endpoint rejects", util.GatewayVerdict{Code: 401}, false,
+		{"an endpoint that answers", ops.GatewayVerdict{Code: 200}, true, nil, true, false},
+		{"an endpoint that answers with an error page", ops.GatewayVerdict{Code: 404}, true, nil, true, false},
+		{"a key the endpoint rejects", ops.GatewayVerdict{Code: 401}, false,
 			[]string{"not switching to 'gwto': the endpoint rejected the API key (HTTP 401)"}, true, false},
-		{"a key the endpoint forbids", util.GatewayVerdict{Code: 403}, false,
+		{"a key the endpoint forbids", ops.GatewayVerdict{Code: 403}, false,
 			[]string{"not switching to 'gwto': the endpoint rejected the API key (HTTP 403)"}, true, false},
-		{"a proxy that refuses", util.GatewayVerdict{Code: 407}, false,
+		{"a proxy that refuses", ops.GatewayVerdict{Code: 407}, false,
 			[]string{"not switching to 'gwto': the proxy in front of the endpoint refused the request (HTTP 407)"}, true, false},
-		{"an endpoint that never answers", util.GatewayVerdict{Why: "no answer from 10.0.0.5 port 8080 after 1 second " +
-			util.PrivateNetworkAdvice, Waited: true}, false,
+		{"an endpoint that never answers", ops.GatewayVerdict{Why: "no answer from 10.0.0.5 port 8080 after 1 second " +
+			ops.PrivateNetworkAdvice}, false,
 			[]string{"not switching to 'gwto': could not reach 'http://10.0.0.5:8080' — no answer from 10.0.0.5 port 8080",
 				"  This session keeps running.", "  Check the route: ccmorph doctor gwto"}, false, true},
-		{"an answer that never started", util.GatewayVerdict{}, false,
+		{"an answer that never started", ops.GatewayVerdict{}, false,
 			[]string{"not switching to 'gwto': could not confirm reachability: the endpoint http://10.0.0.5:8080 did not answer the probe",
 				"  This session keeps running.", "  Check the route: ccmorph doctor gwto"}, true, false},
 	} {
@@ -258,9 +258,9 @@ func TestHopGatewayWaitsForTheDestinationsOwnAnswer(t *testing.T) {
 			l := &launcher{dir: state, profileDirs: profiles}
 			saved := reachGatewayStatus
 			asked := 0
-			reachGatewayStatus = func(base, key, via string, strip []string, prog func()) util.GatewayVerdict {
+			reachGatewayStatus = func(base, key, via string, strip []string, prog func()) ops.GatewayVerdict {
 				asked++
-				if c.answer.Waited {
+				if !c.silent {
 					prog() // the way a route still thinking does, once, inside the bound
 				}
 				return c.answer
@@ -343,9 +343,9 @@ func TestHopGatewayAsksTheTargetsOwnRoute(t *testing.T) {
 			t.Setenv("HTTPS_PROXY", c.proxy)
 			saved := reachGatewayStatus
 			var got []string
-			reachGatewayStatus = func(base, key, via string, strip []string, prog func()) util.GatewayVerdict {
+			reachGatewayStatus = func(base, key, via string, strip []string, prog func()) ops.GatewayVerdict {
 				got = append(got, base+" "+key+" "+via+" ["+strings.Join(strip, ",")+"]")
-				return util.GatewayVerdict{Code: 200}
+				return ops.GatewayVerdict{Code: 200}
 			}
 			t.Cleanup(func() { reachGatewayStatus = saved })
 			passed, out := hopGateRun(t, l, "gwroute")
@@ -373,9 +373,9 @@ func TestHopGatewayAsksNothingWithARefusedKey(t *testing.T) {
 	l := &launcher{dir: state, profileDirs: profiles}
 	saved := reachGatewayStatus
 	asked := 0
-	reachGatewayStatus = func(base, key, via string, strip []string, prog func()) util.GatewayVerdict {
+	reachGatewayStatus = func(base, key, via string, strip []string, prog func()) ops.GatewayVerdict {
 		asked++
-		return util.GatewayVerdict{Code: 200}
+		return ops.GatewayVerdict{Code: 200}
 	}
 	t.Cleanup(func() { reachGatewayStatus = saved })
 	passed, out := hopGateRun(t, l, "gwrefused")
@@ -528,7 +528,7 @@ func TestHopCheckAsksClaudeAuthStatusForAnAccountTarget(t *testing.T) {
 				t.Cleanup(func() { authStatusDeadline = old })
 			}
 			state, profiles := gatewayProfile(t, "subacct", "type=sub\nemail=a@b.c")
-			l := &launcher{dir: state, profileDirs: profiles, backend: profile.BackendEnv}
+			l := &launcher{dir: state, profileDirs: profiles, env: envCfg{backend: profile.BackendEnv()}}
 			passed, out := hopGateRun(t, l, "subacct")
 			if passed != c.wantPass {
 				t.Fatalf("hop check passed=%v, want %v:\n%s", passed, c.wantPass, out)
@@ -581,9 +581,9 @@ func TestHopChild(t *testing.T) {
 	l := &launcher{
 		dir:         os.Getenv("CCMORPH_TEST_HOP_STATE"),
 		profileDirs: os.Getenv("CCMORPH_TEST_HOP_PROFILES"),
-		backend:     profile.BackendEnv,
+		env:         envCfg{backend: profile.BackendEnv()},
 	}
-	os.Exit(l.hop(strings.Fields(os.Getenv("CCMORPH_TEST_HOP_ARGS"))))
+	os.Exit((hopFlow{env: l.runtimeEnv(), routes: l.runner().routes}).hop(strings.Fields(os.Getenv("CCMORPH_TEST_HOP_ARGS"))))
 }
 
 // TestHopFakeClaude stands in for Claude Code in the full-hop tests: a
@@ -756,5 +756,31 @@ func TestHopClaudeAccountSignInBeforeEndingTheSession(t *testing.T) {
 				t.Fatalf("hop ended the old Claude=%v, want %v\n%s", ended, c.wantEnded, all)
 			}
 		})
+	}
+}
+
+// TestHopFromDaemonLeasedSessionFindsClaudeTarget pins the bug where
+// sessionCurrent skipped reading the process table once DaemonSessionProfile
+// answered, leaving switchHopSession with a nil table so HopTarget returned 0.
+func TestHopFromDaemonLeasedSessionFindsClaudeTarget(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	hideRouteEnv(t)
+	claudeAuthStub(t, `printf '{"loggedIn":true,"authMethod":"claude.ai"}\n'; exit 0`)
+	state, profiles := gatewayProfile(t, "gw", "type=apikey\nbase_url=https://gw.test\napi_key=k")
+	if err := os.WriteFile(filepath.Join(state, "subacct.conf"), []byte("type=sub\nemail=a@b.c"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(profiles, "subacct"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	startJoinedDaemonSession(t, state, profiles, "gw", "session")
+
+	rc, out, errOut, ended := hopUnderFakeClaude(t, state, profiles, "subacct")
+	if rc != 0 || !ended {
+		t.Fatalf("hop from daemon-leased session failed: rc=%d ended=%v\nstdout:\n%s\nstderr:\n%s", rc, ended, out, errOut)
+	}
+	files, _ := filepath.Glob(filepath.Join(state, ".reswitch.*"))
+	if len(files) != 1 {
+		t.Fatalf("queued switches = %v, want 1", files)
 	}
 }

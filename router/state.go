@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"os"
@@ -15,7 +16,7 @@ import (
 )
 
 func read(path string, v any) error {
-	b, err := os.ReadFile(path)
+	b, err := paths.ReadRegularFile(path)
 	if os.IsNotExist(err) {
 		return nil
 	}
@@ -37,13 +38,14 @@ func update[T any](path string, change func(map[string]T) error) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	lockPath := path + ".lock"
+	f, err := paths.OpenRegularFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
-		return err
+	if !paths.FlockWithin(f, syscall.LOCK_EX) {
+		return fmt.Errorf("%s: lock busy", lockPath)
 	}
 	m := map[string]T{}
 	if err = read(path, &m); err != nil {
@@ -97,7 +99,7 @@ type outcome struct {
 	Failure   string `json:"failure,omitempty"`
 	Preflight bool   `json:"preflight_rejected,omitempty"`
 	provider  bool
-	usage
+	Usage     usage `json:",embed"`
 }
 
 func (d Decision) start(id string, attempt int) outcome {
@@ -129,7 +131,7 @@ func (v outcome) settle(m map[string]record) error {
 		s.Failures++
 	}
 	m[key] = s
-	f, err := os.OpenFile(data("outcomes.jsonl"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+	f, err := paths.OpenRegularFile(data("outcomes.jsonl"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
@@ -137,7 +139,7 @@ func (v outcome) settle(m map[string]record) error {
 	return json.NewEncoder(f).Encode(v)
 }
 func history() []outcome {
-	f, err := os.Open(data("outcomes.jsonl"))
+	f, _, err := paths.OpenRegular(data("outcomes.jsonl"))
 	if err != nil {
 		return nil
 	}

@@ -104,12 +104,12 @@ func newTicketServer(t *testing.T, target string, budget *TicketAllowance) *tick
 	t.Helper()
 	dir := stateHome(t)
 	s := NewServer(target)
-	s.Stall = 5 * time.Second
-	s.Budget = budget
+	s.transport.Stall = 5 * time.Second
+	s.policy.Budget = budget
 	s.setClients()
 	sum := sha256Hex(ticketKey)
 	spec := fmt.Sprintf(`{"profile":"p","identity":"i","upstream":%q,"timeout":1,"models":["m"],"key_sha256":%q}`, target, sum)
-	routes, err := newModelRoutes(spec, s.remote)
+	routes, err := newModelRoutes(spec, s.transport.remote)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,9 +263,9 @@ func TestTicketBudgetRetryLoopReservesEveryAttempt(t *testing.T) {
 			defer srv.Close()
 			ts := newTicketServer(t, srv.URL, NewTicketAllowance(tc.remaining, 317000))
 			defer ts.cleanup()
-			ts.s.RetryTransport = true
-			ts.s.Breaker = NewBreaker()
-			ts.s.Sleep = func(time.Duration) {}
+			ts.s.policy.RetryTransport = true
+			ts.s.policy.Breaker = NewBreaker()
+			ts.s.transport.Sleep = func(time.Duration) {}
 			status, body := ts.post("/v1/messages", ticketBody)
 			if status != tc.wantStatus {
 				t.Fatalf("status %d body %s", status, body)
@@ -277,7 +277,7 @@ func TestTicketBudgetRetryLoopReservesEveryAttempt(t *testing.T) {
 				// The two real 503s are below the breaker's three-failure
 				// threshold; the local denial must not be the third — a local
 				// refusal is not an upstream failure (#1285).
-				if ts.s.Breaker.wait() != nil {
+				if ts.s.policy.Breaker.wait() != nil {
 					t.Fatal("a local budget denial opened the breaker")
 				}
 			}
@@ -510,11 +510,11 @@ func TestTicketBudgetReceiptWriteFailureNeverBlocksAdmission(t *testing.T) {
 	srv := httptest.NewServer(up)
 	defer srv.Close()
 	s := NewServer(srv.URL)
-	s.Budget = NewTicketAllowance(317000, 317000)
+	s.policy.Budget = NewTicketAllowance(317000, 317000)
 	s.setClients()
 	sum := sha256Hex(ticketKey)
 	spec := fmt.Sprintf(`{"profile":"p","identity":"i","upstream":%q,"timeout":1,"key_sha256":%q}`, srv.URL, sum)
-	routes, err := newModelRoutes(spec, s.remote)
+	routes, err := newModelRoutes(spec, s.transport.remote)
 	if err != nil {
 		t.Fatal(err)
 	}

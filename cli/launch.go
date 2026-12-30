@@ -1,11 +1,12 @@
 // Package cli is the `ccmorph` command in the core. `ccmorph-core launch` is the
-// run loop that was zsh's _ccm_launch. It resolves the profile and model, starts
+// run loop. It resolves the profile and model, starts
 // the provider bridge or adapter, projects settings, runs Claude Code as a child
 // with TERM/HUP forwarded, and relaunches on a hop's relay request. Each step it
 // owns calls the same core verbs the zsh did, so their behaviour is unchanged.
 package cli
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -13,63 +14,151 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/akleizor/ccmorph/cli/ops"
+	"github.com/akleizor/ccmorph/cli/store"
+	"github.com/akleizor/ccmorph/cli/ui"
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
+	"github.com/akleizor/ccmorph/util/budget"
+	"github.com/akleizor/ccmorph/util/daemonclient"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/proc"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
-type launcher struct {
-	dir, libDir, libexec, profileDirs, policy, logPath string
-	tuning, profileEnv, launchEnv, backend, mapping    []string
-	logSet                                             bool
-	launcherPID                                        int
-	liveProfile                                        string // whose live lock this process holds (#205)
+// runtimeEnv owns the invocation paths, environment, terminal style, and log.
+type runtimeEnv struct {
+	dir, libDir, libexec, profileDirs, logPath, version string
+	launcherPID                                         int
+	env                                                 envCfg
+	colors                                              palette
+	claudeArgs                                          claudeSyntax
+	profiles                                            profileStore
+}
 
+// profileStore owns profile reads, writes and their command-scoped memos.
+type profileStore struct {
+	env   *runtimeEnv
+	cache *cacheState
+}
+
+// sessionState coordinates one launch and owns its child and resume state.
+type sessionState struct {
+	stopGate chan struct{} // binary semaphore held through external helper cleanup
+	env      *runtimeEnv
+	mu       *sync.Mutex
+	routes   *adapterSession
+	proxy    *proxySession
+	run      *sessionRunState
+}
+
+// adapterSession owns the launch's backend holds and reachability observations.
+type adapterSession struct {
+	env      *runtimeEnv
+	mu       *sync.Mutex
+	adapter  *adapterState
+	provider *providerState
+}
+
+// proxySession owns the local proxy and accesses the adapter session to refresh its origin.
+type proxySession struct {
+	env    *runtimeEnv
+	routes *adapterSession
+	state  *proxyState
+}
+
+type proxyState struct {
+	mu     sync.Mutex
+	agents *agentHop
+}
+
+// launchController dispatches CLI commands and drives the session entry point.
+type launchController struct {
+	env     *runtimeEnv
+	session *sessionState
+}
+
+// newAdapterSession constructs the route-only session used by check and models.
+func newAdapterSession(env *runtimeEnv) *adapterSession {
+	return &adapterSession{env: env, mu: &sync.Mutex{}, adapter: &adapterState{}, provider: &providerState{}}
+}
+
+func bindSession(env *runtimeEnv, mu *sync.Mutex, adapter *adapterState, provider *providerState, run *sessionRunState, proxyState *proxyState) *sessionState {
+	if adapter.ctx == nil {
+		adapter.ctx, adapter.cancel = context.WithCancel(context.Background())
+	}
+	routes := &adapterSession{env: env, mu: mu, adapter: adapter, provider: provider}
+	proxy := &proxySession{env: env, routes: routes, state: proxyState}
+	return &sessionState{env: env, mu: mu, routes: routes, proxy: proxy, run: run, stopGate: make(chan struct{}, 1)}
+}
+
+func newLaunchController(env *runtimeEnv) *launchController {
+	return &launchController{env: env, session: bindSession(env, &sync.Mutex{}, &adapterState{}, &providerState{}, &sessionRunState{}, &proxyState{})}
+}
+
+type envCfg struct {
+	policy                                          string
+	tuning, profileEnv, launchEnv, backend, mapping []string
+	logSet                                          bool
+}
+
+type palette struct {
 	red, yellow, bold, dim, accent, cyan, reset string
+}
 
-	memo       map[string]string
+type cacheState struct {
 	storeReads map[string]*storeMemo // one profile's store, parsed once per command (#478)
 	confReads  map[string]*confMemo  // one profile's conf, parsed once per command (GH-561)
-	version    string
+}
 
-	adapterPID         int
-	daemonLease        *util.DaemonLease
-	guardedAdapterStop func()
-	adapterProfile     string
-	adapterPort        string
-	adapterModelHint   string
+type adapterState struct {
+	lease                    *daemonclient.DaemonLease
+	guardedStop              func()
+	profile, port, modelHint string
 	// ticket is the guarded launch's validated budget pair (issue #1285);
 	// nil marks an ordinary launch. A guarded launch gets a private adapter,
 	// never a shared one: the shared listener serves its profile unguarded,
 	// and its allowance belongs to whoever started it.
-	ticket                  *util.TicketBudget
-	providerPID, providerTD string
-	providerAuth            string
-	providerHolder          string
-	providerBridge          *util.SharedBridge
-	providerActive          string
-	providerPort            string
-	providerKey             string
-	usageHook               string
-	agents                  *agentHop // the agent proxy, once a session needed it
+	ticket   *budget.TicketBudget
+	listings map[string]string // endpoint answers scoped to the launch pass
+	ctx      context.Context
+	cancel   context.CancelFunc
+}
 
-	mu        sync.Mutex
-	child     *os.Process
-	probes    []*exec.Cmd // sizing probes this pass started, joined before it returns
-	forwarded int
-	notice    string
-	chosen    map[string]bool
-	ranClaude bool   // claude started on the pass that just ran (else it never began)
-	launched  string // the profile the pass that just ran resolved to, "" for none
-	ended     string // the id of the session the exited claude recorded (#285)
+func (a *adapterSession) prepCtx() context.Context {
+	a.mu.Lock()
+	ctx := a.adapter.ctx
+	a.mu.Unlock()
+	if ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
+type providerState struct {
+	pid, td, auth, holder        string
+	bridge                       *bridge.SharedBridge
+	active, port, key, usageHook string
+}
+
+type sessionRunState struct {
+	liveProfile string      // whose live lock this process holds (#205)
+	probes      []*exec.Cmd // sizing probes this pass started, joined before it returns
+	child       *os.Process
+	forwarded   int
+	notice      string
+	chosen      map[string]bool
+	ranClaude   bool   // claude started on the pass that just ran (else it never began)
+	launched    string // the profile the pass that just ran resolved to, "" for none
+	ended       string // the id of the session the exited claude recorded (#285)
 	// where Claude Code told its SessionEnd hook that session's transcript is;
 	// "" when it said nothing (#359)
 	endedTranscript string
@@ -95,47 +184,83 @@ type relayNext struct {
 // when a caller exported them, else from defaults; the run's own state is
 // _CCMORPH_LAUNCH_*.
 func Main(args []string) int {
-	l := fromEnv()
-	l.theme()
+	l := newLauncherFromEnv()
+	l.env.theme()
 	return l.launchMain(args)
 }
 
-func (l *launcher) launchMain(args []string) int {
+func (l *launchController) launchMain(args []string) int {
 	// The caller's ticket-budget knobs (issue #1285). An unusable pair stops
 	// the launch here — before any stage, adapter, bridge or child that could
 	// spend anything exists. The shim enforces the pair; the launcher only
 	// decides which paths a guarded launch may take (a private adapter, no
 	// shared bridge, no hop).
-	ticket, ticketErr := util.ParseTicketBudget(os.LookupEnv)
+	ticket, ticketErr := budget.ParseTicketBudget(os.LookupEnv)
 	if ticketErr != nil {
 		fmt.Fprintln(os.Stderr, "ccmorph: "+ticketErr.Error())
 		return 1
 	}
-	l.ticket = ticket
+	l.session.routes.adapter.ticket = ticket
 	if ticket != nil {
 		// Only the private adapter child receives the checked pair.
-		for _, k := range profile.TicketBudgetEnv {
+		for _, k := range budget.TicketBudgetEnv() {
 			os.Unsetenv(k)
 		}
 	}
-	sigs := make(chan os.Signal, 4)
-	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
-	go l.signals(sigs)
-	defer l.stopHelpers()
+	return l.runWithSignals(func() int {
+		defer l.session.stopHelpers()
+		return l.runLaunchMain(args, ticket)
+	})
+}
 
-	// One stage of the launch, for the zsh entry points and the tests.
-	if len(args) > 0 {
-		if stage, ok := stages[args[0]]; ok {
-			if ticket.Metered() {
-				l.err("a metered launch requires a full session; use ccmorph run <profile>")
-				return 1
-			}
-			if usage, short := stageShort(args); short {
-				fmt.Fprintln(os.Stderr, usage)
-				return 2
-			}
-			return stage(l, args)
+func (l *launchController) runWithSignals(fn func() int) int {
+	l.session.mu.Lock()
+	prevCtx, prevCancel := l.session.routes.adapter.ctx, l.session.routes.adapter.cancel
+	ctx, cancel := context.WithCancel(context.Background())
+	l.session.routes.adapter.ctx, l.session.routes.adapter.cancel = ctx, cancel
+	l.session.mu.Unlock()
+	defer func() {
+		cancel()
+		l.session.mu.Lock()
+		l.session.routes.adapter.ctx, l.session.routes.adapter.cancel = prevCtx, prevCancel
+		l.session.mu.Unlock()
+	}()
+	sigs := make(chan os.Signal, 4)
+	signal.Notify(sigs, proc.TermSignals()...)
+	stopSigs := make(chan struct{})
+	sigExit := make(chan int, 1)
+	mainDone := make(chan struct{})
+	sigDone := make(chan struct{})
+	defer func() {
+		signal.Stop(sigs)
+		close(stopSigs)
+		<-sigDone
+	}()
+	go func() {
+		defer close(sigDone)
+		l.session.signals(sigs, stopSigs, mainDone, sigExit)
+	}()
+
+	done := make(chan int, 1)
+	go func() {
+		defer close(mainDone)
+		done <- fn()
+	}()
+	select {
+	case rc := <-done:
+		if ctx.Err() != nil {
+			return <-sigExit
 		}
+		return rc
+	case rc := <-sigExit:
+		return rc
+	}
+}
+
+func (l *launchController) runLaunchMain(args []string, ticket *budget.TicketBudget) int {
+	// Only the tagged test harness can intercept a single stage.
+	if rc, handled := dispatchLaunchStage(l, args, ticket); handled {
+		return rc
 	}
 	profileName := os.Getenv("_CCMORPH_LAUNCH_PROFILE")
 	interactive := os.Getenv("_CCMORPH_INTERACTIVE") == "1"
@@ -147,83 +272,90 @@ func (l *launcher) launchMain(args []string) int {
 	// session a failed switch must point back at.
 	from, relaySession := "", ""
 	for {
-		l.ranClaude = false
+		l.session.run.ranClaude = false
 		next, rc := l.launch(profileName, interactive, native, args)
-		l.notice = ""
+		l.session.run.notice = ""
 		if next == nil {
 			// A relay pass that failed before claude began leaves the person at
 			// the shell with the conversation on the profile it came from (#286).
 			// Claude Code prints its own way back when it ran at all, so this is
 			// only for the switch that never started.
-			if from != "" && relaySession != "" && rc != 0 && !l.ranClaude {
-				l.err("the switch to '" + profileName + "' did not finish; the conversation is still on '" + from + "'.")
+			if from != "" && relaySession != "" && rc != 0 && !l.session.run.ranClaude && l.session.routes.prepCtx().Err() == nil {
+				l.env.err("the switch to '" + profileName + "' did not finish; the conversation is still on '" + from + "'.")
 				fmt.Fprintf(os.Stderr, "  Resume it there: ccmorph run %s --resume %s\n", from, relaySession)
 			}
 			return rc
 		}
-		if l.ticket != nil {
+		if l.session.routes.adapter.ticket != nil {
 			// A hop moves the conversation to another profile's route, which
 			// this launch's allowance does not guard and its remaining total
 			// does not describe: refuse rather than let the hop end the guard
 			// (#1285). The conversation is intact on the profile it ran on.
-			l.err("a guarded launch cannot hop to another profile. Reconcile spend, then run the target profile with its own ticket allowance.")
+			l.env.err("a guarded launch cannot hop to another profile. Reconcile spend, then run the target profile with its own ticket allowance.")
 			return 1
 		}
-		from, relaySession = l.launched, next.session
+		from = l.session.run.launched
 		args, profileName, interactive, native = next.args, next.profile, false, true
-		l.relayCrossed = next.crossed
-		if next.reload {
-			l.log("relay reload profile=" + next.profile + " session=" + next.session)
-			label := next.profile
-			if label == "" {
-				label = "session"
-			}
-			fmt.Printf("\n%sccmorph:%s reloading %s%s%s...\n\n", l.accent, l.reset, l.bold, label, l.reset)
-			l.stopHelpers()
-			if err := l.execInstalled(next); err != nil {
-				l.log("relay reload exec fallback err=" + err.Error())
-			}
-			continue
-		}
-		if next.fresh {
-			// No conversation to carry: one line says so, and the cache notice a
-			// resume owes stays unsaid (#288).
-			// If this pass cannot start either, there is no conversation to point
-			// back at: --resume on the empty id would end at Claude Code's own
-			// "No conversation found".
-			relaySession = ""
-			l.log("relay fresh profile=" + next.profile + " session=" + next.session)
-			fmt.Printf("\n%sccmorph:%s starting a new conversation as %s%s%s...\n\n", l.accent, l.reset, l.bold, next.profile, l.reset)
-			continue
-		}
-		l.log("relay resume profile=" + next.profile + " session=" + next.session)
-		fmt.Printf("\n%sccmorph:%s resuming as %s%s%s...\n\n", l.accent, l.reset, l.bold, next.profile, l.reset)
-		if next.crossed {
-			l.notice = "ccmorph: switched backend — first turn may rebuild prompt cache."
-		}
+		relaySession = (relayFlow{session: l.session}).announceRelayNext(next)
 	}
 }
 
-func fromEnv() *launcher {
-	l := &launcher{memo: map[string]string{}}
+func (rf relayFlow) announceRelayNext(next *relayNext) string {
+	l := rf.session
+	l.run.relayCrossed = next.crossed
+	if next.reload {
+		l.env.log("relay reload profile=" + next.profile + " session=" + next.session)
+		label := next.profile
+		if label == "" {
+			label = "session"
+		}
+		fmt.Printf("\n%sccmorph:%s reloading %s%s%s...\n\n", l.env.colors.accent, l.env.colors.reset, l.env.colors.bold, label, l.env.colors.reset)
+		l.stopHelpers()
+		if err := execInstalled(l.env.libDir, next); err != nil {
+			l.env.log("relay reload exec fallback err=" + err.Error())
+		}
+		return next.session
+	}
+	if next.fresh {
+		// No conversation to carry: one line says so, and the cache notice a
+		// resume owes stays unsaid (#288).
+		// If this pass cannot start either, there is no conversation to point
+		// back at: --resume on the empty id would end at Claude Code's own
+		// "No conversation found".
+		l.env.log("relay fresh profile=" + next.profile + " session=" + next.session)
+		fmt.Printf("\n%sccmorph:%s starting a new conversation as %s%s%s...\n\n", l.env.colors.accent, l.env.colors.reset, l.env.colors.bold, next.profile, l.env.colors.reset)
+		return ""
+	}
+	l.env.log("relay resume profile=" + next.profile + " session=" + next.session)
+	fmt.Printf("\n%sccmorph:%s resuming as %s%s%s...\n\n", l.env.colors.accent, l.env.colors.reset, l.env.colors.bold, next.profile, l.env.colors.reset)
+	if next.crossed {
+		l.run.notice = "ccmorph: switched backend — first turn may rebuild prompt cache."
+	}
+	return next.session
+}
+
+func newLauncherFromEnv() *launchController {
+	l := &runtimeEnv{}
+	l.profiles = profileStore{env: l, cache: &cacheState{}}
+	c := newLaunchController(l)
 	get := func(k string) string { v := os.Getenv(k); os.Unsetenv(k); return v }
 	l.dir = get("_CCMORPH_DIR")
 	l.libDir = get("_CCMORPH_LIB_DIR")
 	l.libexec = get("_CCMORPH_LIBEXEC_DIR")
 	l.profileDirs = get("_CCMORPH_PROFILE_DIRS")
-	l.policy = get("_CCMORPH_CONTEXT_POLICY")
-	l.logPath, l.logSet = os.LookupEnv("_CCMORPH_LOG")
+	l.env.policy = get("_CCMORPH_CONTEXT_POLICY")
+	l.logPath, l.env.logSet = os.LookupEnv("_CCMORPH_LOG")
 	os.Unsetenv("_CCMORPH_LOG")
-	l.tuning, l.profileEnv, l.launchEnv = profile.TuningEnv, profile.ProfileEnv, profile.LaunchEnv
-	l.backend, l.mapping = profile.BackendEnv, profile.MappingEnv
-	l.notice = get("_CCMORPH_NOTICE")
+	l.env.tuning, l.env.profileEnv, l.env.launchEnv = profile.TuningEnv(), profile.ProfileEnv(), profile.LaunchEnv()
+	l.env.backend, l.env.mapping = profile.BackendEnv(), profile.MappingEnv()
+	c.session.run.notice = get("_CCMORPH_NOTICE")
 	l.version = get("_CCMORPH_VERSION")
 	l.defaultPaths()
 	l.launcherPID, _ = strconv.Atoi(get("_CCMORPH_LAUNCHER_PID"))
 	if l.launcherPID <= 0 {
 		l.launcherPID = os.Getpid()
 	}
-	return l
+	return c
 }
 
 // libexecForExecutable maps a resolved binary path to the install's libexec/
@@ -238,10 +370,10 @@ func libexecForExecutable(exe string) string {
 }
 
 // handoff is the _CCMORPH_* env fromEnv consumed, for a core child that reads it again.
-func (l *launcher) handoff() []string {
+func (l *runtimeEnv) handoff() []string {
 	return []string{"_CCMORPH_DIR=" + l.dir, "_CCMORPH_LIB_DIR=" + l.libDir,
 		"_CCMORPH_LIBEXEC_DIR=" + l.libexec, "_CCMORPH_PROFILE_DIRS=" + l.profileDirs,
-		"_CCMORPH_CONTEXT_POLICY=" + l.policy, "_CCMORPH_LOG=" + l.logPath}
+		"_CCMORPH_CONTEXT_POLICY=" + l.env.policy, "_CCMORPH_LOG=" + l.logPath}
 }
 
 // defaultPaths fills what no caller handed over, so
@@ -249,29 +381,20 @@ func (l *launcher) handoff() []string {
 // (paths.ProfileRoot, which carries the account-home fallback and the HOME
 // re-export #138 put there), code beside this executable (libexec/ccmorph-core,
 // with lib/ next to libexec/).
-func (l *launcher) defaultPaths() {
+func (l *runtimeEnv) defaultPaths() {
 	home := paths.Home() // $HOME, else the account's own, re-exported for every later reader
 	if l.dir == "" {
 		l.dir = paths.ProfileRoot()
 	}
-	if l.libexec == "" && l.libDir == "" {
-		// An install named by CCMORPH_LIB_DIR keeps its own spelling of the
-		// path (Homebrew's opt/ link, which outlives an upgrade); the
-		// executable's resolved path would name the versioned Cellar.
-		if v := os.Getenv("CCMORPH_LIB_DIR"); v != "" {
-			l.libexec = filepath.Join(filepath.Dir(v), "libexec")
-		}
+	var libOverride string
+	if l.libDir == "" {
+		libOverride = paths.LibDirOverride()
 	}
 	if l.libexec == "" {
-		if exe, err := os.Executable(); err == nil {
-			if r, err := filepath.EvalSymlinks(exe); err == nil {
-				exe = r
-			}
-			l.libexec = libexecForExecutable(exe)
-		}
+		l.libexec = defaultLibexec(l.libDir, libOverride)
 	}
 	if l.libDir == "" {
-		if l.libDir = os.Getenv("CCMORPH_LIB_DIR"); l.libDir == "" {
+		if l.libDir = libOverride; l.libDir == "" {
 			l.libDir = filepath.Join(filepath.Dir(l.libexec), "lib")
 		}
 	}
@@ -281,16 +404,16 @@ func (l *launcher) defaultPaths() {
 	if l.version == "" { // cli.Version is the one place the version is written
 		l.version = Version
 	}
-	if l.policy == "" {
-		if l.policy = os.Getenv("CCMORPH_CONTEXT_POLICY"); l.policy == "" {
+	if l.env.policy == "" {
+		if l.env.policy = os.Getenv("CCMORPH_CONTEXT_POLICY"); l.env.policy == "" {
 			if h := paths.CcmorphHome(); h != "" {
-				l.policy = filepath.Join(h, "context.json")
+				l.env.policy = filepath.Join(h, "context.json")
 			} else {
-				l.policy = filepath.Join(home, ".agents/runtime/policies/context.json")
+				l.env.policy = filepath.Join(home, ".agents/runtime/policies/context.json")
 			}
 		}
 	}
-	if !l.logSet {
+	if !l.env.logSet {
 		tmp := os.Getenv("TMPDIR")
 		if tmp == "" {
 			tmp = "/tmp"
@@ -299,60 +422,108 @@ func (l *launcher) defaultPaths() {
 	}
 }
 
-// theme is _ccm_ui_theme: truecolor roles when stdout is a terminal.
-func (l *launcher) theme() {
+func defaultLibexec(libDir, override string) string {
+	if libDir == "" && override != "" {
+		// An install named by CCMORPH_LIB_DIR keeps its own spelling of the
+		// path (Homebrew's opt/ link, which outlives an upgrade); the
+		// executable's resolved path would name the versioned Cellar.
+		return filepath.Join(filepath.Dir(override), "libexec")
+	}
+	if exe, err := os.Executable(); err == nil {
+		if r, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = r
+		}
+		return libexecForExecutable(exe)
+	}
+	return ""
+}
+
+// theme sets truecolor roles when stdout is a terminal.
+func (l *runtimeEnv) theme() {
 	if !isTTY(1) || os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" {
 		return
 	}
-	l.bold, l.dim, l.reset = "\033[1m", "\033[2m", "\033[0m"
-	l.accent, l.yellow, l.red, l.cyan = rgb("d77757"), rgb("ffc107"), rgb("ff6b80"), rgb("b1b9f9")
+	l.colors.bold, l.colors.dim, l.colors.reset = "\033[1m", "\033[2m", "\033[0m"
+	l.colors.accent, l.colors.yellow, l.colors.red, l.colors.cyan = ui.RGB("d77757"), ui.RGB("ffc107"), ui.RGB("ff6b80"), ui.RGB("b1b9f9")
 }
 
-// signals is _ccm_launch's traps and _ccm_fork_forward's: INT and QUIT belong to
-// Claude Code (it shares the terminal's process group), TERM and HUP are handed to
-// it while it runs, and otherwise stop the helpers and end this launch by them.
-func (l *launcher) signals(ch chan os.Signal) {
-	for s := range ch {
-		sig := s.(syscall.Signal)
-		if sig == syscall.SIGINT || sig == syscall.SIGQUIT {
-			continue
+// signals manages signal handling: while Claude Code
+// runs it owns INT and QUIT (it shares the terminal's process group) and TERM
+// and HUP are forwarded to it; before Claude Code starts, all four signals
+// cancel in-flight pre-launch waits, stop helpers, and end this launch.
+func (l *sessionState) signals(ch chan os.Signal, stop, mainDone <-chan struct{}, sigExit chan<- int) {
+	for {
+		var s os.Signal
+		select {
+		case <-stop:
+			return
+		case s = <-ch:
 		}
+		sig := s.(syscall.Signal)
 		l.mu.Lock()
-		child := l.child
+		child := l.run.child
 		if child != nil {
-			l.forwarded = int(sig)
+			if sig == syscall.SIGINT || sig == syscall.SIGQUIT {
+				l.mu.Unlock()
+				continue
+			}
+			l.run.forwarded = int(sig)
 			l.mu.Unlock()
 			child.Signal(sig)
 			continue
 		}
+		if l.routes.adapter.cancel != nil {
+			l.routes.adapter.cancel()
+		}
 		l.mu.Unlock()
+		if mainDone != nil {
+			select {
+			case <-mainDone:
+			case <-time.After(3 * time.Second):
+			}
+		}
+		l.mu.Lock()
+		lateChild := l.run.child
+		l.mu.Unlock()
+		if lateChild != nil {
+			_ = lateChild.Signal(syscall.SIGTERM)
+		}
 		l.stopHelpers()
-		signal.Reset(sig)
-		syscall.Kill(os.Getpid(), sig)
-		time.Sleep(time.Second)
-		os.Exit(128 + int(sig))
+		if sig != syscall.SIGQUIT {
+			signal.Reset(sig)
+			syscall.Kill(os.Getpid(), sig)
+			time.Sleep(time.Second)
+		}
+		select {
+		case sigExit <- 128 + int(sig):
+		default:
+		}
+		return
 	}
 }
 
-func (l *launcher) stopHelpers() {
-	l.swapAgents(nil).stop()
-	l.providerStop()
-	l.adapterStop()
+func (l *sessionState) stopHelpers() {
+	l.stopGate <- struct{}{}
+	defer func() { <-l.stopGate }()
+
+	l.proxy.swapAgents(nil).stop()
+	l.routes.providerStop()
+	l.routes.adapterStop()
 }
 
 // swapAgents sets the agent proxy under the lock (the signal goroutine stops it
 // too) and returns the one it replaced.
-func (l *launcher) swapAgents(h *agentHop) *agentHop {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	old := l.agents
-	l.agents = h
+func (l *proxySession) swapAgents(h *agentHop) *agentHop {
+	l.state.mu.Lock()
+	defer l.state.mu.Unlock()
+	old := l.state.agents
+	l.state.agents = h
 	return old
 }
 
 // try runs a util call whose failure must degrade a launch, never end it: a
 // panic is a failed call, logged, as a crashed helper process once was.
-func try[T any](l *launcher, what string, f func() T) (v T, ok bool) {
+func try[T any](l *runtimeEnv, what string, f func() T) (v T, ok bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			l.log(fmt.Sprintf("panic in %s: %v\n%s", what, r, debug.Stack()))
@@ -362,13 +533,13 @@ func try[T any](l *launcher, what string, f func() T) (v T, ok bool) {
 	return f(), true
 }
 
-func (l *launcher) err(msg string) {
-	fmt.Fprintf(os.Stderr, "%sccmorph:%s %s\n", l.red, l.reset, msg)
+func (l *runtimeEnv) err(msg string) {
+	fmt.Fprintf(os.Stderr, "%sccmorph:%s %s\n", l.colors.red, l.colors.reset, msg)
 	l.log("ERROR " + msg)
 }
 
-func (l *launcher) warn(msg string) {
-	fmt.Fprintf(os.Stderr, "%sccmorph:%s %s\n", l.yellow, l.reset, msg)
+func (l *runtimeEnv) warn(msg string) {
+	fmt.Fprintf(os.Stderr, "%sccmorph:%s %s\n", l.colors.yellow, l.colors.reset, msg)
 	l.log("WARN " + msg)
 }
 
@@ -376,28 +547,28 @@ func (l *launcher) warn(msg string) {
 // tier/helper mapping the route's live listing does not carry. A stale mapping
 // is no reason to refuse the session — its other tiers still work — but every
 // subagent or /model that uses that alias would answer the gateway's 400, so
-// the line is said before it does (util.UnservedMappings is the reader).
-func (l *launcher) noteUnservedMappings(name, listing string) {
+// the line is said before it does (ops.UnservedMappings is the reader).
+func (l *runtimeEnv) noteUnservedMappings(name, listing string) {
 	conf := l.conf(name)
-	for _, m := range util.UnservedMappings(conf, listing) {
-		l.warn(util.UnservedMappingNote(name, conf, m))
+	for _, m := range ops.UnservedMappings(conf, listing) {
+		l.warn(ops.UnservedMappingNote(name, conf, m))
 	}
 }
 
-// log is _ccm_log: best effort, 0600, rotated to its last 500 lines past 100KB.
-func (l *launcher) log(msg string) {
+// log writes best-effort logs: 0600, rotated to its last 500 lines past 100KB.
+func (l *runtimeEnv) log(msg string) {
 	if l.logPath == "" {
 		return
 	}
 	l.logInit()
-	f, err := os.OpenFile(l.logPath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+	f, err := paths.OpenRegularFile(l.logPath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
 	if err != nil {
 		return
 	}
 	fmt.Fprintf(f, "%s [%d] %s\n", time.Now().Format("2006-01-02 15:04:05.000"), l.launcherPID, msg)
 	f.Close()
 	if fi, err := os.Stat(l.logPath); err == nil && fi.Mode().IsRegular() && fi.Size() > 102400 {
-		data, err := os.ReadFile(l.logPath)
+		data, err := paths.ReadRegularFile(l.logPath)
 		if err != nil {
 			return
 		}
@@ -420,10 +591,10 @@ func (l *launcher) log(msg string) {
 }
 
 // logInit creates the log 0600, and tightens an own regular file that is looser.
-func (l *launcher) logInit() {
+func (l *runtimeEnv) logInit() {
 	fi, err := os.Lstat(l.logPath)
 	if os.IsNotExist(err) {
-		if f, err := os.OpenFile(l.logPath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600); err == nil {
+		if f, err := paths.OpenRegularFile(l.logPath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600); err == nil {
 			f.Close()
 		}
 		return
@@ -437,17 +608,17 @@ func (l *launcher) logInit() {
 // reasons go to errw. A crash is status 2, as a crashed helper process gave. A save
 // drops every memoized read — what it wrote is not what they saw; the store's own
 // reads (#478) and the conf's (GH-561), since the save ops rewrite the conf.
-func (l *launcher) runStore(a util.StoreArgs, errw io.Writer) (string, int) {
+func (l *profileStore) runStore(a store.StoreArgs, errw io.Writer) (string, int) {
 	var wrote bool
 	a.Wrote = &wrote
 	type res struct {
 		out string
 		rc  int
 	}
-	r, ok := try(l, "config-store "+a.Op, func() res { out, rc := util.ConfigStore(a, errw); return res{out, rc} })
-	if storeSaves(a.Op) && (!ok || wrote) {
-		l.storeReads = nil
-		l.confReads = nil
+	r, ok := try(l.env, "config-store "+a.Op, func() res { out, rc := store.ConfigStore(a, errw); return res{out, rc} })
+	if !ok || wrote {
+		l.cache.storeReads = nil
+		l.cache.confReads = nil
 	}
 	if !ok {
 		return "", 2
@@ -455,18 +626,12 @@ func (l *launcher) runStore(a util.StoreArgs, errw io.Writer) (string, int) {
 	return strings.TrimRight(r.out, "\n"), r.rc
 }
 
-// storeSaves names the ops that write the store's files: set, configure,
-// seed-model-defaults, prepare-launch and migrate-native (util/config_store_write.go).
-func storeSaves(op string) bool {
-	return slices.Contains([]string{"set", "configure", "seed-model-defaults", "prepare-launch", "migrate-native"}, op)
-}
-
 // storeMemo is one profile's store as this command read it: every read answer,
 // or the refusal a broken profile gave, held until a write drops it. The verbs
 // stack three to six reads of one profile; all but the first are answered here (#478).
 type storeMemo struct {
-	read *util.StoreRead // nil when the read was refused
-	why  string          // the refusal, as the store words it
+	read *store.StoreRead // nil when the read was refused
+	why  string           // the refusal, as the store words it
 }
 
 // storeRead is the read half of the store, memoized per profile: one read and
@@ -474,21 +639,21 @@ type storeMemo struct {
 // command asks for. A refusal is kept too — a broken profile refuses every read
 // the same way — and replayed worded as the store words it. A panic is not
 // kept; the next read tries again, as each store call once did.
-func (l *launcher) storeRead(name string, errw io.Writer) (util.StoreRead, int) {
-	if m, ok := l.storeReads[name]; ok {
+func (l *profileStore) storeRead(name string, errw io.Writer) (store.StoreRead, int) {
+	if m, ok := l.cache.storeReads[name]; ok {
 		if m.read == nil {
 			fmt.Fprint(errw, m.why)
-			return util.StoreRead{}, 1
+			return store.StoreRead{}, 1
 		}
 		return *m.read, 0
 	}
 	type answer struct {
-		r   util.StoreRead
+		r   store.StoreRead
 		err error
 	}
-	a, ok := try(l, "config-store read", func() answer { r, err := util.ConfigStoreRead(l.storeArgs("", name, "")); return answer{r, err} })
+	a, ok := try(l.env, "config-store read", func() answer { r, err := store.ConfigStoreRead(l.storeArgs("", name, "")); return answer{r, err} })
 	if !ok {
-		return util.StoreRead{}, 2
+		return store.StoreRead{}, 2
 	}
 	m := &storeMemo{}
 	if a.err != nil {
@@ -496,13 +661,13 @@ func (l *launcher) storeRead(name string, errw io.Writer) (util.StoreRead, int) 
 	} else {
 		m.read = &a.r
 	}
-	if l.storeReads == nil {
-		l.storeReads = map[string]*storeMemo{}
+	if l.cache.storeReads == nil {
+		l.cache.storeReads = map[string]*storeMemo{}
 	}
-	l.storeReads[name] = m
+	l.cache.storeReads[name] = m
 	if m.read == nil {
 		fmt.Fprint(errw, m.why)
-		return util.StoreRead{}, 1
+		return store.StoreRead{}, 1
 	}
 	return a.r, 0
 }
@@ -510,7 +675,7 @@ func (l *launcher) storeRead(name string, errw io.Writer) (util.StoreRead, int) 
 // storeCall is the one way the cli reaches the store: a read op is answered from
 // the per-profile memo, anything else runs the store — a save, which drops the
 // memo so the next read sees what it wrote (#478).
-func (l *launcher) storeCall(verb, name, key string, errw io.Writer) (string, int) {
+func (l *profileStore) storeCall(verb, name, key string, errw io.Writer) (string, int) {
 	switch verb {
 	case "get", "model-settings", "snapshot":
 		r, rc := l.storeRead(name, errw)
@@ -528,12 +693,12 @@ func (l *launcher) storeCall(verb, name, key string, errw io.Writer) (string, in
 	return l.runStore(l.storeArgs(verb, name, key), errw)
 }
 
-func (l *launcher) configStore(verb, name, key string) (string, int) {
+func (l *profileStore) configStore(verb, name, key string) (string, int) {
 	return l.storeCall(verb, name, key, os.Stderr)
 }
 
-func (l *launcher) configStoreQ(verb, name, key string) (string, int) {
-	return l.storeCall(verb, name, key, io.Discard)
+func (l *profileStore) configStoreQ(name, key string) (string, int) {
+	return l.storeCall("get", name, key, io.Discard)
 }
 
 func posInt(s string) (int64, bool) {
@@ -544,37 +709,7 @@ func posInt(s string) (int64, bool) {
 	return n, err == nil && n > 0
 }
 
-// envGet is the last value of key in an env list, as the zsh loops kept it.
-func envGet(env []string, key string) (string, bool) {
-	v, ok := "", false
-	for _, e := range env {
-		if k, val, found := strings.Cut(e, "="); found && k == key {
-			v, ok = val, true
-		}
-	}
-	return v, ok
-}
-
-func envHas(env []string, key string) bool { _, ok := envGet(env, key); return ok }
-
-func envDrop(env []string, key string) []string {
-	return slices.DeleteFunc(slices.Clone(env), func(e string) bool { return strings.HasPrefix(e, key+"=") })
-}
-
-// claudeHelp is the installed claude's --help, read once for the verb and arity tables.
-func (l *launcher) claudeHelp() string {
-	if v, ok := l.memo["claude --help"]; ok {
-		return v
-	}
-	cmd := exec.Command("claude", "--help")
-	cmd.Env = util.WithoutTicketBudget(cmd.Environ())
-	help, _ := cmd.Output()
-	l.memo["claude --help"] = string(help)
-	return string(help)
-}
-
-// claudeArity is the option arity table the argv walkers read, from claudeHelp.
-func (l *launcher) claudeArity() map[string]string { return claudeOptArities(l.claudeHelp()) }
+func envHas(env []string, key string) bool { _, ok := wire.EnvGet(env, key); return ok }
 
 // isTTY is whether fd is a terminal; a package var so a test can run the
 // terminal launch's branch without one. The probe is util's, the one the

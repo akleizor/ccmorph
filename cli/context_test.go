@@ -7,6 +7,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/akleizor/ccmorph/cli/ui"
 	"github.com/akleizor/ccmorph/profile"
 )
 
@@ -32,7 +33,7 @@ func TestTheUnlistedModelWarningAsksTheRouteThatCannotBeAskedOffline(t *testing.
 	write("b", "type=provider\nprovider=codex\n")
 	for _, model := range []string{"claude-opus-5-5", "gpt-5", "nosuch-model"} {
 		for _, value := range []string{"100k", "64000"} {
-			msg := l.unlistedWarning("b", model, value)
+			msg := l.verbs().unlistedWarning("b", model, value)
 			for _, needle := range []string{
 				"'" + model + "' is not listed by b",
 				"the limit is saved for when it appears",
@@ -45,7 +46,7 @@ func TestTheUnlistedModelWarningAsksTheRouteThatCannotBeAskedOffline(t *testing.
 		}
 	}
 	// auto pins nothing, so there is nothing to warn about.
-	if msg := l.unlistedWarning("b", "claude-opus-5-5", "auto"); msg != "" {
+	if msg := l.verbs().unlistedWarning("b", "claude-opus-5-5", "auto"); msg != "" {
 		t.Fatalf("auto must not warn: %q", msg)
 	}
 }
@@ -111,7 +112,7 @@ func TestBothContextFormsSpellOneCoreCallIssue561(t *testing.T) {
 		{[]string{"ctx", "claude-opus-5", "auto"}, "context set to automatic"},
 		{[]string{"ctx", "claude-opus-5"}, "200,000 tokens"},
 	} {
-		out, rc := captureStdout(t, func() int { return l.context(row.args) })
+		out, rc := captureStdout(t, func() int { return l.verbs().context(row.args) })
 		if rc != 0 || !strings.Contains(out, row.want) || strings.Contains(out, "999,999") {
 			t.Fatalf("context %v: rc=%d out=%q want=%q", row.args, rc, out, row.want)
 		}
@@ -141,8 +142,8 @@ func TestTheUnlistedModelWarningNeverCutsAWordAtEightyColumns(t *testing.T) {
 		t.Fatalf("a 140-cell warning must wrap at 80 columns: %q", wrapped)
 	}
 	for _, line := range wrapped {
-		if cells(line) > 80 {
-			t.Errorf("line of %d cells: %q", cells(line), line)
+		if ui.Cells(line) > 80 {
+			t.Errorf("line of %d cells: %q", ui.Cells(line), line)
 		}
 	}
 	if got, want := strings.Join(strings.Fields(strings.Join(wrapped, "\n")), " "),
@@ -168,11 +169,11 @@ func TestContextEnvHonoursUserAutoCompactFlag(t *testing.T) {
 	t.Setenv("CCMORPH_ATTEMPT", "")
 	l := storeTestLauncher(t, "gw",
 		"type=apikey\nbase_url=https://gw.test\ncontext_window.model-a=131072\n", "")
-	l.launchEnv = profile.LaunchEnv
+	l.env.launchEnv = profile.LaunchEnv()
 	settingsPath := filepath.Join(l.profileDirs, "gw", "settings.json")
 
 	penv := []string{"ANTHROPIC_BASE_URL=https://gw.test", "ANTHROPIC_MODEL=model-a"}
-	outEnv, ok := l.contextEnv("gw", penv, "", "model-a", "", false, true, false, false, true)
+	outEnv, ok := l.ctx().contextEnv("gw", penv, "", "model-a", "", false, true, false, false, true)
 	if !ok {
 		t.Fatal("contextEnv returned false under userAutoCompact=true")
 	}
@@ -187,7 +188,7 @@ func TestContextEnvHonoursUserAutoCompactFlag(t *testing.T) {
 	}
 
 	// Control check: without --autocompact, the same sized model projects autoCompactWindow.
-	outDefault, ok := l.contextEnv("gw", penv, "", "model-a", "", false, true, false, false, false)
+	outDefault, ok := l.ctx().contextEnv("gw", penv, "", "model-a", "", false, true, false, false, false)
 	if !ok {
 		t.Fatal("contextEnv returned false under userAutoCompact=false")
 	}
@@ -201,7 +202,7 @@ func TestContextEnvHonoursUserAutoCompactFlag(t *testing.T) {
 	// Warm profile: a subsequent --autocompact launch still suppresses both env
 	// vars (including explicit-model CLAUDE_CODE_AUTO_COMPACT_WINDOW) while keeping
 	// the previously derived settings.json intact for concurrent default sessions.
-	outWarm, ok := l.contextEnv("gw", penv, "model-a", "model-a", "", false, true, false, false, true)
+	outWarm, ok := l.ctx().contextEnv("gw", penv, "model-a", "model-a", "", false, true, false, false, true)
 	if !ok {
 		t.Fatal("contextEnv returned false on warm profile under userAutoCompact=true")
 	}
@@ -233,7 +234,7 @@ func TestTheUnlistedModelWarningNamesAProfileWhoseConfItCannotRead(t *testing.T)
 	if _, ok := l.readQuiet("b"); ok {
 		t.Fatal("the probe's premise: this conf must be one the reader refuses")
 	}
-	msg := l.unlistedWarning("b", "nosuch-model", "100000")
+	msg := l.verbs().unlistedWarning("b", "nosuch-model", "100000")
 	want := "skipping invalid profile 'b' — remove the unknown key 'bogus_key' from b.conf, or delete it: ccmorph rm b"
 	if msg != want {
 		t.Fatalf("refused conf answers %q, want the skip line %q", msg, want)
@@ -250,7 +251,7 @@ func TestProbeNudgeStartsOnlyAnExecutableCore(t *testing.T) {
 		core := filepath.Join(dir, "ccmorph-core")
 		// Hold syscall.ForkLock across open+write+close so a concurrent t.Parallel() fork
 		// on Linux cannot inherit the write fd and trigger ETXTBSY (golang/go#22315);
-		// matches util/adapter_start_test.go:fakeCore.
+		// matches cli/ops/adapter_start_test.go:fakeCore.
 		syscall.ForkLock.Lock()
 		err := os.WriteFile(core, []byte("#!/bin/sh\nexit 0\n"), 0o600)
 		syscall.ForkLock.Unlock()
@@ -261,11 +262,12 @@ func TestProbeNudgeStartsOnlyAnExecutableCore(t *testing.T) {
 			t.Fatal(err)
 		}
 		l := &launcher{libexec: dir, logPath: filepath.Join(dir, "launch.log"), launcherPID: os.Getpid()}
-		l.probeNudge("p")
+		session := l.runner()
+		session.startProbe("p")
 		l.mu.Lock()
-		n := len(l.probes)
+		n := len(l.run.probes)
 		l.mu.Unlock()
-		l.awaitProbes()
+		session.awaitProbes()
 		return n
 	}
 	if n := probesWith(t, 0o644); n != 0 {

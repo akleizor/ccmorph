@@ -2,36 +2,45 @@
 # under go-arch-lint; `make gate` runs it, so CI and the Hive's landing gate refuse a forbidden import and name it.
 # Tiers, lowest first; a tier imports only the tiers listed under it. Test files are out of scope.
 #
-#   leaf       one rule, one owner (ADR 0001): imports the standard library and other leaves
-#   domain     profile, context windows, settings composition: shared domain rules below util/core
-#   util       the small verbs the CLI and launch share
-#   shim       generic Anthropic-compatible HTTP shim: imports nothing from quota, agentproxy, router, or gateway
-#   quota      plan/budget quota readers: imports shim, never agentproxy, router, or gateway
-#   agentproxy optional subagent/edge proxy extension: imports shim and quota, never router or gateway
-#   router     optional subagent router extension: imports shim, quota, and agentproxy, never gateway
-#   gateway    quirks, translator and adapter: particular gateway/backend logic; imports shim only from core
-#   rc         optional remote-control extension: imports leaves, domain, util and agentproxy; never cli or cmd
-#   cli        the command: composition of everything above
-#   cmd        the binary
+#   leaf         one rule, one owner (ADR 0001): imports the standard library and other leaves
+#   netroute     leaf-tier HTTP routing: the only component allowed to import golang.org/x/net/http/httpproxy
+#   domain       profile, context windows, settings composition: shared domain rules below util/core
+#   util         the small verbs the CLI and launch share
+#   agymodel     Antigravity CLI catalogue/effort rules: imported only by quota, router, agyadapter, cmd-driver-agy
+#   bridge       managed provider bridge lifecycle & binary identity: sits above util
+#   daemonclient single-daemon Unix-socket client & lease wire types: sits above bridge, never util
+#   shim         generic Anthropic-compatible HTTP shim: imports nothing from util, quota, agentproxy, router, or gateway
+#   quota        plan/budget quota readers: imports util, agymodel, bridge, and shim; never agentproxy, router, or gateway
+#   agentproxy   optional subagent/edge proxy extension: imports daemonclient, shim, and quota; never router or gateway
+#   router       optional subagent router extension: imports util, agymodel, shim, quota, and agentproxy; never gateway
+#   gateway      quirks, translator and adapter: particular gateway/backend logic; imports shim only from core
+#   rc           optional remote-control extension: imports leaves, domain, util, bridge, daemonclient and agentproxy; never cli or cmd
+#   cli          the command: composition of everything above
+#   cmd          the binary
 #
 # "Core stays generic": nothing below the gateway tier imports quirks, translator or adapter; the shim takes quirks as hooks
 # handed in by cmd. Extensions (agentproxy, router) sit strictly above core (shim, quota) and gateway never imports them.
 version: 3
 workdir: .
 allow:
-  depOnAnyVendor: true
+  depOnAnyVendor: false
+exclude:
+  - .claude
 excludeFiles:
   - '^.*_test\.go$'
 components:
   leaf:
     in:
-      - netroute
       - ordjson
       - util/paths
       - util/modelid
       - util/modelsdev
       - util/proc
       - util/argparse
+      - util/wire
+      - util/budget
+  netroute:
+    in: netroute
   domain:
     in:
       - profile
@@ -39,6 +48,12 @@ components:
       - settingscompose
   util:
     in: util
+  agymodel:
+    in: util/agymodel
+  bridge:
+    in: util/bridge
+  daemonclient:
+    in: util/daemonclient
   shim:
     in: shim
   quota:
@@ -59,44 +74,76 @@ components:
     in: agyadapter
   rc:
     in: rc
+  gatewayd:
+    in: cli/gatewayd
+  store:
+    in: cli/store
+  ops:
+    in: cli/ops
+  ui:
+    in: cli/ui
+  install:
+    in: cli/install
   cli:
     in: cli
   cmd:
-    in:
-      - cmd/ccmorph-core
-      - cmd/testdata/**
+    in: cmd/ccmorph-core
+  cmd-testdata:
+    in: cmd/testdata/**
   cmd-driver-agy:
     in: cmd/ccmorph-driver-agy
+vendors:
+  httpproxy:
+    in: golang.org/x/net/http/httpproxy
 deps:
   leaf:
     mayDependOn: [leaf]
+  netroute:
+    mayDependOn: []
+    canUse: [httpproxy]
   domain:
-    mayDependOn: [leaf, domain]
+    mayDependOn: [leaf, netroute, domain]
   util:
     mayDependOn: [leaf, domain]
+  agymodel:
+    mayDependOn: [leaf, domain]
+  bridge:
+    mayDependOn: [leaf, netroute, domain, util]
+  daemonclient:
+    mayDependOn: [leaf, domain, bridge]
   shim:
-    mayDependOn: [leaf, domain, util]
+    mayDependOn: [leaf, netroute, domain]
   quota:
-    mayDependOn: [leaf, domain, util, shim]
+    mayDependOn: [leaf, netroute, domain, util, agymodel, bridge, shim]
   agentproxy:
-    mayDependOn: [leaf, domain, util, shim, quota]
+    mayDependOn: [leaf, netroute, domain, daemonclient, shim, quota]
   router:
-    mayDependOn: [leaf, domain, util, shim, quota, agentproxy]
+    mayDependOn: [leaf, netroute, domain, util, agymodel, shim, quota, agentproxy]
   quirks:
-    mayDependOn: [shim]
+    mayDependOn: [leaf, shim]
   translator:
-    mayDependOn: [leaf, domain, shim]
+    mayDependOn: [leaf, netroute, domain, shim]
   adapter:
-    mayDependOn: [leaf, domain, util, shim, quirks, translator]
+    mayDependOn: [leaf, netroute, domain, util, bridge, shim, quirks, translator]
+  gatewayd:
+    mayDependOn: [leaf, netroute, domain, util, bridge, daemonclient, quota, agentproxy, adapter]
+  store:
+    mayDependOn: [leaf, netroute, domain, util]
+  ops:
+    mayDependOn: [leaf, netroute, domain, util, store]
+  ui:
+    mayDependOn: [leaf]
+  install:
+    mayDependOn: [leaf, domain, util, store, ops, adapter]
   cli:
-    mayDependOn: [leaf, domain, util, shim, quota, agentproxy, router, adapter]
+    mayDependOn: [leaf, netroute, domain, util, bridge, daemonclient, shim, quota, agentproxy, router, adapter, gatewayd, store, ops, ui, install]
   cmd:
-    mayDependOn: [leaf, domain, util, shim, quota, agentproxy, quirks, adapter, translator, cli, rc]
+    mayDependOn: [leaf, domain, util, bridge, shim, quota, agentproxy, quirks, adapter, translator, gatewayd, ops, cli, rc]
   acpbridge:
-    mayDependOn: [leaf, domain, util]
+    mayDependOn: [leaf, domain, bridge]
   agyadapter:
-    mayDependOn: [leaf, domain, util, acpbridge]
+    mayDependOn: [leaf, agymodel, bridge, acpbridge]
   rc:
-    mayDependOn: [leaf, domain, util, agentproxy]
+    mayDependOn: [leaf, domain, util, bridge, daemonclient, agentproxy]
   cmd-driver-agy:
-    mayDependOn: [util, agyadapter]
+    mayDependOn: [leaf, agymodel, bridge, agyadapter]

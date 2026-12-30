@@ -3,6 +3,8 @@ package adapter
 import (
 	"testing"
 	"time"
+
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // TestTimeoutEnvKeepsTheDefault pins the adapter's error policy for its two
@@ -26,8 +28,8 @@ func TestTimeoutEnvKeepsTheDefault(t *testing.T) {
 		{"soon", 30 * time.Second},
 	} {
 		t.Setenv("CCMORPH_TEST_TIMEOUT", tc.raw)
-		if got := timeoutEnv("CCMORPH_TEST_TIMEOUT", 30); got != tc.want {
-			t.Errorf("timeoutEnv(%q) = %v, want %v", tc.raw, got, tc.want)
+		if got := wire.EnvDuration("CCMORPH_TEST_TIMEOUT", 30); got != tc.want {
+			t.Errorf("wire.EnvDuration(%q) = %v, want %v", tc.raw, got, tc.want)
 		}
 	}
 }

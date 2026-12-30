@@ -2,18 +2,25 @@ package translator
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
@@ -635,5 +642,162 @@ func TestThinkingDisabledOmitsEffortOnOpenAIDialects(t *testing.T) {
 	}
 	if _, has := chatOut["reasoning_effort"]; has {
 		t.Fatalf("chat must omit reasoning_effort when thinking is disabled: %v", chatOut)
+	}
+}
+
+func TestTranslatorShutdownBoundsHungHandler(t *testing.T) {
+	release := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-release
+	}))
+	defer ts.Close()
+	defer close(release)
+	client := ts.Client()
+	client.Timeout = 2 * time.Second
+	resp, err := client.Get(ts.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	shutdown := make(chan error, 1)
+	go func() { shutdown <- netroute.Shutdown(ts.Config, 50*time.Millisecond) }()
+	deadline := time.NewTimer(250 * time.Millisecond)
+	defer deadline.Stop()
+	select {
+	case err := <-shutdown:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("shutdown error = %v, want deadline exceeded", err)
+		}
+	case <-deadline.C:
+		t.Fatal("shutdown blocked on the hung handler")
+	}
+	read := make(chan error, 1)
+	go func() { _, err := io.ReadAll(resp.Body); read <- err }()
+	select {
+	case err := <-read:
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("active connection read error = %v, want unexpected EOF", err)
+		}
+	case <-deadline.C:
+		t.Fatal("shutdown returned without force-closing the active connection")
+	}
+}
+
+type blackHoleConn struct {
+	net.Conn
+	drop   *atomic.Bool
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (c *blackHoleConn) Read(p []byte) (int, error) {
+	if c.drop.Load() {
+		<-c.closed
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Read(p)
+}
+
+func (c *blackHoleConn) Write(p []byte) (int, error) {
+	if c.drop.Load() {
+		return len(p), nil
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *blackHoleConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+func TestSnapshotClientHTTP2BlackHoleRecovers(t *testing.T) {
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.Proto)
+	}))
+	upstream.EnableHTTP2 = true
+	upstream.StartTLS()
+	defer upstream.Close()
+
+	client := snapshotClient(nil, "")
+	defer client.CloseIdleConnections()
+	tr := client.Transport.(*http.Transport)
+	if tr.HTTP2 == nil || tr.HTTP2.SendPingTimeout <= 0 || tr.HTTP2.PingTimeout <= 0 {
+		t.Fatalf("snapshotClient missing HTTP/2 health pings: %+v", tr.HTTP2)
+	}
+	tr.Proxy = nil
+	tr.HTTP2 = &http.HTTP2Config{SendPingTimeout: 100 * time.Millisecond, PingTimeout: 100 * time.Millisecond}
+	tr.TLSClientConfig = &tls.Config{
+		RootCAs:    upstream.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs,
+		ServerName: "127.0.0.1",
+	}
+	var dials atomic.Int32
+	var drop atomic.Bool
+	tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		conn, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, upstream.Listener.Addr().String())
+		if err != nil {
+			return nil, err
+		}
+		if dials.Add(1) == 1 {
+			return &blackHoleConn{Conn: conn, drop: &drop, closed: make(chan struct{})}, nil
+		}
+		return conn, nil
+	}
+	client.Timeout = 600 * time.Millisecond
+
+	resp, err := client.Get("https://upstream.test/")
+	if err != nil {
+		t.Fatalf("warmup failed: %v", err)
+	}
+	proto, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(proto) != "HTTP/2.0" {
+		t.Fatalf("warmup proto = %q, want HTTP/2.0", proto)
+	}
+	drop.Store(true)
+	for i := 0; i < 4; i++ {
+		r, err := client.Get("https://upstream.test/")
+		if err != nil {
+			continue
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		r.Body.Close()
+		if r.StatusCode == http.StatusOK && dials.Load() >= 2 {
+			return
+		}
+	}
+	t.Fatalf("snapshotClient did not recover from black-holed HTTP/2 connection (dials=%d)", dials.Load())
+}
+
+func TestTranslatorUpstreamTrustsNodeExtraCA(t *testing.T) {
+	const reply = `{"id":"custom-ca-reply","content":[],"usage":{"input_tokens":0,"output_tokens":0}}`
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/messages" {
+			t.Errorf("unexpected upstream request: %s %s", r.Method, r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, reply)
+	}))
+	t.Cleanup(upstream.Close)
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: upstream.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SSL_CERT_FILE", "")
+	t.Setenv("CURL_CA_BUNDLE", "")
+	t.Setenv("NODE_EXTRA_CA_CERTS", ca)
+
+	h, err := NewHandler(Config{
+		APIKey: "test-key", Upstream: upstream.URL, TransportRetry: 1,
+		Models: []ModelRoute{{Name: "test-model", Dialect: "anthropic"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(h.Close)
+	got := send(t, h.s, `{"model":"test-model","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)
+	if got != reply {
+		t.Errorf("response = %q, want upstream reply %q", got, reply)
 	}
 }

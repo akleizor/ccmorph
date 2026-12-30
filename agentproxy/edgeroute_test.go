@@ -60,11 +60,11 @@ func TestEdgeSessionProfileUsesTheOwnersSelectionAndHeldEvidence(t *testing.T) {
 	publish := func(t *testing.T, b string, words map[string]string) {
 		t.Helper()
 		e := NewEdge(&Edge{Inference: filepath.Join(b, "inference"), Parent: me, ParentStarted: myStart})
-		e.mu.Lock()
+		e.handoffs.mu.Lock()
 		for w, id := range words {
-			e.held[w] = id
+			e.handoffs.held[w] = id
 		}
-		e.mu.Unlock()
+		e.handoffs.mu.Unlock()
 		if err := e.PublishHeld(); err != nil {
 			t.Fatal(err)
 		}

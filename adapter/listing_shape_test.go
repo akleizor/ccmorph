@@ -10,8 +10,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/ctxwindow"
-	"github.com/akleizor/ccmorph/util"
 )
 
 // #747: the three readers of a /v1/models reply — model-known's listing walk,
@@ -39,15 +39,15 @@ func TestTheThreeListingReadersAnswerFromOneShapeVerdict(t *testing.T) {
 				t.Fatalf("the shared verdict %d, want %d", got, tc.want)
 			}
 
-			// modelInListing (util/model_listing.go): 0 served, 1 not, 2 cannot tell.
-			wantServed := util.ServedUnknown
+			// modelInListing (cli/ops/model_listing.go): 0 served, 1 not, 2 cannot tell.
+			wantServed := ops.ServedUnknown
 			switch tc.want {
 			case ctxwindow.ListingServed:
-				wantServed = util.ServedYes
+				wantServed = ops.ServedYes
 			case ctxwindow.ListingConfidentlyEmpty:
-				wantServed = util.ServedNo
+				wantServed = ops.ServedNo
 			}
-			if got := util.ServedByListing(tc.body, "wanted", ""); got != wantServed {
+			if got := ops.ServedByListing(tc.body, "wanted", ""); got != wantServed {
 				t.Errorf("model-known %d, want %d for %s", got, wantServed, tc.body)
 			}
 
@@ -63,10 +63,10 @@ func TestTheThreeListingReadersAnswerFromOneShapeVerdict(t *testing.T) {
 
 			// ProjectPicker: served projects rows, a confident empty refuses
 			// with the config message, and no listing is the gateway's state.
-			wantPicker := map[ctxwindow.ListingVerdict]util.PickerResult{
-				ctxwindow.ListingServed:           util.PickerDone,
-				ctxwindow.ListingConfidentlyEmpty: util.PickerRefused,
-				ctxwindow.ListingNotAListing:      util.PickerUnreached,
+			wantPicker := map[ctxwindow.ListingVerdict]ops.PickerResult{
+				ctxwindow.ListingServed:           ops.PickerDone,
+				ctxwindow.ListingConfidentlyEmpty: ops.PickerRefused,
+				ctxwindow.ListingNotAListing:      ops.PickerUnreached,
 			}[tc.want]
 			root := t.TempDir()
 			home := filepath.Join(root, "home")
@@ -84,12 +84,12 @@ func TestTheThreeListingReadersAnswerFromOneShapeVerdict(t *testing.T) {
 				t.Fatal(err)
 			}
 			var errw bytes.Buffer
-			got := util.ProjectPicker(util.PickerIn{Home: home, Conf: conf, Tag: "Gateway", Profile: "gw",
+			got := ops.ProjectPicker(ops.PickerIn{Home: home, Conf: conf, Tag: "Gateway", Profile: "gw",
 				Layer: filepath.Join(home, "settings.profile.json"), ModelsJSON: tc.body}, &errw)
 			if got != wantPicker {
 				t.Errorf("picker %d, want %d for %s: %s", got, wantPicker, tc.body, errw.String())
 			}
-			if wantPicker != util.PickerRefused && bytes.Contains(errw.Bytes(), []byte("revise the list")) {
+			if wantPicker != ops.PickerRefused && bytes.Contains(errw.Bytes(), []byte("revise the list")) {
 				t.Errorf("a non-config outcome printed the config message for %s: %s", tc.body, errw.String())
 			}
 		})

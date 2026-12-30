@@ -16,7 +16,7 @@ func TestTierParseOverridesAndWindowMarkers(t *testing.T) {
 	items := []string{
 		" OPUS = claude-opus-5-5[1m] ",
 		"\thaiku =gpt-5-mini[1m] ",
-		"sonnet=vendor[beta][1M]", // exact lowercase [1m] only
+		"sonnet=vendor[beta][1M]",
 		"malformed_no_eq",
 		"=missing_alias",
 		"empty_model=",
@@ -27,7 +27,7 @@ func TestTierParseOverridesAndWindowMarkers(t *testing.T) {
 	want := map[string]string{
 		"opus":   "override-second",
 		"haiku":  "gpt-5-mini",
-		"sonnet": "vendor[beta][1M]",
+		"sonnet": "vendor[beta]",
 	}
 	if !maps.Equal(got, want) {
 		t.Fatalf("ParseTierOverrides = %#v, want %#v", got, want)
@@ -40,7 +40,7 @@ func TestTierPinnedAndEdgeTiers(t *testing.T) {
 	sonnetKey := modelid.TierEnvKey("sonnet")
 
 	base := map[string]string{
-		opusKey:   "ambient-opus[1m]",
+		opusKey:   "ambient-opus[1M]",
 		sonnetKey: "ambient-sonnet",
 	}
 	routeEnv := map[string]string{
@@ -223,37 +223,36 @@ func TestTierMapAndRouteTiersNativeVsProvider(t *testing.T) {
 	}
 
 	// Provider route keeps same-family IDs from tiers_route, filters unknown aliases, overlays tier. lines.
-	gotProv := s.RouteTiers(context.Background(), "prov", cfg)
+	gotProv, ok := s.RouteTiers(context.Background(), "prov", cfg)
 	wantProv := map[string]string{
 		"opus":   "claude-opus-5-5",
 		"haiku":  "explicit-haiku",
 		"sonnet": "explicit-sonnet",
 	}
-	if !maps.Equal(gotProv, wantProv) {
-		t.Fatalf("RouteTiers(prov) = %#v, want %#v", gotProv, wantProv)
+	if !ok || !maps.Equal(gotProv, wantProv) {
+		t.Fatalf("RouteTiers(prov) = (%#v, %v), want (%#v, true)", gotProv, ok, wantProv)
 	}
 	if gotMM := s.RouteModelMap("prov"); !maps.Equal(gotMM, map[string]string{"claude-opus-5-5": "prov/opus"}) {
 		t.Fatalf("RouteModelMap(prov) = %#v", gotMM)
 	}
 
 	// Non-provider route skips same-family IDs and filters non-modelid aliases.
-	gotGW := s.RouteTiers(context.Background(), "gw", cfg)
+	gotGW, ok := s.RouteTiers(context.Background(), "gw", cfg)
 	wantGW := map[string]string{
 		"fable":  "gw/fable-x",
 		"haiku":  "explicit-haiku",
 		"sonnet": "explicit-sonnet",
 	}
-	if !maps.Equal(gotGW, wantGW) {
-		t.Fatalf("RouteTiers(gw) = %#v, want %#v", gotGW, wantGW)
+	if !ok || !maps.Equal(gotGW, wantGW) {
+		t.Fatalf("RouteTiers(gw) = (%#v, %v), want (%#v, true)", gotGW, ok, wantGW)
 	}
 
 	// Transient failure reuses last-read map and logs once per unread episode.
 	failNext = true
-	if retry1 := s.RouteTiers(context.Background(), "gw", cfg); !maps.Equal(retry1, wantGW) {
-		t.Fatalf("RouteTiers(gw) fallback 1 = %#v, want %#v", retry1, wantGW)
-	}
-	if retry2 := s.RouteTiers(context.Background(), "gw", cfg); !maps.Equal(retry2, wantGW) {
-		t.Fatalf("RouteTiers(gw) fallback 2 = %#v, want %#v", retry2, wantGW)
+	for range 2 {
+		if fallback, ok := s.RouteTiers(context.Background(), "gw", cfg); ok || !maps.Equal(fallback, wantGW) {
+			t.Fatalf("RouteTiers(gw) fallback = (%#v, %v), want (%#v, false)", fallback, ok, wantGW)
+		}
 	}
 	if len(logs) != 1 {
 		t.Fatalf("expected 1 unread log during single episode, got %d: %v", len(logs), logs)
@@ -261,9 +260,9 @@ func TestTierMapAndRouteTiersNativeVsProvider(t *testing.T) {
 
 	// Recovery clears episode so a later failure logs again.
 	failNext = false
-	_ = s.RouteTiers(context.Background(), "gw", cfg)
+	_, _ = s.RouteTiers(context.Background(), "gw", cfg)
 	failNext = true
-	_ = s.RouteTiers(context.Background(), "gw", cfg)
+	_, _ = s.RouteTiers(context.Background(), "gw", cfg)
 	if len(logs) != 2 {
 		t.Fatalf("expected second episode log after recovery, got %d: %v", len(logs), logs)
 	}

@@ -7,40 +7,81 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 func refreshConfig(dir string) string {
 	confPath := filepath.Join(filepath.Dir(filepath.Dir(dir)), filepath.Base(dir)+".conf")
 	return fmt.Sprintf("host: \"127.0.0.1\"\nport: 0\nauth-dir: %q\napi-keys:\n  - \"unused\"\n", dir) +
-		util.ClipProxyLine(util.ProviderProxy(confPath))
+		bridge.ClipProxyLine(bridge.ProviderProxy(confPath))
 }
+
+// refreshTimeout bounds one cliproxyapi refresh run; refreshTermGrace is the
+// refresh tree's own SIGTERM-to-SIGKILL budget once the run is interrupted.
+// A caller bound by a tighter budget passes a shorter parent context.
+const (
+	refreshTimeout   = 45 * time.Second
+	refreshTermGrace = 2 * time.Second
+)
 
 // refreshAuthDir runs cliproxyapi's one-shot refresh on a profile's auth dir:
 // every OAuth sign-in there that expires soon is refreshed and saved. cliproxyapi
 // owns each provider's OAuth client and the file; ccmorph only reads the token.
 // A var so tests never start a process.
-var refreshAuthDir = func(ctx context.Context, dir string) error {
+//
+// The run holds its own process group and the four termination signals are
+// caught from before the temp dir exists: a refresh ended by TERM, INT, HUP,
+// QUIT or the timeout reaps the whole group — the leader, and every helper it
+// spawned (a leader that dies first leaves them in the group) — before the
+// temp dir is removed, so a killed or stuck refresh leaks no scratch config
+// and no live child. signal.NotifyContext's stop only unhooks this refresh's
+// own channel, so a caller that also watches these signals keeps watching.
+var refreshAuthDir = func(parent context.Context, dir string) error {
 	bin, err := exec.LookPath("cliproxyapi")
 	if err != nil {
 		return err
 	}
-	tmp, err := os.MkdirTemp("", "ccmorph-refresh-")
+	ctx, stop := signal.NotifyContext(parent, proc.TermSignals()...)
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, refreshTimeout)
+	defer cancel()
+	tmp, err := os.MkdirTemp("", paths.RefreshDirPrefix)
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(tmp)
 	conf := filepath.Join(tmp, "config.yaml")
-	if err := os.WriteFile(conf, []byte(refreshConfig(dir)), 0o600); err != nil {
+	if err := paths.AtomicWrite(paths.WriteIn{Path: conf, Data: []byte(refreshConfig(dir)), Mode: 0o600}); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
-	return exec.CommandContext(ctx, bin, "-refresh", "-config", conf).Run()
+	cmd := exec.Command(bin, "-refresh", "-config", conf)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	pgid := cmd.Process.Pid
+	var waitErr error
+	waitDone := make(chan struct{})
+	go func() {
+		waitErr = cmd.Wait()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+		proc.DrainGroup(pgid, 0)
+		return waitErr
+	case <-ctx.Done():
+	}
+	proc.StopGroup(pgid, waitDone, refreshTermGrace)
+	return ctx.Err()
 }
 
 // clipAuth is the part of a cliproxyapi sign-in file the quota readers use.
@@ -72,7 +113,7 @@ func findClipAuth(dir, kind string) (clipAuth, error) {
 		if !paths.IsRegular(p) {
 			continue
 		}
-		raw, err := os.ReadFile(p)
+		raw, err := paths.ReadRegularFile(p)
 		if err != nil {
 			continue
 		}

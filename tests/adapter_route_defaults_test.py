@@ -380,7 +380,7 @@ def _gh433_record(launch, row, case):
 
 
 # The adapter's progress lines speak only when its start passes a second
-# (util/adapter_start.go), so they say how loaded the machine is, not what the
+# (cli/ops/adapter_start.go), so they say how loaded the machine is, not what the
 # launch wrote; the snapshot pins the rest (#902).
 _READINESS = re.compile(r"^ccmorph: (Starting adapter for '[^\n]*'…"
                         r"|Waiting for '[^\n]*' adapter \(\d+s\); Ctrl-C to cancel\.)\n",

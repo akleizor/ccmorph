@@ -20,7 +20,7 @@ did at launch.
 
 One body for the long-lived fake, so that contract is stated once. The stubs
 that exit on their own -- `cli_messages_test.py`, `launch_latency_test.py`, the
-`rc_bridge_nested_launch_test.py` pair -- keep their own. `fake_adapter_serve.sh`
+short-lived Go stubs -- keep their own. `fake_adapter_serve.sh`
 is that one body: the zsh suite appends the same fragment to its own fakes, so
 the loop cannot grow a second copy in either suite (#373). `fake_adapter_claim.sh`
 is its one head, run before the ready line while the launcher is still an
@@ -32,6 +32,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 
 # The tail every long-lived fake ends with: read the --parent-pid it was started
 # with, then serve until that pid is gone, the way `check_parent` does.
@@ -46,9 +47,19 @@ CLAIM = Path(__file__).with_name('fake_adapter_claim.sh').read_text()
 LOOP = 'while :; do'
 
 
-# When the fake stands in for ccmorph-core, every subcommand but `adapter` is the
-# real one: the launcher also runs model-window and settings-compose through it.
-CORE_DISPATCH = ('case "$1" in adapter) shift ;; *) exec "' + str(Path(__file__).resolve().parents[1] / 'libexec/ccmorph-core') + '" "$@" ;; esac\n')
+# When the fake stands in for ccmorph-core, every subcommand but `adapter` and
+# `daemon` is the real one: the launcher also runs model-window and
+# settings-compose through it, while `daemon` runs the test-only Unix-socket
+# fake daemon so shell-script fakes exercise the real daemon.sock protocol.
+_REAL_CORE = str(Path(__file__).resolve().parents[1] / 'libexec/ccmorph-core')
+_FAKE_DAEMON = str(Path(__file__).resolve().with_name('fake_daemon.py'))
+CORE_DISPATCH = (
+    'case "$1" in '
+    'adapter) shift ;; '
+    f'daemon) shift; exec "{sys.executable}" "{_FAKE_DAEMON}" "$0" "{_REAL_CORE}" "$@" ;; '
+    f'*) exec "{_REAL_CORE}" "$@" ;; '
+    'esac\n'
+)
 
 
 def script(ready_line: str, core: bool = False) -> str:

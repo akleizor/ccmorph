@@ -15,6 +15,7 @@ import (
 	"github.com/akleizor/ccmorph/quirks"
 	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/translator"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // q is a string encoded as Python's json.dumps ASCII-only scalar. Route
@@ -51,22 +52,11 @@ func q(v string) string {
 	return b.String()
 }
 
-func shimEnvLookup(shimEnv []string) func(string) string {
-	return func(k string) string {
-		for i := len(shimEnv) - 1; i >= 0; i-- {
-			if v, ok := strings.CutPrefix(shimEnv[i], k+"="); ok {
-				return v
-			}
-		}
-		return ""
-	}
-}
-
 // shimUserAgent is the passthrough User-Agent the shim states for this profile,
 // or "". The shim runs in this process: ask its hooks, built from the profile's
 // CCMORPH_* env. A broken env reads as none here; the shim dies loudly at start.
-func shimUserAgent(shimEnv []string) string {
-	h, err := quirks.FromGetenv(shimEnvLookup(shimEnv))
+func shimUserAgent(getenv func(string) string) string {
+	h, err := quirks.FromGetenv(getenv)
 	if err != nil || h.TranslatorUserAgent == nil {
 		return ""
 	}
@@ -102,9 +92,13 @@ func renderConfig(rows []Row, key string, port int, upstream, proxy string, shim
 		models = append(models, route)
 	}
 
+	getenv := func(key string) string {
+		value, _ := wire.EnvGet(shimEnv, key)
+		return value
+	}
 	ua := ""
 	if hasPassthrough {
-		ua = shimUserAgent(shimEnv)
+		ua = shimUserAgent(getenv)
 	}
 
 	// env.CCMORPH_UPSTREAM_PROXY sends the translator's upstream calls through an
@@ -128,7 +122,7 @@ func renderConfig(rows []Row, key string, port int, upstream, proxy string, shim
 		OpenAIBase:     ctxwindow.APIURL(upstream, "/v1"),
 		ProxyURL:       proxyURL,
 		UserAgent:      ua,
-		AffinityHeader: quirks.AffinityHeader(shimEnvLookup(shimEnv)),
+		AffinityHeader: quirks.AffinityHeader(getenv),
 		RequestRetry:   3,
 		Models:         models,
 	}
@@ -150,7 +144,7 @@ func marshalConfig(cfg translator.Config) string {
 	enc.SetEscapeHTML(false)
 	enc.SetIndent("", "  ")
 	if err := enc.Encode(cfg); err != nil {
-		die("cannot encode translator config: %v", err)
+		panic(fmt.Errorf("cannot encode translator config: %w", err))
 	}
 	return buf.String()
 }

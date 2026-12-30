@@ -12,11 +12,11 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/cli/ops"
 )
 
 func engineInt(v string) string {
-	if n, ok := util.EngineInt(v); ok {
+	if n, ok := ops.EngineInt(v); ok {
 		return strconv.FormatInt(n, 10)
 	}
 	return ""
@@ -29,8 +29,8 @@ func withheld() string {
 	return "0"
 }
 
-// projectionArgs is _ccm_projection_args: the launch's options, then a --strip
-// for every key the launch env sets.
+// projectionArgs copies the launch options and adds --strip for each key set in
+// the launch environment.
 func projectionArgs(opts, penv []string) []string {
 	out := append([]string{}, opts...)
 	for _, e := range penv {
@@ -43,16 +43,16 @@ func projectionArgs(opts, penv []string) []string {
 
 // reportInvariant prints the disguised-id and refuse-before-compaction warnings,
 // in the order the diagnostics produced them. A warning, never a refusal.
-func (l *launcher) reportInvariant(name string, records []util.Record) {
+func (flow *contextProjector) reportInvariant(name string, records []ops.Record) {
 	for _, rec := range records {
 		kind, text := rec.Kind, rec.Text
 		switch kind {
 		case "disguised":
-			l.warn("'" + name + "' uses a disguised model id (capped at 200k) — select " + text)
+			flow.env.warn("'" + name + "' uses a disguised model id (capped at 200k) — select " + text)
 		case "unsafe":
 			for _, line := range strings.Split(text, "\n") {
 				if line != "" {
-					l.warn("'" + name + "': " + line)
+					flow.env.warn("'" + name + "': " + line)
 				}
 			}
 		}

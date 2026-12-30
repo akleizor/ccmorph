@@ -58,6 +58,8 @@ func checkFixtureRoundTrip[T any](t *testing.T, name string, decode func([]byte)
 	assertSameJSON(t, out2, out, name+" second")
 }
 
+func isNull[T any](o Optional[T]) bool { return o.Set && o.Null }
+
 func TestRecordPythonFixturesRoundTrip(t *testing.T) {
 	for _, name := range []string{"edge_python.json", "edge_absent_route.json"} {
 		name := name
@@ -115,15 +117,15 @@ func checkRecordJSON[T any](t *testing.T, raw string, decode func([]byte) (T, er
 func TestRecordAbsentNullEmptySemantics(t *testing.T) {
 	t.Run("optional helpers preserve presence", func(t *testing.T) {
 		absent := Optional[string]{}
-		if !absent.IsZero() || absent.IsNull() {
-			t.Errorf("absent optional IsZero=%v IsNull=%v, want true false", absent.IsZero(), absent.IsNull())
+		if !absent.IsZero() || isNull(absent) {
+			t.Errorf("absent optional IsZero=%v IsNull=%v, want true false", absent.IsZero(), isNull(absent))
 		}
 		if _, ok := absent.Get(); ok {
 			t.Error("absent optional Get returned ok")
 		}
 		present := Some("")
-		if present.IsZero() || present.IsNull() {
-			t.Errorf("empty present optional IsZero=%v IsNull=%v, want false false", present.IsZero(), present.IsNull())
+		if present.IsZero() || isNull(present) {
+			t.Errorf("empty present optional IsZero=%v IsNull=%v, want false false", present.IsZero(), isNull(present))
 		}
 		if v, ok := present.Get(); !ok || v != "" {
 			t.Errorf("empty present optional Get = %q, %v; want empty, true", v, ok)
@@ -132,8 +134,8 @@ func TestRecordAbsentNullEmptySemantics(t *testing.T) {
 			t.Errorf("empty present MarshalJSON = %q, %v; want %q", b, err, `""`)
 		}
 		null := Null[string]()
-		if null.IsZero() || !null.IsNull() {
-			t.Errorf("null optional IsZero=%v IsNull=%v, want false true", null.IsZero(), null.IsNull())
+		if null.IsZero() || !isNull(null) {
+			t.Errorf("null optional IsZero=%v IsNull=%v, want false true", null.IsZero(), isNull(null))
 		}
 		if _, ok := null.Get(); ok {
 			t.Error("null optional Get returned ok")
@@ -155,18 +157,18 @@ func TestRecordAbsentNullEmptySemantics(t *testing.T) {
 
 	t.Run("edge route", func(t *testing.T) {
 		r := checkRecordJSON(t, `{}`, DecodeRecord[EdgeRecord], EncodeRecord)
-		if r.Route.Set || r.Route.IsNull() || !r.Route.IsZero() {
+		if r.Route.Set || isNull(r.Route) || !r.Route.IsZero() {
 			t.Errorf("absent route = %+v", r.Route)
 		}
 		r = checkRecordJSON(t, `{"route":null}`, DecodeRecord[EdgeRecord], EncodeRecord)
-		if !r.Route.Set || !r.Route.IsNull() || r.Route.IsZero() {
+		if !r.Route.Set || !isNull(r.Route) || r.Route.IsZero() {
 			t.Errorf("null route = %+v", r.Route)
 		}
 		if _, ok := r.Route.Get(); ok {
 			t.Error("null route Get returned ok")
 		}
 		r = checkRecordJSON(t, `{"route":""}`, DecodeRecord[EdgeRecord], EncodeRecord)
-		if !r.Route.Set || r.Route.IsNull() || r.Route.IsZero() {
+		if !r.Route.Set || isNull(r.Route) || r.Route.IsZero() {
 			t.Errorf("empty route = %+v", r.Route)
 		}
 		if v, ok := r.Route.Get(); !ok || v != "" {
@@ -180,7 +182,7 @@ func TestRecordAbsentNullEmptySemantics(t *testing.T) {
 			t.Errorf("absent tiers = %+v", r.Tiers)
 		}
 		r = checkRecordJSON(t, `{"tiers":null}`, DecodeRecord[UpRecord], EncodeRecord)
-		if !r.Tiers.IsNull() {
+		if !isNull(r.Tiers) {
 			t.Errorf("null tiers = %+v", r.Tiers)
 		}
 		r = checkRecordJSON(t, `{"tiers":{}}`, DecodeRecord[UpRecord], EncodeRecord)
@@ -189,7 +191,7 @@ func TestRecordAbsentNullEmptySemantics(t *testing.T) {
 			t.Errorf("empty tiers Get = %#v, %v; want non-nil empty map, true", got, ok)
 		}
 		r = checkRecordJSON(t, `{"core":null}`, DecodeRecord[UpRecord], EncodeRecord)
-		if !r.Core.IsNull() {
+		if !isNull(r.Core) {
 			t.Errorf("null core = %+v", r.Core)
 		}
 		r = checkRecordJSON(t, `{"core":""}`, DecodeRecord[UpRecord], EncodeRecord)
@@ -204,7 +206,7 @@ func TestRecordAbsentNullEmptySemantics(t *testing.T) {
 			t.Errorf("absent hosted fields = %+v", r)
 		}
 		r = checkRecordJSON(t, `{"routes":null,"supervisor":null}`, DecodeRecord[HostedRecord], EncodeRecord)
-		if !r.Routes.IsNull() || !r.Supervisor.IsNull() {
+		if !isNull(r.Routes) || !isNull(r.Supervisor) {
 			t.Errorf("null hosted fields = %+v", r)
 		}
 		r = checkRecordJSON(t, `{"routes":[],"overrides":{}}`, DecodeRecord[HostedRecord], EncodeRecord)
@@ -223,7 +225,7 @@ func TestRecordAbsentNullEmptySemantics(t *testing.T) {
 		}
 		r = checkRecordJSON(t, `{"supervisor":{"pid":0,"started":null}}`, DecodeRecord[HostedRecord], EncodeRecord)
 		sup, ok = r.Supervisor.Get()
-		if !ok || !sup.Started.IsNull() {
+		if !ok || !isNull(sup.Started) {
 			t.Errorf("null supervisor started = %+v, %v", sup, ok)
 		}
 		if pid, ok := sup.PID.Get(); !ok || pid != 0 {
@@ -245,7 +247,7 @@ func TestRecordAbsentNullEmptySemantics(t *testing.T) {
 			t.Errorf("absent profiles = %+v", r.Profiles)
 		}
 		r = checkRecordJSON(t, `{"profiles":null}`, DecodeRecord[HeldRecord], EncodeRecord)
-		if !r.Profiles.IsNull() {
+		if !isNull(r.Profiles) {
 			t.Errorf("null profiles = %+v", r.Profiles)
 		}
 		r = checkRecordJSON(t, `{"profiles":{}}`, DecodeRecord[HeldRecord], EncodeRecord)
@@ -254,7 +256,7 @@ func TestRecordAbsentNullEmptySemantics(t *testing.T) {
 			t.Errorf("empty profiles Get = %#v, %v; want non-nil empty map, true", profiles, ok)
 		}
 		r = checkRecordJSON(t, `{"edge_started":null,"profiles":{"gw":"","oli":null,"x":"id"}}`, DecodeRecord[HeldRecord], EncodeRecord)
-		if !r.EdgeStarted.IsNull() {
+		if !isNull(r.EdgeStarted) {
 			t.Errorf("held null edge_started = %+v", r.EdgeStarted)
 		}
 		profiles, ok = r.Profiles.Get()
@@ -264,7 +266,7 @@ func TestRecordAbsentNullEmptySemantics(t *testing.T) {
 		if v, ok := profiles["gw"].Get(); !ok || v != "" {
 			t.Errorf("empty held id = %q, %v; want empty, true", v, ok)
 		}
-		if _, ok := profiles["oli"].Get(); ok || !profiles["oli"].IsNull() {
+		if _, ok := profiles["oli"].Get(); ok || !isNull(profiles["oli"]) {
 			t.Errorf("null held id = %+v", profiles["oli"])
 		}
 		if v, ok := profiles["x"].Get(); !ok || v != "id" {
@@ -278,7 +280,7 @@ func TestRecordAbsentNullEmptySemantics(t *testing.T) {
 			t.Errorf("absent handoff key = %+v", r.Key)
 		}
 		r = checkRecordJSON(t, `{"key":null}`, DecodeHandoffRecord, EncodeHandoffRecord)
-		if !r.Key.IsNull() {
+		if !isNull(r.Key) {
 			t.Errorf("null handoff key = %+v", r.Key)
 		}
 		r = checkRecordJSON(t, `{"key":""}`, DecodeHandoffRecord, EncodeHandoffRecord)

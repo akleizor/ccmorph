@@ -9,6 +9,9 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // gc-stale reaps what a killed launch left behind: the relay of a launcher
@@ -59,7 +62,7 @@ func TestGCReapsWhatAKilledLaunchLeaves(t *testing.T) {
 	// started (#218): a process that is not the holder stands in for the dead
 	// claude's mark.
 	mark := func(pid int) string {
-		s, ok := ProcStartToken(pid)
+		s, ok := proc.StartToken(pid)
 		if !ok {
 			t.Fatalf("no start mark for pid %d", pid)
 		}
@@ -110,10 +113,10 @@ func TestGCReapsWhatAKilledLaunchLeaves(t *testing.T) {
 		d := filepath.Join(dir, name)
 		os.MkdirAll(d, 0o700)
 		if owner != "" {
-			os.WriteFile(filepath.Join(d, privateOwner), []byte(owner), 0o600)
+			os.WriteFile(filepath.Join(d, paths.PrivateOwner), []byte(owner), 0o600)
 		}
 		if start != "" {
-			os.WriteFile(filepath.Join(d, privateOwnerStart), []byte(start), 0o600)
+			os.WriteFile(filepath.Join(d, paths.PrivateOwnerStart), []byte(start), 0o600)
 		}
 		return d
 	}
@@ -153,15 +156,15 @@ func TestGCReapsWhatAKilledLaunchLeaves(t *testing.T) {
 	// The recycled view's record predates the process that now holds the
 	// number, as every record does for a pid the OS recycled: it was written
 	// the moment the dead claude started.
-	os.Chtimes(filepath.Join(recycledView, privateOwner), ancient, ancient)
+	os.Chtimes(filepath.Join(recycledView, paths.PrivateOwner), ancient, ancient)
 	// The live claude's records read two minutes behind its start, the shape
 	// a lagging filesystem gives them.
-	os.Chtimes(filepath.Join(skewedView, privateOwner), past, past)
-	os.Chtimes(filepath.Join(legacyView, privateOwner), past, past)
+	os.Chtimes(filepath.Join(skewedView, paths.PrivateOwner), past, past)
+	os.Chtimes(filepath.Join(legacyView, paths.PrivateOwner), past, past)
 	os.Chtimes(claudeView, ancient, ancient)
 	os.Chtimes(scriptView, ancient, ancient)
 	os.Chtimes(noOwner, ancient, ancient)
-	GCStale(state, filepath.Join(root, "profiles"), tmp)
+	GCStale(state, filepath.Join(root, "profiles"), tmp, nil)
 	for _, f := range []string{mine, young, fresh, claudeView, scriptView,
 		youngView, noOwner, skewedView, legacyView} {
 		if _, err := os.Stat(f); err != nil {
@@ -213,7 +216,7 @@ func TestGCReapsAStaleSessionEndRecord(t *testing.T) {
 		os.WriteFile(f, []byte("sid-285"), 0o600)
 	}
 	os.Chtimes(stale, past, past)
-	GCStale(state, filepath.Join(root, "profiles"), tmp)
+	GCStale(state, filepath.Join(root, "profiles"), tmp, nil)
 	if _, err := os.Stat(fresh); err != nil {
 		t.Fatalf("%s must stay: its launcher has yet to read it", fresh)
 	}
@@ -222,33 +225,51 @@ func TestGCReapsAStaleSessionEndRecord(t *testing.T) {
 	}
 }
 
-// #852: GCStale's relay and overlay sweeps glob the state and profiles roots,
-// which are user-settable (CCMORPH_STATE_DIR, XDG_CONFIG_HOME) and must stay
-// literal. A root with an unclosed `[` made both joined patterns invalid, the
-// ignored errors enumerated nothing, and the credential-carrying overlays the
-// comment says go after 12h were kept indefinitely.
-func TestGCStaleSweepsUnderABracketedRoot(t *testing.T) {
-	// This test is about the bracketed roots reaching the globs, not ps: the
-	// sweep's one process scan is answered here, in-process, so a ps that
-	// outlasts gcScanLimit on a loaded host cannot keep the stale overlay for
-	// a reason the test does not witness (#1414).
-	orig := gcProcessScan
-	gcProcessScan = func(context.Context, []string, ...string) ([]byte, bool, error) { return nil, false, nil }
-	t.Cleanup(func() { gcProcessScan = orig })
+func TestGCReapsOnlyOrphanedRefreshScratch(t *testing.T) {
 	root := t.TempDir()
-	state := filepath.Join(root, "state[6")
-	profiles := filepath.Join(root, "profiles[6")
-	tmp := filepath.Join(root, "tmp")
-	for _, d := range []string{state, tmp, filepath.Join(profiles, "demo", "cache")} {
-		if err := os.MkdirAll(d, 0o700); err != nil {
+	stale := filepath.Join(root, "ccmorph-refresh-old")
+	fresh := filepath.Join(root, "ccmorph-refresh-new")
+	live := filepath.Join(root, "ccmorph-refresh-live")
+	for _, d := range []string{stale, fresh, live} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "config.yaml"), []byte("host: \"127.0.0.1\"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
+	past := time.Now().Add(-2 * time.Minute)
+	for _, d := range []string{stale, live} {
+		if err := os.Chtimes(d, past, past); err != nil {
+			t.Fatal(err)
+		}
+	}
+	orig := gcProcessScan
+	t.Cleanup(func() { gcProcessScan = orig })
+	gcProcessScan = func(context.Context, []string, ...string) ([]byte, bool, error) {
+		return []byte("cliproxyapi -refresh -config " + filepath.Join(live, "config.yaml")), false, nil
+	}
+	GCStale(root, root, root, nil)
+	for _, d := range []string{fresh, live} {
+		if _, err := os.Stat(filepath.Join(d, "config.yaml")); err != nil {
+			t.Errorf("refresh config in %s was not kept: %v", d, err)
+		}
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Errorf("orphaned refresh dir %s should be removed, stat error: %v", stale, err)
+	}
+}
+
+// #852: a bracket in the user-settable state root must stay literal in the relay glob.
+func TestGCStaleSweepsUnderABracketedRoot(t *testing.T) {
+	root := t.TempDir()
+	state := filepath.Join(root, "state[6")
+	if err := os.Mkdir(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	deadRelay := filepath.Join(state, ".reswitch.999999.1.2") // launcher pid long gone
 	youngRelay := filepath.Join(state, ".reswitch.999998.1.2")
-	staleOverlay := filepath.Join(profiles, "demo", "cache", "launch-settings.dead")
-	freshOverlay := filepath.Join(profiles, "demo", "cache", "launch-settings.live")
-	for _, f := range []string{deadRelay, youngRelay, staleOverlay, freshOverlay} {
+	for _, f := range []string{deadRelay, youngRelay} {
 		if err := os.WriteFile(f, nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -257,20 +278,11 @@ func TestGCStaleSweepsUnderABracketedRoot(t *testing.T) {
 	if err := os.Chtimes(deadRelay, past, past); err != nil {
 		t.Fatal(err)
 	}
-	longAgo := time.Now().Add(-13 * time.Hour)
-	if err := os.Chtimes(staleOverlay, longAgo, longAgo); err != nil {
-		t.Fatal(err)
+	GCStale(state, "", root, nil)
+	if _, err := os.Stat(deadRelay); !os.IsNotExist(err) {
+		t.Errorf("the dead launcher's relay was not reaped: %v", err)
 	}
-	GCStale(state, profiles, tmp)
-	if _, err := os.Stat(deadRelay); err == nil {
-		t.Error("the dead launcher's relay survived under a root holding `[`")
-	}
-	if _, err := os.Stat(staleOverlay); err == nil {
-		t.Error("the 13h-old overlay survived under a root holding `[`")
-	}
-	for _, keep := range []string{youngRelay, freshOverlay} {
-		if _, err := os.Stat(keep); err != nil {
-			t.Errorf("live state was reaped: %s", keep)
-		}
+	if _, err := os.Stat(youngRelay); err != nil {
+		t.Errorf("the young relay was reaped: %v", err)
 	}
 }

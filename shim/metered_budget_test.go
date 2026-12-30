@@ -11,11 +11,11 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/budget"
 )
 
 func meter(balance, hold int64) *TicketAllowance {
-	return NewLaunchAllowance(&util.TicketBudget{Remaining: balance, Reserve: hold})
+	return NewLaunchAllowance(&budget.TicketBudget{Remaining: balance, Reserve: hold})
 }
 
 func TestMeteredGateway(t *testing.T) {
@@ -28,7 +28,7 @@ func TestMeteredGateway(t *testing.T) {
 			defer ts.cleanup()
 			seedOwnedPrices(t, ts.state, "any", map[string]price{"m": {Input: 1, Output: 2}})
 			a := meter(38, 30)
-			ts.s.Budget = a
+			ts.s.policy.Budget = a
 			ts.s.setClients()
 			for i, want := range []int{200, 200, 402} {
 				status, body := ts.post(pathMessages, ticketBody)
@@ -55,8 +55,8 @@ func TestMeteredZeroConcurrentAndOverage(t *testing.T) {
 			a := meter(balance, 10)
 			ts := newTicketServer(t, up.URL, a)
 			defer ts.cleanup()
-			ts.s.RetryTransport = true
-			ts.s.Breaker = NewBreaker()
+			ts.s.policy.RetryTransport = true
+			ts.s.policy.Breaker = NewBreaker()
 			var wg sync.WaitGroup
 			for range 24 {
 				wg.Go(func() {
@@ -69,7 +69,7 @@ func TestMeteredZeroConcurrentAndOverage(t *testing.T) {
 				})
 			}
 			wg.Wait()
-			if hits.Load() != int32(min(balance, 1)) || a.left() != 0 || len(ts.rowFiles()) != 0 || ts.s.Breaker.wait() != nil {
+			if hits.Load() != int32(min(balance, 1)) || a.left() != 0 || len(ts.rowFiles()) != 0 || ts.s.policy.Breaker.wait() != nil {
 				t.Fatalf("hits=%d remaining=%d", hits.Load(), a.left())
 			}
 		})
@@ -107,7 +107,7 @@ func TestMeteredSettlement(t *testing.T) {
 			}))
 			defer up.Close()
 			s := NewServer(up.URL)
-			s.Budget = a
+			s.policy.Budget = a
 			s.setClients()
 			send := func() int {
 				w := httptest.NewRecorder()

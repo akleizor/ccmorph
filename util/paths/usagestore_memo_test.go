@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -44,39 +43,21 @@ func writeArchiveTestDay(t *testing.T, dir, day string, rows map[string]string) 
 	return path
 }
 
-// settleTestArchive makes a fixture generation immediately memorable; the
-// production settle would otherwise keep a just-written pair out of the memo.
-func settleTestArchive(t *testing.T) {
-	t.Helper()
-	old := ArchiveSettle
-	ArchiveSettle = 0
-	t.Cleanup(func() { ArchiveSettle = old })
-}
-
-func countArchiveLoads(t *testing.T) *int32 {
-	t.Helper()
-	var n int32
-	old := UsageArchiveLoaded
-	UsageArchiveLoaded = func(string) { atomic.AddInt32(&n, 1) }
-	t.Cleanup(func() { UsageArchiveLoaded = old })
-	return &n
-}
-
 // An unchanged generation is answered from the memo: the second read stats the
 // pair and opens neither file (#559).
 func TestReadUsageArchiveRemembersASettledGeneration(t *testing.T) {
-	settleTestArchive(t)
 	path := writeArchiveTestDay(t, t.TempDir(), "2026-10-18", map[string]string{"a.json": `{"x":1}`})
-	loads := countArchiveLoads(t)
-	first, err := ReadUsageArchive(path)
+	loads := 0
+	onLoad := func(string) { loads++ }
+	first, err := readUsageArchive(path, true, onLoad, 0)
 	if err != nil || len(first) != 1 || string(first[0].Data) != `{"x":1}` {
 		t.Fatalf("first read: %v %v", first, err)
 	}
-	second, err := ReadUsageArchive(path)
+	second, err := readUsageArchive(path, true, onLoad, 0)
 	if err != nil || len(second) != 1 || string(second[0].Data) != `{"x":1}` {
 		t.Fatalf("memo read: %v %v", second, err)
 	}
-	if got := atomic.LoadInt32(loads); got != 1 {
+	if got := loads; got != 1 {
 		t.Fatalf("an unchanged generation loaded %d times, want one", got)
 	}
 }
@@ -84,10 +65,9 @@ func TestReadUsageArchiveRemembersASettledGeneration(t *testing.T) {
 // A rewrite that keeps the bytes' size and puts the mtime back is still a new
 // generation: the identity's ctime moves, so the memo re-reads (#635).
 func TestReadUsageArchiveRereadsASameSizeRewrite(t *testing.T) {
-	settleTestArchive(t)
 	dir, day := t.TempDir(), "2026-10-18"
 	path := writeArchiveTestDay(t, dir, day, map[string]string{"a.json": `{"x":1}`})
-	if _, err := ReadUsageArchive(path); err != nil {
+	if _, err := readUsageArchive(path, true, nil, 0); err != nil {
 		t.Fatal(err)
 	}
 	old, err := os.Stat(path)
@@ -98,7 +78,7 @@ func TestReadUsageArchiveRereadsASameSizeRewrite(t *testing.T) {
 	if err := os.Chtimes(path, old.ModTime(), old.ModTime()); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := ReadUsageArchive(path)
+	rows, err := readUsageArchive(path, true, nil, 0)
 	if err != nil || len(rows) != 1 || string(rows[0].Data) != `{"x":2}` {
 		t.Fatalf("a same-size rewrite was answered from the memo: %v %v", rows, err)
 	}
@@ -107,21 +87,21 @@ func TestReadUsageArchiveRereadsASameSizeRewrite(t *testing.T) {
 // A failed read is never remembered: fixing the index makes the next read
 // answer, instead of replaying the failure from a memo.
 func TestReadUsageArchiveNeverRemembersAFailure(t *testing.T) {
-	settleTestArchive(t)
 	path := writeArchiveTestDay(t, t.TempDir(), "2026-10-18", map[string]string{"a.json": `{"x":1}`})
 	if err := os.WriteFile(path+".idx", []byte("{not an index"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	loads := countArchiveLoads(t)
-	if _, err := ReadUsageArchive(path); err == nil {
+	loads := 0
+	onLoad := func(string) { loads++ }
+	if _, err := readUsageArchive(path, true, onLoad, 0); err == nil {
 		t.Fatal("a corrupt index read without an error")
 	}
 	writeArchiveTestDay(t, filepath.Dir(path), "2026-10-18", map[string]string{"a.json": `{"x":1}`})
-	rows, err := ReadUsageArchive(path)
+	rows, err := readUsageArchive(path, true, onLoad, 0)
 	if err != nil || len(rows) != 1 {
 		t.Fatalf("the repaired generation was not read: %v %v", rows, err)
 	}
-	if got := atomic.LoadInt32(loads); got != 2 {
+	if got := loads; got != 2 {
 		t.Fatalf("failures were remembered: %d loads, want 2 (one failed, one repaired)", got)
 	}
 }
@@ -129,19 +109,18 @@ func TestReadUsageArchiveNeverRemembersAFailure(t *testing.T) {
 // The memo hands every caller its own rows: naming or extending one read must
 // not reach the next.
 func TestReadUsageArchiveRowsBelongToTheCaller(t *testing.T) {
-	settleTestArchive(t)
 	path := writeArchiveTestDay(t, t.TempDir(), "2026-10-18", map[string]string{"a.json": `{"x":1}`})
-	if _, err := ReadUsageArchive(path); err != nil {
+	if _, err := readUsageArchive(path, true, nil, 0); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := ReadUsageArchive(path)
+	rows, err := readUsageArchive(path, true, nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	rows[0].Name = "changed.json"
 	rows[0].Data = append(rows[0].Data, 'x')
 	rows = append(rows, UsageArchiveRow{Name: "extra.json"})
-	again, err := ReadUsageArchive(path)
+	again, err := readUsageArchive(path, true, nil, 0)
 	if err != nil || len(again) != 1 || again[0].Name != "a.json" || !bytes.Equal(again[0].Data, []byte(`{"x":1}`)) {
 		t.Fatalf("a caller's edit reached the memo: %v %v", again, err)
 	}
@@ -150,27 +129,24 @@ func TestReadUsageArchiveRowsBelongToTheCaller(t *testing.T) {
 // A generation read while unsettled is not remembered: the writer that just
 // published it may still replace it, so the next read loads it again.
 func TestReadUsageArchiveForgetsNothingUnsettled(t *testing.T) {
-	old := ArchiveSettle
-	ArchiveSettle = time.Hour
-	t.Cleanup(func() { ArchiveSettle = old })
 	path := writeArchiveTestDay(t, t.TempDir(), "2026-10-18", map[string]string{"a.json": `{"x":1}`})
-	loads := countArchiveLoads(t)
+	loads := 0
+	onLoad := func(string) { loads++ }
 	for i := 0; i < 2; i++ {
-		if _, err := ReadUsageArchive(path); err != nil {
+		if _, err := readUsageArchive(path, true, onLoad, time.Hour); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if got := atomic.LoadInt32(loads); got != 2 {
+	if got := loads; got != 2 {
 		t.Fatalf("an unsettled generation was remembered: %d loads, want 2", got)
 	}
-	ArchiveSettle = 0
-	if _, err := ReadUsageArchive(path); err != nil {
+	if _, err := readUsageArchive(path, true, onLoad, 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ReadUsageArchive(path); err != nil {
+	if _, err := readUsageArchive(path, true, onLoad, 0); err != nil {
 		t.Fatal(err)
 	}
-	if got := atomic.LoadInt32(loads); got != 3 {
+	if got := loads; got != 3 {
 		t.Fatalf("a settled generation was not remembered: %d loads, want 3", got)
 	}
 }
@@ -178,24 +154,24 @@ func TestReadUsageArchiveForgetsNothingUnsettled(t *testing.T) {
 // One-shot maintenance reads via ReadUsageArchiveUncached must never populate
 // archiveMemos so scanning historical days does not pin them in daemon memory.
 func TestReadUsageArchiveUncachedDoesNotPopulateMemo(t *testing.T) {
-	settleTestArchive(t)
 	path := writeArchiveTestDay(t, t.TempDir(), "2026-10-18", map[string]string{"a.json": `{"x":1}`})
-	loads := countArchiveLoads(t)
+	loads := 0
+	onLoad := func(string) { loads++ }
 	for i := 0; i < 2; i++ {
-		rows, err := ReadUsageArchiveUncached(path)
+		rows, err := readUsageArchive(path, false, onLoad, 0)
 		if err != nil || len(rows) != 1 || rows[0].Name != "a.json" {
 			t.Fatalf("ReadUsageArchiveUncached = (%v, %v)", rows, err)
 		}
 	}
-	if got := atomic.LoadInt32(loads); got != 2 {
+	if got := loads; got != 2 {
 		t.Fatalf("ReadUsageArchiveUncached hit memo: %d loads, want 2", got)
 	}
 	// A subsequent cached ReadUsageArchive must still miss once because
 	// ReadUsageArchiveUncached did not insert into archiveMemos.
-	if _, err := ReadUsageArchive(path); err != nil {
+	if _, err := readUsageArchive(path, true, onLoad, 0); err != nil {
 		t.Fatal(err)
 	}
-	if got := atomic.LoadInt32(loads); got != 3 {
+	if got := loads; got != 3 {
 		t.Fatalf("ReadUsageArchive after uncached read had %d loads, want 3 (no prior memo entry)", got)
 	}
 }

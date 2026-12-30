@@ -13,10 +13,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/akleizor/ccmorph/util/paths"
+
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // zshQuote is zsh's ${(q)s} for printable ASCII, the spelling install.sh prints
@@ -24,7 +25,7 @@ import (
 // both lines (GH-971): a backslash before each byte zsh would read as syntax.
 // A letter, digit, byte >= 0x80 or one of ! % + , - . / : @ _ is bare, and so
 // is = or ~ unless it comes first. A control byte has no backslash spelling
-// (zsh prints $'...'), so that path falls back to shellWord's.
+// (zsh prints $'...'), so that path falls back to single-quote spelling.
 func zshQuote(s string) string {
 	if s == "" {
 		return "''"
@@ -34,8 +35,8 @@ func zshQuote(s string) string {
 		c := s[i]
 		switch {
 		case c < 0x20 || c == 0x7f:
-			return shellWord(s)
-		case c >= 0x80 || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.IndexByte("!%+,-./:@_", c) >= 0:
+			return paths.ShellQuoteWord(s)
+		case zshBareByte(c):
 		case (c == '=' || c == '~') && i > 0:
 		default:
 			b.WriteByte('\\')
@@ -45,18 +46,9 @@ func zshQuote(s string) string {
 	return b.String()
 }
 
-// shellWord spells s as one shell word: bare when it is plain, else in single quotes.
-func shellWord(s string) string {
-	plain := s != ""
-	for _, r := range s {
-		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("/._-+,:@%=", r)) {
-			plain = false
-		}
-	}
-	if plain {
-		return s
-	}
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+func zshBareByte(c byte) bool {
+	return c >= 0x80 || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+		c >= '0' && c <= '9' || strings.IndexByte("!%+,-./:@_", c) >= 0
 }
 
 // completionProbeDeadline bounds the zsh the completion row starts; a shell
@@ -65,26 +57,20 @@ func shellWord(s string) string {
 // read as a working completion. A variable so the test can shorten it.
 var completionProbeDeadline = 5 * time.Second
 
-// completionProbeAnswer is completionBound's test seam: when non-nil it
-// answers the probe in place of the login shell, so a check can pin what a
-// new zsh would say and bind its verdict to that answer instead of to a
-// clock (#929). Production never sets it; every real probe keeps the
-// deadline above and the fail-safe row that answers for a shell which cannot.
-var completionProbeAnswer func(zdot string) (bound, answered bool)
-
 // completionBound asks a new zsh the only question that matters: does that
-// shell have a completion bound to the ccmorph command? It starts the login
-// shell a new terminal would ($SHELL, or zsh from PATH) with ZDOTDIR forced to
-// zdot so the person's own startup files are the ones that load, and FPATH
-// dropped so the shell rebuilds fpath from those files exactly as a fresh
+// shell have a completion bound to the ccmorph command? When probe is non-nil
+// it answers in place of starting a login shell (#929). Otherwise it starts the
+// login shell a new terminal would ($SHELL, or zsh from PATH) with ZDOTDIR
+// forced to zdot so the person's own startup files are the ones that load, and
+// FPATH dropped so the shell rebuilds fpath from those files exactly as a fresh
 // terminal does — a leaked FPATH would replace the whole array and hide even
 // compinit. answered is false when no marker came back (no shell, a broken
 // rc, a timeout); bound is true only when the shell named a completion. The
 // shell may write a zcompdump or touch nothing else a terminal's shells do
 // not; nothing of the person's is edited.
-func (l *launcher) completionBound(zdot string) (bound, answered bool) {
-	if completionProbeAnswer != nil {
-		return completionProbeAnswer(zdot)
+func (flow *doctorRunner) completionBound(zdot string, probe func(string) (bool, bool)) (bound, answered bool) {
+	if probe != nil {
+		return probe(zdot)
 	}
 	shell := os.Getenv("SHELL")
 	if shell == "" {
@@ -96,10 +82,8 @@ func (l *launcher) completionBound(zdot string) (bound, answered bool) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), completionProbeDeadline)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, shell, "-ilc",
+	cmd := proc.BoundedCmd(ctx, shell, "-ilc",
 		`print -r -- "__ccmorph_completion_${_comps[ccmorph]-}"`)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = time.Second
 	env := make([]string, 0, len(os.Environ()))
 	for _, kv := range os.Environ() {
@@ -110,6 +94,9 @@ func (l *launcher) completionBound(zdot string) (bound, answered bool) {
 	}
 	cmd.Env = append(env, "ZDOTDIR="+zdot)
 	out, _ := cmd.Output()
+	if cmd.Process != nil {
+		proc.DrainGroup(cmd.Process.Pid, 0)
+	}
 	if ctx.Err() != nil {
 		return false, false
 	}
@@ -141,7 +128,7 @@ func (c zshCompletion) fpathWord() string {
 	if c.shown != "" {
 		return zshQuote(c.shown)
 	}
-	return shellWord(c.dir)
+	return paths.ShellQuoteWord(c.dir)
 }
 
 // completionSpelling is the installer's spelling of dir, or "" when the
@@ -175,8 +162,12 @@ func completionSpelling(dir string) string {
 // together the two methods stay quiet only when a new zsh answers that it
 // completes the ccmorph command. The whole hint fits in two short lines at an
 // 80-column terminal. Like the PATH row it reports and never edits.
-func (l *launcher) doctorCompletion() zshCompletion {
-	dir := filepath.Join(filepath.Dir(l.libDir), "share", "zsh", "site-functions")
+func (flow *doctorRunner) doctorCompletion() zshCompletion {
+	return flow.doctorCompletionWith(nil)
+}
+
+func (flow *doctorRunner) doctorCompletionWith(probe func(string) (bool, bool)) zshCompletion {
+	dir := filepath.Join(filepath.Dir(flow.env.libDir), "share", "zsh", "site-functions")
 	c := zshCompletion{dir: dir, shown: completionSpelling(dir)}
 	if !paths.IsFile(filepath.Join(c.dir, "_ccmorph")) {
 		return c
@@ -197,22 +188,22 @@ func (l *launcher) doctorCompletion() zshCompletion {
 			c.rcName = "~/" + rest
 		}
 	}
-	bound, answered := l.completionBound(zdot)
+	bound, answered := flow.completionBound(zdot, probe)
 	c.bound = answered && bound
 	if c.bound {
 		return c
 	}
 	// Every line is its own row: doctor's report keeps one status word a line.
-	l.status("INFO", "  fpath=("+c.fpathWord()+" $fpath)")
+	printStatus("INFO", "  fpath=("+c.fpathWord()+" $fpath)")
 	return c
 }
 
 // doctorCompinit prints the compinit half of the completion hint: nothing when
 // a new zsh completes ccmorph, or the compinit line carrying the lead as a
 // comment, so the two lines read as one self-contained hint.
-func (l *launcher) doctorCompinit(c zshCompletion) {
+func (flow *doctorRunner) doctorCompinit(c zshCompletion) {
 	if !c.ask || c.bound {
 		return
 	}
-	l.status("INFO", "  autoload -Uz compinit && compinit # add both lines to "+c.rcName)
+	printStatus("INFO", "  autoload -Uz compinit && compinit # add both lines to "+c.rcName)
 }

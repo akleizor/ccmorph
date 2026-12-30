@@ -3,6 +3,7 @@ loader; imported by the tests that wait on a real process."""
 import atexit
 import contextlib
 import datetime as dt
+import http.client
 import importlib.machinery
 import importlib.util
 import os
@@ -62,6 +63,31 @@ def step_subprocess_env(**extra):
             if k not in SHELL_RUN_CONTROLS and not k.startswith("GIT_")}
     kept.update(extra)
     return kept
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, sock_path: str, timeout: float = HANG_TIMEOUT):
+        super().__init__("daemon", timeout=timeout)
+        self.sock_path = sock_path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.sock_path)
+
+
+def write_fake_core(tmp_path: Path, port: str) -> Path:
+    fake_core = tmp_path / "fake-core"
+    fake_core.write_text(
+        "#!/bin/sh\n"
+        "if [ \"$2\" = native ]; then echo 'NATIVE=1'; exit 0; fi\n"
+        "if [ \"$2\" = refuse ]; then echo 'EXIT=bad model'; exit 1; fi\n"
+        f"echo 'PORT={port}'\n"
+        "trap 'exit 0' TERM INT\n"
+        "while :; do sleep 0.2; done\n"
+    )
+    fake_core.chmod(0o755)
+    return fake_core
 
 
 def wait_until(pred, timeout, interval=0.05):

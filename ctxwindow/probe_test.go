@@ -75,9 +75,9 @@ func state(t *testing.T) string {
 	// api.json's fetch is stubbed at its var (it does not flow through
 	// fetchJSONDict); the flat catalogue stays production so its bundled-snapshot
 	// fallback keeps running, its wire blocked by the stub above.
-	api := FetchCatalogue
-	FetchCatalogue = func(context.Context, time.Duration) obj { return obj{} }
-	t.Cleanup(func() { FetchCatalogue = api })
+	api := fetchCatalogue
+	fetchCatalogue = func(context.Context, time.Duration) obj { return obj{} }
+	t.Cleanup(func() { fetchCatalogue = api })
 	probeShareDir = func() string { return filepath.Join(dir, "share") }
 	t.Cleanup(func() { probeShareDir = func() string { return filepath.Join(paths.LibDir(), "..", "share") } })
 	return dir
@@ -423,7 +423,7 @@ func TestCatalogueTagLifecycle(t *testing.T) {
 		func(string) ([]string, map[string]int64, []obj, error) {
 			return []string{"acme/solo"}, nil, rows, nil
 		})
-	FetchCatalogue = func(context.Context, time.Duration) obj {
+	fetchCatalogue = func(context.Context, time.Duration) obj {
 		return parse(t, `{"acme":{"models":{"acme/solo":{"limit":{"context":128000,"input":100000}}}}}`)
 	}
 	captureStderr(t)
@@ -451,7 +451,7 @@ func TestCatalogueTagLifecycle(t *testing.T) {
 	// A second run with no declared size carries the value AND the tag, without refetching.
 
 	fetchJSONDict = func(context.Context, string, time.Duration) obj { t.Fatal("refetched"); return nil }
-	FetchCatalogue = func(context.Context, time.Duration) obj { t.Fatal("refetched"); return nil }
+	fetchCatalogue = func(context.Context, time.Duration) obj { t.Fatal("refetched"); return nil }
 	r = ProbeAll(context.Background(), []string{"gw"}, DefaultOptions())
 	eq(t, vals(r), map[string]int64{"gw:acme/solo": 100000})
 	if jsonString(r.Sources["gw:acme/solo"]) != jsonString(tag) {
@@ -472,16 +472,31 @@ func TestCatalogueTagLifecycle(t *testing.T) {
 }
 
 func TestCatalogueFetchedAtMostOncePerRun(t *testing.T) {
+	apiFetch, flatFetch, opener := fetchCatalogue, fetchJSONDict, defaultOpener
 	state(t)
-	api, flat := 0, 0
-	FetchCatalogue = func(context.Context, time.Duration) obj { api++; return obj{} }
-	fetchJSONDict = func(ctx context.Context, url string, timeout time.Duration) obj { flat++; return obj{} }
+	t.Setenv("CCMORPH_MODELSDEV_OFFLINE", "")
+	fetchCatalogue, fetchJSONDict = apiFetch, flatFetch
+	f := &fake{reply: func(r Request) ([]byte, error) {
+		if r.Method != http.MethodGet || (r.URL != modelsdev.URL && r.URL != canonicalCatalogueURL) {
+			t.Fatalf("unexpected catalogue request: %s %s", r.Method, r.URL)
+		}
+		return []byte(`{}`), nil
+	}}
+	defaultOpener = f
+	t.Cleanup(func() { defaultOpener = opener })
 	cache := NewCache(false)
 	for _, m := range []string{"x", "y", "z"} {
-		CatalogueLookup(context.Background(), m, "", cache, time.Second)
+		if got := CatalogueLookup(context.Background(), m, "", cache, time.Second); got != nil {
+			t.Fatalf("empty catalogues returned a limit for %s: %+v", m, got)
+		}
 	}
-	if api != 1 || flat != 1 || cache.apiFetches != 1 || cache.flatFetches != 1 { // one api.json + one models.json, fetched once each
-		t.Fatalf("fetches %d %d %d %d", api, flat, cache.apiFetches, cache.flatFetches)
+	want := []string{modelsdev.URL, canonicalCatalogueURL}
+	var got []string
+	for _, req := range f.seen {
+		got = append(got, req.URL)
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("catalogue requests = %v, want %v", got, want)
 	}
 }
 
@@ -545,7 +560,7 @@ func TestBlockedCatalogueUsesTheBundledSnapshot(t *testing.T) {
 	put(t, filepath.Join(probeShareDir(), "model-catalogue.json"),
 		`{"retrieved":"2026-09-01","models":{"openai/gpt-5":{"limit":{"context":400000,"input":272000}}}}`)
 	out := captureStderr(t)
-	cat := FetchCanonicalCatalogue(context.Background(), time.Second, stderr)
+	cat := fetchCanonicalCatalogue(context.Background(), time.Second, stderr)
 	got := CanonicalCatalogueWindow(cat, "gpt-5", "")
 	if got == nil || got.Value != 272000 || *got.Input != 272000 || *got.Context != 400000 {
 		t.Fatal(got)
@@ -1213,7 +1228,7 @@ func TestLaunchSizesOnlyNewModelsAndRemembersMisses(t *testing.T) {
 	fmt.Fprintf(f, `context_discovered={"route":%q,"models":{"known-model":123456}}`+"\n", route)
 	f.Close()
 	fetches := 0
-	FetchCatalogue = func(context.Context, time.Duration) obj {
+	fetchCatalogue = func(context.Context, time.Duration) obj {
 		fetches++
 		return parse(t, `{"openai":{"models":{"gpt-5":{"limit":{"context":400000,"input":272000}}}}}`)
 	}
@@ -1245,7 +1260,7 @@ func TestLaunchSizesOnlyNewModelsAndRemembersMisses(t *testing.T) {
 	}
 	// Next launch inside the retry window asks nobody.
 	fetchJSONDict = func(context.Context, string, time.Duration) obj { t.Fatal("fetched again"); return nil }
-	FetchCatalogue = func(context.Context, time.Duration) obj { t.Fatal("fetched again"); return nil }
+	fetchCatalogue = func(context.Context, time.Duration) obj { t.Fatal("fetched again"); return nil }
 	validationWindowFn = func(context.Context, string, string, string, Opener, time.Duration) (int64, bool) {
 		t.Fatal("asked again")
 		return 0, true
@@ -1384,15 +1399,15 @@ func TestSizeListingSizesUnknownModelsConcurrentlyIssue603(t *testing.T) {
 func TestSizeListingDuplicateIDsKeepListingOrderIssue603(t *testing.T) {
 	dir := state(t)
 	put(t, filepath.Join(dir, "gw.conf"), "type=apikey\nbase_url=https://gw.invalid\napi_key={{SECRET_q7t2w9dxk4}}\n")
-	oldV, oldA, oldF := validationWindowFn, FetchCatalogue, FetchCanonicalCatalogue
-	t.Cleanup(func() { validationWindowFn, FetchCatalogue, FetchCanonicalCatalogue = oldV, oldA, oldF })
+	oldV, oldA, oldF := validationWindowFn, fetchCatalogue, fetchCanonicalCatalogue
+	t.Cleanup(func() { validationWindowFn, fetchCatalogue, fetchCanonicalCatalogue = oldV, oldA, oldF })
 	// Under acme the id is unique; with gamma as owner the bare-id scan sees it
 	// under two providers and refuses to pick, so the first row falls through
 	// to the slow validation probe.
-	FetchCatalogue = func(context.Context, time.Duration) obj {
+	fetchCatalogue = func(context.Context, time.Duration) obj {
 		return parse(t, `{"acme":{"models":{"same":{"limit":{"input":32768}}}},"beta":{"models":{"same":{"limit":{"input":16384}}}}}`)
 	}
-	FetchCanonicalCatalogue = func(context.Context, time.Duration, io.Writer) obj { return obj{} }
+	fetchCanonicalCatalogue = func(context.Context, time.Duration, io.Writer) obj { return obj{} }
 	var release chan struct{}
 	validationWindowFn = func(context.Context, string, string, string, Opener, time.Duration) (int64, bool) {
 		<-release
@@ -1523,7 +1538,7 @@ func TestProviderProfileKeepsWindowsSizedThroughItsBridge(t *testing.T) {
 		t.Fatal("declared size needs no catalogue")
 		return nil
 	}
-	FetchCatalogue = func(context.Context, time.Duration) obj {
+	fetchCatalogue = func(context.Context, time.Duration) obj {
 		t.Fatal("declared size needs no catalogue")
 		return nil
 	}
@@ -2317,8 +2332,8 @@ func TestManualOverrideNeverBecomesDiscoveredData(t *testing.T) {
 	}
 }
 
-// Ported from tests/catalogue_offline_test.py (snapshot shape) and
-// tests/launch_new_models_test.py (shipped sources): the shipped data files.
+// Check the offline catalogue snapshot shape and the shipped
+// model sources against their data contracts.
 func TestShippedDataFilesFollowTheirContracts(t *testing.T) {
 	read := func(name string) obj {
 		b, err := os.ReadFile(filepath.Join("..", "share", name))
@@ -2368,7 +2383,7 @@ func TestShippedDataFilesFollowTheirContracts(t *testing.T) {
 	}
 }
 
-// Ported from tests/openrouter_catalogue_test.py::test_listing_publishes_windows_and_drops_non_chat_models.
+// The OpenRouter listing publishes context windows for chat models only.
 func TestOpenRouterListingPublishesWindowsAndDropsNonChatModels(t *testing.T) {
 	state(t)
 	fixture, err := os.ReadFile(filepath.Join("..", "tests", "fixtures", "openrouter-models.json"))

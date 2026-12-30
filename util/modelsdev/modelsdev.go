@@ -6,6 +6,8 @@ package modelsdev
 
 import (
 	"context"
+	"errors"
+	"os"
 	"time"
 )
 
@@ -21,6 +23,9 @@ const UserAgent = "ccmorph"
 // differently on purpose, so each passes its own (see Get).
 type Transport func(ctx context.Context, url string, header [][2]string, timeout time.Duration) ([]byte, error)
 
+// Offline reports whether models.dev network access is disabled.
+func Offline() bool { return os.Getenv("CCMORPH_MODELSDEV_OFFLINE") == "1" }
+
 // Get is the models.dev request, the only spelling of it. open is the
 // caller's transport: the windows' launcher bounds each wait on the socket,
 // because a launch must not lose the 5.9 MB document to a 3 s whole-exchange
@@ -34,5 +39,8 @@ type Transport func(ctx context.Context, url string, header [][2]string, timeout
 // because prices move slowly and a session must not re-download the document
 // per upstream. A reader that wants the cached price book asks it, not Get.
 func Get(ctx context.Context, timeout time.Duration, open Transport) ([]byte, error) {
+	if Offline() {
+		return nil, errors.New("models.dev is offline")
+	}
 	return open(ctx, URL, [][2]string{{"User-Agent", UserAgent}}, timeout)
 }

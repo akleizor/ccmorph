@@ -65,13 +65,13 @@ func TestEdgeSwitchedProfile429FallsBackToRouteAndRecoversAfterCooldown(t *testi
 		e.Parent = os.Getpid()
 		e.ParentStarted = "test-start"
 		e.Now = clk.Now
-		e.mu.Lock()
-		e.handoff["agy"] = endpoint{
+		e.handoffs.mu.Lock()
+		e.handoffs.handoff["agy"] = endpoint{
 			upstream: agySrv.URL,
 			key:      "agy-key",
 			tiers:    map[string]string{"opus": "gemini-4-neon-medium", "haiku": "gemini-4-hydrogen-low"},
 		}
-		e.mu.Unlock()
+		e.handoffs.mu.Unlock()
 	})
 	rig.word(t, "agy")
 
@@ -115,7 +115,7 @@ func TestEdgeSwitchedProfile429FallsBackToRouteAndRecoversAfterCooldown(t *testi
 	}
 
 	// Verify served.<pid>.json recorded zero misses (quota fallback is intentional, not a broken handoff).
-	rig.e.loadServed()
+	rig.e.served.load(ServedPath(rig.e.bridge(), rig.e.Parent), rig.e.ParentStarted)
 	if rig.e.served.turns != 3 || rig.e.served.misses != 0 {
 		t.Fatalf("served = turns:%d misses:%d, want turns=3 misses=0", rig.e.served.turns, rig.e.served.misses)
 	}
@@ -141,14 +141,14 @@ func TestEdgeFreshHandoffClearsQuotaBackoff(t *testing.T) {
 		ParentStarted: "start-1",
 		Now:           clk.Now,
 	})
-	e.noteBackoff("agy", "claude-sonnet-5-5-high", "60", http.StatusTooManyRequests)
-	e.noteBackoff("agy", "gemini-4-neon-medium", "60", http.StatusTooManyRequests)
-	if !e.isBackedOff("agy", "claude-sonnet-5-5-high", clk.Now()) || !e.isBackedOff("agy", "gemini-4-neon-medium", clk.Now()) {
+	e.backoff.noteAndLog("agy", "claude-sonnet-5-5-high", "60", http.StatusTooManyRequests, e.now(), e.logf)
+	e.backoff.noteAndLog("agy", "gemini-4-neon-medium", "60", http.StatusTooManyRequests, e.now(), e.logf)
+	if !e.backoff.isBackedOff("agy", "claude-sonnet-5-5-high", clk.Now()) || !e.backoff.isBackedOff("agy", "gemini-4-neon-medium", clk.Now()) {
 		t.Fatal("expected agy models to be backed off")
 	}
 	write(t, filepath.Join(dir, "switch-agy.json"), handoff("http://127.0.0.1:51010", "new-key", "h1", os.Getpid(), "start-1"))
-	e.Take("agy")
-	if e.isBackedOff("agy", "claude-sonnet-5-5-high", clk.Now()) || e.isBackedOff("agy", "gemini-4-neon-medium", clk.Now()) {
+	e.handoffs.take(e, "agy")
+	if e.backoff.isBackedOff("agy", "claude-sonnet-5-5-high", clk.Now()) || e.backoff.isBackedOff("agy", "gemini-4-neon-medium", clk.Now()) {
 		t.Fatal("fresh handoff must clear all prior per-model quota backoffs for profile")
 	}
 }
@@ -211,11 +211,11 @@ func TestEdgeQuotaFallbackBlockedByRouteBudget(t *testing.T) {
 	clk := newTestClock()
 	rig := newEdgeRig(t, func(e *Edge, _ *edgeRig) {
 		e.Now = clk.Now
-		e.mu.Lock()
-		e.handoff["agy"] = endpoint{upstream: agySrv.URL, key: "agy-key"}
-		e.mu.Unlock()
+		e.handoffs.mu.Lock()
+		e.handoffs.handoff["agy"] = endpoint{upstream: agySrv.URL, key: "agy-key"}
+		e.handoffs.mu.Unlock()
 	})
-	rig.p.Profile = "llmgate"
+	rig.p.opts.Profile = "llmgate"
 	rig.p.budget = &BudgetGate{
 		ConfDir:   confDir,
 		ReadLimit: readConfBudget,
@@ -251,7 +251,7 @@ func TestEdgeQuotaFallbackBlockedByRouteBudget(t *testing.T) {
 	}
 	rig.quiet(t, rig.route, "over-budget route should not be hit")
 	rig.quiet(t, rig.first, "over-budget fallback must never hit Anthropic")
-	if !rig.e.isBackedOff("agy", "gemini-4-neon", clk.Now()) {
+	if !rig.e.backoff.isBackedOff("agy", "gemini-4-neon", clk.Now()) {
 		t.Fatal("agy should still be backed off even when route fallback is budget-blocked")
 	}
 }
@@ -331,18 +331,18 @@ func TestEdgeMultiLevelFallbackCascadesAndRecoversInOrder(t *testing.T) {
 		e.Parent = os.Getpid()
 		e.ParentStarted = "multi-start"
 		e.Now = clk.Now
-		e.mu.Lock()
-		e.handoff["agy"] = endpoint{
+		e.handoffs.mu.Lock()
+		e.handoffs.handoff["agy"] = endpoint{
 			upstream: agy.srv.URL,
 			key:      "agy-key",
 			tiers:    map[string]string{"opus": "gemini-4-neon-medium"},
 		}
-		e.handoff["codex"] = endpoint{
+		e.handoffs.handoff["codex"] = endpoint{
 			upstream: codex.srv.URL,
 			key:      "codex-key",
 			tiers:    map[string]string{"opus": "gpt-5.6-sol"},
 		}
-		e.mu.Unlock()
+		e.handoffs.mu.Unlock()
 	})
 	rig.word(t, "agy,codex")
 
@@ -403,7 +403,7 @@ func TestEdgeMultiLevelFallbackCascadesAndRecoversInOrder(t *testing.T) {
 	rig.expect(t, rig.route, "t5 straight to route")
 
 	// Zero misses recorded across all 5 turns.
-	rig.e.loadServed()
+	rig.e.served.load(ServedPath(rig.e.bridge(), rig.e.Parent), rig.e.ParentStarted)
 	if rig.e.served.turns != 5 || rig.e.served.misses != 0 {
 		t.Fatalf("served = turns:%d misses:%d, want turns=5 misses=0", rig.e.served.turns, rig.e.served.misses)
 	}
@@ -461,12 +461,12 @@ func TestEdgeMultiLevelFallbackSkipsOverBudgetIntermediate(t *testing.T) {
 	t.Cleanup(codexSrv.Close)
 
 	rig := newEdgeRig(t, func(e *Edge, _ *edgeRig) {
-		e.mu.Lock()
-		e.handoff["agy"] = endpoint{upstream: agySrv.URL, key: "agy-key"}
-		e.handoff["codex"] = endpoint{upstream: codexSrv.URL, key: "codex-key"}
-		e.mu.Unlock()
+		e.handoffs.mu.Lock()
+		e.handoffs.handoff["agy"] = endpoint{upstream: agySrv.URL, key: "agy-key"}
+		e.handoffs.handoff["codex"] = endpoint{upstream: codexSrv.URL, key: "codex-key"}
+		e.handoffs.mu.Unlock()
 	})
-	rig.p.Profile = "llmgate"
+	rig.p.opts.Profile = "llmgate"
 	rig.p.budget = &BudgetGate{
 		ConfDir:   confDir,
 		ReadLimit: readConfBudget,
@@ -523,8 +523,8 @@ func TestEdgePerModelQuotaCooldownIsolatesModelsOnSameProfile(t *testing.T) {
 	clk := newTestClock()
 	rig := newEdgeRig(t, func(e *Edge, _ *edgeRig) {
 		e.Now = clk.Now
-		e.mu.Lock()
-		e.handoff["agy"] = endpoint{
+		e.handoffs.mu.Lock()
+		e.handoffs.handoff["agy"] = endpoint{
 			upstream: agySrv.URL,
 			key:      "agy-key",
 			tiers: map[string]string{
@@ -533,7 +533,7 @@ func TestEdgePerModelQuotaCooldownIsolatesModelsOnSameProfile(t *testing.T) {
 				"haiku":  "gemini-4-hydrogen-low",
 			},
 		}
-		e.mu.Unlock()
+		e.handoffs.mu.Unlock()
 	})
 	rig.word(t, "agy")
 
@@ -596,9 +596,9 @@ func TestStrictEdgePick429DoesNotFallBackToRoute(t *testing.T) {
 	t.Cleanup(agySrv.Close)
 
 	rig := newEdgeRig(t, func(e *Edge, _ *edgeRig) {
-		e.mu.Lock()
-		e.handoff["agy"] = endpoint{upstream: agySrv.URL, key: "agy-key"}
-		e.mu.Unlock()
+		e.handoffs.mu.Lock()
+		e.handoffs.handoff["agy"] = endpoint{upstream: agySrv.URL, key: "agy-key"}
+		e.handoffs.mu.Unlock()
 	})
 	rig.word(t, "route")
 
@@ -673,13 +673,13 @@ func TestEdgeSwitchedProfileBalanceExhaustedFallsBackProfileWide(t *testing.T) {
 				e.Parent = os.Getpid()
 				e.ParentStarted = "test-start"
 				e.Now = clk.Now
-				e.mu.Lock()
-				e.handoff["gw"] = endpoint{
+				e.handoffs.mu.Lock()
+				e.handoffs.handoff["gw"] = endpoint{
 					upstream: gwSrv.URL,
 					key:      "gw-key",
 					tiers:    map[string]string{"opus": "gw-opus", "haiku": "gw-haiku"},
 				}
-				e.mu.Unlock()
+				e.handoffs.mu.Unlock()
 			})
 			rig.word(t, "gw")
 

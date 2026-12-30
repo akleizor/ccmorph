@@ -8,6 +8,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -16,9 +17,11 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/ordjson"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 var sessionID = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
@@ -45,8 +48,8 @@ var recordOwner = os.Geteuid
 // device at its name is refused without being followed or waited on, and so is
 // a file another account wrote or group and others can write (#410).
 func readEndedSession(pid int) string {
-	f := filepath.Join(tmpDir(), "ccmorph-session-end."+strconv.Itoa(pid))
-	b, ok := util.ReadPrivateRegular(f, endedRecordMax, recordOwner())
+	f := filepath.Join(tmpDir(), paths.SessionEndPrefix+strconv.Itoa(pid))
+	b, ok := paths.ReadPrivateRegular(f, endedRecordMax, recordOwner())
 	if !ok {
 		return ""
 	}
@@ -72,8 +75,8 @@ func readEndedSession(pid int) string {
 // CLAUDE_CONFIG_DIR entries, when the caller knows them (a profile's env may
 // override the store Claude Code writes to).
 func readEndedTranscript(pid int, profileDirs string, configDirs ...string) string {
-	f := filepath.Join(tmpDir(), "ccmorph-session-end."+strconv.Itoa(pid)+".json")
-	b, ok := util.ReadPrivateRegular(f, endedRecordMax, recordOwner())
+	f := filepath.Join(tmpDir(), paths.SessionEndPrefix+strconv.Itoa(pid)+".json")
+	b, ok := paths.ReadPrivateRegular(f, endedRecordMax, recordOwner())
 	if !ok {
 		return ""
 	}
@@ -193,24 +196,29 @@ func underAny(p string, roots []string) bool {
 // A record that names no transcript says nothing against the session, so it
 // keeps its line. The relay applies the same check before it hands an id to
 // --resume (#288).
-func (l *launcher) resumeHint(name string) {
-	sid, transcript := l.ended, l.endedTranscript
-	l.ended, l.endedTranscript = "", ""
+func (flow *sessionState) resumeHint(name string) {
+	sid, transcript := flow.run.ended, flow.run.endedTranscript
+	flow.run.ended, flow.run.endedTranscript = "", ""
 	if sid == "" || name == "" {
 		return
 	}
-	if transcript != "" && !util.HasConversation(transcript) {
+	if transcript != "" && !ops.HasConversation(transcript) {
 		return
 	}
 	fmt.Printf("\n%sccmorph:%s resume: %sccmorph run %s --resume %s%s\n",
-		l.accent, l.reset, l.bold, name, sid, l.reset)
+		flow.env.colors.accent, flow.env.colors.reset, flow.env.colors.bold, name, sid, flow.env.colors.reset)
 }
+
+// sessionHistory locates and carries transcripts without a running session.
+type sessionHistory struct{ profileDirs string }
+
+func (l *runtimeEnv) history() sessionHistory { return sessionHistory{profileDirs: l.profileDirs} }
 
 // sessionStores keeps the first spelling of each physical projects store in
 // search order, so profiles linked to the native store don't repeat its scan.
-func (l *launcher) sessionStores() []string {
+func (flow sessionHistory) sessionStores() []string {
 	stores := []string{filepath.Join(paths.ClaudeHome(), "projects")}
-	more, _ := filepath.Glob(filepath.Join(paths.GlobQuote(l.profileDirs), "*", "projects"))
+	more, _ := filepath.Glob(filepath.Join(paths.GlobQuote(flow.profileDirs), "*", "projects"))
 	stores = append(stores, more...)
 	seen := make(map[string]bool, len(stores))
 	unique := stores[:0]
@@ -229,13 +237,13 @@ func (l *launcher) sessionStores() []string {
 	return unique
 }
 
-// sessionFile is _ccm_session_file: the physical transcript of a session, from
-// native Claude Code's history or any profile's.
-func (l *launcher) sessionFile(id string) (string, bool) {
+// sessionFile finds a session's transcript in native Claude Code history or in
+// a profile's history.
+func (flow sessionHistory) sessionFile(id string) (string, bool) {
 	if !sessionID.MatchString(id) {
 		return "", false
 	}
-	for _, store := range l.sessionStores() {
+	for _, store := range flow.sessionStores() {
 		hits, _ := filepath.Glob(filepath.Join(paths.GlobQuote(store), "*", id+".jsonl"))
 		for _, h := range hits {
 			if paths.IsFile(h) {
@@ -249,15 +257,15 @@ func (l *launcher) sessionFile(id string) (string, bool) {
 	return "", false
 }
 
-func (l *launcher) resumeModel(id string) (string, bool) {
+func (flow sessionHistory) resumeModel(id string) (string, bool) {
 	if strings.ContainsAny(id, "\n\r") {
 		return "", false
 	}
-	transcript, ok := l.sessionFile(id)
+	transcript, ok := flow.sessionFile(id)
 	if !ok {
 		return "", false
 	}
-	m, ok := util.ResumeModel(transcript)
+	m, ok := ops.ResumeModel(transcript)
 	if !ok || m == "" || strings.ContainsAny(m, "\n\r") || strings.ContainsAny(m, " \t\f\v") ||
 		strings.HasPrefix(m, "-") || strings.HasPrefix(m, "@") || m == "?" {
 		return "", false
@@ -265,90 +273,93 @@ func (l *launcher) resumeModel(id string) (string, bool) {
 	return m, true
 }
 
-func (l *launcher) resumePermissionMode(id string) (string, bool) {
+func (flow sessionHistory) resumePermissionMode(id string) (string, bool) {
 	if strings.ContainsAny(id, "\n\r") {
 		return "", false
 	}
-	transcript, ok := l.sessionFile(id)
+	transcript, ok := flow.sessionFile(id)
 	if !ok {
 		return "", false
 	}
-	return util.ResumePermissionMode(transcript)
+	return ops.ResumePermissionMode(transcript)
 }
 
-// carrySession links session <id> into dst so Claude Code can resume it there;
-// false when the id is not a session id or no profile holds it.
-func (l *launcher) carrySession(id, dst string) bool {
-	return l.carrySessionFor(id, dst, true)
+// sanitizeForeignThinkingFor reports whether resuming a transcript onto a
+// profile should strip synthetic "agy-thought" thinking signatures: true for
+// every target except provider=agy itself (including other type=provider
+// profiles).
+func sanitizeForeignThinkingFor(confPath string, isProvider bool) bool {
+	return !isProvider || !bridge.BridgeDriverForConf(confPath).OwnsPlaceholderThinking
 }
 
-// sanitizeForeignThinkingFor reports whether resuming a transcript onto profile
-// name should strip synthetic "agy-thought" thinking signatures: true for every
-// target except provider=agy itself (including other type=provider profiles).
-func (l *launcher) sanitizeForeignThinkingFor(name string, isProvider bool) bool {
-	return !isProvider || !util.BridgeDriverForConf(l.conf(name)).OwnsPlaceholderThinking
-}
+var errSessionTranscriptMissing = errors.New("no transcript found")
 
-// carrySessionFor carries session <id> into dst. When sanitizeForeignThinking
-// is true (carrying onto any non-agy profile) and the transcript
-// contains foreign placeholder thinking signatures ("agy-thought"), it writes a
-// sanitized copy instead of symlinking so the target does not reject the resumed
-// conversation with HTTP 400. Clean transcripts keep a direct symlink.
-func (l *launcher) carrySessionFor(id, dst string, sanitizeForeignThinking bool) bool {
+// carrySessionFor writes a sanitized copy when a target cannot accept foreign
+// placeholder thinking signatures; clean transcripts keep a direct symlink.
+func (flow sessionHistory) carrySessionFor(id, dst string, sanitizeForeignThinking bool) error {
 	if !sessionID.MatchString(id) {
-		return false
+		return fmt.Errorf("invalid session ID %q", id)
 	}
 	hits, _ := filepath.Glob(filepath.Join(paths.GlobQuote(dst), "*", id+".jsonl"))
 	for _, h := range hits {
 		if paths.IsFile(h) {
 			if sanitizeForeignThinking {
-				// Atomically replace any symlink in dst rather than mutating
-				// another profile's source transcript.
-				_, _ = writeSanitizedTranscript(h, h)
+				// Replace the destination link, not the source it points to.
+				_, err := writeSanitizedTranscript(h, h)
+				return err
 			}
-			return true
+			return nil
 		}
 	}
-	f, ok := l.sessionFile(id)
+	f, ok := flow.sessionFile(id)
 	if !ok {
-		return false
+		return errSessionTranscriptMissing
 	}
-	slug := filepath.Base(filepath.Dir(f))
-	if os.MkdirAll(filepath.Join(dst, slug), 0o777) != nil {
-		return false
+	dir := filepath.Join(dst, filepath.Base(filepath.Dir(f)))
+	if err := os.MkdirAll(dir, 0o777); err != nil {
+		return err
 	}
-	link := filepath.Join(dst, slug, id+".jsonl")
-	os.Remove(link)
-	wroteSanitized := false
-	if sanitizeForeignThinking {
-		var err error
-		wroteSanitized, err = writeSanitizedTranscript(f, link)
-		if err != nil {
-			return false
-		}
+	if err := carryTranscript(f, filepath.Join(dir, id+".jsonl"), sanitizeForeignThinking); err != nil {
+		return err
 	}
-	if !wroteSanitized {
-		if os.Symlink(f, link) != nil {
-			return false
-		}
-	}
-	side := strings.TrimSuffix(f, ".jsonl")
-	if os.MkdirAll(side, 0o777) == nil {
-		if _, err := os.Lstat(filepath.Join(dst, slug, id)); os.IsNotExist(err) {
-			os.Symlink(side, filepath.Join(dst, slug, id))
-		}
-	}
-	return true
+	return carrySessionSidecar(strings.TrimSuffix(f, ".jsonl"), filepath.Join(dir, id))
 }
 
-const agyPlaceholderSignature = "agy-thought"
+func carryTranscript(src, dst string, sanitize bool) error {
+	if sanitize {
+		if wrote, err := writeSanitizedTranscript(src, dst); wrote || err != nil {
+			return err
+		}
+	}
+	if paths.IsSymlink(dst) {
+		if err := os.Remove(dst); err != nil {
+			return err
+		}
+	}
+	return os.Symlink(src, dst)
+}
+
+func carrySessionSidecar(src, dst string) error {
+	if err := os.MkdirAll(src, 0o777); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(dst); err != nil {
+		if os.IsNotExist(err) {
+			return os.Symlink(src, dst)
+		}
+		return err
+	}
+	return nil
+}
+
+const agyPlaceholderSignature = wire.AgyThoughtSignature
 
 var agyPlaceholderNeedle = []byte(`"` + agyPlaceholderSignature + `"`)
 
 // fileContainsBytes reads 64 KiB at a time, retaining only enough bytes from
 // the preceding reads to detect a match that crosses a chunk boundary.
 func fileContainsBytes(path string, needle []byte) (bool, error) {
-	f, err := os.Open(path)
+	f, _, err := paths.OpenRegular(path)
 	if err != nil {
 		return false, err
 	}
@@ -378,14 +389,14 @@ func fileContainsBytes(path string, needle []byte) (bool, error) {
 }
 
 // writeSanitizedTranscript reads the whole source only when it may need a
-// rewrite. Unreadable sources are skipped; only a failed write returns an error.
+// rewrite. Read and write failures are returned to the caller.
 func writeSanitizedTranscript(src, dst string) (bool, error) {
 	if has, err := fileContainsBytes(src, agyPlaceholderNeedle); err != nil || !has {
-		return false, nil
+		return false, err
 	}
-	raw, err := os.ReadFile(src)
+	raw, err := paths.ReadRegularFile(src)
 	if err != nil {
-		return false, nil
+		return false, err
 	}
 	clean, changed := sanitizeForeignThinkingJSONL(raw)
 	if !changed {
@@ -469,6 +480,15 @@ func stripForeignThinkingLine(line []byte) ([]byte, bool) {
 	if !ok {
 		return nil, false
 	}
+	kept, changed := stripForeignThinkingBlocks(content)
+	if !changed {
+		return nil, false
+	}
+	msg.Set("content", kept)
+	return ordjson.Marshal(root, false), true
+}
+
+func stripForeignThinkingBlocks(content []any) ([]any, bool) {
 	var kept []any
 	for i, item := range content {
 		blk, ok := item.(*ordjson.Obj)
@@ -496,6 +516,18 @@ func stripForeignThinkingLine(line []byte) ([]byte, bool) {
 		ph.Set("text", ".")
 		kept = []any{ph}
 	}
-	msg.Set("content", kept)
-	return ordjson.Marshal(root, false), true
+	return kept, true
+}
+
+// modelState reads the last recorded model and effort from a session's
+// transcript.
+func (flow sessionHistory) modelState(id string) (string, string, bool) {
+	if id == "" || strings.ContainsAny(id, "\r\n") {
+		return "", "", false
+	}
+	transcript, ok := flow.sessionFile(id)
+	if !ok {
+		return "", "", false
+	}
+	return ops.SessionState(transcript)
 }

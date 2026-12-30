@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -17,7 +19,7 @@ func TestMain(m *testing.M) {
 		}
 		os.Setenv("GORACE", gorace+"atexit_sleep_ms=0")
 	}
-	FetchPrices = func() ([]byte, error) { return nil, errors.New("test price fetch disabled") }
+	os.Setenv("CCMORPH_MODELSDEV_OFFLINE", "1")
 	os.Exit(m.Run())
 }
 
@@ -327,6 +329,26 @@ func TestGatewayRowWithNoBilledCostIsPricedFromTheVendor(t *testing.T) {
 	}
 	if _, ok := b.lookup("unlisted"); ok {
 		t.Fatal("a model no provider lists stays unpriced")
+	}
+}
+
+func TestCachedOwnedPriceBookRejectsFIFO(t *testing.T) {
+	b := &priceBook{path: filepath.Join(t.TempDir(), "prices.json"), cachedOnly: true}
+	if err := syscall.Mkfifo(b.path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan bool, 1)
+	go func() {
+		_, _, ok := b.Lookup("m1")
+		done <- ok
+	}()
+	select {
+	case ok := <-done:
+		if ok {
+			t.Fatal("FIFO yielded a cached price")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("price cache lookup blocked on FIFO")
 	}
 }
 

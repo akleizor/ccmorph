@@ -27,31 +27,28 @@ var strictAuthRelPaths = []string{
 }
 
 func isolatedGeminiDirs() (userGemini, geminiDir string, err error) {
-	home := paths.Home()
-	if home == "" {
+	home, err := paths.HomeErr()
+	if err != nil || home == "" {
 		return "", "", errors.New("resolve user home directory")
 	}
 	userGemini = filepath.Join(home, ".gemini")
 	return userGemini, filepath.Join(userGemini, acpIsolatedGeminiDirName), nil
 }
 
-func syncStrictAuthSymlinks() (bool, error) {
+func syncStrictAuthSymlinks() error {
 	userGemini, geminiDir, err := isolatedGeminiDirs()
 	if err != nil {
-		return false, err
+		return err
 	}
 	if err := os.MkdirAll(filepath.Join(geminiDir, "antigravity-cli"), 0o700); err != nil {
-		return false, err
+		return err
 	}
-	anyChanged := false
 	for _, rel := range strictAuthRelPaths {
-		changed, err := syncAuthSymlink(filepath.Join(userGemini, rel), filepath.Join(geminiDir, rel))
-		if err != nil {
-			return anyChanged, err
+		if _, err := syncAuthSymlink(filepath.Join(userGemini, rel), filepath.Join(geminiDir, rel)); err != nil {
+			return err
 		}
-		anyChanged = anyChanged || changed
 	}
-	return anyChanged, nil
+	return nil
 }
 
 func syncExistingStrictAuthSymlinks() {
@@ -59,7 +56,7 @@ func syncExistingStrictAuthSymlinks() {
 	if err != nil || !paths.Exists(geminiDir) {
 		return
 	}
-	_, _ = syncStrictAuthSymlinks()
+	_ = syncStrictAuthSymlinks()
 }
 
 func prepareStrictACPDir() (string, error) {
@@ -67,12 +64,12 @@ func prepareStrictACPDir() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if _, err := syncStrictAuthSymlinks(); err != nil {
+	if err := syncStrictAuthSymlinks(); err != nil {
 		return "", err
 	}
 	const strictSettings = `{"toolPermission":"strict"}` + "\n"
 	settingsPath := filepath.Join(geminiDir, "antigravity-cli", acpStrictCLIDirName, "settings.json")
-	if existing, err := os.ReadFile(settingsPath); err != nil || string(existing) != strictSettings {
+	if existing, err := paths.ReadRegularFile(settingsPath); err != nil || string(existing) != strictSettings {
 		if err := paths.AtomicWrite(paths.WriteIn{
 			Path:  settingsPath,
 			Temp:  ".settings-*.tmp",
@@ -106,24 +103,8 @@ func syncAuthSymlink(src, dst string) (bool, error) {
 	if linked {
 		return false, nil
 	}
-	if dstInfo, err := os.Lstat(dst); err == nil && dstInfo.Mode().IsRegular() && dstInfo.ModTime().After(srcInfo.ModTime()) {
-		data, rerr := os.ReadFile(dst)
-		if rerr != nil {
-			return false, rerr
-		}
-		if len(bytes.TrimSpace(data)) > 0 && (!strings.HasSuffix(src, ".json") || json.Valid(data)) {
-			if fresh, serr := os.Stat(src); serr == nil && !fresh.ModTime().After(srcInfo.ModTime()) && os.SameFile(srcInfo, fresh) {
-				if werr := paths.AtomicWrite(paths.WriteIn{
-					Path:  src,
-					Temp:  ".auth-*.tmp",
-					Data:  data,
-					Mode:  0o600,
-					Mkdir: 0o700,
-				}); werr != nil {
-					return false, werr
-				}
-			}
-		}
+	if err := mirrorNewerAuthFile(src, srcInfo, dst); err != nil {
+		return false, err
 	}
 	tmpLink := fmt.Sprintf("%s.link.%d.%d", dst, os.Getpid(), time.Now().UnixNano())
 	if err := os.Symlink(src, tmpLink); err != nil {
@@ -134,4 +115,29 @@ func syncAuthSymlink(src, dst string) (bool, error) {
 		return false, err
 	}
 	return true, nil
+}
+
+func mirrorNewerAuthFile(src string, srcInfo os.FileInfo, dst string) error {
+	dstInfo, err := os.Lstat(dst)
+	if err != nil || !dstInfo.Mode().IsRegular() || !dstInfo.ModTime().After(srcInfo.ModTime()) {
+		return nil
+	}
+	data, err := paths.ReadRegularFile(dst)
+	if err != nil {
+		return err
+	}
+	if len(bytes.TrimSpace(data)) == 0 || (strings.HasSuffix(src, ".json") && !json.Valid(data)) {
+		return nil
+	}
+	fresh, err := os.Stat(src)
+	if err != nil || fresh.ModTime().After(srcInfo.ModTime()) || !os.SameFile(srcInfo, fresh) {
+		return nil
+	}
+	return paths.AtomicWrite(paths.WriteIn{
+		Path:  src,
+		Temp:  ".auth-*.tmp",
+		Data:  data,
+		Mode:  0o600,
+		Mkdir: 0o700,
+	})
 }

@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/akleizor/ccmorph/agentproxy"
-	"github.com/akleizor/ccmorph/util/proc"
 )
 
 func TestAdapterOwnershipEdgeStartToken(t *testing.T) {
@@ -55,9 +54,6 @@ func TestAdapterOwnershipEdgeStartToken(t *testing.T) {
 		}
 		if _, ok := m.StartedAt(0); ok {
 			t.Error("StartedAt(0) returned ok")
-		}
-		if got := m.ProbeState(0); got != proc.Gone {
-			t.Errorf("ProbeState(0) = %v, want Gone", got)
 		}
 	})
 	t.Run("default start token reads live process", func(t *testing.T) {

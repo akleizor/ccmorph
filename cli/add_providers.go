@@ -6,21 +6,26 @@ package cli
 // say about it. Moved verbatim from add.go (GH-1699); behavior unchanged.
 
 import (
+	"context"
 	"os/exec"
 	"strings"
+	"time"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/bridge"
+	"github.com/akleizor/ccmorph/util/proc"
 )
+
+const quickProbeTimeout = 5 * time.Second
 
 // addProvidersIn lists installed CLI drivers plus cliproxyapi logins. ok is
 // whether cliproxyapi is installed, so the menu can offer the step that turns
 // on the cliproxyapi browser/device logins (#283).
 func addProvidersIn(dir string) ([]string, bool) {
-	out := util.InstalledCLIProvidersIn(dir)
+	out := bridge.InstalledCLIProvidersIn(dir)
 	list, ok := providerList()
 	if ok {
 		for _, p := range list {
-			if p != "claude" && util.BridgeDriverForIn(dir, p).VerifyLogin == nil {
+			if p != "claude" && bridge.BridgeDriverForIn(dir, p).VerifyLogin == nil {
 				out = append(out, p)
 			}
 		}
@@ -28,13 +33,16 @@ func addProvidersIn(dir string) ([]string, bool) {
 	return out, ok
 }
 
-// providerList is _ccm_provider_list: the -<name>-login flags cliproxyapi offers.
+// providerList discovers providers from the -<name>-login flags that
+// cliproxyapi offers.
 func providerList() ([]string, bool) {
 	bin, err := exec.LookPath("cliproxyapi")
 	if err != nil {
 		return nil, false
 	}
-	out, _ := exec.Command(bin, "--help").CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), quickProbeTimeout)
+	defer cancel()
+	out, _ := proc.RunCombinedOutput(ctx, bin, "--help")
 	var list []string
 	for _, line := range strings.Split(string(out), "\n") {
 		if !strings.Contains(line, "-login") {
@@ -75,7 +83,7 @@ const (
 // notice share, so the three screens cannot disagree about which logins open a
 // browser and which need a device code.
 func providerSignInModeIn(dir, provider string) (mode signInMode, product string) {
-	if driver := util.BridgeDriverForIn(dir, provider); driver.CLIName != "" {
+	if driver := bridge.BridgeDriverForIn(dir, provider); driver.CLIName != "" {
 		return signInCLI, driver.CLIName
 	}
 	switch provider {
@@ -111,7 +119,7 @@ func providerDetail(dir, p string) string {
 	case signInDevice:
 		return "May open a browser: device code via cliproxyapi: " + product
 	case signInCLI:
-		return "CLI sign-in via " + util.BridgeDriverForIn(dir, p).DisplayBinary() + ": " + product
+		return "CLI sign-in via " + bridge.BridgeDriverForIn(dir, p).DisplayBinary() + ": " + product
 	}
 	return "Browser/device, may open a browser, cliproxyapi: " + providerLabel(dir, p)
 }
@@ -126,7 +134,7 @@ func providerSignInHelpGroups(dir string, providers []string) []string {
 	for _, p := range providers {
 		mode, _ := providerSignInModeIn(dir, p)
 		if mode == signInCLI {
-			out = append(out, "CLI sign-in through "+util.BridgeDriverForIn(dir, p).DisplayBinary()+": "+providerLabel(dir, p)+".")
+			out = append(out, "CLI sign-in through "+bridge.BridgeDriverForIn(dir, p).DisplayBinary()+": "+providerLabel(dir, p)+".")
 			continue
 		}
 		groups[mode] = append(groups[mode], providerLabel(dir, p))
@@ -156,7 +164,7 @@ func providerSignInNotice(dir, provider string) string {
 	case signInDevice:
 		return "Starting device sign-in to " + product + " (may open a browser)"
 	case signInCLI:
-		return "Checking " + product + " (" + util.BridgeDriverForIn(dir, provider).DisplayBinary() + ") sign-in"
+		return "Checking " + product + " (" + bridge.BridgeDriverForIn(dir, provider).DisplayBinary() + ") sign-in"
 	}
 	return "Starting sign-in to " + providerLabel(dir, provider) + " (may open a browser)"
 }

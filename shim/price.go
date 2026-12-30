@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/modelsdev"
 	"github.com/akleizor/ccmorph/util/paths"
@@ -64,7 +65,7 @@ func (p price) estimate(u usageRow) (float64, bool) {
 	var write1h float64
 	for _, n := range u {
 		if n.key == "cache_creation" && len(n.raw) > 0 && n.raw[0] == '{' {
-			ms, _ := Object(n.raw, 0)
+			ms := Object(n.raw, 0)
 			if sp, ok := lastMember(ms, "ephemeral_1h_input_tokens"); ok {
 				if f, fin := finiteNumber(n.raw[sp.Start:sp.End]); fin && f > 0 {
 					write1h = f
@@ -136,14 +137,8 @@ func newPriceBook(upstream string) *priceBook {
 	if err != nil || u.Hostname() == "" {
 		return nil
 	}
-	return &priceBook{done: make(chan struct{}), host: strings.ToLower(u.Hostname()), path: filepath.Join(paths.StateDir(), "prices-"+strings.ToLower(u.Hostname())+".json"), fetch: func() ([]byte, error) { return FetchPrices() }, now: time.Now}
+	return &priceBook{done: make(chan struct{}), host: strings.ToLower(u.Hostname()), path: filepath.Join(paths.StateDir(), "prices-"+strings.ToLower(u.Hostname())+".json"), fetch: fetchPrices, now: time.Now}
 }
-
-// FetchPrices reads the catalogue through modelsdev.Get, which owns the
-// request and this book's right to serve a day-old copy of it; a package var
-// so unit tests in callers (cli, adapter, agentproxy, shim) do not fetch 6 MB
-// from models.dev into throwaway state roots.
-var FetchPrices = fetchPrices
 
 // fetchPrices reads the catalogue through modelsdev.Get, which owns the
 // request and this book's right to serve a day-old copy of it. exchange is
@@ -163,7 +158,9 @@ func exchange(ctx context.Context, url string, header [][2]string, timeout time.
 	for _, h := range header {
 		req.Header.Set(h[0], h[1])
 	}
-	resp, err := (&http.Client{Timeout: timeout}).Do(req)
+	client := &http.Client{Timeout: timeout, Transport: netroute.Transport(http.ProxyFromEnvironment)}
+	defer client.CloseIdleConnections()
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -270,7 +267,7 @@ func newOwnedPriceBook(only string) *priceBook {
 		done:  make(chan struct{}),
 		host:  "owned:" + label,
 		path:  filepath.Join(paths.StateDir(), "prices-owned-"+label+".json"),
-		fetch: func() ([]byte, error) { return FetchPrices() },
+		fetch: fetchPrices,
 		now:   time.Now,
 		parse: func(api []byte) map[string]price { return parseOwnedPrices(api, only) },
 	}
@@ -393,7 +390,7 @@ type priceMemoEntry struct {
 var (
 	priceMemoMu        sync.RWMutex
 	priceMemo          = map[string]priceMemoEntry{}
-	priceCacheReadFile = os.ReadFile
+	priceCacheReadFile = paths.ReadRegularFile
 )
 
 // readCacheDoc is the cache read load and readCache share: this book's slice

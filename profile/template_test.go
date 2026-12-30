@@ -83,7 +83,7 @@ func TestTheTemplatesEffortLineNamesTheAcceptedLevels(t *testing.T) {
 	if m == nil {
 		t.Fatal("profile.conf.example names no effort levels")
 	}
-	if levels := strings.Split(m[1], " | "); !slices.Equal(levels, Efforts) {
-		t.Errorf("the template's effort levels %v are not the accepted levels %v", levels, Efforts)
+	if levels := strings.Split(m[1], " | "); !slices.Equal(levels, Efforts()) {
+		t.Errorf("the template's effort levels %v are not the accepted levels %v", levels, Efforts())
 	}
 }

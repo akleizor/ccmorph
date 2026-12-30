@@ -14,29 +14,42 @@ import (
 // util's RemoveLive, which never creates and never waits, shares the path,
 // the inode recheck and the retry bound.
 
+// LocksDir names the directory for profile locks.
+func LocksDir(configDir string) string { return filepath.Join(configDir, ".locks") }
+
+// LockFilePath names a file in the profile lock directory.
+func LockFilePath(configDir, filename string) string {
+	return filepath.Join(LocksDir(configDir), filename)
+}
+
 // LiveLockPath names a profile's live lock: a launch holds it shared while
 // its session runs, and a setup, fold or projection takes it exclusive to
 // write (#185, #205). profiles is the profiles directory; the locks live in
 // .locks beside it.
 func LiveLockPath(profiles, name string) string {
-	return filepath.Join(filepath.Dir(profiles), ".locks", name+".live")
+	return LockFilePath(filepath.Dir(profiles), name+".live")
 }
 
-// LockWait bounds every lock the launch path takes: a holder stuck on a
-// stalled volume defers the work to the next launch instead of hanging the
-// session, which INTENT promise 8 forbids (#185). Tests shorten it directly.
-var LockWait = 2 * time.Second
+// WriterLockPath names the lock that serializes changes to a profile's conf.
+func WriterLockPath(configDir, name string) string {
+	return LockFilePath(configDir, name+".lock")
+}
+
+// LockWait bounds the wait for per-profile file locks on the launch path
+// (INTENT promise 8, #185). Daemon readiness uses daemonStartTimeout;
+// adapter readiness uses CCMORPH_ADAPTER_START_TIMEOUT.
+const LockWait = 2 * time.Second
 
 // FlockWithin takes how on f, retrying without blocking until LockWait
 // expires; false means someone else holds the lock past the wait and the
 // caller must go on without it.
-func FlockWithin(f *os.File, how int) bool { return flockWaiting(f, how, nil) }
+func FlockWithin(f *os.File, how int) bool { return flockWaiting(f, how, LockWait, nil, syscall.Flock) }
 
 // TryUpgradeLive attempts to upgrade an already-shared live lock without
 // waiting for other sessions to end. On failure, restored reports whether
 // the shared lock was retaken: a failed conversion can drop it on Linux.
 func TryUpgradeLive(f *os.File) (upgraded, restored bool) {
-	if flockRetry(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil {
+	if FlockFile(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil {
 		return true, false
 	}
 	return false, FlockWithin(f, syscall.LOCK_SH)
@@ -44,10 +57,10 @@ func TryUpgradeLive(f *os.File) (upgraded, restored bool) {
 
 // flockWaiting is FlockWithin calling waiting, when set, once after the first
 // try finds the lock held.
-func flockWaiting(f *os.File, how int, waiting func()) bool {
-	deadline := time.Now().Add(LockWait)
+func flockWaiting(f *os.File, how int, wait time.Duration, waiting func(), flock func(int, int) error) bool {
+	deadline := time.Now().Add(wait)
 	for first := true; ; first = false {
-		if flockRetry(int(f.Fd()), how|syscall.LOCK_NB) == nil {
+		if flockRetry(nil, flock, int(f.Fd()), how|syscall.LOCK_NB) == nil {
 			return true
 		}
 		if first && waiting != nil {
@@ -56,21 +69,7 @@ func flockWaiting(f *os.File, how int, waiting func()) bool {
 		if !time.Now().Before(deadline) {
 			return false
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
-// flockSyscall is syscall.Flock; tests swap it to inject an interrupted call.
-var flockSyscall = syscall.Flock
-
-// flockRetry takes how on fd, retrying when the kernel interrupts the call.
-// An interruption is asynchronous preemption, not an answer about the lock.
-func flockRetry(fd, how int) error {
-	for {
-		err := flockSyscall(fd, how)
-		if !errors.Is(err, syscall.EINTR) {
-			return err
-		}
+		time.Sleep(flockPollInterval)
 	}
 }
 
@@ -80,8 +79,6 @@ func flockRetry(fd, how int) error {
 // the taker holding an inode no other process can see, and the next taker
 // would make and lock a second file at the same path (#837). The path is not
 // followed: a link put there since the open is not the file the lock is on.
-// SameInode compares two paths; this compares the descriptor, whose inode a
-// path lookup can no longer reach.
 func LockNamesPath(f *os.File, path string) bool {
 	fi, err := f.Stat()
 	if err != nil {
@@ -128,11 +125,16 @@ func IsLinkErr(err error) bool {
 // flock. The errors are ErrLiveIsLink, ErrLiveHeld, ErrLiveReplaced, or the
 // failure to make or open the file.
 func TakeLive(path string, how int, waiting, afterOpen func()) (*os.File, error) {
+	return TakeLiveWithin(path, how, LockWait, waiting, afterOpen)
+}
+
+// TakeLiveWithin takes a live lock with the caller's contention wait budget.
+func TakeLiveWithin(path string, how int, wait time.Duration, waiting, afterOpen func()) (*os.File, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
 	for attempt := 0; attempt < LiveLockTries; attempt++ {
-		f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
+		f, err := OpenRegularFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
 		if IsLinkErr(err) {
 			return nil, ErrLiveIsLink
 		}
@@ -142,7 +144,7 @@ func TakeLive(path string, how int, waiting, afterOpen func()) (*os.File, error)
 		if afterOpen != nil {
 			afterOpen()
 		}
-		if !flockWaiting(f, how, waiting) {
+		if !flockWaiting(f, how, wait, waiting, syscall.Flock) {
 			f.Close()
 			return nil, ErrLiveHeld
 		}

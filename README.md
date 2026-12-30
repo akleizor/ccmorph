@@ -19,8 +19,8 @@
   another profile, keeping its model and effort; without a profile it names the
   others to choose from. The status line names the profile a session runs on,
   and `ccmorph profile` answers from the prompt.
-- **Any endpoint.** Gateways that do not speak Anthropic's API are translated
-  automatically through a per-launch adapter.
+- **Any endpoint.** A shared local adapter translates gateways that do not speak
+  Anthropic's API.
 - **Model router.** Opt-in subagent routing across your profiles (disabled by
   default). `ccmorph router on` enables it, `ccmorph router status` shows each
   profile's standing, and every enabled route passes `Authorize` policy checks.
@@ -216,12 +216,13 @@ Homebrew install keeps it in the formula's prefix, at
 `"$(brew --prefix ccmorph)/libexec/share/profile.conf.example"`. On any install,
 `ccmorph help config` prints the path of the template it holds. Runtime state
 lives under `~/.config/ccmorph/profiles/<name>`. The state root is
-`$CCMORPH_STATE_DIR`, else `$XDG_CONFIG_HOME/ccmorph`, else `~/.config/ccmorph`.
-That root holds what you configure: profile files, runtime state, and the
-registry and router settings beside them. Derived state lives under a second
+`$CCMORPH_STATE_DIR`, else `$CCMORPH_HOME/config`, else `$XDG_CONFIG_HOME/ccmorph`,
+else `~/.config/ccmorph`.
+That root holds profile `.conf` files, runtime state under `profiles/<name>`,
+and router settings in `router.json`. Derived state lives under a second
 root and follows a different variable: the usage receipts above and
-`ccmorph quota`'s spend cache resolve against the XDG state root,
-`$XDG_STATE_HOME/ccmorph`, else `~/.local/state/ccmorph`. `CCMORPH_STATE_DIR`
+`ccmorph quota`'s spend cache resolve against `$CCMORPH_HOME/state`, else the
+XDG state root `$XDG_STATE_HOME/ccmorph`, else `~/.local/state/ccmorph`. `CCMORPH_STATE_DIR`
 does not move them, so a run that sets both keeps two trees; `ccmorph quota`
 prints the receipts folder it reads, and the exporter's `--help` prints the
 folder it reads. To keep everything self-contained in one directory (for
@@ -242,8 +243,11 @@ windows and probing, switching, and profile state.
 
 | Doc | Covers |
 |---|---|
+| [INTENT.md](INTENT.md) | Enduring promises to users and their verification Checks |
 | [docs/guide.md](docs/guide.md) | Full usage and configuration reference |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | How sessions reach a backend, and why |
+| [docs/BRIDGE_CONTRACT.md](docs/BRIDGE_CONTRACT.md) | External bridge driver contract (version 1) |
+| [docs/adr/](docs/adr/README.md) | Architecture Decision Records (ADRs 0001–0005) |
 | [.github/SECURITY.md](.github/SECURITY.md) | Where credentials live and what protects them |
 | [CHANGELOG.md](CHANGELOG.md) | What changed in each version |
 | [addons/remote-control/README.md](addons/remote-control/README.md) | Remote Control bridge add-on |

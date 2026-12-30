@@ -2,6 +2,7 @@ package shim
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -9,18 +10,17 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
-	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
+	"github.com/akleizor/ccmorph/util/proc"
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // --- usage rows from the client's own transcript --------------------------------
@@ -39,17 +39,13 @@ import (
 // The cost is the same models.dev list price the shim uses, marked
 // estimated_cost because a subscription bills nothing per token.
 
-// UsageRowMain is `ccmorph-core usage-row --profile NAME --pricing ID`: the Stop
-// hook. It reads Claude Code's hook JSON on stdin and never fails the session:
-// anything unreadable is no rows and exit 0.
-func UsageRowMain(args []string, stdin io.Reader) int {
-	profile, pricing := "", ""
+func parseUsageRowArgs(args []string) (profile, pricing string, ok bool) {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
 		case a == "--profile" || a == "--pricing":
 			if i+1 >= len(args) {
-				return 2
+				return "", "", false
 			}
 			i++
 			if a == "--profile" {
@@ -62,10 +58,18 @@ func UsageRowMain(args []string, stdin io.Reader) int {
 		case strings.HasPrefix(a, "--pricing="):
 			pricing = strings.TrimPrefix(a, "--pricing=")
 		default:
-			return 2
+			return "", "", false
 		}
 	}
-	if profile == "" {
+	return profile, pricing, profile != ""
+}
+
+// UsageRowMain is `ccmorph-core usage-row --profile NAME --pricing ID`: the Stop
+// hook. It reads Claude Code's hook JSON on stdin and never fails the session:
+// anything unreadable is no rows and exit 0.
+func UsageRowMain(args []string, stdin io.Reader) int {
+	profile, pricing, ok := parseUsageRowArgs(args)
+	if !ok {
 		return 2
 	}
 	// Inside a Remote Control edge the edge's adapter records every response under
@@ -78,68 +82,103 @@ func UsageRowMain(args []string, stdin io.Reader) int {
 		TranscriptPath string `json:"transcript_path"`
 		HookEventName  string `json:"hook_event_name"`
 	}
-	onStop()
-	raw, _ := io.ReadAll(io.LimitReader(stdin, 1<<20))
-	if json.Unmarshal(raw, &in) != nil || in.TranscriptPath == "" {
-		return 0
+	sigCh, stopSignals := proc.WatchTermSignals()
+	defer stopSignals()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan int, 1)
+	go func() {
+		raw, _ := io.ReadAll(io.LimitReader(stdin, 1<<20))
+		if json.Unmarshal(raw, &in) != nil || in.TranscriptPath == "" {
+			done <- 0
+			return
+		}
+		// SessionStart writes no row: it marks where this launch begins reading, so
+		// a transcript it resumes does not charge its history to this profile.
+		if in.HookEventName == "SessionStart" {
+			startTranscript(in.TranscriptPath, time.Now())
+			done <- 0
+			return
+		}
+		recordTranscript(ctx, profile, pricing, in.TranscriptPath)
+		done <- 0
+	}()
+
+	select {
+	case rc := <-done:
+		return rc
+	case <-sigCh:
+		cancel()
+		if cp := progress.Load(); cp != nil {
+			writeCursor(cp.path, cp.c)
+		}
+		return 1
 	}
-	// SessionStart writes no row: it marks where this launch begins reading, so
-	// a transcript it resumes does not charge its history to this profile.
-	if in.HookEventName == "SessionStart" {
-		startTranscript(in.TranscriptPath, time.Now())
-		return 0
-	}
-	RecordTranscript(profile, pricing, in.TranscriptPath)
-	return 0
 }
 
-// RecordTranscript writes a row for every response after the stored cursor, and
-// returns how many rows it wrote. Every failure is swallowed: a hook that cannot
-// read its transcript must not be a failed turn.
-func RecordTranscript(profile, pricing, path string) int {
-	f, err := os.Open(path)
-	if err != nil {
+type transcriptResponse struct {
+	id, request, model, timestamp, session string
+	start                                  int64 // offset of the response's first line
+	usage                                  usageRow
+}
+
+func recordTranscript(ctx context.Context, profile, pricing, path string) int {
+	data, offset, cursorPath, c, ok := readTranscriptTail(path)
+	if !ok {
 		return 0
+	}
+	since := parseCursorSince(c.Since)
+	order, responses, next := foldTranscriptResponses(data, offset, since)
+	return flushTranscriptResponses(ctx, profile, pricing, cursorPath, c, order, responses, next)
+}
+
+func readTranscriptTail(path string) ([]byte, int64, string, cursor, bool) {
+	f, st, err := paths.OpenRegular(path)
+	if err != nil {
+		return nil, 0, "", cursor{}, false
 	}
 	defer f.Close()
-	st, err := f.Stat()
-	if err != nil || !st.Mode().IsRegular() {
-		return 0
-	}
 	cursorPath := cursorFile(path)
 	c := readCursor(cursorPath)
 	offset := c.Offset
 	if offset > st.Size() || offset < 0 {
 		offset = 0
 	}
-	// A cursor's start time separates the history a resumed transcript already
-	// held from the turns this launch served, even when a fork copied that
-	// history into a file created after the mark.
-	var since time.Time
-	if c.Since != "" {
-		if t, err := time.Parse(time.RFC3339Nano, c.Since); err == nil {
-			since = t
-		}
-	}
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
-		return 0
+		return nil, 0, "", cursor{}, false
 	}
 	data, err := io.ReadAll(io.LimitReader(f, 64<<20))
 	if err != nil {
-		return 0
+		return nil, 0, "", cursor{}, false
 	}
-	// Claude Code writes one line per content block of a response: a thinking
-	// block, a text block and a tool_use block are three lines with one
-	// message.id, one requestId and the same usage. The response is the unit —
-	// its lines are folded into one row here, never written one each, or a
-	// dashboard summing rows counts that spend once per block.
-	type response struct {
-		id, request, model, timestamp, session string
-		start                                  int64 // offset of the response's first line
-		usage                                  usageRow
+	return data, offset, cursorPath, c, true
+}
+
+// parseCursorSince parses a cursor's start time, which separates the history a
+// resumed transcript already held from the turns this launch served, even when
+// a fork copied that history into a file created after the mark.
+func parseCursorSince(sinceRaw string) time.Time {
+	if sinceRaw == "" {
+		return time.Time{}
 	}
+	t, err := time.Parse(time.RFC3339Nano, sinceRaw)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
+// foldTranscriptResponses folds Claude Code's per-content-block transcript
+// lines into one response entry per message.id and requestId.
+// A thinking block, a text block and a tool_use block are three lines with one
+// message.id, one requestId and the same usage. The response is the unit —
+// its lines are folded into one row here, never written one each, or a
+// dashboard summing rows counts that spend once per block.
+func foldTranscriptResponses(data []byte, offset int64, since time.Time) ([]string, map[string]*transcriptResponse, int64) {
 	var order []string
-	responses := map[string]*response{}
+	responses := map[string]*transcriptResponse{}
 	next := offset
 	for {
 		i := bytes.IndexByte(data, '\n')
@@ -162,7 +201,7 @@ func RecordTranscript(profile, pricing, path string) int {
 		key := e.Message.ID + "\x00" + e.RequestID
 		r := responses[key]
 		if r == nil {
-			r = &response{id: e.Message.ID, request: e.RequestID,
+			r = &transcriptResponse{id: e.Message.ID, request: e.RequestID,
 				model: e.Message.Model, timestamp: e.Timestamp, session: e.SessionID, start: start, usage: usage}
 			responses[key] = r
 			order = append(order, key)
@@ -176,16 +215,24 @@ func RecordTranscript(profile, pricing, path string) int {
 			r.timestamp = e.Timestamp
 		}
 	}
+	return order, responses, next
+}
+
+// flushTranscriptResponses writes each folded response and advances the cursor
+// only past lines whose row is on disk. A failed write holds it at that
+// response's first line, so the next Stop retries it; a name every spill
+// already holds is permanent and must not stall the read.
+// The cursor is written once, at the end. A pass the hook's timeout stops
+// writes it from the signal handler instead (see UsageRowMain), so a long
+// backlog drains across Stops rather than rereading from the same offset forever.
+func flushTranscriptResponses(ctx context.Context, profile, pricing, cursorPath string, c cursor, order []string, responses map[string]*transcriptResponse, next int64) int {
 	written := 0
-	// The cursor only passes lines whose row is on disk. A failed write holds it
-	// at that response's first line, so the next Stop retries it; a name every
-	// spill already holds is permanent and must not stall the read.
-	// The cursor is written once, at the end. A pass the hook's timeout stops
-	// writes it from the signal handler instead (see onStop), so a long backlog
-	// drains across Stops rather than rereading from the same offset forever.
 	at := next
 	held := false
 	for _, key := range order {
+		if ctx.Err() != nil {
+			return written
+		}
 		r := responses[key]
 		if !held {
 			progress.Store(&checkpoint{path: cursorPath, c: cursor{Offset: r.start, Since: c.Since}})
@@ -200,6 +247,9 @@ func RecordTranscript(profile, pricing, path string) int {
 		}
 	}
 	progress.Store(nil)
+	if ctx.Err() != nil {
+		return written
+	}
 	writeCursor(cursorPath, cursor{Offset: at, Since: c.Since})
 	return written
 }
@@ -208,7 +258,6 @@ func RecordTranscript(profile, pricing, path string) int {
 // optional: a line that is not an assistant message is simply skipped.
 type transcriptEntry struct {
 	Type      string `json:"type"`
-	UUID      string `json:"uuid"`
 	RequestID string `json:"requestId"`
 	SessionID string `json:"sessionId"`
 	Timestamp string `json:"timestamp"`
@@ -237,11 +286,6 @@ func parseLine(line []byte) (transcriptEntry, usageRow, bool) {
 	return e, usage, true
 }
 
-// writeUsageRow writes one complete row for a response the client itself
-// recorded. turnID makes the write idempotent: the same response always owns
-// the same row, so a re-read replaces it instead of spilling a duplicate.
-// It reports false when the row was deliberately not written: no profile or id,
-// or a row another ccmorph writer already holds for that response.
 // checkpoint is the cursor a stopped pass leaves: before the response being
 // written, so a kill mid-row retries that row and skips the ones already on disk.
 type checkpoint struct {
@@ -249,38 +293,30 @@ type checkpoint struct {
 	c    cursor
 }
 
-// progress is the running pass's checkpoint, read by onStop from the signal
-// goroutine. A plain store per row costs nothing next to the row's own write.
+// progress is the running pass's checkpoint, read by UsageRowMain's signal
+// handler when the hook is stopped. A plain store per row costs nothing next to
+// the row's own write.
 var progress atomic.Pointer[checkpoint]
-
-// onStop writes the running pass's checkpoint when the hook is stopped. A
-// SIGKILL skips it; the next pass then rereads, which is idempotent.
-func onStop() {
-	ch := make(chan os.Signal, 1)
-	signal.Notify(ch, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
-	go func() {
-		<-ch
-		if cp := progress.Load(); cp != nil {
-			writeCursor(cp.path, cp.c)
-		}
-		os.Exit(1)
-	}()
-}
 
 // writeRow is the hook's row writer; a test swaps it to stop a pass mid-backlog.
 var writeRow = writeUsageRow
+
+var scanNote sync.Once
 
 // logScanOnce records a third-party read failure once per process: an
 // unreadable file in an archived neighbor (a root-owned row from a past
 // sudo'd compaction) must stop this row's redirect or ownership lookups, not
 // usage recording forever. The cursor pins only on this row's own write or
 // lock failure; a scan that could not see is treated as nothing found.
-var scanNote sync.Once
-
 func logScanOnce(err error) {
 	scanNote.Do(func() { fmt.Fprintln(os.Stderr, "ccmorph usage hook:", err) })
 }
 
+// writeUsageRow writes one complete row for a response the client itself
+// recorded. turnID makes the write idempotent: the same response always owns
+// the same row, so a re-read replaces it instead of spilling a duplicate.
+// It reports false when the row was deliberately not written: no profile or id,
+// or a row another ccmorph writer already holds for that response.
 func writeUsageRow(profile, pricing, responseID, model, timestamp, session, turnID string, usage usageRow) (bool, error) {
 	if profile == "" || responseID == "" {
 		return false, nil
@@ -295,30 +331,8 @@ func writeUsageRow(profile, pricing, responseID, model, timestamp, session, turn
 	if lock != nil {
 		defer lock.Close()
 	}
-	// An archived turn stays in its original day: writers never mutate JSONL,
-	// and a second day copy would charge the same response twice. An archive
-	// this run cannot read is recorded once and treated as no redirect: a
-	// foreign damaged file must not stop usage recording forever.
 	original := timestamp
-	for _, dir := range rowDirs(timestamp)[:3] {
-		archived, err := paths.ReadUsageArchive(dir + ".jsonl")
-		if err != nil {
-			logScanOnce(err)
-			continue
-		}
-		for _, row := range archived {
-			// A row that does not carry the id is not this response's: the
-			// identity filter spares parsing every archived row of three days
-			// for each written row, under the exclusive lock (#654).
-			if namesResponse(row.Data, responseID) && usageOwned(row.Data, responseID, turnID) {
-				if d := parseDoc(row.Data); d != nil {
-					if ts, ok := d.str("timestamp"); ok {
-						timestamp = ts
-					}
-				}
-			}
-		}
-	}
+	timestamp = archivedTimestamp(responseID, turnID, timestamp)
 	// A redirect re-stamps the write into an older day — possibly into the one
 	// compaction is folding right now, since the original stamp may have been
 	// yesterday's, which takes no lock. Re-take the target's closed lock before
@@ -335,34 +349,12 @@ func writeUsageRow(profile, pricing, responseID, model, timestamp, session, turn
 		}
 	}
 	s := newSidecar(profile, "transcript")
-	if util.ValidTaskTag(session) {
-		s.tags.session = &session
-	}
-	taskEnv := strings.TrimSpace(os.Getenv("_CCMORPH_USAGE_TASK"))
-	if taskEnv == "" {
-		taskEnv = strings.TrimSpace(os.Getenv("CCMORPH_TASK"))
-	}
-	if util.ValidTaskTag(taskEnv) {
-		s.tags.task = &taskEnv
-	}
-	parentEnv := strings.TrimSpace(os.Getenv("_CCMORPH_USAGE_PARENT"))
-	if util.ValidTaskTag(parentEnv) && parentEnv != session {
-		s.tags.parent = &parentEnv
-	}
-	attemptEnv := strings.TrimSpace(os.Getenv("_CCMORPH_USAGE_ATTEMPT"))
-	if attemptEnv == "" {
-		attemptEnv = strings.TrimSpace(os.Getenv("CCMORPH_ATTEMPT"))
-	}
-	if util.ValidAttemptTag(attemptEnv) {
-		if n, _ := strconv.Atoi(attemptEnv); n > 0 && n < 1000 {
-			s.tags.attempt = n
-		}
-	}
+	applyTranscriptTags(s, session)
 	// A session whose traffic a ccmorph adapter already relays (a Remote Control
 	// session, or a launch nested inside one) writes its own row for the same
 	// response. One turn, one row: the writer that saw the traffic keeps it.
-	if recorded, err := recordedElsewhere(responseID, s.routeID, turnID, timestamp, usage); err != nil || recorded {
-		return false, err
+	if recordedElsewhere(responseID, s.routeID, turnID, timestamp, usage) {
+		return false, nil
 	}
 	// A response's lines can span hook passes — a Stop may read the transcript
 	// before its last block landed — so fold in what this response's own row
@@ -392,6 +384,61 @@ func writeUsageRow(profile, pricing, responseID, model, timestamp, session, turn
 	return true, nil
 }
 
+// archivedTimestamp returns the stamp an archived copy of this response already
+// carries, keeping timestamp unchanged if none exists.
+// An archived turn stays in its original day: writers never mutate JSONL, and a
+// second day copy would charge the same response twice. An archive this run
+// cannot read is recorded once and treated as no redirect: a foreign damaged
+// file must not stop usage recording forever.
+func archivedTimestamp(responseID, turnID, timestamp string) string {
+	for _, dir := range rowDirs(timestamp)[:3] {
+		archived, err := paths.ReadUsageArchive(dir + ".jsonl")
+		if err != nil {
+			logScanOnce(err)
+			continue
+		}
+		for _, row := range archived {
+			// A row that does not carry the id is not this response's: the
+			// identity filter spares parsing every archived row of three days
+			// for each written row, under the exclusive lock (#654).
+			if namesResponse(row.Data, responseID) && usageOwned(row.Data, responseID, turnID) {
+				if d := parseDoc(row.Data); d != nil {
+					if ts, ok := d.str("timestamp"); ok {
+						timestamp = ts
+					}
+				}
+			}
+		}
+	}
+	return timestamp
+}
+
+func applyTranscriptTags(s *UsageSidecar, session string) {
+	if wire.ValidTaskTag(session) {
+		s.tags.session = &session
+	}
+	taskEnv := strings.TrimSpace(os.Getenv("_CCMORPH_USAGE_TASK"))
+	if taskEnv == "" {
+		taskEnv = strings.TrimSpace(os.Getenv("CCMORPH_TASK"))
+	}
+	if wire.ValidTaskTag(taskEnv) {
+		s.tags.task = &taskEnv
+	}
+	parentEnv := strings.TrimSpace(os.Getenv("_CCMORPH_USAGE_PARENT"))
+	if wire.ValidTaskTag(parentEnv) && parentEnv != session {
+		s.tags.parent = &parentEnv
+	}
+	attemptEnv := strings.TrimSpace(os.Getenv("_CCMORPH_USAGE_ATTEMPT"))
+	if attemptEnv == "" {
+		attemptEnv = strings.TrimSpace(os.Getenv("CCMORPH_ATTEMPT"))
+	}
+	if wire.ValidAttemptTag(attemptEnv) {
+		if n, _ := strconv.Atoi(attemptEnv); n > 0 && n < 1000 {
+			s.tags.attempt = n
+		}
+	}
+}
+
 // recordedElsewhere is true when a ccmorph row was written for this same
 // response: the primary name, or a spill the relay left when another turn held
 // that name. A row of our own (or none) leaves the write to the sidecar's own
@@ -402,7 +449,7 @@ func writeUsageRow(profile, pricing, responseID, model, timestamp, session, turn
 // this run cannot scan is recorded once and skipped: a foreign damaged file
 // stops this lookup, never the write — the cursor pins only on this row's own
 // write or lock failure.
-func recordedElsewhere(responseID, routeID, turnID, timestamp string, usage usageRow) (bool, error) {
+func recordedElsewhere(responseID, routeID, turnID, timestamp string, usage usageRow) bool {
 	dirs := rowDirs(timestamp)
 	primaryName := rowFileName(responseID)
 	held := false
@@ -418,7 +465,7 @@ func recordedElsewhere(responseID, routeID, turnID, timestamp string, usage usag
 			}
 			data := row.Data
 			if sameResponse(data, responseID, routeID, timestamp, usage) {
-				return true, nil
+				return true
 			}
 			if d := parseDoc(data); d != nil {
 				if rid, ok := d.str("route_id"); ok && rid == routeID {
@@ -435,7 +482,7 @@ func recordedElsewhere(responseID, routeID, turnID, timestamp string, usage usag
 		// and no spill to look for. A spill is only written while the primary
 		// is held, and nothing removes a primary, so an absent one means the
 		// id was never recorded.
-		return false, nil
+		return false
 	}
 	// A primary holds another response's row (a recycled id, or another route's
 	// reply under the same id). The relay spills under <id>.<its own random turn>,
@@ -450,10 +497,10 @@ func recordedElsewhere(responseID, routeID, turnID, timestamp string, usage usag
 			continue
 		}
 		if hit {
-			return true, nil
+			return true
 		}
 	}
-	return false, nil
+	return false
 }
 
 // spillHolds reports whether any spill of this response under dir is this
@@ -605,44 +652,52 @@ func mergeExisting(s *UsageSidecar, responseID, turnID, timestamp string, usage 
 			continue
 		}
 		for _, row := range rows {
-			d := parseDoc(row.Data)
-			if d == nil {
-				continue
-			}
-			if rid, ok := d.str("route_id"); !ok || rid != s.routeID {
-				continue
-			}
-			if tid, ok := d.str("turn_id"); !ok || tid != turnID {
-				continue
-			}
-			if prevTask, ok := d.str("task"); ok && util.ValidTaskTag(prevTask) {
-				s.tags.task = &prevTask
-			}
-			if prevParent, ok := d.str("parent"); ok && util.ValidTaskTag(prevParent) {
-				s.tags.parent = &prevParent
-			}
-			if asp, ok := d.last("attempt"); ok {
-				if n, err := strconv.Atoi(strings.TrimSpace(string(d.b[asp.Start:asp.End]))); err == nil && n > 0 && n < 1000 {
-					s.tags.attempt = n
-				}
-			}
-			sp, ok := d.last("usage")
-			if !ok {
-				continue
-			}
-			// bucketsOf drops the row's own estimated_cost (it is no bucket), and the
-			// billed cost is dropped with it: this pass's lines, not the old row, carry
-			// the numbers, and the estimate is recomputed from them.
-			var old usageRow
-			for _, n := range bucketsOf(d.b, sp, true) {
-				if n.key != "cost" {
-					old = append(old, n)
-				}
-			}
-			usage = maxUsage(old, usage)
+			usage = mergeExistingRow(s, row, turnID, usage)
 		}
 	}
 	return usage
+}
+
+func mergeExistingRow(s *UsageSidecar, row storedUsageRow, turnID string, usage usageRow) usageRow {
+	d := parseDoc(row.Data)
+	if d == nil {
+		return usage
+	}
+	if rid, ok := d.str("route_id"); !ok || rid != s.routeID {
+		return usage
+	}
+	if tid, ok := d.str("turn_id"); !ok || tid != turnID {
+		return usage
+	}
+	restoreSidecarTags(s, d)
+	sp, ok := d.last("usage")
+	if !ok {
+		return usage
+	}
+	// bucketsOf drops the row's own estimated_cost (it is no bucket), and the
+	// billed cost is dropped with it: this pass's lines, not the old row, carry
+	// the numbers, and the estimate is recomputed from them.
+	var old usageRow
+	for _, n := range bucketsOf(d.b, sp, true) {
+		if n.key != "cost" {
+			old = append(old, n)
+		}
+	}
+	return maxUsage(old, usage)
+}
+
+func restoreSidecarTags(s *UsageSidecar, d *doc) {
+	if prevTask, ok := d.str("task"); ok && wire.ValidTaskTag(prevTask) {
+		s.tags.task = &prevTask
+	}
+	if prevParent, ok := d.str("parent"); ok && wire.ValidTaskTag(prevParent) {
+		s.tags.parent = &prevParent
+	}
+	if asp, ok := d.last("attempt"); ok {
+		if n, err := strconv.Atoi(strings.TrimSpace(string(d.b[asp.Start:asp.End]))); err == nil && n > 0 && n < 1000 {
+			s.tags.attempt = n
+		}
+	}
 }
 
 // maxUsage is the per-key maximum of two usage rows: the counts a response
@@ -702,9 +757,6 @@ func rowTime(ts string) string {
 	return utcStamp(t.UTC())
 }
 
-// rowFileName is the file a response's row lives in, inside its stamp's day
-// folder, by response id, so a transcript or a gateway error quoting that id
-// joins to it.
 // dirNames holds each day folder's file names, from a listing that succeeded:
 // a hook pass checks thousands of responses against folders of ~20,000 rows.
 // A failed listing is never kept — the caller must not remember the miss
@@ -780,6 +832,9 @@ func spillFileName(responseID, key string) string {
 	return strings.TrimSuffix(rowFileName(responseID), ".json") + "." + hex.EncodeToString(sum[:8]) + ".json"
 }
 
+// rowFileName is the file a response's row lives in, inside its stamp's day
+// folder, by response id, so a transcript or a gateway error quoting that id
+// joins to it.
 func rowFileName(responseID string) string {
 	sum := sha256.Sum256([]byte(responseID))
 	return hex.EncodeToString(sum[:]) + ".json"
@@ -803,7 +858,7 @@ type cursor struct {
 
 func readCursor(path string) cursor {
 	var c cursor
-	data, err := os.ReadFile(path)
+	data, err := paths.ReadRegularFile(path)
 	if err != nil || json.Unmarshal(data, &c) != nil {
 		return cursor{}
 	}

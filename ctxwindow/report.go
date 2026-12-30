@@ -10,17 +10,19 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // reportWidth is the report's terminal-cell budget.
 const reportWidth = 80
 
 // plural is "1 model" and "3 models".
-func plural(n int, word string) string {
+func modelCount(n int) string {
 	if n == 1 {
-		return fmt.Sprintf("%d %s", n, word)
+		return "1 model"
 	}
-	return fmt.Sprintf("%d %ss", n, word)
+	return fmt.Sprintf("%d models", n)
 }
 
 // wideRanges covers East Asian wide and fullwidth terminal glyphs.
@@ -103,7 +105,7 @@ func wrapLine(w io.Writer, text, first, cont string) {
 // ReportUnresolved explains metadata gaps and the manual override.
 func ReportUnresolved(w io.Writer, profile string, models []string) {
 	wrapLine(w, fmt.Sprintf("%s: looked for context window sizes for %s and found none:",
-		profile, plural(len(models), "model")), "", "  ")
+		profile, modelCount(len(models))), "", "  ")
 	wrapLine(w, strings.Join(models, ", "), "  ", "  ")
 	wrapLine(w, "Neither the gateway nor the model catalogue publishes a size.", "  ", "  ")
 	wrapLine(w, fmt.Sprintf("The profile still works: Claude Code runs a model with no size at its %s-token default.",
@@ -181,10 +183,10 @@ func reportProfiles(w io.Writer, tried []string, notes []Note, sized, checked ma
 			}
 			if changed := checked[profile]; changed > 0 {
 				wrapLine(w, fmt.Sprintf("%s: found context window sizes for %s; %d would change.",
-					profile, plural(n, "model"), changed), "", "  ")
+					profile, modelCount(n), changed), "", "  ")
 			} else {
 				wrapLine(w, fmt.Sprintf("%s: found context window sizes for %s; no changes.",
-					profile, plural(n, "model")), "", "  ")
+					profile, modelCount(n)), "", "  ")
 			}
 			continue
 		}
@@ -197,12 +199,39 @@ func reportProfiles(w io.Writer, tried []string, notes []Note, sized, checked ma
 // NoProfilesMsg is shared by discovery and other profile commands.
 const NoProfilesMsg = "No profiles yet — run: ccmorph add <name>"
 
+func (result Run) finishCheckOnly(sized map[string]int, unknown bool, stdout, errw io.Writer) int {
+	changed := map[string]int{}
+	for _, k := range slices.Sorted(maps.Keys(result.Values)) {
+		v := result.Values[k]
+		if windowChanged(result.Baseline, k, v) {
+			before := "None"
+			if b, ok := result.Baseline[k]; ok {
+				before = fmt.Sprint(b)
+			}
+			fmt.Fprintf(stdout, "DRIFT %s: %s -> %d\n", k, before, v)
+			profile, _, _ := strings.Cut(k, ":")
+			changed[profile]++
+		}
+	}
+	if len(changed) == 0 && !unknown {
+		fmt.Fprintln(stdout, "No context-limit changes found.")
+	}
+	reportProfiles(errw, result.Profiles, result.Notes, sized, changed)
+	switch {
+	case len(changed) > 0:
+		return 2
+	case unknown:
+		return 1
+	}
+	return 0
+}
+
 // Finish reports the result and saves it unless this is a check. The save
 // shares the discovery deadline, including time waiting on profile locks.
 func (result Run) Finish(sigctx context.Context, checkOnly bool, stdout, errw io.Writer) int {
 	tried, notes := result.Profiles, result.Notes
 	if len(tried) == 0 {
-		if len(confScan(StateDir())) == 0 {
+		if len(confScan(paths.ProfileRoot())) == 0 {
 			fmt.Fprintln(errw, NoProfilesMsg)
 		} else {
 			fmt.Fprintln(errw, "Nothing to probe.")
@@ -213,7 +242,6 @@ func (result Run) Finish(sigctx context.Context, checkOnly bool, stdout, errw io
 		reportNotes(errw, tried, notes)
 		return 130
 	}
-	baseline := result.Baseline
 	unknown := slices.ContainsFunc(notes, func(n Note) bool { return n.Reason == Unresolved })
 
 	// A profile is sized when it has at least one window to save; one with none
@@ -237,30 +265,7 @@ func (result Run) Finish(sigctx context.Context, checkOnly bool, stdout, errw io
 	}
 
 	if checkOnly {
-		changed := map[string]int{}
-		for _, k := range slices.Sorted(maps.Keys(result.Values)) {
-			v := result.Values[k]
-			if windowChanged(baseline, k, v) {
-				before := "None"
-				if b, ok := baseline[k]; ok {
-					before = fmt.Sprint(b)
-				}
-				fmt.Fprintf(stdout, "DRIFT %s: %s -> %d\n", k, before, v)
-				profile, _, _ := strings.Cut(k, ":")
-				changed[profile]++
-			}
-		}
-		if len(changed) == 0 && !unknown {
-			fmt.Fprintln(stdout, "No context-limit changes found.")
-		}
-		reportProfiles(errw, tried, notes, sized, changed)
-		switch {
-		case len(changed) > 0:
-			return 2
-		case unknown:
-			return 1
-		}
-		return 0
+		return result.finishCheckOnly(sized, unknown, stdout, errw)
 	}
 
 	remaining := result.deadline - time.Since(result.started).Seconds()
@@ -271,7 +276,7 @@ func (result Run) Finish(sigctx context.Context, checkOnly bool, stdout, errw io
 	}
 	ctx, cancel := context.WithTimeout(sigctx, time.Duration(remaining*float64(time.Second)))
 	defer cancel()
-	committed, cut := Commit(ctx, result.Values, baseline, result.Identities, result.Sources)
+	committed, cut := Commit(ctx, result.Values, result.Baseline, result.Identities, result.Sources)
 	if sigctx.Err() != nil {
 		reportNotes(errw, tried, notes)
 		fmt.Fprintln(errw, "interrupted; completed profile updates were kept")
@@ -357,11 +362,11 @@ func Commit(ctx context.Context, values map[string]int64, baseline map[string]in
 		changed := b.changes
 		if len(changed) == 0 {
 			wrapLine(stderr, fmt.Sprintf("%s: found context window sizes for %s; all were already saved.",
-				profile, plural(len(b.models), "model")), "", "  ")
+				profile, modelCount(len(b.models))), "", "  ")
 			continue
 		}
 		wrapLine(stderr, fmt.Sprintf("%s: found context window sizes for %s; %d saved for new sessions:",
-			profile, plural(len(b.models), "model"), len(changed)), "", "  ")
+			profile, modelCount(len(b.models)), len(changed)), "", "  ")
 		for _, model := range slices.Sorted(maps.Keys(changed)) {
 			note := ""
 			if _, tagged := b.tags[model]; tagged {

@@ -111,7 +111,7 @@ class ModelSelection(unittest.TestCase):
         return rows[0]
 
     def window(self, profile, model):
-        result = self.cli('launch', '--model-window', profile, model, tool='libexec/ccmorph-core')
+        result = self.cli('launch', '--model-window', profile, model, tool='libexec/ccmorph-test-core')
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 

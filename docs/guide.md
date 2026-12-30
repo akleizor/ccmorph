@@ -12,7 +12,7 @@ prefix; profiles still live in `~/.config/ccmorph`. Prebuilt bottles cover Apple
 silicon on the newest macOS and Linux x86_64; elsewhere Homebrew builds from
 source with Go. The rest of this section is about the clone and one-liner.
 
-From a clone: `git clone https://github.com/akleizor/ccmorph && cd ccmorph && ./install.sh`.
+From a clone: `git clone https://github.com/akleizor/ccmorph && cd ccmorph && make shim && ./install.sh`.
 
 Or the one-liner:
 
@@ -41,13 +41,12 @@ it reports those for the user to remove.
 **Platforms:** macOS and Linux. Windows shells (Git Bash, MSYS, Cygwin) are
 refused with a pointer to WSL; install inside a WSL distribution instead.
 
-**Required:** the `claude` CLI (`ccmorph` itself is one Go binary; `install.sh`
-is plain POSIX sh, so no zsh is needed to install; `python3` only for the
-remote-control add-on) — the installer refuses without it. It never installs
-it: it needs root or belongs to another vendor. It names the command for the
-package manager it finds (the first of `brew`, `apt-get`, `dnf`, `apk`,
-`pacman`, `zypper`) and stops. Claude Code gets a link to its setup page
-instead of a command.
+**Required:** the `claude` CLI. ccmorph is one Go binary, and `install.sh` is
+POSIX sh, so no zsh is needed to install it. No Python is needed, including for
+the optional Remote Control add-on. The installer refuses without `claude` and
+never installs it. For missing tools, the installer names the command for the
+first package manager it finds (`brew`, `apt-get`, `dnf`, `apk`, `pacman`, or
+`zypper`) and stops. For Claude Code, it links to the setup page instead.
 
 **Optional** (the installer explains what each one unlocks and installs on
 confirm — never silently, and never without a terminal):
@@ -55,7 +54,7 @@ confirm — never silently, and never without a terminal):
 | | Needed for | Without it | Installer |
 |---|---|---|---|
 | `fzf` | searchable profile and model pickers | numbered choices that also take a typed name; explicit arguments in scripts | offered through the detected package manager |
-| `cliproxyapi` | non-native custom endpoints — automatic dialect translation; `provider` profiles — browser sign-in | only the endpoint's Claude-family models are reachable; `ccmorph add` offers no browser sign-in and names the install step | offered through `brew` only; elsewhere it points to the project page |
+| `cliproxyapi` | browser sign-in and managed bridges for providers that use CLIProxyAPI | `ccmorph add` points to installation for those sign-ins; custom OpenAI-compatible API-key endpoints still use ccmorph's built-in translator | offered through `brew` only; elsewhere it points to the project page |
 
 The installer copies the runtime (`lib/`, `libexec/`, `share/`) into `~/.config/ccmorph` and the `ccmorph`
 command into `~/.local/bin`. It does not edit your shell config; if
@@ -83,7 +82,9 @@ autoload -Uz compinit && compinit
 
 After that, Tab completes the command names after `ccmorph`, and the profile
 names after `run`, `use`, `rm`, `mv`, `config`, `doctor`, `inspect`, `quota`,
-`set`, `get`, `models`, `login`, `cred`, `hop`, `probe` and `context`.
+`set`, `get`, `models`, `login` and `hop`. Under `models`, Tab also offers
+`price`, `context` and `probe`, and completes profile names after `models context`
+and `models probe`.
 
 A Homebrew install links the same file into
 `$(brew --prefix)/share/zsh/site-functions`, which `brew shellenv` already
@@ -141,11 +142,18 @@ leads to the home or a directory above it, nothing bounds what native
 line is printed. The command never reaches native `claude`'s settings or
 plugins. It first repairs the plugin
 index paths a profile session left in `~/.claude/plugins`, so a plugin installed
-from a profile keeps loading in native `claude` after the state root is gone.
+from a profile keeps loading in native `claude` after the state root is gone;
+if a plugin index cannot be read, parsed, or updated, uninstall aborts without
+removing anything and names the directory to fix.
 
 Profile runtime state lives under `~/.config/ccmorph/profiles` by default, so
-everything ccmorph stores sits under one root that honours `CCMORPH_STATE_DIR`
-and `XDG_CONFIG_HOME` — see *Where state lives* below.
+everything ccmorph stores sits under one root that honours `CCMORPH_STATE_DIR`,
+`CCMORPH_HOME`, and `XDG_CONFIG_HOME` — see *Where state lives* below. Under
+`CCMORPH_HOME`, uninstall keeps an outside host config root and native
+`~/.claude` off the `rm`, listing the sandbox's own `config/` (or
+`CCMORPH_STATE_DIR` when also set), `state/`, and `claude/` history, and repairs
+any plugin index whose paths point into a listed root (aborting before removal
+if any index repair fails).
 
 Confirm it:
 
@@ -155,9 +163,15 @@ ccmorph doctor
 
 With no profiles yet, `doctor` reports the machine instead of a profile:
 the version, `claude`, `fzf`, `cliproxyapi`, and whether
-`ccmorph` is on your `PATH`. It changes nothing, and fails only when a required
-tool is missing or too old. After you add a profile, `ccmorph doctor <profile>`
-checks that profile, including whether its token or API key is accepted. A
+`ccmorph` is on your `PATH`. The check is read-only. It can fail if `claude`
+is not executable on your `PATH`, the state directory or `run/` directory is
+unusable, or a daemon runtime file is obstructed (for example, a regular file at
+`run/daemon.sock` or an unusable `run/daemon.start.lock`).
+After you add a profile, `ccmorph doctor <profile>`
+checks that profile, including its profile locks, shared-store links, settings,
+and whether its token or API key is accepted. Non-blocking issues (a stale
+daemon binary, an unusable `router.json`, or an obstructed
+`cache/.settings.lock`) print `WARN` lines without failing a launchable profile. A
 Claude-account sign-in is checked the same way where Claude Code keeps it in
 the profile home; where it does not (on macOS the item can be in the keychain),
 the report says the sign-in was not checked rather than vouching for it. Its
@@ -324,7 +338,7 @@ The existing piped-input configuration sequence is unchanged for scripts.
 
 ### Reusable CLI UI
 
-[`cli/ui.go`](../cli/ui.go) owns every interactive renderer and theme. Commands supply
+[`cli/ui/ui.go`](../cli/ui/ui.go) owns every interactive renderer and theme. Commands supply
 rows and choose `native` (↑/↓ menu) or `search` (fzf); they do not implement key
 handling, cursor movement, or styling. `NO_COLOR` disables styling; `TERM=dumb` and
 missing `fzf` use the numbered fallback: row numbers or a typed name, never
@@ -337,10 +351,10 @@ owned by Claude Code, not rendered or replaced by ccmorph.
 Profile pickers offer only usable profiles: `models` lists API-key and provider
 profiles, and `login` lists account, provider and API-key profiles.
 
-Use `rm` and `mv` instead of deleting or renaming `.conf` files by hand. Both
-manual context overrides and discovered context data live in the one `.conf`, so
-these commands move or remove them along with everything else — no separate
-registry file, no prefix bookkeeping. `rm` always confirms first, defaulting to
+Use `rm` and `mv` instead of deleting or renaming `.conf` files by hand. Manual
+context overrides live in `<name>.conf`; discovered limits are stored in
+`profiles/<name>/models.json`. Both commands handle the config file and profile
+state together. `rm` always confirms first, defaulting to
 **No**: a terminal is asked **No / Yes**, a pipe answers the `[y/N]` prompt with
 one line (`printf 'y' | ccmorph rm <profile>`), and a stdin holding no answer
 removes nothing, naming the command that confirms. The profile's conversation
@@ -390,14 +404,13 @@ line naming the profile to stderr before the secret goes to stdout, so
 saved `base_url` is printed verbatim and may itself contain credentials, so
 even the JSON is not a share-safe dump.
 
-`-i` — or simply omitting the value — asks instead of failing. A model id cannot
-be enumerated in advance, since a gateway's listing changes without ccmorph
-knowing, so being asked is the only reliable way to spell one correctly; the
-model list comes from the endpoint itself, and effort from Claude Code's four
-levels. `-i` works the same way on `run`, `set`, `get`, `context`, `inspect`,
-`use`, `login`, and `cred`, and picks the profile when none is named. With
-`fzf`, dynamic catalogues support type-to-filter; without it they use numbered
-choices that also take a typed id or part of one, cut to the screen with a "more"
+`ccmorph set` opens a picker when you pass `-i` or omit the model or effort
+value. The model picker uses the current gateway listing for API-key endpoints;
+the effort picker offers five levels: `low`, `medium`, `high`, `xhigh`, and
+`max`. Use `-i` (or `--interactive`) to pick a profile with `run`, `set`, `get`,
+`inspect`, `use`, `login`, `config`, `models`, `doctor`, and `hop`. It also works
+in the profile position of `models context` and `models probe`. With `fzf`,
+dynamic catalogues support type-to-filter; without it they use numbered choices that also take a typed id or part of one, cut to the screen with a "more"
 line when the list is long (`q` cancels). Fixed menus always use native arrow keys, regardless of
 whether `fzf` is installed; `TERM=dumb` uses the numbered fallback. Scripts should pass explicit arguments: a picker that finds no terminal — a pipe, a
 redirected stdin, a CI job — is not opened at all, and the command refuses by name
@@ -475,7 +488,7 @@ from the id itself, and ccmorph adds the `[1m]` suffix only to an explicit launc
 target — never to a tier alias — so a mapped `opus` still runs at 200,000. For 1M,
 launch the suffixed id (`--model claude-opus-5[1m]`) and make sure
 `availableModels` does not also permit the bare `opus`, which would shadow that
-row. See ARCHITECTURE.md, "What a tier mapping does".
+row. See [What a tier mapping does, and the window it does not buy](architecture/context-and-picker.md#what-a-tier-mapping-does-and-the-window-it-does-not-buy).
 
 On first launch or explicit save, existing effective model settings are
 imported once, preserving current defaults. `model_defaults=1` records that the
@@ -540,12 +553,11 @@ excluding models, then relaunch with the gateway reachable to refresh the list.
 Two repairs are automatic, with nothing to configure. A `tool_reference` left in an
 old tool result whose tool is no longer declared in the request (the gateway's
 `Tool reference '…' not found in available tools`) is sent as text naming the tool;
-declared references and saved transcripts are untouched. A `400` on a message
-request that carries `thinking` blocks is retried once without them (one line on the
-shim's stderr each time); if the retry is refused with another 4xx, you get the first
-refusal. On
-a model the translator serves on its chat path, the retry keeps the block that
-carries Gemini's thought signatures.
+declared references and saved transcripts are untouched. After a `400` on a
+Messages request, the shim retries once if an assistant turn contains thinking
+blocks. The retry drops every `thinking` and `redacted_thinking` block from
+assistant turns, with no Gemini exception. If the retry returns a non-retryable
+4xx, the shim returns the original `400`.
 
 Three optional profile keys, relaunch to apply:
 
@@ -627,15 +639,16 @@ private endpoint".
 ### Gateway startup
 
 Custom endpoints use the automatic adapter path. Launch passes `--auto`; native
-Anthropic-compatible endpoints return a pass-through result, while other dialects
-get a per-launch translator. Protocol selection first uses the proven cache or an
-explicit per-model `supported_endpoints` declaration from `/v1/models`. If metadata
-is absent, selecting a model triggers bounded compatibility requests and caches the
-working protocol. A fresh terminal launch without a saved model opens the existing
-model picker; the choice applies only to that invocation. Headless launches require
-an explicit or saved model when no usable protocol is cached or declared. Resume
-and native subcommands never trigger this automatic picker. Endpoint failures still
-fail explicitly.
+Anthropic-compatible endpoints return a pass-through result. For other dialects,
+the local daemon hosts one adapter and its translator per profile and configuration
+stamp, shared across sessions and models. Protocol selection first uses the proven
+cache or an explicit per-model `supported_endpoints` declaration from `/v1/models`.
+If metadata is absent, selecting a model triggers bounded compatibility requests
+and caches the working protocol. A fresh terminal launch without a saved model
+opens the existing model picker; the choice applies only to that invocation.
+Headless launches require an explicit or saved model when no usable protocol is
+cached or declared. Resume and native subcommands never trigger this automatic
+picker. Endpoint failures still fail explicitly.
 
 OpenAI-compatible endpoints may include an API version, such as `/api/v4`.
 Anthropic-compatible bases must be the prefix before `/v1/messages`, as required by
@@ -656,10 +669,16 @@ a later request can retry. Native pass-through sessions remain unchanged.
 
 Startup identifies the connecting and native-Claude handoff stages. If adapter
 startup lasts over one second it shows progress, then repeats the wait status
-every five seconds. A selected-model startup that is not ready within 45 seconds
-stops with the log location instead of waiting silently for ten minutes. This
-bounds ccmorph's adapter wait, not Claude Code's subsequent MCP initialization
-or the gateway's time to answer a real prompt.
+every five seconds. Set `env.CCMORPH_ADAPTER_START_TIMEOUT` in seconds to change
+how long the launcher waits for a standalone adapter to report ready or for
+response headers on each daemon lease request. The launcher uses 600 seconds
+if the setting is unset or invalid. A standalone timeout reports
+`adapter timed out after <seconds>s; session not started.` A lease header timeout
+can be retried and is reported as a lease failure if retries run out.
+
+A newly spawned daemon has a separate 15-second readiness polling window.
+The adapter setting does not change that window or set a timeout for the
+whole launch, Claude Code's MCP initialization, or a gateway prompt.
 
 ### Guarded ticket launches
 
@@ -738,7 +757,7 @@ prints the explicit replacement: `ccmorph run <profile>`.
 A bare `ccmorph` prints usage, the way `git` and `docker` do — launching always
 uses `run`, so nothing starts a session by accident.
 
-`-i` is the one spelling for interactive selection, at launch and everywhere else.
+`-i` is short for `--interactive`.
 At launch it chooses the profile first, then the model when ccmorph can list
 models. With a named profile you can use Claude Code's native `--model <id>`
 instead, or `ccmorph set <profile> model -i` to pick from the endpoint's listing.
@@ -762,7 +781,7 @@ the session runs on marked; hopping to that profile changes nothing. In a plain
 terminal a bare hop prints its usage line, a named one exits with `not inside a
 Claude Code session`, and a session started by plain `claude` (bypassing the
 launcher) reports `this session was not launched by the ccmorph relay` — start
-it with `ccmorph` and hop from there.
+it with `ccmorph run` and hop from there.
 
 Both informational in-prompt forms — bare `/ccmorph:hop` and `/ccmorph:profile`
 — answer without a model turn: the plugin ships a `UserPromptSubmit` hook that
@@ -790,11 +809,11 @@ percent used and its reset time (local; "in 2h 14m" inside a day, else "Tue 09:0
 
 ```
 Claude accounts and tokens
-alex  Max 20x
+work  Max 20x
   5h       ██░░░░░░░░░░░░░░  12%  in 4h 10m
   7d       ██████░░░░░░░░░░  40%  Tue 09:00
-kathy  Pro  12 min old, rate-limited
-  5h       ███░░░░░░░░░░░░░  20%  in 1h 0m
+personal  Pro  12 min old, rate-limited
+  5h       ███░░░░░░░░░░░░░  20%  in 1h
 
 Codex subscriptions
 cx  Plus
@@ -993,16 +1012,18 @@ people. `ARCHITECTURE.md` §2 has the reasoning and the full table.
 ### Where state lives
 
 Everything ccmorph configures is under one root: profile `.conf` files sit in
-it, and profile runtime state sits in `profiles/<name>` beneath it, with the
-registry and router settings beside them. The root is
-`$CCMORPH_STATE_DIR` if you set it, otherwise `$XDG_CONFIG_HOME/ccmorph`,
-otherwise `~/.config/ccmorph`. The launcher and adapter derive the profile directory from
-that root. These variables select a location; changing them later does
-not automatically move an existing state tree.
+it, profile runtime state sits in `profiles/<name>`, and router settings are
+in `router.json`. The root is
+`$CCMORPH_STATE_DIR` if you set it, otherwise `$CCMORPH_HOME/config`, otherwise
+`$XDG_CONFIG_HOME/ccmorph`, otherwise `~/.config/ccmorph`. The launcher and
+adapter derive the profile directory from that root. These variables select a
+location; changing them later does not automatically move an existing state
+tree.
 
 Derived state lives under a second root, and a different variable moves it:
-the usage receipts and `ccmorph quota`'s spend cache resolve against the XDG
-state root — `$XDG_STATE_HOME/ccmorph`, else `~/.local/state/ccmorph`.
+the usage receipts and `ccmorph quota`'s spend cache resolve against
+`$CCMORPH_HOME/state`, else the XDG state root `$XDG_STATE_HOME/ccmorph`, else
+`~/.local/state/ccmorph`.
 `CCMORPH_STATE_DIR` does not move them, so setting both keeps your settings in
 one tree and your receipts in the other; `ccmorph quota` prints the receipts
 folder it read, and `usage-export --help` prints the folder it reads. The
@@ -1074,7 +1095,7 @@ If gateway metadata is missing, discovery consults the maintained
 [Models.dev catalogue](https://models.dev): an exact provider/model match first,
 then an unambiguous canonical model ID. It uses the smaller of published input
 and combined-context limits when both exist. These values are labelled
-`catalogue-estimate` by `ccmorph inspect`, recorded with source/date in the profile,
+`catalogue-estimate` by `ccmorph inspect`, recorded in `profiles/<name>/models.json`,
 and replaced by gateway-declared values when those become available. They are
 not proof of a custom gateway's enforced limit. Ambiguous aliases remain unknown;
 manual overrides and verified gateway values are never replaced by estimates.

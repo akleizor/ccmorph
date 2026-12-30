@@ -19,7 +19,7 @@ func routeTo(t *testing.T, s *Server, upstream string) {
 	sum := sha256.Sum256([]byte("k"))
 	spec := `{"profile":"","identity":"i","upstream":` + strconv.Quote(upstream) +
 		`,"timeout":1,"key_sha256":` + strconv.Quote(hex.EncodeToString(sum[:])) + `}`
-	routes, err := newModelRoutes(spec, s.remote)
+	routes, err := newModelRoutes(spec, s.transport.remote)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,7 +40,7 @@ func forwardedThrough(t *testing.T, s *Server, path, body string) string {
 			Body:          io.NopCloser(strings.NewReader(resp)),
 			ContentLength: int64(len(resp))}
 	})}
-	s.remote, s.loopback = client, client
+	s.transport.remote, s.transport.loopback = client, client
 	req := httptest.NewRequest("POST", path, strings.NewReader(body))
 	req.Header.Set("x-api-key", "k")
 	rec := httptest.NewRecorder()
@@ -280,7 +280,7 @@ func TestKeepAdvisorOptInPreservesAdvisorAndStillDropsWebSearch(t *testing.T) {
 	// Opted-in (KeepAdvisor=true) preserves advisor tool, history, and tool_choice
 	// while still stripping non-advisor server tools like web_search.
 	sKeep := NewServer("https://gateway.example")
-	sKeep.KeepAdvisor = true
+	sKeep.policy.KeepAdvisor = true
 	gotKeep := forwardedThrough(t, sKeep, "/v1/messages", body)
 	if !strings.Contains(gotKeep, `"advisor_20260301"`) {
 		t.Fatalf("KeepAdvisor=true dropped advisor_20260301 declaration: %s", gotKeep)

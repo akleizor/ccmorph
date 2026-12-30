@@ -26,7 +26,7 @@ func newResponsesTurn() *responsesTurn {
 }
 
 func (responsesCodec) endpoint(c *snapshot, _ ModelRoute, _ bool) string {
-	return c.OpenAIBase + "/responses"
+	return c.cfg.OpenAIBase + "/responses"
 }
 
 func (responsesCodec) translate(s *sidecar, route ModelRoute, in object) (object, error) {

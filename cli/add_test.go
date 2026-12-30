@@ -12,7 +12,9 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/adapter"
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/cli/store"
+	"github.com/akleizor/ccmorph/cli/ui"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // Issue #1210: every provider-login row says which method it uses before the
@@ -64,9 +66,9 @@ func TestProviderDetailDisclosesModeAndProduct(t *testing.T) {
 // anything the fitter can cut, or a device row loses the warning before choice.
 func TestProviderDetailSurvivesTheEightyColumnRow(t *testing.T) {
 	t.Parallel()
-	const detailAt80 = 80 - len(uiMargin) - 24 - uiGap // widest label: Kimi
+	const detailAt80 = 50 // widest label: Kimi
 	for _, provider := range []string{"kimi-ai", "kimi", "meta", "xai", "future-provider"} {
-		got := fit(providerDetail("", provider), detailAt80)
+		got := ui.Fit(providerDetail("", provider), detailAt80)
 		for _, want := range []string{"may open a browser", "cliproxyapi"} {
 			if !strings.Contains(strings.ToLower(got), want) {
 				t.Errorf("providerDetail(%q) fitted at 80 columns = %q, loses %q", provider, got, want)
@@ -74,26 +76,8 @@ func TestProviderDetailSurvivesTheEightyColumnRow(t *testing.T) {
 		}
 	}
 	for _, provider := range []string{"antigravity", "codex", "devin"} {
-		if got := fit(providerDetail("", provider), detailAt80); !strings.Contains(got, "Browser via cliproxyapi") {
+		if got := ui.Fit(providerDetail("", provider), detailAt80); !strings.Contains(got, "Browser via cliproxyapi") {
 			t.Errorf("providerDetail(%q) fitted at 80 columns = %q, loses the browser method", provider, got)
-		}
-	}
-}
-
-// Issue #1210 review: a row too wide for its detail column wraps under that
-// column instead of cutting the disclosure away. The half-row case leaves 37
-// detail cells, where the fitter used to hide the bridge and the account.
-func TestProviderRowLinesKeepTheWholeDisclosure(t *testing.T) {
-	t.Parallel()
-	row := "Kimi For Coding (global)\tMay open a browser: device code via cliproxyapi: kimi.ai account"
-	const labelCells = 24
-	for _, detailCells := range []int{50, 37} {
-		lines := (uiTheme{}).rowLines(row, labelCells, false, detailCells+labelCells+uiGap)
-		joined := strings.Join(lines, " ")
-		for _, want := range []string{"May open a browser", "device code", "cliproxyapi", "kimi.ai account"} {
-			if !strings.Contains(joined, want) {
-				t.Errorf("detail fitted to %d cells = %q, loses %q", detailCells, joined, want)
-			}
 		}
 	}
 }
@@ -223,36 +207,39 @@ const handoffForwardDeadline = 60 * time.Second
 // forwarded signal can end this wait, and the deadline — the test's own
 // bound, in the zsh suite's hang-bound spirit — names the lost forward.
 func TestHandSignInSignalsReachTheChildNotTheParent(t *testing.T) {
-	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGHUP, syscall.SIGINT} {
+	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT} {
 		t.Run(sig.String(), func(t *testing.T) {
-			cmd := exec.Command("sleep", "300")
-			if err := cmd.Start(); err != nil {
+			sigs, stopSigs := proc.WatchTermSignals()
+			defer stopSigs()
+			cmd := exec.Command("/bin/sh", "-c", "printf x; exec sleep 300")
+			stdout, err := cmd.StdoutPipe()
+			if err != nil {
 				t.Fatal(err)
 			}
-			// Exactly one Wait for this child; its outcome waits on the
-			// channel, so every path below can take it without hanging.
 			gone := make(chan error, 1)
 			reaped := make(chan struct{})
 			go func() {
 				defer close(reaped)
-				gone <- cmd.Wait()
+				gone <- runWithForwardedSignals(cmd, sigs)
 			}()
-			// Whatever the outcome below, the child is ours to clear — and
-			// ours until the Wait returns, so a path that leaves early (the
-			// deadline, a failed Kill) kills it and joins that one waiter:
-			// the binary never exits ahead of the reap. On the green path
-			// the child died of the forward, the kill finds no process and
-			// the join has already happened.
-			t.Cleanup(func() {
-				_ = cmd.Process.Kill()
+			buf := make([]byte, 1)
+			if _, err := stdout.Read(buf); err != nil {
 				<-reaped
+				t.Fatalf("child did not become ready: %v", err)
+			}
+			// stdout.Read returned a byte written by the child, so cmd.Start has
+			// completed and cmd.Process is safely published.
+			t.Cleanup(func() {
+				select {
+				case <-reaped:
+				default:
+					_ = cmd.Process.Kill()
+					<-reaped
+				}
 			})
-			release := handSignInSignals(cmd.Process)
-			defer release()
 			if err := syscall.Kill(os.Getpid(), sig); err != nil {
 				t.Fatal(err)
 			}
-			var err error
 			select {
 			case err = <-gone:
 			case <-time.After(handoffForwardDeadline):
@@ -335,7 +322,7 @@ func TestProviderLoginFindsTheCredentialUnderABracketedRoot(t *testing.T) {
 	// tools after, not the fake alone.
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	l := &launcher{dir: dir}
-	if !l.providerLogin("demo", "codex") {
+	if !l.adder().providerLogin("demo", "codex") {
 		t.Fatal("a finished sign-in under a root holding `[` was reported as no credential")
 	}
 	if _, err := os.Stat(filepath.Join(dir, "auth", "demo", "cred.json")); err != nil {
@@ -482,7 +469,7 @@ func pipeAddAnswers(t *testing.T, answers ...string) {
 }
 
 // GH-1612: add names the ended input on the statuses the input layer uses for
-// it — a closed terminal (uiInputEnded) and SIGHUP — while Esc, q, a piped EOF
+// it — a closed terminal (ui.InputEnded) and SIGHUP — while Esc, q, a piped EOF
 // and the other signals keep their existing cancel handling.
 func TestAddInputEnded(t *testing.T) {
 	for _, c := range []struct {
@@ -493,14 +480,14 @@ func TestAddInputEnded(t *testing.T) {
 		{"answered", 0, false},
 		{"esc or pipe EOF", 1, false},
 		{"no terminal or invalid", 2, false},
-		{"closed terminal", uiInputEnded, true},
-		{"SIGHUP", sigRC(syscall.SIGHUP), true},
-		{"SIGINT", sigRC(syscall.SIGINT), false},
-		{"SIGTERM", sigRC(syscall.SIGTERM), false},
+		{"closed terminal", ui.InputEnded, true},
+		{"SIGHUP", 128 + int(syscall.SIGHUP), true},
+		{"SIGINT", 128 + int(syscall.SIGINT), false},
+		{"SIGTERM", 128 + int(syscall.SIGTERM), false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			if got := addInputEnded(c.rc); got != c.want {
-				t.Errorf("addInputEnded(%d) = %v, want %v", c.rc, got, c.want)
+			if got := ui.InputClosed(c.rc); got != c.want {
+				t.Errorf("ui.InputClosed(%d) = %v, want %v", c.rc, got, c.want)
 			}
 		})
 	}
@@ -521,7 +508,7 @@ func TestAddAskPipedEOFNamesConfigSentence(t *testing.T) {
 	shown := func(v string) string { return "shown:" + v }
 	var ok bool
 	out, _ := readerOutput(t, func() int {
-		_, ok = l.addAsk("Endpoint: ", false, shown)
+		_, ok = l.adder().addAsk("Endpoint: ", false, shown)
 		return 0
 	})
 	if ok {
@@ -610,7 +597,7 @@ func TestAddAPIKeyReportsTheSavedCredentialLocation(t *testing.T) {
 			}
 			t.Cleanup(func() { goos = oldGOOS })
 			f := newAddReceiptFixture(t, tc.security)
-			t.Cleanup(func() { util.ReleaseLive(f.l.profileDirs, name) })
+			t.Cleanup(func() { store.ReleaseLive(f.l.profileDirs, name) })
 			if err := os.WriteFile(f.l.conf("sibling"), []byte(sibling), 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -624,7 +611,7 @@ func TestAddAPIKeyReportsTheSavedCredentialLocation(t *testing.T) {
 				f.l.dir = blocked
 			}
 			pipeAddAnswers(t, answers...)
-			out, rc := readerOutput(t, func() int { return f.l.addAPIKey(name) })
+			out, rc := readerOutput(t, func() int { return f.l.adder().addAPIKey(name) })
 			if rc != tc.wantRC {
 				t.Fatalf("add rc %d, want %d; output:\n%s", rc, tc.wantRC, out)
 			}
@@ -706,7 +693,7 @@ func TestAddMoreSignInsNamesTheTranslatorInstallStep(t *testing.T) {
 	t.Setenv("NO_COLOR", "1")
 	pipeAddAnswers(t, "4")
 	l := &launcher{dir: dir, profileDirs: filepath.Join(dir, "profiles")}
-	out, rc := readerOutput(t, func() int { return l.add([]string{"demo"}) })
+	out, rc := readerOutput(t, func() int { return l.adder().add([]string{"demo"}) })
 	if rc != 1 {
 		t.Fatalf("More sign-ins rc=%d, want 1\n%s", rc, out)
 	}

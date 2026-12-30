@@ -6,6 +6,7 @@ import (
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/util/modelid"
+	"github.com/akleizor/ccmorph/util/wire"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -33,7 +34,7 @@ type Target struct {
 
 // FirstParty is whether the target is Anthropic's own API, which takes the
 // session's request as it is: only another endpoint needs it made portable.
-func (t Target) FirstParty() bool { return IsFirstPartyHost(t.Base.Hostname()) }
+func (t Target) FirstParty() bool { return netroute.IsFirstPartyHost(t.Base.Hostname()) }
 
 // ErrNoConcreteModel reports that a strict explicit pin named a bare tier word
 // with no concrete model configured on the target.
@@ -45,7 +46,7 @@ const anthropicHost = netroute.AnthropicHost
 
 var authHeaders = []string{"Authorization", "X-Api-Key", "Cookie", "Proxy-Authorization"}
 
-const oauthBeta = "oauth-2025-04-20"
+const oauthBeta = wire.OAuthBeta
 
 // setAuth puts the target's credential on h in place of the session's own.
 func (t Target) setAuth(h http.Header) {
@@ -227,7 +228,7 @@ func filterMessageBlocksPrefix(p *ordjson.Obj, limit int, assistantOnly bool, dr
 		}
 		changed = true
 		if len(kept) == 0 {
-			kept = []any{placeholderBlock()}
+			kept = []any{shim.PlaceholderTextBlock()}
 		}
 		msg.Set("content", kept)
 	}
@@ -242,7 +243,7 @@ func dropCacheScope(node any) bool {
 			changed = dropCacheScope(item) || changed
 		}
 	case *ordjson.Obj:
-		if cc := child(n, "cache_control"); cc != nil && del(cc, "scope") {
+		if cc := child(n, "cache_control"); cc != nil && cc.Delete("scope") {
 			changed = true
 		}
 		if c, ok := field(n, "content").([]any); ok {

@@ -209,7 +209,7 @@ def test_every_spawned_process_is_bounded_by_the_shared_bound():
 
 # The launch's reach probe states a measured second it is free to cap: the
 # sentence is counted from the call and clamped to the bound the launch
-# promised plus curl's one-second reap grace (util/reach.go, #891), so a
+# promised plus curl's one-second reap grace (cli/ops/reach.go, #891), so a
 # saturated scheduler legitimately changes the number. A test that pins one
 # literal second therefore asserts the scheduler's mood, not the product; #943
 # found the #260 twin doing exactly that. Doctor's own rows are exempt: their

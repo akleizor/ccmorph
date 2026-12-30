@@ -13,7 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/cli/ops"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 func testLauncher(t *testing.T) *launcher {
@@ -22,8 +23,7 @@ func testLauncher(t *testing.T) *launcher {
 	return &launcher{
 		dir:         dir,
 		profileDirs: filepath.Join(dir, "profiles"),
-		confReads:   map[string]*confMemo{},
-		storeReads:  map[string]*storeMemo{},
+		cache:       cacheState{confReads: map[string]*confMemo{}, storeReads: map[string]*storeMemo{}},
 	}
 }
 
@@ -81,9 +81,9 @@ func prepareHookSleepCmd() string {
 }
 
 func blockingPrepareHook(shellPID, childPID, started string) string {
-	return prepareHookSleepCmd() + " & echo $! > " + shellQuote(childPID) +
-		"; echo $$ > " + shellQuote(shellPID) +
-		"; touch " + shellQuote(started) + "; wait"
+	return prepareHookSleepCmd() + " & echo $! > " + paths.ShellSingleQuote(childPID) +
+		"; echo $$ > " + paths.ShellSingleQuote(shellPID) +
+		"; touch " + paths.ShellSingleQuote(started) + "; wait"
 }
 
 // prepareDeadlineArm records when the test-armed prepare deadline started
@@ -109,8 +109,11 @@ func withPrepareDeadlineAfterStart(t *testing.T, started string) *prepareDeadlin
 	t.Helper()
 	orig := prepareContext
 	arm := &prepareDeadlineArm{}
-	prepareContext = func(timeout time.Duration) (context.Context, context.CancelCauseFunc) {
-		ctx, cancel := context.WithCancelCause(context.Background())
+	prepareContext = func(parent context.Context, timeout time.Duration) (context.Context, context.CancelCauseFunc) {
+		if parent == nil {
+			parent = context.Background()
+		}
+		ctx, cancel := context.WithCancelCause(parent)
 		go func() {
 			ticker := time.NewTicker(5 * time.Millisecond)
 			defer ticker.Stop()
@@ -226,7 +229,7 @@ func TestPrepareCmdTimeoutRefusesActivationAndLaunch(t *testing.T) {
 
 		arm := withPrepareDeadlineAfterStart(t, started)
 		stdout, stderr, rc := capturePrepareOutput(t, func() int {
-			return l.use([]string{"stuck"})
+			return l.verbs().use([]string{"stuck"})
 		})
 		elapsed, armed := arm.since()
 		if !armed {
@@ -281,7 +284,7 @@ func TestPrepareCmdTimeoutRefusesActivationAndLaunch(t *testing.T) {
 
 		bin := t.TempDir()
 		claudeLog := filepath.Join(bin, "claude.called")
-		claudeStub := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + shellQuote(claudeLog) + "\nexit 0\n"
+		claudeStub := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + paths.ShellSingleQuote(claudeLog) + "\nexit 0\n"
 		if err := os.WriteFile(filepath.Join(bin, "claude"), []byte(claudeStub), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -289,9 +292,9 @@ func TestPrepareCmdTimeoutRefusesActivationAndLaunch(t *testing.T) {
 
 		asked := 0
 		savedReach := reachListing
-		reachListing = func(base, key, via string, strip []string, progress func()) util.Reach {
+		reachListing = func(ctx context.Context, base, key, via string, strip []string, progress func()) ops.Reach {
 			asked++
-			return util.Reach{Why: "no answer", Waited: true}
+			return ops.Reach{Why: "no answer", Waited: true}
 		}
 		t.Cleanup(func() { reachListing = savedReach })
 
@@ -382,7 +385,7 @@ func TestPrepareTimeoutDeadlineStartsAfterHookStarted(t *testing.T) {
 
 	arm := withPrepareDeadlineAfterStart(t, started)
 	_, stderr, rc := capturePrepareOutput(t, func() int {
-		return l.use([]string{"stuck"})
+		return l.verbs().use([]string{"stuck"})
 	})
 	elapsed, armed := arm.since()
 	if !armed {
@@ -408,7 +411,7 @@ func TestPrepareTimeoutDeadlineStartsAfterHookStarted(t *testing.T) {
 func TestPrepareCmdKeepsStdoutCleanAndSuccessStillWorks(t *testing.T) {
 	l := testLauncher(t)
 	marker := filepath.Join(l.dir, "ran")
-	hook := "echo hook-noise; printf '%s' \"$CCMORPH_PROFILE\" > " + shellQuote(marker)
+	hook := "echo hook-noise; printf '%s' \"$CCMORPH_PROFILE\" > " + paths.ShellSingleQuote(marker)
 	conf := strings.Join([]string{
 		"type=sub",
 		"email=a",
@@ -420,7 +423,7 @@ func TestPrepareCmdKeepsStdoutCleanAndSuccessStillWorks(t *testing.T) {
 	}
 
 	stdout, stderr, rc := capturePrepareOutput(t, func() int {
-		return l.use([]string{"local"})
+		return l.verbs().use([]string{"local"})
 	})
 	if rc != 0 {
 		t.Fatalf("use returned %d, want 0; stderr:\n%s", rc, stderr)
@@ -441,7 +444,7 @@ func TestPrepareCmdKeepsStdoutCleanAndSuccessStillWorks(t *testing.T) {
 	var plan *launchPlan
 	stdout, stderr, rc = capturePrepareOutput(t, func() int {
 		var gotRC int
-		plan, gotRC = l.resolveLaunch("local", false, false, nil)
+		plan, gotRC = l.controller().resolveLaunch("local", false, false, nil)
 		return gotRC
 	})
 	if rc != 0 || plan == nil {
@@ -470,7 +473,7 @@ func TestUseRunsPrepareCmdWithProfileEnvAndAbortsOnFailure(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(l.dir, "local.conf"), []byte(conf), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if rc := l.use([]string{"local"}); rc != 0 {
+	if rc := l.verbs().use([]string{"local"}); rc != 0 {
 		t.Fatalf("use returned %d, want 0", rc)
 	}
 	got, err := os.ReadFile(marker)
@@ -491,7 +494,7 @@ func TestUseRunsPrepareCmdWithProfileEnvAndAbortsOnFailure(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(l.dir, "broken.conf"), []byte(failConf), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if rc := l.use([]string{"broken"}); rc == 0 {
+	if rc := l.verbs().use([]string{"broken"}); rc == 0 {
 		t.Fatal("use succeeded despite failing prepare_cmd")
 	}
 	// Failing prepare_cmd must not overwrite the previously active profile.
@@ -513,13 +516,13 @@ func TestResolveLaunchSkipsPrepareCmdWhenNoSessionOpens(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(l.dir, "local.conf"), []byte(conf), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, rc := l.resolveLaunch("local", false, false, []string{"--version"}); rc != 0 {
+	if _, rc := l.controller().resolveLaunch("local", false, false, []string{"--version"}); rc != 0 {
 		t.Fatalf("resolveLaunch(--version) returned %d, want 0", rc)
 	}
 	if _, err := os.Stat(marker); err == nil {
 		t.Fatal("prepare_cmd ran for --version (no session opened)")
 	}
-	if plan, rc := l.resolveLaunch("local", false, false, nil); plan == nil || rc != 0 {
+	if plan, rc := l.controller().resolveLaunch("local", false, false, nil); plan == nil || rc != 0 {
 		t.Fatalf("resolveLaunch(session) returned plan=%v rc=%d", plan, rc)
 	}
 	if _, err := os.Stat(marker); err != nil {

@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -27,6 +28,8 @@ type listingTransport struct {
 	gets  int
 	calls []string
 }
+
+var classifyFallback error // legacy classification tests share the fallback seam
 
 func (l *listingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	l.mu.Lock()
@@ -243,4 +246,23 @@ func TestClassifyDeduplicatesDuplicateListingModels(t *testing.T) {
 	if probes["m-dup"] == 0 || probes["m-dup"] != probes["m-one"] {
 		t.Fatalf("probe counts = %v, want m-dup probed once like m-one", probes)
 	}
+}
+
+// classify returns every model's row with the real probes, hitting the ones
+// never seen on this endpoint. A selected-model launch takes the cached fast
+// path before touching inventory or the lock. The whole load-probe-write is
+// serialized on a per-cache lock, which is an optimisation and never a
+// precondition: if it cannot be opened the work is done unlocked, because
+// losing the launch costs the session. classifyWith is the same pass on a
+// prober whose probes a test has stood in for.
+func classify(base, key, cache, required string, auto bool) ([]Row, error) {
+	return classifyCtx(context.Background(), base, key, cache, required, auto)
+}
+
+func classifyCtx(ctx context.Context, base, key, cache, required string, auto bool) ([]Row, error) {
+	return classifyContext(ctx, base, key, cache, required, auto, nil, &classifyFallback)
+}
+
+func (p *prober) classifyWith(ctx context.Context, base, key, cache, required string, auto bool) ([]Row, error) {
+	return p.classifyContext(ctx, base, key, cache, required, auto, nil, &classifyFallback)
 }

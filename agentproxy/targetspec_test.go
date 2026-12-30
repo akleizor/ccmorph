@@ -91,14 +91,11 @@ func TestWindowMarkedAndUppercaseTierPins(t *testing.T) {
 		}
 	})
 
-	t.Run("pinnedModel and HasTier keys", func(t *testing.T) {
+	t.Run("normalized tier keys", func(t *testing.T) {
 		tiers := map[string]string{"opus": "claude-opus-5-1[1m]"}
 		for _, in := range []string{"opus", "opus[1m]", "OPUS", "Opus[1m]"} {
 			if got := pinnedModel(in, tiers); got != "claude-opus-5-1" {
 				t.Errorf("pinnedModel(%q) = %q, want claude-opus-5-1", in, got)
-			}
-			if !gw.HasTier(in) {
-				t.Errorf("HasTier(%q) = false, want true with Tiers[opus] configured", in)
 			}
 		}
 		if got := gw.tier("OPUS"); got != "gpt-6-astra" {
@@ -114,9 +111,6 @@ func TestWindowMarkedAndUppercaseTierPins(t *testing.T) {
 			}
 			if got, err := spec.AdapterModel(Pick{Model: in, Strict: true}); err != nil || got != strings.TrimSuffix(in, "[1m]") {
 				t.Errorf("AdapterModel(%q) = %q, %v; want the literal id case-preserved", in, got, err)
-			}
-			if spec.HasTier(in) {
-				t.Errorf("HasTier(%q) = true for an unconfigured literal id", in)
 			}
 		}
 		if got := pinnedModel("Qwen3.8-Max", map[string]string{"Qwen3.8-Max": "q"}); got != "q" {
@@ -141,9 +135,6 @@ func TestModelMapExactIDOverrideKeepsPrecedence(t *testing.T) {
 			if got, err := up.resolveExplicit(Pick{Model: pin, Strict: true}, "claude-opus-5-5", true); err != nil || got != "gpt-y" {
 				t.Errorf("edge strict %q = %q, %v; want gpt-y", pin, got, err)
 			}
-			if !up.HasTier(pin) {
-				t.Errorf("HasTier(%q) = false with ModelMap[\"OPUS\"] configured", pin)
-			}
 		}
 	})
 
@@ -153,17 +144,12 @@ func TestModelMapExactIDOverrideKeepsPrecedence(t *testing.T) {
 			if got := both.explicitModel(Pick{Model: pin}, "", true); got != "gpt-y" {
 				t.Errorf("edge auto %q = %q, want the model_map override gpt-y to win over the tier's gpt-t", pin, got)
 			}
-			if !both.HasTier(pin) {
-				t.Errorf("HasTier(%q) = false with both maps configured", pin)
-			}
 		}
 	})
 
 	t.Run("alias spellings and literal controls", func(t *testing.T) {
 		// The normalized word also reaches the exact map when nothing matched
-		// as written: an alias pin finds a lowercase map entry too, and HasTier
-		// asks it the same two ways so the hook's configuration check agrees
-		// with what the edge resolves.
+		// as written: an alias pin finds a lowercase map entry too.
 		lower := TargetSpec{ModelMap: map[string]string{"opus": "gpt-n"}}
 		for _, pin := range []string{"opus", "OPUS", "opus[1m]", "OPUS[1m]"} {
 			if got := lower.explicitModel(Pick{Model: pin}, "claude-opus-5-5", true); got != "gpt-n" {
@@ -172,17 +158,14 @@ func TestModelMapExactIDOverrideKeepsPrecedence(t *testing.T) {
 			if got, err := lower.resolveExplicit(Pick{Model: pin, Strict: true}, "claude-opus-5-5", true); err != nil || got != "gpt-n" {
 				t.Errorf("strict %q on a lowercase map key = %q, %v; want gpt-n", pin, got, err)
 			}
-			if !lower.HasTier(pin) {
-				t.Errorf("HasTier(%q) = false with ModelMap[\"opus\"] configured; resolution and the hook must agree", pin)
-			}
 		}
 		// A literal (non-tier-word) exact key keeps its case in both directions.
 		lit := TargetSpec{ModelMap: map[string]string{"Qwen3.8-Max": "gpt-q"}}
 		if got := lit.explicitModel(Pick{Model: "Qwen3.8-Max"}, "", true); got != "gpt-q" {
 			t.Errorf("literal exact key = %q, want gpt-q", got)
 		}
-		if lit.HasTier("qwen3.8-max") {
-			t.Error("HasTier lowercased a literal exact key: the map lookup must keep its case")
+		if got, err := lit.resolveExplicit(Pick{Model: "qwen3.8-max", Strict: true}, "", true); err != nil || got != "qwen3.8-max" {
+			t.Errorf("literal with different case = %q, %v; want unchanged qwen3.8-max", got, err)
 		}
 	})
 }

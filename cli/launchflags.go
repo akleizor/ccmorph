@@ -5,25 +5,22 @@ import (
 	"strings"
 )
 
-// launchFlags is what the launch needs from Claude Code's own argv: model (an
-// explicit --model), UserModel, SkipModel, AskMissingModel, Resume, Interactive,
-// Relay (permission/isolation flags forwarded across hops), Effort (an explicit
-// --effort, UserEffort its bare presence), UserPermission (caller explicitly
-// passed --dangerously-skip-permissions, --permission-mode, or --restricted),
-// Minimal (caller explicitly passed --bare or --safe-mode), UserAutoCompact
-// (caller explicitly passed --autocompact), Background (caller explicitly
-// passed --bg or --background), FallbackModels (comma-separated entries from
-// --fallback-model), Resuming (any spelling that resumes a conversation instead
-// of starting one) and Drop (the 1-based indexes of `--model -i` pairs to
-// remove, highest first).
+// launchFlags records the person's explicit options and the launch behavior
+// inferred from Claude Code's argv. Relay carries permission and isolation
+// flags across profile hops.
 type launchFlags struct {
-	Model, Resume, Effort                              string
-	UserModel, SkipModel, AskMissingModel, Interactive bool
-	UserEffort, UserPermission, Resuming               bool
-	Minimal, UserAutoCompact, Background               bool
-	FallbackModels                                     []string
-	Relay                                              []string
-	Drop                                               []int
+	model                                             launchModelFlags
+	Resume                                            string
+	Interactive, UserEffort, UserPermission, Resuming bool
+	Minimal, UserAutoCompact, Background              bool
+	Relay                                             []string
+}
+
+type launchModelFlags struct {
+	ID                         string
+	Explicit, Skip, AskMissing bool
+	Fallbacks                  []string
+	Drop                       []int // 1-based indexes of --model -i pairs to drop, highest first
 }
 
 // launchStep is one step of the launch flag grammar: the spelling the launch
@@ -50,39 +47,44 @@ func stepLaunch(argv []string, arity map[string]string, at int) launchStep {
 	if hasNext {
 		next = argv[at+1]
 	}
-	switch {
-	case a == "--":
-		return launchStep{opt: "--", wide: 1}
-	case a == "--model" || a == "--effort" || a == "--permission-mode" || a == "--autocompact" || a == "--fallback-model":
+	if embedded, ok := embeddedLaunchStep(a); ok {
+		return embedded
+	}
+	switch a {
+	case "--model", "--effort", "--permission-mode", "--autocompact", "--fallback-model":
 		// #356: the value is the person's own decision, so anything that is
 		// neither empty nor the separator is the value, flag-shaped or not.
 		if hasNext && next != "" && next != "--" {
 			return launchStep{opt: a, value: next, wide: 2}
 		}
 		return launchStep{opt: a, wide: 1}
-	case strings.HasPrefix(a, "--model=") || strings.HasPrefix(a, "--effort=") || strings.HasPrefix(a, "--permission-mode=") ||
-		strings.HasPrefix(a, "--autocompact=") || strings.HasPrefix(a, "--fallback-model=") ||
-		strings.HasPrefix(a, "--resume=") || strings.HasPrefix(a, "--from-pr=") || strings.HasPrefix(a, "--print="):
-		opt, value, _ := strings.Cut(a, "=")
-		return launchStep{opt: opt, value: value, inside: true, wide: 1}
-	case a == "-r" || a == "--resume":
+	case "-r", "--resume":
 		// An optional value never takes a flag-shaped token.
 		if hasNext && next != "" && !strings.HasPrefix(next, "-") {
 			return launchStep{opt: a, value: next, wide: 2}
 		}
 		return launchStep{opt: a, wide: 1}
-	case a == "--dangerously-skip-permissions" || a == "--allow-dangerously-skip-permissions" ||
-		a == "--restricted" || a == "--bare" || a == "--safe-mode" ||
-		a == "-c" || a == "--continue" || a == "--from-pr" ||
-		a == "-p" || a == "--print" || a == "-h" || a == "--help" || a == "-v" || a == "--version" ||
-		a == "--bg" || a == "--background":
+	case "--", "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions",
+		"--restricted", "--bare", "--safe-mode", "-c", "--continue", "--from-pr",
+		"-p", "--print", "-h", "--help", "-v", "--version", "--bg", "--background":
 		return launchStep{opt: a, wide: 1}
-	case len(a) > 1 && a[0] == '-':
-		if optionStep(arity, a, next, hasNext) == 2 {
-			return launchStep{wide: 2}
-		}
+	}
+	if len(a) > 1 && a[0] == '-' && optionStep(arity, a, next, hasNext) == 2 {
+		return launchStep{wide: 2}
 	}
 	return launchStep{wide: 1}
+}
+
+func embeddedLaunchStep(arg string) (launchStep, bool) {
+	opt, value, found := strings.Cut(arg, "=")
+	if found {
+		switch opt {
+		case "--model", "--effort", "--permission-mode", "--autocompact", "--fallback-model",
+			"--resume", "--from-pr", "--print":
+			return launchStep{opt: opt, value: value, inside: true, wide: 1}, true
+		}
+	}
+	return launchStep{}, false
 }
 
 // parseLaunchFlags reads argv with the launch flag grammar (stepLaunch): the
@@ -90,19 +92,19 @@ func stepLaunch(argv []string, arity map[string]string, at int) launchStep {
 // steps over the value it owns, so a value that looks like a flag
 // (`--system-prompt --continue`) is never read as one (#334).
 func parseLaunchFlags(routed bool, argv []string, arity map[string]string) (launchFlags, error) {
-	f := launchFlags{AskMissingModel: true}
+	f := launchFlags{model: launchModelFlags{AskMissing: true}}
 	var drop []int
 	for i := 0; i < len(argv); i++ {
 		s := stepLaunch(argv, arity, i)
-		switch {
-		case s.opt == "--":
-			f.AskMissingModel = false
+		switch s.opt {
+		case "--":
+			f.model.AskMissing = false
 			i = len(argv)
-		case s.opt == "--model":
+		case "--model":
 			// The = spelling carries its value inside the token, empty or not;
 			// the bare spelling has none to carry.
 			if s.inside {
-				f.Model = s.value
+				f.model.ID = s.value
 			}
 			if s.value == "" {
 				return f, errors.New("--model requires a value")
@@ -114,69 +116,89 @@ func parseLaunchFlags(routed bool, argv []string, arity map[string]string) (laun
 				drop = append(drop, i+1)
 				break
 			}
-			f.Model, f.UserModel, f.SkipModel = s.value, true, true
-		case s.opt == "--effort":
-			// #356: an effort the person typed decides over any saved default.
-			// A bare --effort stays on the argv for Claude Code to judge — its
-			// levels are its enum, not ccmorph's to validate here.
-			f.UserEffort = true
-			if s.value != "" || s.inside {
-				f.Effort = s.value
-			}
-		case s.opt == "--dangerously-skip-permissions" || s.opt == "--restricted":
-			// Process launch state Claude Code does not restore from a resumed transcript;
-			// --restricted refuses bypassPermissions so resume must never inject one.
-			f.UserPermission = true
-			f.Relay = append(f.Relay, s.opt)
-		case s.opt == "--allow-dangerously-skip-permissions":
-			f.Relay = append(f.Relay, s.opt)
-		case s.opt == "--permission-mode":
-			f.UserPermission = true
-			if s.inside {
-				f.Relay = append(f.Relay, s.opt+"="+s.value)
-			} else if s.value != "" {
-				f.Relay = append(f.Relay, s.opt, s.value)
-			}
-		case s.opt == "--bare" || s.opt == "--safe-mode":
-			f.Minimal = true
-		case s.opt == "--autocompact":
-			f.UserAutoCompact = true
-		case s.opt == "--fallback-model":
-			for _, part := range strings.Split(s.value, ",") {
-				if m := strings.TrimSpace(part); m != "" {
-					f.FallbackModels = append(f.FallbackModels, m)
-				}
-			}
-		case s.opt == "-r" || s.opt == "--resume":
-			f.AskMissingModel, f.Resuming = false, true
-			// The = spelling carries its value inside the token, empty or not:
-			// the last selector wins, so a final --resume= clears the session
-			// named before it (a routed launch reads Resume to pick its model).
-			if s.value != "" || s.inside {
-				f.Resume = s.value
-			}
-			// Claude Code cannot restore a routed model on resume, so a routed
-			// profile keeps forcing it.
-			f.SkipModel = f.SkipModel || !routed
-		case s.opt == "-c" || s.opt == "--continue" || (s.opt == "--from-pr" && !s.inside):
-			f.AskMissingModel, f.Resuming = false, true
-			f.SkipModel = f.SkipModel || !routed
-		case s.opt == "--from-pr":
-			// Its = spelling marks the launch resuming without forcing the
-			// model (pinned by TestLaunchFlags).
-			f.AskMissingModel, f.Resuming = false, true
-		case s.opt == "--bg" || s.opt == "--background":
-			f.AskMissingModel, f.Background = false, true
-		case s.opt == "-p" || s.opt == "--print" || s.opt == "-h" || s.opt == "--help" ||
-			s.opt == "-v" || s.opt == "--version":
-			f.AskMissingModel = false
+			f.model.ID, f.model.Explicit, f.model.Skip = s.value, true, true
+		default:
+			f.applyLaunchOption(s, routed)
 		}
 		i += s.wide - 1
 	}
 	for j := len(drop) - 1; j >= 0; j-- {
-		f.Drop = append(f.Drop, drop[j])
+		f.model.Drop = append(f.model.Drop, drop[j])
 	}
 	return f, nil
+}
+
+func (f *launchFlags) applyLaunchOption(s launchStep, routed bool) {
+	switch s.opt {
+	case "--effort":
+		// #356: an effort the person typed decides over any saved default.
+		// A bare --effort stays on the argv for Claude Code to judge — its
+		// levels are its enum, not ccmorph's to validate here.
+		f.UserEffort = true
+	case "--dangerously-skip-permissions", "--restricted", "--allow-dangerously-skip-permissions", "--permission-mode":
+		f.relayPermission(s)
+	case "--bare", "--safe-mode":
+		f.Minimal = true
+	case "--autocompact":
+		f.UserAutoCompact = true
+	case "--fallback-model":
+		f.model.Fallbacks = appendFallbackModels(f.model.Fallbacks, s.value)
+	case "-r", "--resume", "-c", "--continue", "--from-pr":
+		applyResumeOption(f, s, routed)
+	case "--bg", "--background":
+		f.model.AskMissing, f.Background = false, true
+	case "-p", "--print", "-h", "--help", "-v", "--version":
+		f.model.AskMissing = false
+	}
+}
+
+func appendFallbackModels(dst []string, raw string) []string {
+	for _, part := range strings.Split(raw, ",") {
+		if m := strings.TrimSpace(part); m != "" {
+			dst = append(dst, m)
+		}
+	}
+	return dst
+}
+
+func applyResumeOption(f *launchFlags, s launchStep, routed bool) {
+	f.model.AskMissing, f.Resuming = false, true
+	if s.opt == "-r" || s.opt == "--resume" {
+		// The = spelling carries its value inside the token, empty or not:
+		// the last selector wins, so a final --resume= clears the session
+		// named before it (a routed launch reads Resume to pick its model).
+		if s.value != "" || s.inside {
+			f.Resume = s.value
+		}
+		// Claude Code cannot restore a routed model on resume, so a routed
+		// profile keeps forcing it.
+		f.model.Skip = f.model.Skip || !routed
+		return
+	}
+	// The = spelling of --from-pr marks the launch resuming without
+	// forcing the model (pinned by TestLaunchFlags).
+	if !s.inside {
+		f.model.Skip = f.model.Skip || !routed
+	}
+}
+
+func (f *launchFlags) relayPermission(s launchStep) {
+	switch s.opt {
+	case "--dangerously-skip-permissions", "--restricted":
+		// Process launch state Claude Code does not restore from a resumed transcript;
+		// --restricted refuses bypassPermissions so resume must never inject one.
+		f.UserPermission = true
+		f.Relay = append(f.Relay, s.opt)
+	case "--allow-dangerously-skip-permissions":
+		f.Relay = append(f.Relay, s.opt)
+	case "--permission-mode":
+		f.UserPermission = true
+		if s.inside {
+			f.Relay = append(f.Relay, s.opt+"="+s.value)
+		} else if s.value != "" {
+			f.Relay = append(f.Relay, s.opt, s.value)
+		}
+	}
 }
 
 // needsClaudeArity reports whether argv contains any option outside

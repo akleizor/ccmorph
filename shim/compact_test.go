@@ -2,6 +2,7 @@ package shim
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -315,20 +316,30 @@ func TestCompactUsageFailedVerificationRetainsFolder(t *testing.T) {
 				}
 			}
 			seedCompactRow(t, base, "2026-11-14", "b.json", `{"response_id":"b","turn_id":"u","usage":{"cost":2}}`, 20)
-			old := compactPublished
-			compactPublished = func(path string) {
-				if err := os.WriteFile(path, []byte("corrupt\n"), 0o600); err != nil {
-					t.Fatal(err)
-				}
+			dir := filepath.Join(base, "2026-11-14")
+			archive := dir + ".jsonl"
+			previous, err := paths.ReadUsageArchiveUncached(archive)
+			if err != nil {
+				t.Fatal(err)
 			}
-			t.Cleanup(func() { compactPublished = old })
-			if _, err := CompactUsage(base, compactNow, 1); err == nil {
+			folder, err := readUsageFolder(dir, CompactBudget{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rows, _, _ := mergeDayRows(previous, folder)
+			if err := writeUsageArchiveWithPrevious(archive, rows, previous); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(archive, []byte("corrupt\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := verifyCompactedDay(archive, rows, previous); err == nil {
 				t.Fatal("corruption passed verification")
 			}
 			if _, err := os.Stat(filepath.Join(base, "2026-11-14", "b.json")); err != nil {
 				t.Fatal("source removed", err)
 			}
-			rows, err := paths.ReadUsageArchive(filepath.Join(base, "2026-11-14.jsonl"))
+			rows, err = paths.ReadUsageArchiveUncached(archive)
 			if err != nil || (existing && (len(rows) != 1 || rows[0].Name != "a.json")) || (!existing && rows != nil) {
 				t.Fatalf("rollback %v %v", rows, err)
 			}
@@ -398,10 +409,11 @@ func TestCompactUsageLockAndLateWriter(t *testing.T) {
 	if err := u.write(r); err != nil {
 		t.Fatal(err)
 	}
-	lock, err := paths.UsageStoreLockWithin(base, false, 10*time.Second)
+	lock, err := paths.UsageStoreLockWithin(base, true, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { lock.Close() })
 	if n, err := CompactUsage(base, time.Now(), 1); err != nil || n != 0 {
 		t.Fatalf("lock ignored: %d %v", n, err)
 	}
@@ -516,10 +528,10 @@ func TestTranscriptRecordIgnoresForeignArchiveDamage(t *testing.T) {
 	t.Cleanup(func() { os.Chmod(archive, 0o600) })
 	path := writeTranscript(t, transcriptLine("u1", "resp_new", "claude-opus-5-5", stamp,
 		`{"input_tokens":10,"output_tokens":25}`))
-	if n := RecordTranscript("sub", "", path); n != 1 {
+	if n := recordTranscript(context.Background(), "sub", "", path); n != 1 {
 		t.Fatalf("a foreign unreadable archive pinned the transcript cursor: %d rows", n)
 	}
-	if n := RecordTranscript("sub", "", path); n != 0 {
+	if n := recordTranscript(context.Background(), "sub", "", path); n != 0 {
 		t.Fatalf("second pass reread a passed response: %d rows", n)
 	}
 }
@@ -793,13 +805,18 @@ func TestCompactUsageWithinStopsAtItsDeadline(t *testing.T) {
 		base := stateHome(t)
 		seedCompactRow(t, base, "2026-11-14", "a.json", `{"response_id":"a","turn_id":"t"}`, 10)
 		seedCompactRow(t, base, "2026-11-14", "b.json", `{"response_id":"b","turn_id":"u"}`, 10)
-		deadline := time.Now().Add(time.Second)
-		old := compactPublished
-		compactPublished = func(string) { time.Sleep(time.Until(deadline) + 10*time.Millisecond) }
-		t.Cleanup(func() { compactPublished = old })
-		n, err := CompactUsageWithin(base, compactNow, 0, CompactBudget{Deadline: deadline})
-		if err != nil || n != 1 {
-			t.Fatalf("%d %v", n, err)
+		dir := filepath.Join(base, "2026-11-14")
+		archive := dir + ".jsonl"
+		rows, err := readUsageFolder(dir, CompactBudget{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := publishCompactedDay(archive, rows, nil); err != nil {
+			t.Fatal(err)
+		}
+		budget := CompactBudget{Deadline: time.Now().Add(-time.Second)}
+		if changed, err := finishCompactedDay(dir, budget, rows, rows, nil, true); err != nil || !changed {
+			t.Fatalf("finish after deadline: changed=%t err=%v", changed, err)
 		}
 		if entries, err := os.ReadDir(filepath.Join(base, "2026-11-14")); err != nil || len(entries) != 2 {
 			t.Fatalf("removed a row after the deadline: %v %v", entries, err)
@@ -807,7 +824,6 @@ func TestCompactUsageWithinStopsAtItsDeadline(t *testing.T) {
 		if rows, err := paths.ReadUsageArchive(filepath.Join(base, "2026-11-14.jsonl")); err != nil || len(rows) != 2 {
 			t.Fatalf("the verified publication was lost: %v %v", rows, err)
 		}
-		compactPublished = old
 		if n, err := CompactUsage(base, compactNow, 0); err != nil || n != 1 {
 			t.Fatalf("the next pass did not finish the day: %d %v", n, err)
 		}
@@ -976,9 +992,6 @@ func TestCompactUsageBackgroundSingletonAndCooldown(t *testing.T) {
 // Background compaction must not pin historical day archives into the
 // process-global archive memo of a long-lived daemon.
 func TestCompactUsageDoesNotPinArchiveInGlobalMemo(t *testing.T) {
-	oldSettle := paths.ArchiveSettle
-	paths.ArchiveSettle = 0
-	t.Cleanup(func() { paths.ArchiveSettle = oldSettle })
 
 	base := stateHome(t)
 	seedCompactRow(t, base, "2026-11-14", "a.json", `{"response_id":"a","turn_id":"t","usage":{"cost":1}}`, 10)
@@ -988,15 +1001,37 @@ func TestCompactUsageDoesNotPinArchiveInGlobalMemo(t *testing.T) {
 	// A subsequent cached read must still hit disk (1 load), proving
 	// CompactUsage did not leave 2026-11-14 pinned in archiveMemos.
 	var loads int
-	oldLoaded := paths.UsageArchiveLoaded
-	paths.UsageArchiveLoaded = func(string) { loads++ }
-	t.Cleanup(func() { paths.UsageArchiveLoaded = oldLoaded })
-
-	rows, err := paths.ReadUsageArchive(filepath.Join(base, "2026-11-14.jsonl"))
+	rows, err := paths.ReadUsageArchiveObservedAfter(filepath.Join(base, "2026-11-14.jsonl"), func(string) { loads++ }, 0)
 	if err != nil || len(rows) != 1 {
 		t.Fatalf("ReadUsageArchive: rows=%d err=%v", len(rows), err)
 	}
 	if loads != 1 {
 		t.Fatalf("post-compaction ReadUsageArchive loads = %d, want 1 (compaction must not populate memo)", loads)
+	}
+}
+
+func TestCompactUsageRefusesInvalidStoreLock(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		makeLock func(string) error
+	}{
+		{"FIFO", func(path string) error { return syscall.Mkfifo(path, 0o600) }},
+		{"directory", func(path string) error { return os.Mkdir(path, 0o700) }},
+		{"mode 000", func(path string) error { return os.WriteFile(path, nil, 0) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "mode 000" && os.Geteuid() == 0 {
+				t.Skip("root can open mode-000 files")
+			}
+			base := t.TempDir()
+			seedCompactRow(t, base, "2026-11-14", "a.json", `{"response_id":"a","turn_id":"t"}`, 10)
+			lock := filepath.Join(base, ".move.lock")
+			if err := tc.makeLock(lock); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := CompactUsage(base, compactNow, 1); n != 0 || err == nil || !strings.Contains(err.Error(), lock) {
+				t.Fatalf("CompactUsage = (%d, %v), want no compaction and an error naming %s", n, err, lock)
+			}
+		})
 	}
 }

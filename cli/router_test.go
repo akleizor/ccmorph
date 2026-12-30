@@ -14,18 +14,19 @@ func TestTheRouterPluginLoadsOnlyWhileTheRouterIsOn(t *testing.T) {
 	t.Setenv("CLAUDE_CODE_PLUGIN_DIRS", "")
 	t.Setenv(router.WorkerEnv, "")
 	lib := "/opt/ccmorph/lib"
+	l := runtimeEnv{dir: os.Getenv("CCMORPH_STATE_DIR"), libDir: lib}
 	own := filepath.Join("/opt/ccmorph/share", "claude-plugin")
-	if got := pluginDirs(lib); got != own {
+	if got := l.pluginDirs(); got != own {
 		t.Fatalf("off by default: got %q", got)
 	}
 	if err := router.SetEnabled(true); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := pluginDirs(lib), own+":"+filepath.Join("/opt/ccmorph/share", "claude-plugin-router"); got != want {
+	if got, want := l.pluginDirs(), own+":"+filepath.Join("/opt/ccmorph/share", "claude-plugin-router"); got != want {
 		t.Fatalf("on: got %q, want %q", got, want)
 	}
 	t.Setenv(router.WorkerEnv, "1")
-	if got := pluginDirs(lib); got != own {
+	if got := l.pluginDirs(); got != own {
 		t.Fatalf("a delegated worker must not load the router: got %q", got)
 	}
 	if err := router.SetEnabled(false); err != nil {
@@ -36,7 +37,7 @@ func TestTheRouterPluginLoadsOnlyWhileTheRouterIsOn(t *testing.T) {
 	}
 	t.Setenv(router.WorkerEnv, "")
 	t.Setenv("CLAUDE_CODE_PLUGIN_DIRS", "/x:"+own)
-	if got := pluginDirs(lib); got != "/x:"+own {
+	if got := l.pluginDirs(); got != "/x:"+own {
 		t.Fatalf("an inherited own entry must not repeat: got %q", got)
 	}
 }
@@ -78,7 +79,8 @@ func TestRouterHelpIsAnsweredBeforeTheRouterActs(t *testing.T) {
 				if !enabled && !os.IsNotExist(err) {
 					t.Fatalf("help created router.json: %q, %v", after, err)
 				}
-				if string(after) != string(before) || router.Enabled() != enabled {
+				on, loadErr := router.Enabled(os.Getenv("CCMORPH_STATE_DIR"))
+				if string(after) != string(before) || loadErr != nil || on != enabled {
 					t.Fatalf("changed: %q -> %q", before, after)
 				}
 			})

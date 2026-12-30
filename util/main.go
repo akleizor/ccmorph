@@ -1,73 +1,40 @@
-// Package util holds the small shell-facing helpers behind `ccmorph-core util <verb>`:
-// the JSON, context-window and process readers the zsh library used to run through
-// python3. Each verb keeps the stdout, stderr and exit status its python program had.
+// Package util holds the small shared runtime helpers behind `ccmorph-core util <verb>`,
+// process tables, daemon locks, and transcript tail reads.
 package util
 
 import (
 	"fmt"
-	"github.com/akleizor/ccmorph/ctxwindow"
 	"io"
-	"os"
-
-	"github.com/akleizor/ccmorph/ordjson"
 )
 
-type verb func(args []string, in io.Reader, out, errw io.Writer) int
+// Verb is one `ccmorph-core util <verb>` handler.
+type Verb = func(args []string, in io.Reader, out, errw io.Writer) int
 
-var verbs = map[string]verb{
-	"bridge-start":   bridgeStart,
-	"route-hold":     routeHold,
-	"claude-session": claudeSession,
+var verbs = map[string]Verb{
+	"route-hold": routeHold,
 }
 
-// Register adds verbs this package cannot reach itself. `util` sits above
-// `profile`, `ctxwindow` and `settingscompose` and below `agentproxy`, which
-// imports it, so a rule agentproxy owns cannot be spelled here without copying
-// it. cmd/ccmorph-core, which imports both, registers those words instead: the
-// rule keeps its one home and `util <verb>` keeps its one verb surface (ADR
-// 0001). A name already taken is a programming error and panics at start-up.
-func Register(more map[string]func(args []string, in io.Reader, out, errw io.Writer) int) {
-	for name, v := range more {
-		if verbs[name] != nil {
-			panic("util: verb " + name + " is registered twice")
-		}
-		verbs[name] = v
-	}
-}
-
-// Main runs `util <verb> args...` and returns its exit status.
-func Main(args []string, in io.Reader, out, errw io.Writer) int {
-	if len(args) == 0 || verbs[args[0]] == nil {
+// MainWithVerbs runs `util <verb> args...` over the built-in util verbs plus
+// caller-supplied extra verbs (such as bridge-start, claude-session, and
+// agentproxy RC verbs). Higher layers pass their verbs explicitly instead of
+// mutating package state.
+func MainWithVerbs(args []string, in io.Reader, out, errw io.Writer, extra map[string]Verb) int {
+	if len(args) == 0 {
 		fmt.Fprintln(errw, "usage: ccmorph-core util <verb> ...")
 		return 2
 	}
-	return verbs[args[0]](args[1:], in, out, errw)
-}
-
-// jsonOut is the compact JSON a shell caller parses.
-func jsonOut(v any) string { return string(ordjson.Marshal(v, false)) }
-
-func asObj(v any) *ordjson.Obj { o, _ := v.(*ordjson.Obj); return o }
-
-func getKey(o *ordjson.Obj, k string) any {
-	if o == nil {
-		return nil
+	v := verbs[args[0]]
+	if extra != nil {
+		if ev, ok := extra[args[0]]; ok {
+			if v != nil {
+				panic("util: verb " + args[0] + " is registered twice")
+			}
+			v = ev
+		}
 	}
-	v, _ := o.Get(k)
-	return v
-}
-
-// loadJSON reads and decodes a file like json.load(open(path)).
-func loadJSON(path string) (any, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
+	if v == nil {
+		fmt.Fprintln(errw, "usage: ccmorph-core util <verb> ...")
+		return 2
 	}
-	return ordjson.Parse(b)
-}
-
-// readConf is a profile conf's fields, read the one way ctxwindow does.
-func readConf(path string) (map[string]string, error) {
-	_, fields, err := ctxwindow.ReadConf(path)
-	return fields, err
+	return v(args[1:], in, out, errw)
 }

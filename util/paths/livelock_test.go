@@ -66,7 +66,6 @@ func TestTakeLiveNeverLocksThroughALink(t *testing.T) {
 
 // A holder past the wait is ErrLiveHeld, and the waiting callback ran once.
 func TestTakeLiveReportsAHolderPastTheWait(t *testing.T) {
-	t.Cleanup(setLockWait(0))
 	path := liveFixture(t)
 	holder, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
@@ -77,13 +76,12 @@ func TestTakeLiveReportsAHolderPastTheWait(t *testing.T) {
 		t.Fatal(err)
 	}
 	waited := 0
-	if _, err := TakeLive(path, syscall.LOCK_SH, func() { waited++ }, nil); !errors.Is(err, ErrLiveHeld) || waited != 1 {
+	if _, err := TakeLiveWithin(path, syscall.LOCK_SH, 0, func() { waited++ }, nil); !errors.Is(err, ErrLiveHeld) || waited != 1 {
 		t.Fatalf("err=%v waited=%d", err, waited)
 	}
 }
 
 func TestFlockWithinRetriesInterruptedFlock(t *testing.T) {
-	t.Cleanup(setLockWait(0))
 	path := liveFixture(t)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
@@ -93,8 +91,7 @@ func TestFlockWithinRetriesInterruptedFlock(t *testing.T) {
 	type flockKey struct{ fd, how int }
 	attempts := make(map[flockKey]int)
 	injected := 0
-	old := flockSyscall
-	flockSyscall = func(fd, how int) error {
+	flock := func(fd, how int) error {
 		key := flockKey{fd: fd, how: how}
 		attempts[key]++
 		if attempts[key] == 1 {
@@ -103,8 +100,7 @@ func TestFlockWithinRetriesInterruptedFlock(t *testing.T) {
 		}
 		return syscall.Flock(fd, how)
 	}
-	t.Cleanup(func() { flockSyscall = old })
-	if !FlockWithin(f, syscall.LOCK_EX) {
+	if !flockWaiting(f, syscall.LOCK_EX, 0, nil, flock) {
 		t.Fatalf("FlockWithin gave up after injected EINTR (injected=%d)", injected)
 	}
 	if injected != 1 {

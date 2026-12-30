@@ -4,10 +4,8 @@ package util
 
 import (
 	"encoding/binary"
-	"fmt"
 	"os"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -145,44 +143,4 @@ func sysctlProcessTable() (map[int]psRow, bool) {
 		}
 	}
 	return rows, true
-}
-
-// kinfoLayoutOK answers once per process whether this kernel's kinfo_proc is
-// the layout these offsets describe: this process must read under its real
-// parent with a start in the past. Its own record cannot move while it lives —
-// a reparented process's ppid changes, but the layout the answer is about does
-// not — so a sweep that reads many marks pays for the check once, not once per
-// mark.
-var kinfoLayoutOK = sync.OnceValue(func() bool {
-	self, ok := sysctlRaw([]int32{1, 14, 1, int32(os.Getpid())}, nil)
-	if !ok || len(self) != kinfoSize ||
-		int(int32(binary.LittleEndian.Uint32(self[kinfoPID:]))) != os.Getpid() ||
-		int(int32(binary.LittleEndian.Uint32(self[kinfoPPID:]))) != os.Getppid() {
-		return false
-	}
-	s := startTime(self)
-	return !s.IsZero() && !s.After(time.Now())
-})
-
-// ProcStartToken is the kernel's own mark of when pid started: p_starttime as
-// seconds.microseconds, from kern.proc.pid. The kernel stores it at fork and no
-// wall-clock step moves it, so the same mark read twice is the same process.
-// False when the pid is gone, or when this kernel's kinfo_proc is not the
-// layout these offsets describe (kinfoLayoutOK).
-// Exported for a caller that keeps a process's identity in a record (#926:
-// the rc-hosts supervisor stamps its pid and start into hosted.json), which
-// must treat false as "not this process", never as a match.
-func ProcStartToken(pid int) (string, bool) {
-	if !kinfoLayoutOK() {
-		return "", false
-	}
-	rec, ok := sysctlRaw([]int32{1, 14, 1, int32(pid)}, nil)
-	if !ok || len(rec) != kinfoSize || int(int32(binary.LittleEndian.Uint32(rec[kinfoPID:]))) != pid {
-		return "", false
-	}
-	s := startTime(rec)
-	if s.IsZero() {
-		return "", false
-	}
-	return fmt.Sprintf("%d.%06d", s.Unix(), s.Nanosecond()/1000), true
 }

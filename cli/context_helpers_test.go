@@ -13,7 +13,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/cli/ops"
 )
 
 // TestEngineIntNormalizesEngineIntegers pins engineInt: a value the engine
@@ -83,7 +83,7 @@ func TestReportInvariantWarnsDisguisedAndMultilineUnsafe(t *testing.T) {
 		t.Fatal(err)
 	}
 	os.Stderr = w
-	l.reportInvariant("p", []util.Record{
+	l.ctx().reportInvariant("p", []ops.Record{
 		{Kind: "disguised", Text: "claude-opus-5-5"},
 		{Kind: "unsafe", Text: "first line\n\nsecond line\n"},
 		{Kind: "policy", Text: "75"},

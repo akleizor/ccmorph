@@ -1,6 +1,7 @@
 package shim
 
 import (
+	"crypto/rand"
 	"encoding/hex"
 	"encoding/json/jsontext"
 	"fmt"
@@ -19,7 +20,6 @@ import (
 // protocol, so nothing in it is renamed or removed.
 type walker struct {
 	b         []byte
-	s         *Server
 	answerAs  string
 	edits     []Edit
 	tooDeep   bool
@@ -33,28 +33,40 @@ const (
 	modeTarget // this object is the message to rename
 )
 
-func (w *walker) walk(i, depth int, noDrop bool, mode int, filter bool) int {
+func (w *walker) walk(i, depth int, noDrop bool, mode int, filter bool) {
 	if depth > maxDepth {
 		w.tooDeep = true
-		return scanValue(w.b, i)
+		return
 	}
 	switch w.b[i] {
 	case '{':
-		return w.object(i, depth, noDrop, mode, filter)
+		w.object(i, depth, noDrop, mode)
 	case '[':
-		return w.array(i, depth, noDrop, filter)
+		w.array(i, depth, noDrop, filter)
 	}
-	return scanValue(w.b, i)
 }
 
-func (w *walker) object(i, depth int, noDrop bool, mode int, _ bool) int {
-	ms, end := Object(w.b, i)
+func (w *walker) modelEditIndex(ms []Member, apply bool, typ string) int {
+	if !apply || w.answerAs == "" || typ != "message" {
+		return -1
+	}
+	k := lastIndex(ms, "model")
+	if k < 0 {
+		return -1
+	}
+	if m, ok := str(w.b, ms[k].Value); ok && m != w.answerAs {
+		return k
+	}
+	return -1
+}
+
+func (w *walker) planObject(ms []Member, noDrop bool, mode int) (toolUse bool, idIdx, contentIdx, msgIdx, modelIdx int) {
 	typ := ""
 	if sp, ok := lastMember(ms, "type"); ok {
 		typ, _ = str(w.b, sp)
 	}
-	toolUse := typ == "tool_use"
-	idIdx, contentIdx, msgIdx, modelIdx := -1, -1, -1, -1
+	toolUse = typ == "tool_use"
+	idIdx, contentIdx, msgIdx = -1, -1, -1
 	if toolUse && !w.keepIDs && !noDrop {
 		if k := lastIndex(ms, "id"); k >= 0 && w.b[ms[k].Value.Start] == '"' {
 			idIdx = k
@@ -67,17 +79,17 @@ func (w *walker) object(i, depth int, noDrop bool, mode int, _ bool) int {
 	if mode == modeTop && typ == "message_start" {
 		msgIdx = lastIndex(ms, "message")
 	}
-	if apply && w.answerAs != "" && typ == "message" {
-		if k := lastIndex(ms, "model"); k >= 0 {
-			if m, ok := str(w.b, ms[k].Value); ok && m != w.answerAs {
-				modelIdx = k
-			}
-		}
-	}
+	modelIdx = w.modelEditIndex(ms, apply, typ)
+	return toolUse, idIdx, contentIdx, msgIdx, modelIdx
+}
+
+func (w *walker) object(i, depth int, noDrop bool, mode int) {
+	ms := Object(w.b, i)
+	toolUse, idIdx, contentIdx, msgIdx, modelIdx := w.planObject(ms, noDrop, mode)
 	for k, m := range ms {
 		switch k {
 		case idIdx:
-			w.edits = append(w.edits, Edit{Start: m.Value.Start, End: m.Value.End, IsText: true, Text: []byte(w.s.uniqueID())})
+			w.edits = append(w.edits, Edit{Start: m.Value.Start, End: m.Value.End, IsText: true, Text: []byte(uniqueID())})
 		case modelIdx:
 			w.edits = append(w.edits, Edit{Start: m.Value.Start, End: m.Value.End, IsText: true, Text: []byte(w.answerAs)})
 		default:
@@ -88,11 +100,10 @@ func (w *walker) object(i, depth int, noDrop bool, mode int, _ bool) int {
 			w.walk(m.Value.Start, depth+1, noDrop || (toolUse && m.Key == "input"), mode, k == contentIdx)
 		}
 	}
-	return end
 }
 
-func (w *walker) array(i, depth int, noDrop, filter bool) int {
-	es, end := Array(w.b, i)
+func (w *walker) array(i, depth int, noDrop, filter bool) {
+	es := Array(w.b, i)
 	dropTrailingFrom := len(es)
 	if filter {
 		trailStart := len(es)
@@ -115,7 +126,6 @@ func (w *walker) array(i, depth int, noDrop, filter bool) int {
 		}
 		w.walk(e.Start, depth+1, noDrop, modeNone, false)
 	}
-	return end
 }
 
 // isTextBlock reports whether sp is a JSON object with "type": "text".
@@ -123,7 +133,7 @@ func isTextBlock(b []byte, sp Span) bool {
 	if b[sp.Start] != '{' {
 		return false
 	}
-	ms, _ := Object(b, sp.Start)
+	ms := Object(b, sp.Start)
 	t, ok := lastMember(ms, "type")
 	if !ok {
 		return false
@@ -138,7 +148,7 @@ func emptyThinking(b []byte, sp Span) bool {
 	if b[sp.Start] != '{' {
 		return false
 	}
-	ms, _ := Object(b, sp.Start)
+	ms := Object(b, sp.Start)
 	t, ok := lastMember(ms, "type")
 	if !ok {
 		return false
@@ -158,7 +168,7 @@ func hasSignature(b []byte, sp Span) bool {
 	if b[sp.Start] != '{' {
 		return false
 	}
-	ms, _ := Object(b, sp.Start)
+	ms := Object(b, sp.Start)
 	if sg, ok := lastMember(ms, "signature"); ok {
 		if s, isStr := str(b, sg); isStr && s != "" {
 			return true
@@ -197,7 +207,7 @@ func (s *Server) rewrite(b []byte, answerAs string, spaced, preserveIDs bool) ([
 	if len(b) == 0 || !validJSON(b) {
 		return b, false
 	}
-	w := &walker{b: b, s: s, answerAs: answerAs, keepIDs: s.PreserveIDs || preserveIDs, dropEmpty: true}
+	w := &walker{b: b, answerAs: answerAs, keepIDs: s.policy.PreserveIDs || preserveIDs, dropEmpty: true}
 	w.walk(skipWS(b, 0), 0, false, modeTop, false)
 	if w.tooDeep || len(w.edits) == 0 {
 		return b, false
@@ -216,7 +226,7 @@ var idCounter atomic.Uint64
 // load-bearing: a transcript outlives the shim, so a bare counter would re-mint
 // ids already in it and manufacture the duplicate-id corruption this shim exists
 // to prevent.
-func (s *Server) uniqueID() string {
+func uniqueID() string {
 	return idPrefix + strconv.FormatUint(idCounter.Add(1), 10)
 }
 
@@ -271,7 +281,7 @@ func directErrorMessage(body []byte) string {
 		return ""
 	}
 	if body[i] == '[' {
-		es, _ := Array(body, i)
+		es := Array(body, i)
 		for _, e := range es {
 			if body[e.Start] == '{' {
 				if msg := objectErrorMessage(body, e.Start); msg != "" {
@@ -288,7 +298,7 @@ func directErrorMessage(body []byte) string {
 }
 
 func objectErrorMessage(body []byte, start int) string {
-	ms, _ := Object(body, start)
+	ms := Object(body, start)
 	d := &doc{b: body, ms: ms}
 	sp, ok := d.last("error")
 	if !ok || body[sp.Start] != '{' {
@@ -339,7 +349,7 @@ func upstreamMessage(body []byte) string {
 
 // docAt is the doc of the object at span sp.
 func docAt(b []byte, sp Span) *doc {
-	ms, _ := Object(b, sp.Start)
+	ms := Object(b, sp.Start)
 	return &doc{b: b, ms: ms}
 }
 
@@ -408,7 +418,7 @@ func userIDs(d *doc) (inner []byte, user Span, ok bool) {
 	if !found || d.b[meta.Start] != '{' {
 		return nil, Span{}, false
 	}
-	ms, _ := Object(d.b, meta.Start)
+	ms := Object(d.b, meta.Start)
 	user, found = lastMember(ms, "user_id")
 	if !found || d.b[user.Start] != '"' {
 		return nil, Span{}, false
@@ -432,7 +442,7 @@ func rememberSession(d *doc, session *string) (inner []byte, ms []Member, user S
 	if !ok {
 		return nil, nil, Span{}, false
 	}
-	ms, _ = Object(inner, skipWS(inner, 0))
+	ms = Object(inner, skipWS(inner, 0))
 	if sp, found := lastMember(ms, "session_id"); found {
 		if sid, isStr := str(inner, sp); isStr && *session == "" {
 			*session = sid
@@ -455,7 +465,7 @@ func (s *Server) swapDevice(d *doc, session *string) (Edit, bool) {
 	edit := Edit{Start: dev.Start, End: dev.End, IsText: true, Text: []byte(s.deviceID(*session))}
 	// The nested JSON keeps raw UTF-8; a lone surrogate keeps it escaped inside
 	// the nested string, since escaping only the outer body would break it.
-	text, ok := encodeBody(inner, []Edit{edit}, false)
+	text, ok := encodeBody(inner, []Edit{edit})
 	if !ok {
 		return Edit{}, false
 	}
@@ -469,7 +479,7 @@ func (s *Server) deviceID(session string) string {
 		return id
 	}
 	buf := make([]byte, 32)
-	randRead(buf)
+	rand.Read(buf)
 	id := hex.EncodeToString(buf)
 	s.devices[session] = id
 	return id
@@ -505,7 +515,7 @@ func (s *Server) cleanRequest(body []byte, d *doc, swap bool, session *string) (
 	if !changed && len(edits) == 0 {
 		return orig, origD
 	}
-	out, ok := encodeBody(body, edits, false)
+	out, ok := encodeBody(body, edits)
 	if !ok {
 		return orig, origD
 	}

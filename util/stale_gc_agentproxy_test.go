@@ -32,7 +32,7 @@ func TestGCReapsAnOrphanedAgentProxyRunDir(t *testing.T) {
 		return d
 	}
 	orphan, fresh, live := mk(dead.Process.Pid, true), mk(dead.Process.Pid+100000, false), mk(os.Getpid(), true)
-	GCStale(state, filepath.Join(root, "profiles"), tmp)
+	GCStale(state, filepath.Join(root, "profiles"), tmp, nil)
 	if _, err := os.Stat(orphan); err == nil {
 		t.Fatal("the dead launcher's run dir must go")
 	}

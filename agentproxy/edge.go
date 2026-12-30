@@ -5,22 +5,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/akleizor/ccmorph/ordjson"
-	"github.com/akleizor/ccmorph/util/modelid"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/netroute"
+	"github.com/akleizor/ccmorph/ordjson"
+	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/paths"
-	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // DaemonConfig lets the edge hold gateway route leases from the single
@@ -29,17 +27,11 @@ import (
 // passed with the lease request (empty when the profile has none).
 type DaemonConfig struct {
 	Core         string
+	CoreVersion  string
 	StateDir     string
 	Profiles     string
 	RouteProfile string
 	Model        string
-}
-
-// lease is the subset of util.DaemonLease the edge needs; a nil lease means
-// no daemon is in use.
-type lease interface {
-	Dead() bool
-	Close()
 }
 
 // Edge is the Remote Control edge's side of the proxy: the same proxy as a
@@ -84,155 +76,28 @@ type Edge struct {
 	// from the single ccmorph daemon (apikey/proxy gateway routes). Nil keeps
 	// the provider/direct-endpoint path.
 	Daemon *DaemonConfig
-	// leaseFn is the lease capability fixed at construction: NewEdge wires it
-	// from Daemon when present, and a nil value means this edge cannot lease.
-	leaseFn func(profile, model string) (string, lease, error)
 	// Log, when set, gets one line per request: method and path only.
 	Log io.Writer
 	// Now returns the current time for cooldown and loop-pin checks; defaults to time.Now when nil.
 	Now func() time.Time
 
-	testHook func(stage string) // a test seam: called between a take's steps
 	logMu    sync.Mutex
-	mu       sync.Mutex // switched and held
-	takeMu   sync.Mutex // one take at a time, so held.<pid>.json never loses one
-	// heldMu makes each publication of held.<pid>.json one step, its snapshot
-	// and its write together, so an older snapshot never lands over a newer.
-	// stopped (set under takeMu and heldMu both) ends takes and publications
-	// for good: what Stop leaves is final.
-	heldMu  sync.Mutex
-	stopped bool
-	pollers sync.WaitGroup
-	ownTag  string
-	handoff map[string]endpoint
-	held    map[string]any
-	// leases are the daemon leases held for the route ("" key) and each
-	// switched profile; closed on replacement and in Stop.
-	leases     map[string]lease
-	routeLease lease
-	backoff    map[backoffKey]time.Time // (switched profile, resolved upstream model) -> quota cooldown deadline (protected by mu)
-	pins       loopPins                 // each conversation's route for the loop it is in (edgeloop.go)
-	served     servedOutcome            // the asked-vs-served count of this edge run (edgeserved.go)
-}
-
-// backoffKey scopes a 429 quota cooldown to one resolved upstream model on a
-// switched profile (empty model acts as a profile-wide wildcard when a request
-// carried no model field).
-type backoffKey struct {
-	profile string
-	model   string
-}
-
-// Quota fallback cooldown bounds for a switched profile that answered 429.
-// Variables so tests can shorten them.
-var (
-	fallbackCooldown    = 5 * time.Minute
-	minFallbackCooldown = 10 * time.Second
-	maxFallbackCooldown = 15 * time.Minute
-)
-
-// endpoint is a profile `ccmorph-rc <profile> --switch` brought up beside the edge.
-type endpoint struct {
-	upstream, key string
-	tiers         map[string]string
-	modelMap      map[string]string
-	daemon        bool
-	model         string
+	handoffs edgeHandoff
+	backoff  edgeBackoff
+	pins     loopPins      // each conversation's route for the loop it is in (edgeloop.go)
+	served   servedOutcome // the asked-vs-served count of this edge run (edgeserved.go)
 }
 
 // NewEdge is an edge that holds nothing yet.
 func NewEdge(e *Edge) *Edge {
-	e.handoff = map[string]endpoint{}
-	e.held = map[string]any{}
-	e.leases = map[string]lease{}
-	e.backoff = map[backoffKey]time.Time{}
-	if e.leaseFn == nil && e.Daemon != nil {
-		e.leaseFn = e.daemonLease
+	if e.Now == nil {
+		e.Now = time.Now
 	}
-	if started, ok := ProcStarted(os.Getpid()); ok {
-		e.ownTag = StartTag(started)
-	} else {
-		e.ownTag = StartTag("")
-	}
+	e.handoffs.init(e)
 	return e
 }
 
-// AcquireRouteLease acquires the daemon lease for the route's own upstream
-// when the edge is daemon-backed. It is called once by EdgeMain before the
-// proxy starts; nil when the route uses a direct upstream.
-func (e *Edge) AcquireRouteLease() (string, error) {
-	if e.leaseFn == nil {
-		return "", nil
-	}
-	model := ""
-	if e.Daemon != nil {
-		model = e.Daemon.Model
-	}
-	upstream, l, err := e.acquireLease("", model)
-	if err != nil {
-		return "", err
-	}
-	e.mu.Lock()
-	if e.routeLease != nil {
-		e.routeLease.Close()
-	}
-	e.routeLease = l
-	e.mu.Unlock()
-	return upstream, nil
-}
-
-// acquireLease asks this edge's construction-time lease capability for a lease
-// on profile (empty means the route profile). Without one it returns a normal
-// error so a handoff never panics or publishes held evidence.
-func (e *Edge) acquireLease(profile, model string) (string, lease, error) {
-	if e.leaseFn == nil {
-		return "", nil, errors.New("no daemon lease capability")
-	}
-	return e.leaseFn(profile, model)
-}
-
-func (e *Edge) daemonLease(profile, model string) (string, lease, error) {
-	if e.Daemon == nil {
-		return "", nil, errors.New("no daemon lease capability")
-	}
-	name := profile
-	if name == "" {
-		name = e.Daemon.RouteProfile
-	}
-	if name == "" {
-		return "", nil, errors.New("daemon route profile is empty")
-	}
-	l, ok := util.AcquireDaemonLease(e.Daemon.Core, e.Daemon.StateDir, e.Daemon.Profiles, name, model, "subagent", e.Parent, e.Log)
-	if !ok {
-		return "", nil, fmt.Errorf("daemon lease for %q failed (see %s)", name, util.DaemonLogPath(e.Daemon.StateDir))
-	}
-	return "http://127.0.0.1:" + l.Port, l, nil
-}
-
-// stopLeases closes every daemon lease this edge holds.
-func (e *Edge) stopLeases() {
-	e.mu.Lock()
-	ls := make([]lease, 0, len(e.leases)+1)
-	for _, l := range e.leases {
-		ls = append(ls, l)
-	}
-	if e.routeLease != nil {
-		ls = append(ls, e.routeLease)
-	}
-	e.leases = map[string]lease{}
-	e.routeLease = nil
-	e.mu.Unlock()
-	for _, l := range ls {
-		l.Close()
-	}
-}
-
-func (e *Edge) now() time.Time {
-	if e.Now != nil {
-		return e.Now()
-	}
-	return time.Now()
-}
+func (e *Edge) now() time.Time { return e.Now() }
 
 func (e *Edge) bridge() string { return filepath.Dir(e.Inference) }
 
@@ -259,7 +124,7 @@ func AccountTiers(bridge string) map[string]string {
 	if bridge == "" {
 		return nil
 	}
-	b, err := os.ReadFile(filepath.Join(bridge, "account-tiers.json"))
+	b, err := paths.ReadRegularFile(AccountTiersPath(bridge))
 	if err != nil {
 		return nil
 	}
@@ -268,11 +133,11 @@ func AccountTiers(bridge string) map[string]string {
 
 // accountTiers is the account profile's {alias: model}, written beside the
 // switch by --switch; none when absent.
-func (e *Edge) accountTiers() map[string]string {
-	if e.Inference == "" {
+func accountTiers(inference string) map[string]string {
+	if inference == "" {
 		return nil
 	}
-	return AccountTiers(e.bridge())
+	return AccountTiers(filepath.Dir(inference))
 }
 
 func stringMap(b []byte) map[string]string {
@@ -287,304 +152,6 @@ func stringMap(b []byte) map[string]string {
 		}
 	}
 	return out
-}
-
-// --- handoffs ----------------------------------------------------------------
-
-func (e *Edge) heldPath() string {
-	return filepath.Join(e.bridge(), "held."+strconv.Itoa(e.Parent)+".json")
-}
-
-// PublishHeld says which handoffs this proxy holds (no key): held.<parent
-// pid>.json, replaced whole. --switch waits for its handoff's id here, and
-// rc-hosts reads it to see a proxy that restarted and holds nothing. The
-// proxy publishes once before it listens (EdgeMain), and after every take.
-func (e *Edge) PublishHeld() error {
-	if e.Inference == "" || e.Parent == 0 {
-		return nil
-	}
-	e.heldMu.Lock()
-	defer e.heldMu.Unlock()
-	if e.stopped {
-		return nil
-	}
-	e.mu.Lock()
-	profiles := make(map[string]any, len(e.held))
-	for k, v := range e.held {
-		profiles[k] = v
-	}
-	e.mu.Unlock()
-	e.hook("held-snapshot")
-	var started any
-	if e.ParentStarted != "" {
-		started = e.ParentStarted
-	}
-	b, _ := json.Marshal(map[string]any{"edge": e.Parent, "edge_started": started, "profiles": profiles})
-	path := e.heldPath()
-	return paths.AtomicWrite(paths.WriteIn{Path: path, Temp: filepath.Base(path) + ".*.tmp", Data: b, Mode: 0o600})
-}
-
-// mine is whether handoff h is for this proxy's own edge: that pid and that start.
-func (e *Edge) mine(h map[string]any) bool {
-	if e.Parent == 0 {
-		return true
-	}
-	if v, ok := h["edge"]; ok {
-		if f, isNum := v.(float64); !isNum || int(f) != e.Parent {
-			return false
-		}
-	}
-	if v, ok := h["edge_started"]; ok {
-		s, isStr := v.(string)
-		if (!isStr && v != nil) || s != e.ParentStarted {
-			return false
-		}
-	}
-	return true
-}
-
-// handoffEndpoint is the endpoint a parsed handoff carries. Without upstream
-// and key there is nothing to route to: such a file holds a credential for
-// nothing, and the take removes it without recording.
-func handoffEndpoint(h map[string]any) (endpoint, bool) {
-	up, ok1 := h["upstream"].(string)
-	key, ok2 := h["key"].(string)
-	if !ok1 || !ok2 {
-		return endpoint{}, false
-	}
-	tiers := map[string]string{}
-	if raw, ok := h["tiers"].(map[string]any); ok {
-		for k, v := range raw {
-			if s, ok := v.(string); ok {
-				tiers[k] = s
-			}
-		}
-	}
-	var modelMap map[string]string
-	if raw, ok := h["model_map"].(map[string]any); ok && len(raw) > 0 {
-		modelMap = map[string]string{}
-		for k, v := range raw {
-			if s, ok := v.(string); ok {
-				modelMap[k] = s
-			}
-		}
-	}
-	daemon, _ := h["daemon"].(bool)
-	model, _ := h["model"].(string)
-	return endpoint{upstream: up, key: key, tiers: tiers, modelMap: modelMap, daemon: daemon, model: model}, true
-}
-
-func parseHandoff(b []byte) map[string]any {
-	var h map[string]any
-	if json.Unmarshal(b, &h) != nil {
-		return nil
-	}
-	return h
-}
-
-// endpoint is the endpoint a profile was brought up with, taking a handoff
-// waiting for it first: a new handoff replaces the one held (the profile was
-// brought up again).
-func (e *Edge) endpoint(profile string) (endpoint, bool) {
-	if e.Inference != "" && switchWord.MatchString(profile) {
-		e.Take(profile)
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	ep, ok := e.handoff[profile]
-	return ep, ok
-}
-
-// Take takes profile's handoff if one waits for this proxy: the file is
-// renamed to taken.<pid>.<start tag>.<profile>.json, and what this proxy
-// records, holds and removes is the one publication it moved (a publication
-// replacing the handoff atomically between the look and the move is the one
-// taken, and decides). The record lands before held.<pid>.json names the
-// handoff, which is the "taken" --switch waits for, so a profile is never
-// acknowledged before it is served. A handoff for another edge is never
-// touched; one that routes nothing (does not parse, or lacks upstream or key)
-// is removed with no record, whichever edge it claims, so its key is not
-// re-polled every half second; one moved and found to be another edge's is
-// put back unless a newer stands there.
-func (e *Edge) Take(profile string) {
-	if e.Inference == "" {
-		return
-	}
-	hand := filepath.Join(e.bridge(), "switch-"+profile+".json")
-	taken := filepath.Join(e.bridge(), fmt.Sprintf("taken.%d.%s.%s.json", os.Getpid(), e.ownTag, profile))
-	e.takeMu.Lock()
-	defer e.takeMu.Unlock()
-	if e.stopped {
-		return // the proxy is going: a handoff left waiting is --switch's to remove
-	}
-	b, err := os.ReadFile(hand)
-	if err != nil {
-		return
-	}
-	h := parseHandoff(b)
-	if _, ok := handoffEndpoint(h); ok && !e.mine(h) {
-		return // another edge's proxy is the one --switch waits for
-	}
-	e.hook("peeked")
-	if os.Rename(hand, taken) != nil {
-		return // withdrawn, or taken by another proxy: nothing here changed
-	}
-	defer os.Remove(taken) // the key lives in memory only from here
-	e.hook("moved")
-	mb, err := os.ReadFile(taken)
-	if err != nil {
-		return
-	}
-	moved := parseHandoff(mb)
-	ep, ok := handoffEndpoint(moved)
-	if !ok {
-		return // routes nothing: removed, unrecorded
-	}
-	if !e.mine(moved) {
-		os.Link(taken, hand) // another edge's, moved by a race: back, unless a newer stands
-		return
-	}
-	var replaced lease
-	if ep.daemon {
-		// A daemon-backed handoff acquires its own lease on the long-lived
-		// edge process; the prewarmed lease from --switch only made this fast.
-		upstream, l, err := e.acquireLease(profile, ep.model)
-		if err != nil {
-			e.logf("handoff %s: %v", profile, err)
-			return
-		}
-		ep.upstream = upstream
-		e.mu.Lock()
-		replaced = e.leases[profile]
-		e.leases[profile] = l
-		e.mu.Unlock()
-	}
-	e.mu.Lock()
-	e.handoff[profile] = ep
-	e.held[profile] = moved["id"]
-	e.clearBackoffLocked(profile) // a fresh handoff starts unblocked
-	e.mu.Unlock()
-	if replaced != nil {
-		replaced.Close()
-	}
-	e.PublishHeld() // an unwritten word never loses the take
-}
-
-// takeAll takes every handoff waiting, within a second of its writing, so the
-// key never waits on disk for a request (one session's profile may be idle for
-// days); --switch waits for this and removes a handoff no proxy took.
-func (e *Edge) takeAll() {
-	files, _ := filepath.Glob(filepath.Join(paths.GlobQuote(e.bridge()), "switch-*.json"))
-	for _, f := range files {
-		name := filepath.Base(f)
-		e.Take(name[len("switch-") : len(name)-len(".json")])
-	}
-}
-
-// ownedHeld is whether the held record at path is this proxy's: it names this edge's start.
-func (e *Edge) ownedHeld(path string) bool {
-	b, err := paths.ReadRegularFile(path) // nonblocking: a FIFO under the name is not ours, and never waited on
-	if err != nil {
-		return false
-	}
-	var h map[string]any
-	if json.Unmarshal(b, &h) != nil {
-		return false
-	}
-	v := h["edge_started"]
-	s, isStr := v.(string)
-	if v != nil && !isStr {
-		return false
-	}
-	return s == e.ParentStarted
-}
-
-// ForgetHeld removes what this proxy holds when it goes, but only its own
-// record, and with it the outcome it kept (served.<pid>.json, the same rule).
-// held.<pid>.json is named by the edge's pid, which the OS may have
-// given to a replacement edge whose proxy writes its own record there at any
-// moment. So the record is moved aside first and checked where it lies: what
-// is checked is what is removed, and a record that is not ours goes back,
-// unless a newer one stands there already.
-func (e *Edge) ForgetHeld() {
-	if e.Inference == "" || e.Parent == 0 {
-		return
-	}
-	e.forgetOwned(e.heldPath(), "forget-checked")
-	e.forgetOwned(e.servedPath(), "")
-}
-
-func (e *Edge) forgetOwned(path, stage string) {
-	if !e.ownedHeld(path) {
-		return
-	}
-	if stage != "" {
-		e.hook(stage)
-	}
-	aside := fmt.Sprintf("%s.%d.gone", path, os.Getpid())
-	if os.Rename(path, aside) != nil {
-		return
-	}
-	if !e.ownedHeld(aside) {
-		os.Link(aside, path)
-	}
-	os.Remove(aside)
-}
-
-// Stop ends this proxy's handoff work for good, before its last cleanup: it
-// waits for a take in progress to finish (its taken.* file, which holds a key,
-// is gone when it does) and for the pollers Run started (close Run's done
-// first), and from then on nothing takes a handoff or writes held.<pid>.json,
-// so ForgetHeld after it is the last word.
-func (e *Edge) Stop() {
-	e.takeMu.Lock()
-	e.heldMu.Lock()
-	e.stopped = true
-	e.heldMu.Unlock()
-	e.takeMu.Unlock()
-	e.pollers.Wait()
-	e.stopLeases()
-}
-
-// Run takes handoffs every half second and follows its edge: when Parent no
-// longer runs it calls stop. Its pollers end when done is closed (Stop waits
-// for them). What the proxy holds is published before it listens (EdgeMain).
-func (e *Edge) Run(done <-chan struct{}, stop func()) {
-	if e.Inference != "" {
-		e.pollers.Add(1)
-		go func() {
-			defer e.pollers.Done()
-			t := time.NewTicker(500 * time.Millisecond)
-			defer t.Stop()
-			for {
-				select {
-				case <-done:
-					return
-				case <-t.C:
-					e.takeAll()
-				}
-			}
-		}()
-	}
-	if e.Parent > 0 {
-		e.pollers.Add(1)
-		go func() {
-			defer e.pollers.Done()
-			t := time.NewTicker(2 * time.Second)
-			defer t.Stop()
-			for {
-				select {
-				case <-done:
-					return
-				case <-t.C:
-					if proc.Probe(e.Parent) == proc.Gone {
-						stop()
-						return
-					}
-				}
-			}
-		}()
-	}
 }
 
 // --- deciding a request ------------------------------------------------------
@@ -604,6 +171,10 @@ type edgeState struct {
 	pick       Pick
 	pinKey     string
 	release    func()
+	body       edgeBody
+}
+
+type edgeBody struct {
 	// The body as its sender meant it, decoded once (coding.go), and the coding
 	// it came in, so a changed body goes on encoded the same way.
 	plain     []byte
@@ -674,8 +245,8 @@ type errUnread struct{ error }
 // wire is an errUnread.
 func (e *Edge) plainBody(r *http.Request, d *decision, limit int64) ([]byte, error) {
 	es := d.edge
-	if es.decoded || es.undecoded != nil {
-		return es.plain, es.undecoded
+	if es.body.decoded || es.body.undecoded != nil {
+		return es.body.plain, es.body.undecoded
 	}
 	wire := d.body
 	if wire == nil {
@@ -684,17 +255,17 @@ func (e *Edge) plainBody(r *http.Request, d *decision, limit int64) ([]byte, err
 		if wire, whole, err = readUpTo(r, limit); err != nil {
 			return nil, errUnread{err}
 		} else if !whole {
-			es.undecoded = errTooLarge
+			es.body.undecoded = errTooLarge
 			return nil, errTooLarge
 		}
 		d.body = wire
 	}
 	plain, c, err := decodeBody(wire, r.Header, limit)
 	if err != nil {
-		es.undecoded = err
+		es.body.undecoded = err
 		return nil, err
 	}
-	es.plain, es.wire, es.coding, es.decoded = plain, wire, c, true
+	es.body.plain, es.body.wire, es.body.coding, es.body.decoded = plain, wire, c, true
 	return plain, nil
 }
 
@@ -706,19 +277,7 @@ func (e *Edge) route(r *http.Request, d *decision, pick Pick, via string) error 
 	es := d.edge
 	es.pick = pick
 	word, model, strict := pick.Word, pick.Model, pick.Strict
-	chain, source := switchChain(e.Inference, es.session)
-	if word == "" {
-		es.chain, word, via = chain, chain[0], source
-	} else if !strict && isSwitchedProfile(word) {
-		es.chain = []string{word, "route"}
-		if chain[0] == "account" {
-			// A missing agent pick can rejoin its explicitly selected account.
-			// A quota retry still cannot fall back to first-party billing.
-			es.chain = []string{word, "account", "route"}
-		}
-	} else {
-		es.chain = []string{word}
-	}
+	word, via, es.chain = e.routeChain(es.session, word, via, strict)
 	now := e.now()
 	p, err := e.inferenceBody(r, d)
 	if err != nil {
@@ -732,7 +291,7 @@ func (e *Edge) route(r *http.Request, d *decision, pick Pick, via string) error 
 	}
 	candidate, asked, err := e.resolveRoute(es, word, via, model, now)
 	prior := es.prior
-	if !strict && prior.target != "" && (p == nil || (midLoop(p) && !e.isBackedOff(prior.target, prior.model, now))) &&
+	if !strict && prior.target != "" && (p == nil || (midLoop(p) && !e.backoff.isBackedOff(prior.target, prior.model, now))) &&
 		(err != nil || prior.producer != candidate.producer) {
 		e.logf("loop      stays on %s until its next turn (switch to %s waits)", prior.target, word)
 		candidate, asked, err = prior, prior.target, nil
@@ -743,6 +302,22 @@ func (e *Edge) route(r *http.Request, d *decision, pick Pick, via string) error 
 	return e.applyRoute(r.Method, d, p, asked, candidate)
 }
 
+func (e *Edge) routeChain(session, word, via string, strict bool) (string, string, []string) {
+	chain, source := switchChain(e.Inference, session)
+	if word == "" {
+		return chain[0], source, chain
+	}
+	if !strict && isSwitchedProfile(word) {
+		if chain[0] == "account" {
+			// A missing agent pick can rejoin its explicitly selected account.
+			// A quota retry still cannot fall back to first-party billing.
+			return word, via, []string{word, "account", "route"}
+		}
+		return word, via, []string{word, "route"}
+	}
+	return word, via, []string{word}
+}
+
 // resolveRoute takes one endpoint snapshot and applies the same model rule for
 // cooldown lookup, loop comparison, and the model sent on the wire.
 func (e *Edge) resolveRoute(es *edgeState, word, via, model string, now time.Time) (loopPin, string, error) {
@@ -751,7 +326,7 @@ func (e *Edge) resolveRoute(es *edgeState, word, via, model string, now time.Tim
 	if err != nil {
 		return p, word, err
 	}
-	if found && (strict || !e.isBackedOff(word, p.model, now)) {
+	if found && (strict || !e.backoff.isBackedOff(word, p.model, now)) {
 		return p, word, nil
 	}
 	if !found && e.Log != nil && e.Inference != "" {
@@ -785,7 +360,7 @@ func (e *Edge) resolveProducer(es *edgeState, target, via, pick string) (loopPin
 	rule := modelRule{routeTiers: e.Tiers, family: true}
 	switch target {
 	case "account":
-		rule.tiers, rule.account, rule.family = e.accountTiers(), true, false
+		rule.tiers, rule.account, rule.family = accountTiers(e.Inference), true, false
 		p.base = (&url.URL{Scheme: es.origin.Scheme, Host: es.origin.Host}).String()
 	case "route":
 		if e.Upstream != nil {
@@ -794,20 +369,14 @@ func (e *Edge) resolveProducer(es *edgeState, target, via, pick string) (loopPin
 		p.key = e.Key
 		rule.tiers, rule.modelMap, rule.isRoute = e.Tiers, e.ModelMap, true
 	default:
-		ep, ok := e.endpoint(target)
+		ep, ok := e.handoffs.endpoint(e, target)
 		if !ok {
 			return p, false, nil
 		}
 		p.base, p.key = ep.upstream, ep.key
 		rule.tiers, rule.modelMap = ep.tiers, ep.modelMap
 	}
-	firstParty := target == "account"
-	if !firstParty && p.base != "" {
-		if u, err := url.Parse(p.base); err == nil {
-			firstParty = isFirst(u)
-		}
-	}
-	spec := TargetSpec{FirstParty: firstParty, Tiers: rule.tiers, ModelMap: rule.modelMap}
+	spec := TargetSpec{FirstParty: target == "account" || isFirstPartyBase(p.base), Tiers: rule.tiers, ModelMap: rule.modelMap}
 	var err error
 	p.model, err = spec.resolveExplicit(Pick{Word: target, Model: pick, Strict: es.pick.Strict}, es.reqModel, true)
 	if err != nil {
@@ -831,6 +400,11 @@ func (e *Edge) resolveProducer(es *edgeState, target, via, pick string) (loopPin
 		}
 	}
 	return p, true, nil
+}
+
+func isFirstPartyBase(base string) bool {
+	u, err := url.Parse(base)
+	return err == nil && isFirst(u)
 }
 
 func (e *Edge) applyRoute(method string, d *decision, p *ordjson.Obj, asked string, pin loopPin) error {
@@ -859,101 +433,58 @@ func (e *Edge) applyRoute(method string, d *decision, p *ordjson.Obj, asked stri
 	}
 	es.served = loopPin{}
 	if p != nil {
-		changed := setPick(p, pin.model)
-		switched := es.prior.target != "" && es.prior.producer != pin.producer &&
-			!(es.account && es.prior.target == "account")
-		msgs := list(p, "messages")
-		forkCross := es.prior.forkCross
-		if es.prior.target == "" && es.agent != "" && len(msgs) > 1 {
-			parentPin, hasParent := e.pins.get(pinKey(es.session, ""), e.now())
-			if hasParent {
-				forkCross = parentPin.mixedHistory || (parentPin.producer != pin.producer && !(es.account && parentPin.target == "account"))
-			} else if es.pick.Word != "" {
-				forkCross = true
-			}
-			// Only set switched = true when no ForkPrefix bounds the inherited
-			// history; bounded forks use stripThinkingPrefix below so Turn 2+
-			// keeps the fork's own signatures even if es.prior expired.
-			if !switched && forkCross && es.pick.ForkPrefix == 0 {
-				switched = true
-			}
-		}
-		pin.forkCross = forkCross
-		pin.mixedHistory = es.prior.mixedHistory || switched
-		if switched {
-			changed = stripThinking(p, true) || changed
-		}
-		var filter func(*ordjson.Obj) bool
-		if es.account && !switched {
-			filter = stripForeignThinking
-		}
-		changed = applyForkPortability(p, e.AgentsDir(), es.agent, &es.pick, !switched && forkCross, filter) || changed
-		if !es.account {
-			changed = makePortable(p, false) || changed
-		}
-		if changed {
-			d.body = encodeBody(ordjson.Marshal(p, false), es.coding)
-		}
-		es.served = pin
+		e.applyRouteBody(d, p, pin)
 	}
 	return nil
 }
 
+func (e *Edge) applyRouteBody(d *decision, p *ordjson.Obj, pin loopPin) {
+	es := d.edge
+	changed := setPick(p, pin.model)
+	switched := es.prior.target != "" && es.prior.producer != pin.producer &&
+		!(es.account && es.prior.target == "account")
+	msgs := list(p, "messages")
+	forkCross, switched := e.routeHistory(es, pin, len(msgs), switched)
+	pin.forkCross = forkCross
+	pin.mixedHistory = es.prior.mixedHistory || switched
+	if switched {
+		changed = stripThinking(p, true) || changed
+	}
+	var filter func(*ordjson.Obj) bool
+	if es.account && !switched {
+		filter = stripForeignThinking
+	}
+	changed = applyForkPortability(p, e.AgentsDir(), es.agent, &es.pick, !switched && forkCross, filter) || changed
+	if !es.account {
+		changed = makePortable(p, false) || changed
+	}
+	if changed {
+		d.body = encodeBody(ordjson.Marshal(p, false), es.body.coding)
+	}
+	es.served = pin
+}
+
+func (e *Edge) routeHistory(es *edgeState, pin loopPin, messageCount int, switched bool) (bool, bool) {
+	forkCross := es.prior.forkCross
+	if es.prior.target == "" && es.agent != "" && messageCount > 1 {
+		parentPin, hasParent := e.pins.get(pinKey(es.session, ""), e.now())
+		if hasParent {
+			forkCross = parentPin.mixedHistory || (parentPin.producer != pin.producer && !(es.account && parentPin.target == "account"))
+		} else if es.pick.Word != "" {
+			forkCross = true
+		}
+		// Only set switched = true when no ForkPrefix bounds the inherited
+		// history; bounded forks use stripThinkingPrefix below so Turn 2+
+		// keeps the fork's own signatures even if es.prior expired.
+		if !switched && forkCross && es.pick.ForkPrefix == 0 {
+			switched = true
+		}
+	}
+	return forkCross, switched
+}
+
 func isSwitchedProfile(word string) bool {
 	return word != "" && word != "route" && word != "account"
-}
-
-func (e *Edge) clearBackoffLocked(profile string) {
-	for k := range e.backoff {
-		if k.profile == profile {
-			delete(e.backoff, k)
-		}
-	}
-}
-
-func (e *Edge) isBackedOffLocked(profile, model string, now time.Time) bool {
-	check := func(k backoffKey) bool {
-		until, ok := e.backoff[k]
-		if !ok {
-			return false
-		}
-		if !now.Before(until) {
-			delete(e.backoff, k)
-			return false
-		}
-		return true
-	}
-	return check(backoffKey{profile: profile, model: model}) ||
-		(model != "" && check(backoffKey{profile: profile, model: ""}))
-}
-
-// isBackedOff reports whether (profile, model) — or a profile-wide wildcard
-// entry with empty model — is inside its 429 quota cooldown window, pruning
-// expired entries.
-func (e *Edge) isBackedOff(profile, model string, now time.Time) bool {
-	if !isSwitchedProfile(profile) {
-		return false
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.isBackedOffLocked(profile, model, now)
-}
-
-func parseRetryAfter(hdr string, now time.Time) time.Duration {
-	hdr = strings.TrimSpace(hdr)
-	d := fallbackCooldown
-	if secs, err := strconv.Atoi(hdr); err == nil && secs > 0 {
-		d = time.Duration(secs) * time.Second
-	} else if t, err := http.ParseTime(hdr); err == nil && t.After(now) {
-		d = t.Sub(now)
-	}
-	if d < minFallbackCooldown {
-		return minFallbackCooldown
-	}
-	if d > maxFallbackCooldown {
-		return maxFallbackCooldown
-	}
-	return d
 }
 
 // nextFallback takes the first usable candidate after failed. Only recovery
@@ -971,26 +502,11 @@ func (e *Edge) nextFallback(es *edgeState, failed, via string, tried map[string]
 			continue
 		}
 		pin, found, err := e.resolveProducer(es, target, via, "")
-		if found && err == nil && !e.isBackedOff(target, pin.model, now) {
+		if found && err == nil && !e.backoff.isBackedOff(target, pin.model, now) {
 			return pin, true
 		}
 	}
 	return loopPin{}, false
-}
-
-// noteBackoff puts (profile, model) — or the whole profile when model is empty —
-// on cooldown after a fallback-triggering status (429 quota/balance or 402).
-func (e *Edge) noteBackoff(profile, model, retryAfter string, status int) {
-	now := e.now()
-	d := parseRetryAfter(retryAfter, now)
-	e.mu.Lock()
-	e.backoff[backoffKey{profile: profile, model: model}] = now.Add(d)
-	e.mu.Unlock()
-	suffix := ""
-	if model != "" {
-		suffix = " (" + model + ")"
-	}
-	e.logf("fallback  %s%s returned %d (cooldown %s)", profile, suffix, status, d.Round(time.Second))
 }
 
 // prepareFallback rebuilds a switched-profile inference request from its
@@ -998,7 +514,7 @@ func (e *Edge) noteBackoff(profile, model, retryAfter string, status int) {
 // (another held fallback profile or the base "route", never "account").
 func (e *Edge) prepareFallback(orig *http.Request, d *decision, pin loopPin, billedProfile string) (*http.Request, error) {
 	es := d.edge
-	d.body = es.wire
+	d.body = es.body.wire
 	p, err := e.inferenceBody(orig, d)
 	if err != nil {
 		return nil, err
@@ -1179,7 +695,7 @@ func hostPort(u *url.URL) (string, int) {
 // isFirst is whether u addresses Anthropic's own API: api.anthropic.com, or
 // wherever a decrypted request to it is sent (a test points that elsewhere).
 func isFirst(u *url.URL) bool {
-	if IsFirstPartyHost(u.Hostname()) {
+	if netroute.IsFirstPartyHost(u.Hostname()) {
 		return true
 	}
 	h, p := hostPort(u)
@@ -1200,10 +716,4 @@ func refuseFirstParty(u *url.URL, d *decision) error {
 		return errors.New("an inference request addressed to Anthropic without the account word is refused")
 	}
 	return nil
-}
-
-func (e *Edge) hook(stage string) {
-	if e.testHook != nil {
-		e.testHook(stage)
-	}
 }

@@ -32,7 +32,8 @@ func TestProbeBoundsOversizedResponses(t *testing.T) {
 		maxListingBodyBytes = oldListingMax
 	})
 
-	if status, note := postImpl(context.Background(), srv.URL+"/v1/messages", map[string]any{"model": "m"}, nil); status != 0 || !strings.Contains(note, "exceeded 64 bytes") {
+	p := defaultProber()
+	if status, note := p.postImpl(context.Background(), srv.URL+"/v1/messages", map[string]any{"model": "m"}, nil); status != 0 || !strings.Contains(note, "exceeded 64 bytes") {
 		t.Fatalf("postImpl oversized = (%d, %q), want (0, exceeded 64 bytes)", status, note)
 	}
 	if got := postJSONContext(context.Background(), srv.URL+"/v1/messages", map[string]any{"model": "m"}, nil); got != nil {
@@ -41,7 +42,7 @@ func TestProbeBoundsOversizedResponses(t *testing.T) {
 	if _, _, err := inventoryListing(context.Background(), srv.URL, "k", srv.Client()); err == nil || !strings.Contains(err.Error(), "exceeded 64 bytes") {
 		t.Fatalf("inventoryListing oversized err = %v, want exceeded 64 bytes", err)
 	}
-	if dialect, note, status := dialectAuto(context.Background(), srv.URL, "k", "m"); dialect != "unusable" || status != 0 || !strings.Contains(note, "exceeded 64 bytes") {
+	if dialect, note, status := p.dialectAuto(context.Background(), srv.URL, "k", "m"); dialect != "unusable" || status != 0 || !strings.Contains(note, "exceeded 64 bytes") {
 		t.Fatalf("dialectAuto oversized = (%q, %q, %d), want unusable + exceeded 64 bytes", dialect, note, status)
 	}
 }
@@ -72,11 +73,10 @@ func TestClassifyAndProbeRedactBaseURLUserinfo(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	oldInv := inventoryFn
-	inventoryFn = func(_ context.Context, base, _ string, _ *http.Client) ([]any, []string, error) {
+	boom := defaultProber()
+	boom.inventory = func(_ context.Context, base, _ string, _ *http.Client) ([]any, []string, error) {
 		return nil, nil, errors.New("inventory boom")
 	}
-	t.Cleanup(func() { inventoryFn = oldInv })
 
 	var stderr bytes.Buffer
 	oldOut := os.Stderr
@@ -85,7 +85,7 @@ func TestClassifyAndProbeRedactBaseURLUserinfo(t *testing.T) {
 		t.Fatal(err)
 	}
 	os.Stderr = w
-	_, clsErr := classifyLockedContext(context.Background(), rawBase, "k", cache, "", true, nil, &classifyFallback)
+	_, clsErr := boom.classifyLockedContext(context.Background(), rawBase, "k", cache, "", true, nil, &classifyFallback)
 	w.Close()
 	os.Stderr = oldOut
 	_, _ = stderr.ReadFrom(r)

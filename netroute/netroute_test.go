@@ -1,13 +1,24 @@
 package netroute
 
 import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestMain(m *testing.M) {
@@ -187,14 +198,11 @@ func TestGenericClientExemptionsStillRouteDirect(t *testing.T) {
 	t.Setenv("NO_PROXY", "gateway.lan")
 	t.Setenv("no_proxy", "")
 
-	if got, err := Env(urlOf(t, "https://gateway.lan/v1/models")); err != nil || got != nil {
-		t.Fatalf("Env(NO_PROXY-listed host) = (%v, %v), want a direct dial", got, err)
+	if got, err := EnvProxy(reqOf(t, "http://127.0.0.1:4000/v1/models")); err != nil || got != nil {
+		t.Fatalf("EnvProxy(loopback) = (%v, %v), want a direct dial", got, err)
 	}
-	if got, err := Env(urlOf(t, "http://127.0.0.1:4000/v1/models")); err != nil || got != nil {
-		t.Fatalf("Env(loopback) = (%v, %v), want a direct dial", got, err)
-	}
-	if got, err := Env(urlOf(t, "https://other.lan/v1/models")); err != nil || got == nil || got.String() != "http://ambient.test:3128" {
-		t.Fatalf("Env(other host) = (%v, %v), want the ambient proxy", got, err)
+	if got, err := EnvProxy(reqOf(t, "https://other.lan/v1/models")); err != nil || got == nil || got.String() != "http://ambient.test:3128" {
+		t.Fatalf("EnvProxy(other host) = (%v, %v), want the ambient proxy", got, err)
 	}
 	if got, err := EnvProxy(reqOf(t, "https://gateway.lan/v1/models")); err != nil || got != nil {
 		t.Fatalf("EnvProxy(NO_PROXY-listed host) = (%v, %v), want a direct dial", got, err)
@@ -210,6 +218,19 @@ func TestGenericClientExemptionsStillRouteDirect(t *testing.T) {
 	}
 }
 
+func TestLoopbackHostAudit36M2(t *testing.T) {
+	for host, want := range map[string]bool{
+		"localhost": true, "LOCALHOST": true, "localhost.": true,
+		"127.0.0.1": true, "127.0.0.2": true, "::1": true, "::1%lo0": true,
+		"::ffff:127.0.0.1": true,
+		"":                 false, "api.example.com": false, "192.168.1.1": false,
+	} {
+		if got := LoopbackHost(host); got != want {
+			t.Errorf("LoopbackHost(%q) = %v, want %v", host, got, want)
+		}
+	}
+}
+
 // Loopback answers only the loopback question: an inherited NO_PROXY list,
 // "*" included, never changes it.
 func TestLoopbackIgnoresNoProxy(t *testing.T) {
@@ -217,11 +238,12 @@ func TestLoopbackIgnoresNoProxy(t *testing.T) {
 		t.Setenv("NO_PROXY", noProxy)
 		t.Setenv("no_proxy", "")
 		for target, want := range map[string]bool{
-			"http://127.0.0.1:4000/v1/models": true,
-			"http://localhost:4000/v1/models": true,
-			"http://[::1]:4000/v1/models":     true,
-			"https://gateway.lan/v1/models":   false,
-			"http://192.168.1.10/v1/models":   false,
+			"http://127.0.0.1:4000/v1/models":   true,
+			"http://localhost:4000/v1/models":   true,
+			"http://[::1]:4000/v1/models":       true,
+			"http://[::1%25lo0]:4000/v1/models": true,
+			"https://gateway.lan/v1/models":     false,
+			"http://192.168.1.10/v1/models":     false,
 		} {
 			if got := Loopback(urlOf(t, target)); got != want {
 				t.Errorf("NO_PROXY=%q Loopback(%q) = %v, want %v", noProxy, target, got, want)
@@ -403,5 +425,353 @@ func TestNoUsableKnobLeavesTheEnvironmentItsOwnResolution(t *testing.T) {
 			(got != nil && got.String() != want.String()) {
 			t.Errorf("knob %q: Proxy = (%v, %v), want the environment's (%v, %v)", knob, got, err, want, wantErr)
 		}
+	}
+}
+
+func TestIsFirstPartyHost(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		host string
+		want bool
+	}{
+		{"api.anthropic.com", true},
+		{"API.ANTHROPIC.COM", true},
+		{"api.anthropic.com.", true},
+		{"evil.api.anthropic.com", false},
+		{"example.com", false},
+		{"", false},
+	} {
+		if got := IsFirstPartyHost(tc.host); got != tc.want {
+			t.Errorf("IsFirstPartyHost(%q) = %v, want %v", tc.host, got, tc.want)
+		}
+	}
+}
+
+func TestParseRecoveryEdges(t *testing.T) {
+	t.Parallel()
+
+	// Non-http(s) scheme is not recovered.
+	if got := Parse("socks5://alice:p^ss@proxy:1080"); got != nil {
+		t.Fatalf("Parse(socks5 pasted userinfo) = %v, want nil", got)
+	}
+	// User-only userinfo (no colon) with unparseable character recovers username.
+	got := Parse("http://al^ce%2F%2b%3A@proxy:3128")
+	if got == nil || got.User == nil || got.User.Username() != "al^ce/+:" {
+		t.Fatalf("Parse(user-only) = %v, want username %q", got, "al^ce/+:")
+	}
+	if _, hasPass := got.User.Password(); hasPass {
+		t.Fatalf("Parse(user-only) unexpectedly set a password")
+	}
+}
+
+func TestNilAndSchemeEdgeCases(t *testing.T) {
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+
+	via := urlOf(t, "http://bridge.test:3128")
+	if got, err := Proxy(via, nil); got != nil || err != nil {
+		t.Errorf("Proxy(via, nil) = (%v, %v), want (nil, nil)", got, err)
+	}
+	if got, err := Proxy(via, &http.Request{}); got != nil || err != nil {
+		t.Errorf("Proxy(via, empty req) = (%v, %v), want (nil, nil)", got, err)
+	}
+	if got, err := EnvProxy(nil); got != nil || err != nil {
+		t.Errorf("EnvProxy(nil) = (%v, %v), want (nil, nil)", got, err)
+	}
+	if got, err := EnvProxy(&http.Request{}); got != nil || err != nil {
+		t.Errorf("EnvProxy(empty req) = (%v, %v), want (nil, nil)", got, err)
+	}
+	if Loopback(nil) {
+		t.Error("Loopback(nil) = true, want false")
+	}
+	if !Loopback(urlOf(t, "http://LOCALHOST.:4000/v1")) {
+		t.Error("Loopback(LOCALHOST.) = false, want true")
+	}
+	if Exempt(nil) {
+		t.Error("Exempt(nil) = true, want false")
+	}
+	if Exempt(urlOf(t, "ftp://127.0.0.1/file")) {
+		t.Error("Exempt(ftp) = true, want false")
+	}
+	if !Exempt(urlOf(t, "HTTP://127.0.0.1:4000/v1")) {
+		t.Error("Exempt(uppercase HTTP loopback) = false, want true")
+	}
+}
+
+func TestHTTPSProxyAndResolve(t *testing.T) {
+	t.Parallel()
+
+	mapGet := func(m map[string]string) func(string) string {
+		return func(k string) string { return m[k] }
+	}
+
+	if got := HTTPSProxy(mapGet(map[string]string{"HTTPS_PROXY": "http://upper:3128", "https_proxy": "http://lower:3128"})); got == nil || got.String() != "http://upper:3128" {
+		t.Errorf("HTTPSProxy precedence = %v, want http://upper:3128", got)
+	}
+	if got := HTTPSProxy(mapGet(map[string]string{"https_proxy": "http://lower:3128"})); got == nil || got.String() != "http://lower:3128" {
+		t.Errorf("HTTPSProxy lowercase = %v, want http://lower:3128", got)
+	}
+	if got := HTTPSProxy(mapGet(nil)); got != nil {
+		t.Errorf("HTTPSProxy empty = %v, want nil", got)
+	}
+
+	via := urlOf(t, "http://bridge.test:3128")
+	remote := urlOf(t, "https://gateway.lan/v1/messages")
+	loop := urlOf(t, "http://127.0.0.1:4000/v1/messages")
+
+	for _, tc := range []struct {
+		name string
+		via  *url.URL
+		env  map[string]string
+		u    *url.URL
+		want string
+	}{
+		{"nil url", via, nil, nil, ""},
+		{"explicit via overrides NO_PROXY star", via, map[string]string{"NO_PROXY": "*"}, remote, "http://bridge.test:3128"},
+		{"explicit via keeps loopback direct", via, nil, loop, ""},
+		{"ambient loopback direct", nil, map[string]string{"HTTP_PROXY": "http://amb:3128"}, loop, ""},
+		{"ambient HTTPS_PROXY", nil, map[string]string{"HTTPS_PROXY": "http://amb:3128"}, remote, "http://amb:3128"},
+		{"ambient NO_PROXY blocks HTTPS_PROXY and ALL_PROXY", nil, map[string]string{"HTTPS_PROXY": "http://amb:3128", "ALL_PROXY": "http://all:3128", "NO_PROXY": "gateway.lan"}, remote, ""},
+		{"ambient ALL_PROXY fallback", nil, map[string]string{"ALL_PROXY": "http://all:3128"}, remote, "http://all:3128"},
+		{"ambient lowercase all_proxy fallback", nil, map[string]string{"all_proxy": "http://all-low:3128"}, remote, "http://all-low:3128"},
+		{"ambient no proxy", nil, nil, remote, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := Resolve(tc.via, mapGet(tc.env), tc.u)
+			if err != nil {
+				t.Fatalf("Resolve error: %v", err)
+			}
+			gotStr := ""
+			if got != nil {
+				gotStr = got.String()
+			}
+			if gotStr != tc.want {
+				t.Errorf("Resolve = %q, want %q", gotStr, tc.want)
+			}
+		})
+	}
+}
+
+func TestExemptURL(t *testing.T) {
+	t.Setenv("NO_PROXY", "exempt.lan")
+	t.Setenv("no_proxy", "")
+
+	for _, tc := range []struct {
+		raw  string
+		want bool
+	}{
+		{"http://127.0.0.1:4000/v1", true},
+		{"https://exempt.lan/v1", true},
+		{"https://other.lan/v1", false},
+		{"://bad", false},
+		{"ftp://127.0.0.1/v1", false},
+	} {
+		if got := ExemptURL(tc.raw); got != tc.want {
+			t.Errorf("ExemptURL(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestProxyFromMap(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://ambient.invalid:80")
+	for _, tc := range []struct {
+		name, target string
+		env          map[string]string
+		want         string
+	}{
+		{"empty is direct", "https://service.invalid", nil, ""},
+		{"HTTPS precedence", "https://service.invalid", map[string]string{"HTTPS_PROXY": "http://upper.invalid:80", "https_proxy": "http://lower.invalid:80"}, "http://upper.invalid:80"},
+		{"lowercase HTTP proxy", "http://service.invalid", map[string]string{"http_proxy": "http://lower.invalid:80", "ALL_PROXY": "http://fallback.invalid:80"}, "http://lower.invalid:80"},
+		{"ALL_PROXY fallback", "https://service.invalid", map[string]string{"all_proxy": "socks5://fallback.invalid:80"}, "socks5://fallback.invalid:80"},
+		{"NO_PROXY also applies to fallback", "https://service.invalid", map[string]string{"NO_PROXY": ".invalid", "ALL_PROXY": "http://fallback.invalid:80"}, ""},
+		{"loopback is direct", "https://localhost.:80", map[string]string{"HTTPS_PROXY": "http://fallback.invalid:80"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ProxyFromMap(tc.env)(reqOf(t, tc.target))
+			if err != nil {
+				t.Fatal(err)
+			}
+			actual := ""
+			if got != nil {
+				actual = got.String()
+			}
+			if actual != tc.want {
+				t.Fatalf("proxy = %q; want %q", actual, tc.want)
+			}
+		})
+	}
+}
+
+func TestHTTPTransports(t *testing.T) {
+	clearCAEnv(t)
+	pem, ca := generateTestCA(t)
+	path := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(path, pem, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NODE_EXTRA_CA_CERTS", path)
+	proxy := urlOf(t, "http://proxy.example:3128")
+	tr := Transport(http.ProxyURL(proxy))
+	if got, err := tr.Proxy(httptest.NewRequest(http.MethodGet, "https://upstream.example", nil)); err != nil || got != proxy {
+		t.Fatalf("external proxy = %v, %v; want %v", got, err, proxy)
+	}
+	if tr.TLSClientConfig == nil || tr.TLSClientConfig.RootCAs == nil {
+		t.Fatal("external transport has no extra CA pool")
+	}
+	if _, err := ca.Verify(x509.VerifyOptions{Roots: tr.TLSClientConfig.RootCAs}); err != nil {
+		t.Fatalf("external transport does not trust the extra CA: %v", err)
+	}
+	if tr.HTTP2 == nil || tr.HTTP2.SendPingTimeout <= 0 || tr.HTTP2.PingTimeout <= 0 {
+		t.Fatalf("external transport missing HTTP/2 health pings: %+v", tr.HTTP2)
+	}
+	local := LocalTransport()
+	if local.Proxy != nil || local.TLSClientConfig != nil {
+		t.Fatal("local transport inherited an external proxy or TLS config")
+	}
+}
+
+type blackHoleConn struct {
+	net.Conn
+	drop   *atomic.Bool
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (c *blackHoleConn) Read(p []byte) (int, error) {
+	if c.drop.Load() {
+		<-c.closed
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Read(p)
+}
+
+func (c *blackHoleConn) Write(p []byte) (int, error) {
+	if c.drop.Load() {
+		return len(p), nil
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *blackHoleConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+func TestTransportHTTP2BlackHoleRecovers(t *testing.T) {
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.Proto)
+	}))
+	upstream.EnableHTTP2 = true
+	upstream.StartTLS()
+	defer upstream.Close()
+
+	var dials atomic.Int32
+	var drop atomic.Bool
+	tr := Transport(nil)
+	tr.HTTP2 = &http.HTTP2Config{SendPingTimeout: 100 * time.Millisecond, PingTimeout: 100 * time.Millisecond}
+	tr.TLSClientConfig = &tls.Config{
+		RootCAs:    upstream.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs,
+		ServerName: "127.0.0.1",
+	}
+	tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		conn, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, upstream.Listener.Addr().String())
+		if err != nil {
+			return nil, err
+		}
+		if dials.Add(1) == 1 {
+			return &blackHoleConn{Conn: conn, drop: &drop, closed: make(chan struct{})}, nil
+		}
+		return conn, nil
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr, Timeout: 600 * time.Millisecond}
+
+	resp, err := client.Get("https://upstream.test/")
+	if err != nil {
+		t.Fatalf("warmup failed: %v", err)
+	}
+	proto, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(proto) != "HTTP/2.0" {
+		t.Fatalf("warmup proto = %q, want HTTP/2.0", proto)
+	}
+
+	drop.Store(true)
+	recovered := false
+	for i := 0; i < 4; i++ {
+		r, err := client.Get("https://upstream.test/")
+		if err != nil {
+			continue
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		r.Body.Close()
+		if r.StatusCode == http.StatusOK && dials.Load() >= 2 {
+			recovered = true
+			break
+		}
+	}
+	if !recovered {
+		t.Fatalf("HTTP/2 client did not recover from black-holed connection (dials=%d)", dials.Load())
+	}
+}
+
+func TestNewServer(t *testing.T) {
+	handler := http.NotFoundHandler()
+	for _, tc := range []struct {
+		name        string
+		input, want time.Duration
+	}{
+		{"explicit", 2 * time.Second, 2 * time.Second},
+		{"zero", 0, 10 * time.Second},
+		{"negative", -time.Second, 10 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := NewServer(handler, tc.input)
+			if srv.ReadHeaderTimeout != tc.want {
+				t.Fatalf("read header timeout = %v, want %v", srv.ReadHeaderTimeout, tc.want)
+			}
+			rec := httptest.NewRecorder()
+			srv.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+			if rec.Code != http.StatusNotFound {
+				t.Fatalf("handler returned %d, want 404", rec.Code)
+			}
+		})
+	}
+}
+
+func TestShutdown(t *testing.T) {
+	if err := Shutdown(nil, 0); err != nil {
+		t.Fatalf("nil server: %v", err)
+	}
+	started, release := make(chan struct{}), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		close(started)
+		<-release
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
+	clientDone := make(chan error, 1)
+	go func() {
+		resp, err := srv.Client().Get(srv.URL)
+		if err == nil {
+			err = resp.Body.Close()
+		}
+		clientDone <- err
+	}()
+	select {
+	case <-started:
+	case err := <-clientDone:
+		t.Fatalf("request exited before reaching the handler: %v", err)
+	}
+	if err := Shutdown(srv.Config, time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("active handler: Shutdown() = %v, want context deadline exceeded", err)
+	}
+	select {
+	case err := <-clientDone:
+		if err == nil {
+			t.Fatal("stalled client succeeded after forced Close fallback")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Shutdown did not force-close stalled handler connection on timeout")
 	}
 }

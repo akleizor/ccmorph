@@ -159,18 +159,18 @@ func TestCountTokensCalibrationAndCJKWeight(t *testing.T) {
 func TestNormalizeACPUsage(t *testing.T) {
 	t.Parallel()
 	// Inclusive inputTokens (includes cacheRead) + separate thoughtTokens.
-	in, out, cr, cw, th := normalizeACPUsage(acpUsage{
+	in, out, cr, cw := normalizeACPUsage(acpUsage{
 		InputTokens:      120,
 		OutputTokens:     40,
 		CachedReadTokens: 20,
 		ThoughtTokens:    10,
 	}, 170)
-	if in != 100 || out != 50 || cr != 20 || cw != 0 || th != 10 {
-		t.Fatalf("inclusive+separate = (%d,%d,%d,%d,%d)", in, out, cr, cw, th)
+	if in != 100 || out != 50 || cr != 20 || cw != 0 {
+		t.Fatalf("inclusive+separate = (%d,%d,%d,%d)", in, out, cr, cw)
 	}
 
 	// Exclusive inputTokens (input + cached + output == usedTokens) + included thoughtTokens.
-	in, out, cr, _, _ = normalizeACPUsage(acpUsage{
+	in, out, cr, _ = normalizeACPUsage(acpUsage{
 		InputTokens:      100,
 		OutputTokens:     50,
 		CachedReadTokens: 20,

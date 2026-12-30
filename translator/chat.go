@@ -27,7 +27,7 @@ type chatTurn struct {
 }
 
 func (chatCodec) endpoint(c *snapshot, _ ModelRoute, _ bool) string {
-	return c.OpenAIBase + "/chat/completions"
+	return c.cfg.OpenAIBase + "/chat/completions"
 }
 
 func (c chatCodec) translate(s *sidecar, route ModelRoute, in object) (object, error) {

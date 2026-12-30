@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"slices"
 	"testing"
+	"time"
 )
 
 func TestProcImageRoundTripsARealProcessArgv(t *testing.T) {
@@ -34,7 +35,13 @@ func TestProcImageRoundTripsARealProcessArgv(t *testing.T) {
 		cmd.Wait()
 	})
 
+	// The kernel may not publish the new process image immediately after Start.
+	deadline := time.Now().Add(500 * time.Millisecond)
 	exe, argv, ok := ProcImage(cmd.Process.Pid)
+	for (!ok || !slices.Equal(argv, cmd.Args)) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+		exe, argv, ok = ProcImage(cmd.Process.Pid)
+	}
 	if !ok {
 		t.Fatal("a live child's image and argv must be readable")
 	}

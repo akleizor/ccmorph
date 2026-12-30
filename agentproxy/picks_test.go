@@ -16,20 +16,20 @@ func firstRequest(prompt string) []byte {
 // test_a_pick_binds_the_one_agent_whose_prompt_it_names
 func TestAPickBindsTheOneAgentWhoseSessionAndPromptItNames(t *testing.T) {
 	agents := t.TempDir()
-	marked := stagePick(t, agents, "s1", "Fix parse()", Pick{Word: "kathy", Model: "claude-sonnet-5-5"})
+	marked := stagePick(t, agents, "s1", "Fix parse()", Pick{Word: "personal", Model: "claude-sonnet-5-5"})
 	if !HasPending(agents, "s1") {
 		t.Fatal("no pick waits")
 	}
 	if p, ok := Claim(agents, "s1", "a1", firstRequest("other work"), time.Now()); ok {
 		t.Fatalf("an unrelated prompt bound %+v", p)
 	}
-	if p, ok := Claim(agents, "s1", "a1", firstRequest(marked), time.Now()); !ok || p != (Pick{Word: "kathy", Model: "claude-sonnet-5-5"}) {
+	if p, ok := Claim(agents, "s1", "a1", firstRequest(marked), time.Now()); !ok || p != (Pick{Word: "personal", Model: "claude-sonnet-5-5"}) {
 		t.Fatalf("%+v %v", p, ok)
 	}
 	if HasPending(agents, "s1") {
 		t.Fatal("a claimed pick still waits")
 	}
-	if p, ok := Bound(agents, "a1"); !ok || p.Word != "kathy" {
+	if p, ok := Bound(agents, "a1"); !ok || p.Word != "personal" {
 		t.Fatalf("%+v %v", p, ok)
 	}
 	// Same-session fan-out, identical prompt: the pick went to the first agent;
@@ -66,7 +66,7 @@ func TestAForeignClaimTakesNothing(t *testing.T) {
 func TestAClaimWithoutANamedSessionBindsNothing(t *testing.T) {
 	for _, session := range []string{"", "../s1", "a/b", " s1"} {
 		agents := t.TempDir()
-		marked := stagePick(t, agents, "s1", "Fix parse()", Pick{Word: "kathy", Model: "m"})
+		marked := stagePick(t, agents, "s1", "Fix parse()", Pick{Word: "personal", Model: "m"})
 		if HasPending(agents, session) {
 			t.Errorf("%q: a request that names no session was parked", session)
 		}
@@ -82,7 +82,7 @@ func TestAClaimWithoutANamedSessionBindsNothing(t *testing.T) {
 // test_a_pick_nobody_claims_is_swept
 func TestAPickNobodyClaimsIsSwept(t *testing.T) {
 	agents := t.TempDir()
-	marked := stagePick(t, agents, "s1", "late", Pick{Word: "kathy", Model: "m"})
+	marked := stagePick(t, agents, "s1", "late", Pick{Word: "personal", Model: "m"})
 	old := time.Now().Add(-markedPendingTTL - 5*time.Second)
 	files, _ := filepath.Glob(filepath.Join(agents, "pending", "s1", "*.json"))
 	for _, f := range files {
@@ -183,7 +183,7 @@ func TestClaimForkSubagentLastMessageAndStrictFlag(t *testing.T) {
 	t.Run("LeaveMarkedPick isolates parallel forks and auto-router picks", func(t *testing.T) {
 		agents := t.TempDir()
 		id1, id2 := NewPinMarker(), NewPinMarker()
-		if err := LeaveMarkedPick(agents, "s1", id1, Pick{Word: "kathy", Model: "claude-fable-5-2", Strict: true}); err != nil {
+		if err := LeaveMarkedPick(agents, "s1", id1, Pick{Word: "personal", Model: "claude-fable-5-2", Strict: true}); err != nil {
 			t.Fatal(err)
 		}
 		if err := LeaveMarkedPick(agents, "s1", id2, Pick{Word: "llmgate", Model: "gemini-4-carbon", Strict: true}); err != nil {
@@ -199,7 +199,7 @@ func TestClaimForkSubagentLastMessageAndStrictFlag(t *testing.T) {
 			t.Fatalf("fork-2 got %+v ok=%v", got2, ok2)
 		}
 		got1, ok1 := Claim(agents, "s1", "fork-1", forkRequest("STOP.\nDirective: "+AppendPinMarker("Review diff", id1)+"\nBe brief."), time.Now())
-		if !ok1 || got1 != (Pick{Word: "kathy", Model: "claude-fable-5-2", Strict: true, ForkPrefix: 3}) {
+		if !ok1 || got1 != (Pick{Word: "personal", Model: "claude-fable-5-2", Strict: true, ForkPrefix: 3}) {
 			t.Fatalf("fork-1 got %+v ok=%v", got1, ok1)
 		}
 		// Missing marker returns false and FindPinMarker detects the marker in the body.
