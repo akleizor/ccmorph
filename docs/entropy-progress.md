@@ -21,17 +21,15 @@ in [docs/adr/README.md](adr/README.md).
     `TestNoBlockingStateFileOpens`, `TestNoUnboundedLaunchLocks`
   - `cmd/ccmorph-core/arch_guards_test.go`:
     `TestLivenessProbeSingleOwner`, `TestFlockSingleOwner`,
-    `TestNoPureForwardingWrappers`, `TestShellQuoteSingleOwner`,
-    `TestShellQuoteIdiomSingleOwner`, `TestConfParsingSingleOwner`,
-    `TestClaudeHomeSingleOwner`, `TestSettingsFileNamesSingleOwner`,
-    `TestWindowMarkerSingleOwner`, `TestNoNonTestInit`, `TestNoTestOnly`,
-    `TestNoEmptyProductionHookVars`, `TestArchLintPolicyIsLocked`,
-    `TestArchLintGrantsAreMinimal`, `TestTypedBuildMatrixCoversReleasePlatforms`,
-    `TestNoExportedMutableHooks`, `TestProtocolLiteralsSingleOwner`,
-    `TestHTTPTransportsUseExtraCAs`, `TestHTTPServersUseBoundedShutdown`,
-    `TestHTTPServersHandleServeErrors`, `TestRootEnvVarsOwnedByPaths`,
-    `TestNoTestOnlyProductionSymbols`, `TestBridgeLayoutSingleOwner`,
-    `TestRuntimeLayoutSingleOwner`
+    `TestConfParsingSingleOwner`, `TestClaudeHomeSingleOwner`,
+    `TestProtocolLiteralsSingleOwner`, `TestRootEnvVarsOwnedByPaths`,
+    `TestBridgeLayoutSingleOwner`, `TestRuntimeLayoutSingleOwner`,
+    `TestShellQuoteSingleOwner`, `TestSettingsFileNamesSingleOwner`,
+    `TestWindowMarkerSingleOwner`, `TestHTTPTransportsUseExtraCAs`,
+    `TestHTTPServersHandleServeErrors`, `TestHTTPServersUseBoundedShutdown`,
+    `TestNoNonTestInit`, `TestNoTestOnly`, `TestNoPureForwardingWrappers`,
+    `TestNoExportedMutableHooks`, `TestArchLintPolicyIsLocked`,
+    `TestArchLintGrantsAreMinimal`
   - `cmd/ccmorph-core/process_guards_test.go`:
     `TestTermSignalsSingleOwner`, `TestBoundedCmdSingleOwner`,
     `TestHardExitSingleOwner`, `TestIsolatedCommandsDrainGroup`,
@@ -39,9 +37,9 @@ in [docs/adr/README.md](adr/README.md).
   - `cmd/ccmorph-core/doc_guards_test.go`:
     `TestDocCommentsMatchDeclaration`, `TestEntropyProgressListsAllCoreGuards`
   - `cmd/ccmorph-core/complexity_guard_test.go`:
-    `TestNoFunctionExceedsComplexityOrLength`, `TestUtilPackageScopeBudget`,
-    `TestCLIStructAndMethodLimits`, `TestNoStructExceedsFieldLimit`,
-    `TestNoTypeExceedsMethodLimit`
+    `TestNoFunctionExceedsComplexityOrLength`, `TestNoStructExceedsFieldLimit`,
+    `TestNoTypeExceedsMethodLimit`, `TestUtilPackageScopeBudget`,
+    `TestCLIStructAndMethodLimits`
   - `adapter/client_factory_test.go`: `TestOnlyTheProbeClientFactoryBuildsAnHTTPClient`
   - `cli/verb_lists_test.go`: `TestDispatchAnswersExactlyTheListedVerbs`
   - `cli/verbs_msg_test.go`: `TestVerbsMsgPlacement`
@@ -56,8 +54,8 @@ in [docs/adr/README.md](adr/README.md).
     `TestNoTestDerivesAnIdentityFromAFixedPort`, `TestNoTestDerivesAnIdentityFromAFixedPath`,
     `TestEveryKeychainTestStubsSecurityOnPath`
 - **Other verification:**
-  - Pre-launch cleanup: `TestLaunchMainSignalStopsPrelaunchAndPrepareHooks`
-    and `TestLaunchMainSignalStopsUnrecordedProviderBridge` in
+  - Pre-launch cleanup: `TestSignalStopsPrelaunchAndPrepareHooks`
+    and `TestSignalStopsUnrecordedProviderBridge` in
     `cli/launch_signals_test.go` exercise `SIGINT`, `SIGTERM`, `SIGHUP`,
     and `SIGQUIT` before the child starts.
   - Bounded HTTP shutdown: `TestDaemonCloseGracefulShutdownAndTimeoutFallback`

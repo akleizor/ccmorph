@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-func pipeAnswers(t *testing.T, answers ...string) {
+func pipeAnswers(t *testing.T, answers ...string) func() {
 	t.Helper()
 	in, w, err := os.Pipe()
 	if err != nil {
@@ -21,10 +21,31 @@ func pipeAnswers(t *testing.T, answers ...string) {
 	w.Close()
 	oldIn, oldTTY := os.Stdin, isTTY
 	os.Stdin, isTTY = in, func(int) bool { return false }
-	t.Cleanup(func() { os.Stdin, isTTY = oldIn, oldTTY; in.Close() })
+	return func() { os.Stdin, isTTY = oldIn, oldTTY; in.Close() }
 }
 
-func TestUIExtraKeyMenu(t *testing.T) {
+func captureVerb(t *testing.T, args, answers []string) (int, string, string) {
+	t.Helper()
+	defer pipeAnswers(t, answers...)()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	old := os.Stdout
+	os.Stdout = w
+	var code int
+	stderr := captureStderr(t, func() { code = Verb(args, nil) })
+	os.Stdout = old
+	w.Close()
+	stdout, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return code, string(stdout), stderr
+}
+
+func TestUIExtraKeyMenuAndStatus(t *testing.T) {
 	rows := parseMenuRows([]string{"alpha\tFirst", "jet\tSecond", "omega\tLast"}, "labels")
 	for _, tc := range []struct {
 		name, input, wantID, rendered string
@@ -39,139 +60,102 @@ func TestUIExtraKeyMenu(t *testing.T) {
 		{"numbered-cancel", "Q", "", "Select", true, 1},
 		{"native-escape", "\x1b", "", "First", false, 1},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			pipeAnswers(t)
-			theme := uiTheme{footer: "Help for choices"}
-			m := menuState{rows: rows, numbered: tc.numbered}
-			if tc.numbered {
-				m.sel = -1
-			}
-			var picked menuRow
-			var rc int
-			out := captureStderr(t, func() {
-				picked, rc, _, _ = theme.runKeyMenu("Choose", &m, &keys{in: strings.NewReader(tc.input)}, nil, nil, false)
-			})
-			if picked.id != tc.wantID || rc != tc.wantRC || !strings.Contains(out, tc.rendered) || !strings.Contains(out, "Help for choices") {
-				t.Fatalf("picker = %q, %d; output %q", picked.id, rc, out)
-			}
+		done := pipeAnswers(t)
+		theme, m := uiTheme{footer: "Help for choices"}, menuState{rows: rows, numbered: tc.numbered}
+		if tc.numbered {
+			m.sel = -1
+		}
+		var picked menuRow
+		var rc int
+		out := captureStderr(t, func() {
+			picked, rc, _, _ = theme.runKeyMenu("Choose", &m, &keys{in: strings.NewReader(tc.input)}, nil, nil, false)
 		})
+		done()
+		if picked.id != tc.wantID || rc != tc.wantRC || !strings.Contains(out, tc.rendered) || !strings.Contains(out, theme.footer) {
+			t.Errorf("%s: picker = %q, %d; output %q", tc.name, picked.id, rc, out)
+		}
 	}
-}
-
-func TestUIExtraKeyStatus(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		input   string
-		sig     os.Signal
-		resize  bool
-		key, rc int
+		name, input string
+		sig         os.Signal
+		key, rc     int
 	}{
-		{"resize", "", nil, true, keyResize, 0},
-		{"hangup", "", syscall.SIGHUP, false, 0, 129},
-		{"terminate", "", syscall.SIGTERM, false, 0, 143},
-		{"eof", "", nil, false, 0, InputEnded},
-		{"unknown-sequence", "\x1b[Z", nil, false, keyUnknown, 0},
-		{"partial-sequence", "\x1b[", nil, false, 27, 0},
+		{"resize", "", syscall.SIGWINCH, keyResize, 0},
+		{"hangup", "", syscall.SIGHUP, 0, 129},
+		{"terminate", "", syscall.SIGTERM, 0, 143},
+		{"eof", "", nil, 0, InputEnded},
+		{"unknown-sequence", "\x1b[Z", nil, keyUnknown, 0},
+		{"partial-sequence", "\x1b[", nil, 27, 0},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			stop, winch := make(chan os.Signal, 1), make(chan os.Signal, 1)
-			if tc.sig != nil {
-				stop <- tc.sig
-			}
-			if tc.resize {
-				winch <- syscall.SIGWINCH
-			}
-			k := keys{in: strings.NewReader(tc.input)}
-			if key, rc := k.menuKey(stop, winch); key != tc.key || rc != tc.rc {
-				t.Fatalf("decoded = %d, %d; want %d, %d", key, rc, tc.key, tc.rc)
-			}
-		})
+		stop, winch := make(chan os.Signal, 1), make(chan os.Signal, 1)
+		if tc.sig == syscall.SIGWINCH {
+			winch <- tc.sig
+		} else if tc.sig != nil {
+			stop <- tc.sig
+		}
+		if key, rc := (&keys{in: strings.NewReader(tc.input)}).menuKey(stop, winch); key != tc.key || rc != tc.rc {
+			t.Errorf("%s: decoded = %d, %d; want %d, %d", tc.name, key, rc, tc.key, tc.rc)
+		}
 	}
 }
 
-func TestUIExtraPickKeysOnPipe(t *testing.T) {
-	pipeAnswers(t, "2")
-	theme := uiTheme{}
-	rows := []string{"one\tFirst", "two\tSecond"}
-	if id, rc, handled := (numberedPicker{theme: theme}).numberedKeys("Choose", rows, "labels", false); id != "" || rc != 0 || handled {
+func TestUIExtraNumberedAndPipe(t *testing.T) {
+	done := pipeAnswers(t, "2")
+	p, pipeRows := numberedPicker{}, []string{"one\tFirst", "two\tSecond"}
+	if id, rc, handled := p.numberedKeys("Choose", pipeRows, "labels", false); id != "" || rc != 0 || handled {
 		t.Fatalf("raw picker accepted a pipe: %q, %d, %t", id, rc, handled)
 	}
 	out := captureStderr(t, func() {
-		if id, rc := (numberedPicker{theme: theme}).numbered("Choose", rows, "labels"); id != "two" || rc != 0 {
+		if id, rc := p.numbered("Choose", pipeRows, "labels"); id != "two" || rc != 0 {
 			t.Errorf("fallback = %q, %d; want two, 0", id, rc)
 		}
 	})
+	done()
 	if !strings.Contains(out, "Second") || strings.Contains(out, "\x1b[") {
 		t.Fatalf("pipe render = %q; want labels without cursor codes", out)
 	}
-}
-
-func TestNumberedExtraAnswers(t *testing.T) {
 	rows := []string{"blue\tOcean", "gray\tSlate dark", "green\tForest", "silver\tSlate light"}
 	for _, tc := range []struct {
-		name        string
-		rows        []string
-		answers     []string
-		id, message string
-		rc          int
+		name, id, msg string
+		rows, ans     []string
+		rc            int
 	}{
-		{"empty-list", nil, nil, "", "no available choices", 1},
-		{"filter-then-number", rows, []string{"SLATE", "2"}, "silver", "Select [1-2]", 0},
-		{"invalid-then-name", rows, []string{"99", "oCEan"}, "blue", numberMiss, 0},
-		{"cancel", rows, []string{"Q"}, "", "Cancelled", 1},
-		{"eof-after-invalid", rows, []string{"99"}, "", numberMiss, 1},
+		{"empty-list", "", "no available choices", nil, nil, 1},
+		{"filter-then-number", "silver", "Select [1-2]", rows, []string{"SLATE", "2"}, 0},
+		{"invalid-then-name", "blue", numberMiss, rows, []string{"99", "oCEan"}, 0},
+		{"cancel", "", "Cancelled", rows, []string{"Q"}, 1},
+		{"eof-after-invalid", "", numberMiss, rows, []string{"99"}, 1},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			pipeAnswers(t, tc.answers...)
-			var id string
-			var rc int
-			out := captureStderr(t, func() { id, rc = (numberedPicker{}).numbered("Choose", tc.rows, "labels") })
-			if id != tc.id || rc != tc.rc || !strings.Contains(out, tc.message) {
-				t.Fatalf("numbered = %q, %d; output %q", id, rc, out)
-			}
-		})
+		done := pipeAnswers(t, tc.ans...)
+		var id string
+		var rc int
+		out := captureStderr(t, func() { id, rc = (numberedPicker{}).numbered("Choose", tc.rows, "labels") })
+		done()
+		if id != tc.id || rc != tc.rc || !strings.Contains(out, tc.msg) {
+			t.Errorf("%s: numbered = %q, %d; output %q", tc.name, id, rc, out)
+		}
 	}
 }
 
 func TestVerbRoutesTerminalOperations(t *testing.T) {
 	for _, tc := range []struct {
-		name           string
-		args, answers  []string
-		code           int
-		stdout, stderr string
+		name, stdout, stderr string
+		args, answers        []string
+		code                 int
 	}{
-		{"numbered", []string{"numbered", "Pick", "a\tAlpha\nb\tBeta"}, []string{"2"}, 0, "b\n", "Beta"},
-		{"list", []string{"list", "Pick", "a\tAlpha", "labels"}, nil, 0, "", "Alpha"},
-		{"input", []string{"input", "Name: "}, []string{" demo "}, 0, " demo \n", "Name:"},
-		{"confirm yes", []string{"confirm", "Continue?"}, []string{"YES"}, 0, "", "[y/N]"},
-		{"confirm defaults no", []string{"confirm", "Continue?"}, []string{""}, 1, "", "[y/N]"},
-		{"confirm closed", []string{"confirm", "Continue?"}, nil, 2, "", "[y/N]"},
-		{"select invalid ID", []string{"select", "native", "Pick", "b\x01\tBeta"}, nil, 2, "", "invalid choice ID"},
-		{"select invalid mode", []string{"select", "bad", "Pick", "a\tAlpha"}, nil, 2, "", "unknown UI mode"},
-		{"unknown operation", []string{"not-an-operation"}, nil, 2, "", ""},
+		{"numbered", "b\n", "Beta", []string{"numbered", "Pick", "a\tAlpha\nb\tBeta"}, []string{"2"}, 0},
+		{"list", "", "Alpha", []string{"list", "Pick", "a\tAlpha", "labels"}, nil, 0},
+		{"input", " demo \n", "Name:", []string{"input", "Name: "}, []string{" demo "}, 0},
+		{"confirm yes", "", "[y/N]", []string{"confirm", "Continue?"}, []string{"YES"}, 0},
+		{"confirm defaults no", "", "[y/N]", []string{"confirm", "Continue?"}, []string{""}, 1},
+		{"confirm closed", "", "[y/N]", []string{"confirm", "Continue?"}, nil, 2},
+		{"select invalid ID", "", "invalid choice ID", []string{"select", "native", "Pick", "b\x01\tBeta"}, nil, 2},
+		{"select invalid mode", "", "unknown UI mode", []string{"select", "bad", "Pick", "a\tAlpha"}, nil, 2},
+		{"unknown operation", "", "", []string{"not-an-operation"}, nil, 2},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			pipeAnswers(t, tc.answers...)
-			r, w, err := os.Pipe()
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer r.Close()
-			defer w.Close()
-			old := os.Stdout
-			os.Stdout = w
-			t.Cleanup(func() { os.Stdout = old })
-			var code int
-			stderr := captureStderr(t, func() { code = Verb(tc.args, nil) })
-			w.Close()
-			stdout, err := io.ReadAll(r)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if code != tc.code || string(stdout) != tc.stdout || !strings.Contains(stderr, tc.stderr) {
-				t.Fatalf("Verb(%v) = %d, stdout %q, stderr %q; want %d, %q, containing %q", tc.args, code, stdout, stderr, tc.code, tc.stdout, tc.stderr)
-			}
-		})
+		if code, stdout, stderr := captureVerb(t, tc.args, tc.answers); code != tc.code || stdout != tc.stdout || !strings.Contains(stderr, tc.stderr) {
+			t.Errorf("%s: Verb(%v) = %d, stdout %q, stderr %q; want %d, %q, containing %q", tc.name, tc.args, code, stdout, stderr, tc.code, tc.stdout, tc.stderr)
+		}
 	}
 }
 

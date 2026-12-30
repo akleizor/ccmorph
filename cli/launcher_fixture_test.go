@@ -148,10 +148,6 @@ func (s *sessionState) usageHookFor(name, typ, usageRoute string) string {
 	return (routeInspector{env: s.env}).usageHookFor(name, typ, usageRoute)
 }
 
-func (s *sessionState) prepare(name, cmd string) bool {
-	return prepare(s.routes.prepCtx(), s.env, name, cmd)
-}
-
 func (l *launcher) dispatch(args []string) int { return l.controller().dispatch(args) }
 
 func (l *launcher) secureDirs(allowInvalidActive bool) bool {

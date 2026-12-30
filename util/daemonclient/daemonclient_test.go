@@ -12,7 +12,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,358 +20,222 @@ import (
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
-type fakeDaemonOpts struct {
-	health   func(w http.ResponseWriter, r *http.Request)
-	lease    http.HandlerFunc
-	sessions http.HandlerFunc
-	evict    http.HandlerFunc
-	drain    http.HandlerFunc
+func eq[T comparable](t *testing.T, got, want T, what string) {
+	t.Helper()
+	if got != want {
+		t.Fatalf("%s = %v, want %v", what, got, want)
+	}
 }
 
-func startFakeDaemon(t *testing.T, state string, opts fakeDaemonOpts) func() {
+func noErr(t *testing.T, err error) {
 	t.Helper()
-	sockPath := DaemonSocketPath(state)
-	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.Remove(sockPath)
-	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	mux := http.NewServeMux()
-	if opts.health != nil {
-		mux.HandleFunc("/health", opts.health)
-	} else {
-		mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(DaemonHealth{
-				PID:        os.Getpid(),
-				Binary:     bridge.CurrentCoreIdentity(""),
-				ProxyEnv:   AmbientProxyFingerprint(),
-				Supervised: true,
-			})
-		})
-	}
-	if opts.lease != nil {
-		mux.HandleFunc("/lease", opts.lease)
-	}
-	if opts.sessions != nil {
-		mux.HandleFunc("/sessions", opts.sessions)
-	}
-	if opts.evict != nil {
-		mux.HandleFunc("/evict", opts.evict)
-	}
-	if opts.drain != nil {
-		mux.HandleFunc("/drain", opts.drain)
-	}
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
-	go func() { _ = srv.Serve(ln) }()
-	return func() {
-		_ = srv.Close()
-		_ = ln.Close()
-		_ = os.Remove(sockPath)
+}
+
+// ndjson encodes once, raw writes bytes verbatim, streamLease encodes and
+// holds the stream open until the client goes away, and retryAfter switches to
+// then after the first n counted hits.
+func ndjson(v any) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		_ = json.NewEncoder(w).Encode(v)
 	}
 }
 
-func startFakeDaemonUnixServer(t *testing.T, state string, leaseHandler http.HandlerFunc) func() {
+func raw(s string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(s)) }
+}
+
+func streamLease(v LeaseResponse) http.HandlerFunc {
+	write := ndjson(v)
+	return func(w http.ResponseWriter, r *http.Request) {
+		write(w, r)
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		<-r.Context().Done()
+	}
+}
+
+func retryAfter(n int32, until, then http.HandlerFunc) func(*atomic.Int32) http.HandlerFunc {
+	return func(hits *atomic.Int32) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if hits.Add(1) <= n {
+				until(w, r)
+			} else {
+				then(w, r)
+			}
+		}
+	}
+}
+
+func fail500(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusInternalServerError) }
+
+func drain503(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set(DrainingHeader, "1")
+	fail500(w, nil)
+	_, _ = w.Write([]byte(`{"error":"daemon draining","draining":true}` + "\n"))
+}
+
+type fakeDaemonOpts struct{ health, lease, sessions, evict, drain http.HandlerFunc }
+
+// startFakeDaemon serves the daemon control surface on the state dir's socket.
+func startFakeDaemon(t *testing.T, state string, opts fakeDaemonOpts) func() {
 	t.Helper()
-	return startFakeDaemon(t, state, fakeDaemonOpts{lease: leaseHandler})
+	sockPath := DaemonSocketPath(state)
+	noErr(t, os.MkdirAll(filepath.Dir(sockPath), 0o700))
+	_ = os.Remove(sockPath)
+	ln, err := net.Listen("unix", sockPath)
+	noErr(t, err)
+	if opts.health == nil {
+		opts.health = ndjson(DaemonHealth{PID: os.Getpid(), Binary: bridge.CurrentCoreIdentity(""), ProxyEnv: AmbientProxyFingerprint(), Supervised: true})
+	}
+	mux := http.NewServeMux()
+	for _, h := range []struct {
+		route string
+		fn    http.HandlerFunc
+	}{{RouteHealth, opts.health}, {RouteLease, opts.lease}, {RouteSessions, opts.sessions}, {RouteEvict, opts.evict}, {RouteDrain, opts.drain}} {
+		if h.fn != nil {
+			mux.HandleFunc(h.route, h.fn)
+		}
+	}
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	return func() { _ = srv.Close(); _ = ln.Close(); _ = os.Remove(sockPath) }
 }
 
 func TestDaemonPathsAndLongSocketFallback(t *testing.T) {
 	state := t.TempDir()
-	if got := DaemonRecordPath(state); got != filepath.Join(state, "run", "daemon.json") {
-		t.Fatalf("DaemonRecordPath=%q", got)
-	}
-	if got := DaemonLockPath(state); got != filepath.Join(state, "run", "daemon.start.lock") {
-		t.Fatalf("DaemonLockPath=%q", got)
-	}
-	if got := DaemonLogPath(state); got != filepath.Join(state, "run", "daemon.log") {
-		t.Fatalf("DaemonLogPath=%q", got)
-	}
-	if got := DaemonSupervisedPath(state); got != filepath.Join(state, "run", "daemon.supervised") {
-		t.Fatalf("DaemonSupervisedPath=%q", got)
-	}
+	eq(t, DaemonRecordPath(state), filepath.Join(state, "run", "daemon.json"), "DaemonRecordPath")
+	eq(t, DaemonLockPath(state), filepath.Join(state, "run", "daemon.start.lock"), "DaemonLockPath")
+	eq(t, DaemonLogPath(state), filepath.Join(state, "run", "daemon.log"), "DaemonLogPath")
+	eq(t, DaemonSupervisedPath(state), filepath.Join(state, "run", "daemon.supervised"), "DaemonSupervisedPath")
 	deep := filepath.Join(state, strings.Repeat("a", 45), strings.Repeat("b", 45), strings.Repeat("c", 20))
-	if err := os.MkdirAll(deep, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	noErr(t, os.MkdirAll(deep, 0o700))
+	// Audit #59: the long-path fallback is TMPDIR-independent and owner-scoped.
 	t.Setenv("TMPDIR", "/tmp/ccmd-first")
 	sock := DaemonSocketPath(deep)
 	t.Setenv("TMPDIR", "/tmp/ccmd-second")
-	if got := DaemonSocketPath(deep); got != sock {
-		t.Fatalf("DaemonSocketPath changed across TMPDIR values: %q, %q", sock, got)
-	}
-	if len(sock) > maxUnixSockPathLen || filepath.Dir(sock) != "/tmp" || !strings.HasPrefix(filepath.Base(sock), fmt.Sprintf("ccmd-%d-", os.Geteuid())) {
-		t.Fatalf("deep DaemonSocketPath=%q (len %d)", sock, len(sock))
-	}
-	// A nonexistent leaf under a symlinked parent must produce the exact same
-	// socket path before and after MkdirAll (macOS /var -> /private/var).
+	eq(t, DaemonSocketPath(deep), sock, "DaemonSocketPath across TMPDIR values")
+	prefix := fmt.Sprintf("ccmd-%d-", os.Geteuid())
+	eq(t, len(sock) <= maxUnixSockPathLen && filepath.Dir(sock) == "/tmp" && strings.HasPrefix(filepath.Base(sock), prefix), true, fmt.Sprintf("deep fallback socket %q must be %s… under /tmp", sock, prefix))
+	// Audit #59: the path is stable before and after MkdirAll under a symlinked
+	// parent (macOS /var -> /private/var).
 	link := filepath.Join(state, "link")
-	if err := os.Symlink(deep, link); err != nil {
-		t.Fatal(err)
-	}
+	noErr(t, os.Symlink(deep, link))
 	pending := filepath.Join(link, ".config", "ccmorph")
 	before := DaemonSocketPath(pending)
-	if err := os.MkdirAll(pending, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	after := DaemonSocketPath(pending)
-	if before != after {
-		t.Fatalf("DaemonSocketPath drifted across MkdirAll: before=%q after=%q", before, after)
-	}
+	noErr(t, os.MkdirAll(pending, 0o700))
+	eq(t, DaemonSocketPath(pending), before, "DaemonSocketPath across MkdirAll")
 }
 
 func TestDaemonLeaseLifecycleMethods(t *testing.T) {
 	var nilLease *DaemonLease
-	if nilLease.Dead() {
-		t.Fatal("nil lease must not report Dead")
-	}
-	if nilLease.Lost() != nil {
-		t.Fatal("nil lease Lost must be nil")
-	}
+	eq(t, nilLease.Dead(), false, "nil lease Dead")
+	eq(t, nilLease.Lost() == nil, true, "nil lease Lost")
 	nilLease.Close() // must not panic
 
 	lost := make(chan struct{})
 	closed := 0
 	l := NewDaemonLease(os.Getpid(), "41234", lost, func() { closed++ })
-	if !l.Daemon || l.PID != os.Getpid() || l.Port != "41234" {
-		t.Fatalf("unexpected lease: %+v", l)
-	}
-	if l.Lost() != lost {
-		t.Fatal("Lost channel mismatch")
-	}
-	if l.Dead() {
-		t.Fatal("open lost channel must not be Dead")
-	}
+	eq(t, l.Daemon && l.PID == os.Getpid() && l.Port == "41234", true, "lease fields")
+	eq(t, l.Lost() == lost, true, "Lost channel identity")
+	eq(t, l.Dead(), false, "open lost channel")
 	close(lost)
-	if !l.Dead() {
-		t.Fatal("closed lost channel must be Dead")
-	}
+	eq(t, l.Dead(), true, "closed lost channel")
 	l.Close()
 	l.Close()
-	if closed != 1 {
-		t.Fatalf("closeFn called %d times, want 1", closed)
-	}
+	eq(t, closed, 1, "closeFn calls")
 
-	// Fallback PID probe when lost channel is nil.
-	live := &DaemonLease{PID: os.Getpid()}
-	if live.Dead() {
-		t.Fatal("self PID must not be Dead")
-	}
+	eq(t, (&DaemonLease{PID: os.Getpid()}).Dead(), false, "self PID probe")
 	child := exec.Command("true")
-	if err := child.Run(); err != nil {
-		t.Fatal(err)
-	}
-	dead := &DaemonLease{PID: child.Process.Pid}
-	if !dead.Dead() {
-		t.Fatal("exited child PID must be Dead")
-	}
+	noErr(t, child.Run())
+	eq(t, (&DaemonLease{PID: child.Process.Pid}).Dead(), true, "exited child PID probe")
 }
 
 func TestDaemonControlRPCs(t *testing.T) {
 	state := t.TempDir()
-	var evicted string
+	var evicted atomic.Pointer[string]
 	var drained atomic.Bool
-	var mu sync.Mutex
-
 	stop := startFakeDaemon(t, state, fakeDaemonOpts{
-		sessions: func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(SessionsResponse{Sessions: map[string]string{"4242": "work"}})
-		},
+		sessions: ndjson(SessionsResponse{Sessions: map[string]string{"4242": "work"}}),
 		evict: func(w http.ResponseWriter, r *http.Request) {
 			var req EvictRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
-			mu.Lock()
-			evicted = req.Profile
-			mu.Unlock()
+			evicted.Store(&req.Profile)
 			_, _ = w.Write([]byte(`{"ok":true}`))
 		},
-		drain: func(w http.ResponseWriter, r *http.Request) {
+		drain: func(w http.ResponseWriter, _ *http.Request) {
 			drained.Store(true)
 			_, _ = w.Write([]byte(`{"ok":true}`))
 		},
 	})
 	defer stop()
 
-	if got := DaemonSessionProfile(state, 4242); got != "work" {
-		t.Fatalf("DaemonSessionProfile(4242)=%q, want work", got)
+	eq(t, DaemonSessionProfile(state, 4242), "work", "DaemonSessionProfile(4242)")
+	for _, bad := range []struct {
+		state string
+		pid   int
+	}{{state, 9999}, {"", 4242}, {state, 0}} {
+		eq(t, DaemonSessionProfile(bad.state, bad.pid), "", "DaemonSessionProfile guard")
 	}
-	if got := DaemonSessionProfile(state, 9999); got != "" {
-		t.Fatalf("DaemonSessionProfile(9999)=%q, want empty", got)
-	}
-	if got := DaemonSessionProfile("", 4242); got != "" {
-		t.Fatalf("DaemonSessionProfile('')=%q, want empty", got)
-	}
-	if got := DaemonSessionProfile(state, 0); got != "" {
-		t.Fatalf("DaemonSessionProfile(0)=%q, want empty", got)
-	}
-	if got := DaemonSessions(""); got != nil {
-		t.Fatalf("DaemonSessions('')=%v, want nil", got)
-	}
-
+	eq(t, DaemonSessions("") == nil, true, `DaemonSessions("")`)
 	EvictDaemonProfile("", "work")
 	EvictDaemonProfile(state, "")
 	EvictDaemonProfile(state, "work")
-	mu.Lock()
-	gotEvicted := evicted
-	mu.Unlock()
-	if gotEvicted != "work" {
-		t.Fatalf("evicted=%q, want work", gotEvicted)
-	}
+	eq(t, *evicted.Load(), "work", "evicted profile")
+	eq(t, SendDaemonDrain(DaemonSocketPath(state)), nil, "SendDaemonDrain")
+	eq(t, drained.Load(), true, "drain handler called")
 
-	if err := SendDaemonDrain(DaemonSocketPath(state)); err != nil {
-		t.Fatalf("SendDaemonDrain: %v", err)
-	}
-	if !drained.Load() {
-		t.Fatal("drain handler was not called")
-	}
-
-	// Non-200 / bad JSON / unreachable error paths.
-	badState := t.TempDir()
-	stopBad := startFakeDaemon(t, badState, fakeDaemonOpts{
-		health: func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusInternalServerError)
-		},
-		sessions: func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusInternalServerError)
-		},
-	})
-	if _, err := ProbeDaemonHealth(DaemonSocketPath(badState)); err == nil {
-		t.Fatal("expected error on 500 /health")
-	}
-	if got := DaemonSessions(badState); got != nil {
-		t.Fatalf("500 /sessions=%v, want nil", got)
-	}
-	stopBad()
-
-	badJSONState := t.TempDir()
-	stopBadJSON := startFakeDaemon(t, badJSONState, fakeDaemonOpts{
-		sessions: func(w http.ResponseWriter, r *http.Request) {
-			_, _ = w.Write([]byte("not-json"))
-		},
-	})
-	if got := DaemonSessions(badJSONState); got != nil {
-		t.Fatalf("invalid json /sessions=%v, want nil", got)
-	}
-	stopBadJSON()
+	bad := t.TempDir()
+	stopBad := startFakeDaemon(t, bad, fakeDaemonOpts{health: fail500, sessions: raw("not-json")})
+	defer stopBad()
+	_, err := ProbeDaemonHealth(DaemonSocketPath(bad))
+	eq(t, err != nil, true, "500 /health error")
+	eq(t, DaemonSessions(bad) == nil, true, "invalid json /sessions")
 
 	missing := filepath.Join(t.TempDir(), "missing")
-	if got := DaemonSessions(missing); got != nil {
-		t.Fatalf("unreachable DaemonSessions=%v, want nil", got)
-	}
+	eq(t, DaemonSessions(missing) == nil, true, "unreachable DaemonSessions")
 	EvictDaemonProfile(missing, "work")
-	if err := SendDaemonDrain(DaemonSocketPath(missing)); err == nil {
-		t.Fatal("expected error draining missing socket")
-	}
+	eq(t, SendDaemonDrain(DaemonSocketPath(missing)) != nil, true, "drain missing socket error")
 }
 
-func TestDaemonAcquireLeaseNativeAndFailureCases(t *testing.T) {
-	t.Run("native_lease_closes_cleanly", func(t *testing.T) {
-		state := t.TempDir()
-		stop := startFakeDaemonUnixServer(t, state, func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/x-ndjson")
-			_ = json.NewEncoder(w).Encode(LeaseResponse{OK: true, PID: 1234, Native: true})
-		})
-		defer stop()
-
-		lease, ok := AcquireDaemonLeaseContext(context.Background(), "", "", state, filepath.Join(state, "profiles"), "gw", "m1", "session", 10, nil)
-		if !ok || !lease.Native || lease.PID != 1234 {
-			t.Fatalf("native lease=(%+v, %v)", lease, ok)
-		}
-		lease.Close() // safe no-op
-	})
-
-	t.Run("refused_lease_with_error", func(t *testing.T) {
-		state := t.TempDir()
-		stop := startFakeDaemonUnixServer(t, state, func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/x-ndjson")
-			_ = json.NewEncoder(w).Encode(LeaseResponse{OK: false, Refused: true, Error: "model unsupported"})
-		})
-		defer stop()
-
-		var errBuf bytes.Buffer
-		lease, ok := AcquireDaemonLeaseContext(context.Background(), "", "", state, filepath.Join(state, "profiles"), "gw", "m1", "session", 11, &errBuf)
-		if ok || !lease.Refused || !strings.Contains(errBuf.String(), "ccmorph: model unsupported") {
-			t.Fatalf("refused=(%+v, %v) err=%q", lease, ok, errBuf.String())
-		}
-	})
-
-	t.Run("not_ok_without_error_message", func(t *testing.T) {
-		state := t.TempDir()
-		stop := startFakeDaemonUnixServer(t, state, func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/x-ndjson")
-			_ = json.NewEncoder(w).Encode(LeaseResponse{OK: false})
-		})
-		defer stop()
-
-		var errBuf bytes.Buffer
-		lease, ok := AcquireDaemonLeaseContext(context.Background(), "", "", state, filepath.Join(state, "profiles"), "gw", "m1", "session", 12, &errBuf)
-		if ok || lease.Refused || !strings.Contains(errBuf.String(), "adapter did not start.") {
-			t.Fatalf("not-ok=(%+v, %v) err=%q", lease, ok, errBuf.String())
-		}
-	})
-
-	t.Run("invalid_json_response", func(t *testing.T) {
-		state := t.TempDir()
-		stop := startFakeDaemonUnixServer(t, state, func(w http.ResponseWriter, r *http.Request) {
-			_, _ = w.Write([]byte("not-json\n"))
-		})
-		defer stop()
-
-		var errBuf bytes.Buffer
-		_, ok := AcquireDaemonLeaseContext(context.Background(), "", "", state, filepath.Join(state, "profiles"), "gw", "m1", "session", 13, &errBuf)
-		if ok || !strings.Contains(errBuf.String(), "invalid daemon response") {
-			t.Fatalf("invalid json ok=%v err=%q", ok, errBuf.String())
-		}
-	})
-
-	t.Run("ndjson_draining_retries_then_succeeds", func(t *testing.T) {
-		state := t.TempDir()
-		var n atomic.Int32
-		stop := startFakeDaemonUnixServer(t, state, func(w http.ResponseWriter, r *http.Request) {
-			if n.Add(1) == 1 {
-				_ = json.NewEncoder(w).Encode(LeaseResponse{OK: false, Draining: true})
-				return
+func TestDaemonAcquireLeaseResponses(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		handler      func(hits *atomic.Int32) http.HandlerFunc
+		want         string // ok/pid/native/port/refused
+		wantErr      string
+		wantAttempts int32
+	}{
+		{"native_lease_closes_cleanly", retryAfter(0, nil, ndjson(LeaseResponse{OK: true, PID: 1234, Native: true})), "true/1234/true//false", "", 0},
+		{"refused_lease_with_error", retryAfter(0, nil, ndjson(LeaseResponse{OK: false, Refused: true, Error: "model unsupported"})), "false/0/false//true", "ccmorph: model unsupported", 0},
+		{"not_ok_without_error_message", retryAfter(0, nil, ndjson(LeaseResponse{OK: false})), "false/0/false//false", "adapter did not start.", 0},
+		{"invalid_json_response", retryAfter(0, nil, raw("not-json\n")), "false/0/false//false", "invalid daemon response", 0},
+		{"ndjson_draining_retries_then_succeeds", retryAfter(1, ndjson(LeaseResponse{OK: false, Draining: true}), streamLease(LeaseResponse{OK: true, Port: "45678"})), "true/0/false/45678/false", "", 0},
+		{"eof_before_newline_retries", retryAfter(1, raw(""), streamLease(LeaseResponse{OK: true, Port: "45679"})), "true/0/false/45679/false", "", 0},
+		{"retries_on_503_draining", retryAfter(2, drain503, streamLease(LeaseResponse{OK: true, Port: "45555"})), "true/0/false/45555/false", "", 3},
+		{"stops_after_bounded_draining_retries", retryAfter(9, drain503, drain503), "false/0/false//false", "daemon draining", 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := t.TempDir()
+			var hits atomic.Int32
+			stop := startFakeDaemon(t, state, fakeDaemonOpts{lease: tc.handler(&hits)})
+			defer stop()
+			var errBuf bytes.Buffer
+			lease, ok := AcquireDaemonLeaseContext(context.Background(), "", "", state, filepath.Join(state, "profiles"), "gw", "m1", "session", 14, &errBuf)
+			eq(t, fmt.Sprintf("%v/%d/%v/%s/%v", ok, lease.PID, lease.Native, lease.Port, lease.Refused), tc.want, "lease outcome")
+			eq(t, strings.Contains(errBuf.String(), tc.wantErr), true, "acquire error output")
+			if tc.wantAttempts != 0 {
+				eq(t, hits.Load(), tc.wantAttempts, "lease attempts")
 			}
-			_ = json.NewEncoder(w).Encode(LeaseResponse{OK: true, PID: os.Getpid(), Port: "45678"})
-			if fl, ok := w.(http.Flusher); ok {
-				fl.Flush()
+			if ok {
+				lease.Close()
 			}
-			<-r.Context().Done()
 		})
-		defer stop()
-
-		lease, ok := AcquireDaemonLeaseContext(context.Background(), "", "", state, filepath.Join(state, "profiles"), "gw", "m1", "session", 14, nil)
-		if !ok || lease.Port != "45678" {
-			t.Fatalf("ndjson draining retry=(%+v, %v)", lease, ok)
-		}
-		lease.Close()
-	})
-
-	t.Run("eof_before_newline_retries", func(t *testing.T) {
-		state := t.TempDir()
-		var n atomic.Int32
-		stop := startFakeDaemonUnixServer(t, state, func(w http.ResponseWriter, r *http.Request) {
-			if n.Add(1) == 1 {
-				return
-			}
-			_ = json.NewEncoder(w).Encode(LeaseResponse{OK: true, PID: os.Getpid(), Port: "45679"})
-			if fl, ok := w.(http.Flusher); ok {
-				fl.Flush()
-			}
-			<-r.Context().Done()
-		})
-		defer stop()
-
-		lease, ok := AcquireDaemonLeaseContext(context.Background(), "", "", state, filepath.Join(state, "profiles"), "gw", "m1", "session", 15, nil)
-		if !ok || lease.Port != "45679" {
-			t.Fatalf("eof retry=(%+v, %v)", lease, ok)
-		}
-		lease.Close()
-	})
+	}
 }
 
 type leaseProgressWriter struct {
@@ -394,36 +257,27 @@ func TestDaemonAcquireLeaseSlowStartProgress(t *testing.T) {
 
 	progress := leaseProgressWriter{waiting: make(chan struct{})}
 	state := t.TempDir()
-	stop := startFakeDaemonUnixServer(t, state, func(w http.ResponseWriter, r *http.Request) {
+	stop := startFakeDaemon(t, state, fakeDaemonOpts{lease: func(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-progress.waiting:
 		case <-r.Context().Done():
 			return
 		}
-		w.Header().Set("Content-Type", "application/x-ndjson")
 		_ = json.NewEncoder(w).Encode(LeaseResponse{OK: true, PID: os.Getpid(), Port: "46789"})
 		if fl, ok := w.(http.Flusher); ok {
 			fl.Flush()
 		}
 		<-r.Context().Done()
-	})
+	}})
 	defer stop()
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	lease, ok := AcquireDaemonLeaseContext(ctx, "", "", state, filepath.Join(state, "profiles"), "gw", "claude-sonnet-5-5[1m]", "session", 16, &progress)
-	if !ok {
-		t.Fatalf("slow-start AcquireDaemonLease failed: %q", progress.String())
-	}
+	eq(t, ok, true, fmt.Sprintf("slow-start acquire (progress=%q)", progress.String()))
 	lease.Close()
-
-	got := progress.String()
-	if !strings.Contains(got, "ccmorph: Starting adapter for 'gw (claude-sonnet-5-5)'…\n") {
-		t.Fatalf("missing 1s starting progress line (with bare model): %q", got)
-	}
-	if !strings.Contains(got, "ccmorph: Waiting for 'gw' adapter (5s); Ctrl-C to cancel.\n") {
-		t.Fatalf("missing 5s waiting progress line: %q", got)
-	}
+	eq(t, strings.Contains(progress.String(), "ccmorph: Starting adapter for 'gw (claude-sonnet-5-5)'…\n"), true, "1s starting progress line (bare model)")
+	eq(t, strings.Contains(progress.String(), "ccmorph: Waiting for 'gw' adapter (5s); Ctrl-C to cancel.\n"), true, "5s waiting progress line")
 }
 
 func TestEnsureDaemonRunningSupervisedRestartAndStaleDrain(t *testing.T) {
@@ -433,12 +287,8 @@ func TestEnsureDaemonRunningSupervisedRestartAndStaleDrain(t *testing.T) {
 		t.Cleanup(func() { supervisedRestartGrace = saved })
 
 		state := t.TempDir()
-		if err := os.MkdirAll(paths.RunDir(state), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(DaemonSupervisedPath(state), []byte("99999\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		noErr(t, os.MkdirAll(paths.RunDir(state), 0o700))
+		noErr(t, os.WriteFile(DaemonSupervisedPath(state), []byte("99999\n"), 0o600))
 		var stop func()
 		started := make(chan struct{})
 		go func() {
@@ -454,9 +304,8 @@ func TestEnsureDaemonRunningSupervisedRestartAndStaleDrain(t *testing.T) {
 		})
 
 		sock, err := ensureDaemonRunning(context.Background(), "/nonexistent/core", state, filepath.Join(state, "profiles"), desiredCoreIdentity("/nonexistent/core", ""), AmbientProxyFingerprint())
-		if err != nil || sock != DaemonSocketPath(state) {
-			t.Fatalf("ensureDaemonRunning during supervised restart = (%q, %v)", sock, err)
-		}
+		eq(t, err, nil, "ensureDaemonRunning during supervised restart")
+		eq(t, sock, DaemonSocketPath(state), "socket path after supervised restart")
 	})
 
 	t.Run("drains_stale_auto_daemon_under_lock", func(t *testing.T) {
@@ -464,16 +313,8 @@ func TestEnsureDaemonRunningSupervisedRestartAndStaleDrain(t *testing.T) {
 		var drained atomic.Bool
 		sockPath := DaemonSocketPath(state)
 		stop := startFakeDaemon(t, state, fakeDaemonOpts{
-			health: func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				_ = json.NewEncoder(w).Encode(DaemonHealth{
-					PID:        os.Getpid(),
-					Binary:     "0.0.1|0|stale",
-					ProxyEnv:   "stale",
-					Supervised: false,
-				})
-			},
-			drain: func(w http.ResponseWriter, r *http.Request) {
+			health: ndjson(DaemonHealth{PID: os.Getpid(), Binary: "0.0.1|0|stale", ProxyEnv: "stale"}),
+			drain: func(w http.ResponseWriter, _ *http.Request) {
 				drained.Store(true)
 				_ = os.Remove(sockPath)
 				_, _ = w.Write([]byte(`{"ok":true}`))
@@ -482,96 +323,19 @@ func TestEnsureDaemonRunningSupervisedRestartAndStaleDrain(t *testing.T) {
 		defer stop()
 
 		script := filepath.Join(t.TempDir(), "exit-core")
-		if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := ensureDaemonRunning(context.Background(), script, state, filepath.Join(state, "profiles"), desiredCoreIdentity(script, ""), AmbientProxyFingerprint()); err == nil {
-			t.Fatal("expected ensureDaemonRunning to fail after draining stale daemon and spawning exit-1 script")
-		}
-		if !drained.Load() {
-			t.Fatal("expected stale unsupervised daemon to be drained")
-		}
+		noErr(t, os.WriteFile(script, []byte("#!/bin/sh\nexit 1\n"), 0o700))
+		_, err := ensureDaemonRunning(context.Background(), script, state, filepath.Join(state, "profiles"), desiredCoreIdentity(script, ""), AmbientProxyFingerprint())
+		eq(t, err != nil, true, "failure after draining stale daemon and spawning exit-1 script")
+		eq(t, drained.Load(), true, "stale daemon drained")
 	})
 
 	t.Run("acquire_fails_when_ensure_daemon_fails", func(t *testing.T) {
 		state := t.TempDir()
 		var errBuf bytes.Buffer
 		_, ok := AcquireDaemonLeaseContext(context.Background(), filepath.Join(t.TempDir(), "missing-core"), "", state, filepath.Join(state, "profiles"), "gw", "", "session", 17, &errBuf)
-		if ok || !strings.Contains(errBuf.String(), "ccmorph: 'gw':") {
-			t.Fatalf("expected AcquireDaemonLease failure message, got ok=%v err=%q", ok, errBuf.String())
-		}
+		eq(t, ok, false, "acquire with missing core")
+		eq(t, strings.Contains(errBuf.String(), "ccmorph: 'gw':"), true, "AcquireDaemonLease failure message")
 	})
-}
-
-func TestDaemonAcquireLeaseRetriesOn503Draining(t *testing.T) {
-	state := t.TempDir()
-	profiles := filepath.Join(state, "profiles")
-	if err := os.MkdirAll(profiles, 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	var attempts atomic.Int32
-	stop := startFakeDaemonUnixServer(t, state, func(w http.ResponseWriter, r *http.Request) {
-		n := attempts.Add(1)
-		if n <= 2 {
-			w.Header().Set("Content-Type", "application/json")
-			w.Header().Set("X-Ccmorph-Draining", "1")
-			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = w.Write([]byte("{\"error\":\"daemon draining\",\"draining\":true}\n"))
-			return
-		}
-		w.Header().Set("Content-Type", "application/x-ndjson")
-		_ = json.NewEncoder(w).Encode(LeaseResponse{OK: true, PID: os.Getpid(), Port: "45555"})
-		if fl, ok := w.(http.Flusher); ok {
-			fl.Flush()
-		}
-		<-r.Context().Done()
-	})
-	defer stop()
-
-	var errBuf bytes.Buffer
-	lease, ok := AcquireDaemonLeaseContext(context.Background(), "", "", state, profiles, "gw", "m1", "session", 9001, &errBuf)
-	if !ok {
-		t.Fatalf("AcquireDaemonLease failed after draining retries: err=%q", errBuf.String())
-	}
-	defer lease.Close()
-	if lease.Port != "45555" {
-		t.Fatalf("lease.Port = %q, want 45555", lease.Port)
-	}
-	if got := attempts.Load(); got != 3 {
-		t.Fatalf("lease attempts = %d, want 3", got)
-	}
-}
-
-func TestDaemonAcquireLeaseStopsAfterBoundedDrainingRetries(t *testing.T) {
-	state := t.TempDir()
-	profiles := filepath.Join(state, "profiles")
-	if err := os.MkdirAll(profiles, 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	var attempts atomic.Int32
-	stop := startFakeDaemonUnixServer(t, state, func(w http.ResponseWriter, r *http.Request) {
-		attempts.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("X-Ccmorph-Draining", "1")
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = w.Write([]byte("{\"error\":\"daemon draining\",\"draining\":true}\n"))
-	})
-	defer stop()
-
-	var errBuf bytes.Buffer
-	lease, ok := AcquireDaemonLeaseContext(context.Background(), "", "", state, profiles, "gw", "m1", "session", 9002, &errBuf)
-	if ok {
-		lease.Close()
-		t.Fatal("expected AcquireDaemonLease to fail when daemon keeps draining")
-	}
-	if got := attempts.Load(); got != 5 {
-		t.Fatalf("lease attempts = %d, want bounded 5", got)
-	}
-	if !strings.Contains(errBuf.String(), "daemon draining") {
-		t.Fatalf("expected draining error message, got %q", errBuf.String())
-	}
 }
 
 func TestDaemonEnsureRunningPassesLockFDToChild(t *testing.T) {
@@ -584,16 +348,9 @@ func TestDaemonEnsureRunningPassesLockFDToChild(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			state := t.TempDir()
-			profiles := filepath.Join(state, "profiles")
-			if err := os.MkdirAll(profiles, 0o700); err != nil {
-				t.Fatal(err)
-			}
-
 			logPath := DaemonLogPath(state)
 			if tc.directory {
-				if err := os.MkdirAll(logPath, 0o700); err != nil {
-					t.Fatal(err)
-				}
+				noErr(t, os.MkdirAll(logPath, 0o700))
 			}
 			outFile := filepath.Join(t.TempDir(), "lockfd.out")
 			script := filepath.Join(t.TempDir(), "fake-core")
@@ -603,21 +360,13 @@ func TestDaemonEnsureRunningPassesLockFDToChild(t *testing.T) {
 				"if [ -n \"$fd\" ] && [ -e \"/dev/fd/$fd\" ]; then open=yes; fi\n" +
 				"printf '%s:%s' \"$fd\" \"$open\" > '" + outFile + "'\n" +
 				"exit 1\n"
-			if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
-				t.Fatal(err)
-			}
+			noErr(t, os.WriteFile(script, []byte(body), 0o700))
 
-			_, err := ensureDaemonRunning(context.Background(), script, state, profiles, desiredCoreIdentity(script, ""), AmbientProxyFingerprint())
-			if err == nil || !strings.Contains(err.Error(), "daemon exited before readiness "+tc.diagnostic+logPath) {
-				t.Fatalf("startup error = %v; want child exit with %s%s", err, tc.diagnostic, logPath)
-			}
+			_, err := ensureDaemonRunning(context.Background(), script, state, filepath.Join(state, "profiles"), desiredCoreIdentity(script, ""), AmbientProxyFingerprint())
+			eq(t, strings.Contains(fmt.Sprint(err), "daemon exited before readiness "+tc.diagnostic+logPath), true, fmt.Sprintf("startup error %v", err))
 			raw, readErr := os.ReadFile(outFile)
-			if readErr != nil {
-				t.Fatalf("fake-core did not write output: %v (ensureDaemonRunning err=%v)", readErr, err)
-			}
-			if got := strings.TrimSpace(string(raw)); got != "3:yes" {
-				t.Fatalf("child observed %q, want 3:yes", got)
-			}
+			noErr(t, readErr)
+			eq(t, strings.TrimSpace(string(raw)), "3:yes", "child lock FD")
 		})
 	}
 }
@@ -626,9 +375,7 @@ func TestStartupLockBoundsDeadlineFreeWait(t *testing.T) {
 	t.Setenv("CCMORPH_ADAPTER_START_TIMEOUT", "0.05")
 	state := t.TempDir()
 	_, unlock, err := LockStartup(state)
-	if err != nil {
-		t.Fatal(err)
-	}
+	noErr(t, err)
 	defer func() { unlock() }()
 	done := make(chan error, 1)
 	go func() {
@@ -640,9 +387,7 @@ func TestStartupLockBoundsDeadlineFreeWait(t *testing.T) {
 	}()
 	select {
 	case err := <-done:
-		if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), DaemonLockPath(state)) {
-			t.Fatalf("startup lock error = %v; want timeout naming %s", err, DaemonLockPath(state))
-		}
+		eq(t, errors.Is(err, context.DeadlineExceeded) && strings.Contains(err.Error(), DaemonLockPath(state)), true, fmt.Sprintf("startup lock error %v", err))
 	case <-time.After(paths.LockWait):
 		unlock()
 		unlock = func() {}
@@ -652,117 +397,69 @@ func TestStartupLockBoundsDeadlineFreeWait(t *testing.T) {
 }
 
 func TestAcquireDaemonLeaseContextCancelsPromptly(t *testing.T) {
-	t.Run("blocked_lease_headers", func(t *testing.T) {
-		state := t.TempDir()
-		entered := make(chan struct{})
-		release := make(chan struct{})
-		stop := startFakeDaemonUnixServer(t, state, func(w http.ResponseWriter, r *http.Request) {
-			close(entered)
+	stall := func(entered, release chan struct{}) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-entered:
+			default:
+				close(entered)
+			}
 			select {
 			case <-release:
 			case <-r.Context().Done():
 			}
-		})
-		defer func() {
-			close(release)
-			stop()
-		}()
-
-		ctx, cancel := context.WithCancel(context.Background())
-		done := make(chan bool, 1)
-		go func() {
-			_, ok := AcquireDaemonLeaseContext(ctx, "", "", state, filepath.Join(state, "profiles"), "gw", "m1", "session", 21, nil)
-			done <- ok
-		}()
-		select {
-		case <-entered:
-		case <-time.After(3 * time.Second):
-			t.Fatal("AcquireDaemonLeaseContext did not reach /lease handler")
 		}
-		cancel()
-		select {
-		case ok := <-done:
-			if ok {
-				t.Fatal("canceled AcquireDaemonLeaseContext unexpectedly succeeded")
+	}
+	for _, tc := range []struct {
+		name    string
+		core    string
+		wantMax time.Duration
+		opts    func(entered, release chan struct{}) fakeDaemonOpts
+	}{
+		{"lease_headers", "", time.Second, func(e, rel chan struct{}) fakeDaemonOpts { return fakeDaemonOpts{lease: stall(e, rel)} }},
+		{"stalled_drain", "/nonexistent/core", 500 * time.Millisecond, func(e, rel chan struct{}) fakeDaemonOpts {
+			return fakeDaemonOpts{health: ndjson(DaemonHealth{PID: os.Getpid(), Binary: "stale", ProxyEnv: "stale"}), drain: stall(e, rel)}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := t.TempDir()
+			entered, release := make(chan struct{}), make(chan struct{})
+			stop := startFakeDaemon(t, state, tc.opts(entered, release))
+			defer func() { close(release); stop() }()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan bool, 1)
+			go func() {
+				_, ok := AcquireDaemonLeaseContext(ctx, tc.core, "", state, filepath.Join(state, "profiles"), "gw", "m1", "session", 21, nil)
+				done <- ok
+			}()
+			select {
+			case <-entered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("acquire never reached the stalled handler")
 			}
-		case <-time.After(1 * time.Second):
-			t.Fatal("AcquireDaemonLeaseContext did not abort promptly on context cancel")
-		}
-	})
+			start := time.Now()
+			cancel()
+			select {
+			case ok := <-done:
+				eq(t, ok, false, "canceled acquire")
+			case <-time.After(1 * time.Second):
+				t.Fatal("acquire did not abort promptly on cancel")
+			}
+			eq(t, time.Since(start) < tc.wantMax, true, "cancellation promptness")
+		})
+	}
 
-	t.Run("blocked_startup_flock", func(t *testing.T) {
+	t.Run("held_startup_flock", func(t *testing.T) {
 		state := t.TempDir()
 		_, unlock, err := LockStartup(state)
-		if err != nil {
-			t.Fatalf("LockStartup: %v", err)
-		}
+		noErr(t, err)
 		defer unlock()
-
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
 		defer cancel()
 		start := time.Now()
 		_, ok := AcquireDaemonLeaseContext(ctx, "/nonexistent/core", "", state, filepath.Join(state, "profiles"), "gw", "m1", "session", 22, nil)
-		if ok {
-			t.Fatal("canceled AcquireDaemonLeaseContext under held startup lock unexpectedly succeeded")
-		}
-		if elapsed := time.Since(start); elapsed > 1*time.Second {
-			t.Fatalf("AcquireDaemonLeaseContext took %v under held startup lock, want < 1s", elapsed)
-		}
-	})
-
-	t.Run("blocked_drain", func(t *testing.T) {
-		state := t.TempDir()
-		inDrain := make(chan struct{})
-		releaseDrain := make(chan struct{})
-		stop := startFakeDaemon(t, state, fakeDaemonOpts{
-			health: func(w http.ResponseWriter, r *http.Request) {
-				_ = json.NewEncoder(w).Encode(DaemonHealth{
-					PID:        os.Getpid(),
-					Binary:     "stale",
-					ProxyEnv:   "stale",
-					Supervised: false,
-				})
-			},
-			drain: func(w http.ResponseWriter, r *http.Request) {
-				select {
-				case <-inDrain:
-				default:
-					close(inDrain)
-				}
-				select {
-				case <-releaseDrain:
-				case <-r.Context().Done():
-				}
-			},
-		})
-		defer func() {
-			close(releaseDrain)
-			stop()
-		}()
-
-		ctx, cancel := context.WithCancel(context.Background())
-		done := make(chan bool, 1)
-		go func() {
-			_, ok := AcquireDaemonLeaseContext(ctx, "/nonexistent/core", "", state, filepath.Join(state, "profiles"), "gw", "m1", "session", 23, nil)
-			done <- ok
-		}()
-		select {
-		case <-inDrain:
-		case <-time.After(3 * time.Second):
-			t.Fatal("AcquireDaemonLeaseContext did not reach stalled /drain handler")
-		}
-		start := time.Now()
-		cancel()
-		select {
-		case ok := <-done:
-			if ok {
-				t.Fatal("canceled AcquireDaemonLeaseContext during stalled drain unexpectedly succeeded")
-			}
-		case <-time.After(1 * time.Second):
-			t.Fatal("AcquireDaemonLeaseContext did not abort promptly on stalled /drain")
-		}
-		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
-			t.Fatalf("stalled /drain cancellation took %v, want < 500ms", elapsed)
-		}
+		eq(t, ok, false, "acquire under held startup lock")
+		eq(t, time.Since(start) < time.Second, true, "flock-wait cancellation promptness")
 	})
 }

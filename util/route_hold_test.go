@@ -28,14 +28,10 @@ func waitGone(pid int, d time.Duration) bool {
 	return false
 }
 
-// TestMain lets a test run this binary as a route hold: with
-// CCMORPH_TEST_HOLD_USERS set it takes routeHold's hold on that file, whatever
-// its argv says, and runs no test; started as the core's own
-// `<core> util route-hold <users> …` it runs util's route-hold with its real
-// argv, which is the shape a session's shared-adapter marker takes (#1022).
-// It is also the fake security the keychain tests put on PATH under the name
-// "security" (GH-830): that dispatch needs both variables, so an operator's env
-// alone runs no test differently.
+// TestMain runs this binary as a route hold when CCMORPH_TEST_HOLD_USERS is set, as
+// the core's own `<core> util route-hold <users> …` when argv says so — the shape a
+// session's shared-adapter marker takes (#1022) — and as the keychain tests' fake
+// "security" on PATH (GH-830); either variable alone runs no test differently.
 func TestMain(m *testing.M) {
 	if users := os.Getenv("CCMORPH_TEST_HOLD_USERS"); users != "" {
 		os.Exit(routeHold([]string{users}, nil, os.Stdout, io.Discard))
@@ -43,42 +39,28 @@ func TestMain(m *testing.M) {
 	if len(os.Args) > 2 && os.Args[1] == "util" && os.Args[2] == "route-hold" {
 		os.Exit(routeHold(os.Args[3:], os.Stdin, os.Stdout, os.Stderr))
 	}
-	// Resolve bundled manifests exactly as an installed binary does.
-	lib, err := filepath.Abs("../lib")
+	lib, err := filepath.Abs("../lib") // resolve bundled manifests as an installed binary does
 	if err != nil {
 		panic(err)
 	}
 	os.Setenv("CCMORPH_LIB_DIR", lib)
-	code := m.Run()
-	os.Exit(code)
+	os.Exit(m.Run())
 }
 
-// coreCopy is this test binary under the name ccmorph-core: a hard link, or a
-// copy where the temp dir is on another volume. Never a symlink: darwin names a
-// process after the file a symlink resolves to, so a linked holder would read
-// as util.test, never as the core (#408).
+// coreCopy is this test binary under the name ccmorph-core: a hard link, or a copy
+// where the temp dir is on another volume. Never a symlink: darwin names a process
+// after the file a symlink resolves to, never as the core (#408).
 func coreCopy(t *testing.T) string {
 	t.Helper()
 	core := filepath.Join(t.TempDir(), "ccmorph-core")
 	if os.Link(os.Args[0], core) == nil {
 		return core
 	}
-	src, err := os.Open(os.Args[0])
+	src, err := os.ReadFile(os.Args[0])
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer src.Close()
-	syscall.ForkLock.Lock()
-	defer syscall.ForkLock.Unlock()
-	dst, err := os.OpenFile(core, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := io.Copy(dst, src); err != nil {
-		_ = dst.Close()
-		t.Fatal(err)
-	}
-	if err := dst.Close(); err != nil {
+	if err := os.WriteFile(core, src, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	return core
@@ -87,10 +69,9 @@ func coreCopy(t *testing.T) string {
 // defaultTestTimeout is go test's own default -timeout: the bound a run that set none still has.
 const defaultTestTimeout = 10 * time.Minute
 
-// holdWaitDeadline is when a holder that has not answered is called stuck: half of what the test
-// binary's own -timeout has left (end; defaultTestTimeout from now when it has none). The only bound
-// a holder cannot outgrow and the helper does not invent: a starved start or a delayed lock gets the
-// whole budget, a stuck holder fails with a verdict before the suite's panic (#998).
+// holdWaitDeadline is when a holder that has not answered is called stuck: half of what
+// the test binary's own -timeout has left (defaultTestTimeout from now when it has none)
+// — the only bound a holder cannot outgrow and the helper does not invent (#998).
 func holdWaitDeadline(now, end time.Time, hasEnd bool) time.Time {
 	if !hasEnd {
 		end = now.Add(defaultTestTimeout)
@@ -98,7 +79,9 @@ func holdWaitDeadline(now, end time.Time, hasEnd bool) time.Time {
 	return now.Add(end.Sub(now) / 2)
 }
 
-// awaitHold reads the holder's one byte from pr until deadline: nil only for "1".
+// awaitHold reads the holder's one byte from pr until deadline: nil only for "1". A
+// deadline that ends a silent holder beats an unbounded wait; a late "1" still lands;
+// a closed writer is EOF; a wrong byte is not an answer (#998).
 func awaitHold(pr *os.File, deadline time.Time) error {
 	if err := pr.SetReadDeadline(deadline); err != nil {
 		return err
@@ -113,17 +96,11 @@ func awaitHold(pr *os.File, deadline time.Time) error {
 	return nil
 }
 
-// holdProc runs this test binary from the file exe with argv as its whole argv,
-// holding users (TestMain), and returns once the hold has landed.
-//
-// The wait carries no literal: a start the scheduler starved and a lock delayed
-// behind a stalled disk are the machine's, never evidence that the hold failed
-// (#935), and a start sample predicts nothing about the delay after it. The
-// only bound is one the helper does not invent — the test binary's own
-// -timeout, half of what it has left (holdWaitDeadline) — so a holder that
-// gets the whole budget still lands, while one that never answers ends the
-// test with a verdict before the suite's own panic (#998, #874's rule: bounds
-// from conditions, not literals).
+// holdProc runs this test binary from the file exe with argv as its whole argv, holding
+// users (TestMain), and returns once the hold has landed. The wait carries no literal —
+// a starved start and a lock delayed behind a stalled disk are the machine's, never
+// evidence (#935, #998) — so a holder delayed before its flock still lands while one
+// that never answers ends the test with a verdict before the suite's own panic.
 func holdProc(t *testing.T, exe, users string, argv ...string) *exec.Cmd {
 	t.Helper()
 	cmd := exec.Command(exe)
@@ -148,57 +125,55 @@ func holdProc(t *testing.T, exe, users string, argv ...string) *exec.Cmd {
 	return cmd
 }
 
-// TestHoldWaitDeadline pins the wait's only bound: half of what the test
-// binary's own -timeout has left, Go's default when the run set none, and a
-// verdict at once for an end already passed (#998).
+// TestHoldWaitDeadline pins the wait's only bound (#998): half of what the run has left,
+// Go's default when the run set none, and a verdict at once for an end already passed —
+// never a wait pushed past now.
 func TestHoldWaitDeadline(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 	for _, c := range []struct {
-		name    string
-		end     time.Time
-		hasEnd  bool
-		want    time.Time
-		notLate bool // an end already passed must never push the wait past now
+		name   string
+		end    time.Time
+		hasEnd bool
+		want   time.Time
+		late   bool // an end already passed must never push the wait past now
 	}{
 		{"half of what the run has left", now.Add(600 * time.Second), true, now.Add(300 * time.Second), false},
 		{"Go's own default when the run set none", time.Time{}, false, now.Add(5 * time.Minute), false},
 		{"an end already passed ends the wait at once", now.Add(-2 * time.Second), true, now.Add(-time.Second), true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			got := holdWaitDeadline(now, c.end, c.hasEnd)
-			if !got.Equal(c.want) {
+			if got := holdWaitDeadline(now, c.end, c.hasEnd); !got.Equal(c.want) {
 				t.Fatalf("deadline %v, want %v", got, c.want)
-			}
-			if c.notLate && got.After(now) {
+			} else if c.late && got.After(now) {
 				t.Fatalf("deadline %v is after now; a passed end must end the wait at once", got)
 			}
 		})
 	}
 }
 
-// TestAwaitHold pins the read the holder's answer comes through: a deadline
-// that ends a silent holder with ErrDeadlineExceeded (never an unbounded
-// wait), a late "1" that is still accepted, EOF when the writer is gone, and
-// a wrong byte that is not an answer (#998).
+// TestAwaitHold pins the read the holder's answer comes through: a deadline that ends
+// a silent holder (never an unbounded wait), a late "1" still accepted, EOF when the
+// writer is gone, and a wrong byte that is not an answer (#998).
 func TestAwaitHold(t *testing.T) {
 	t.Parallel()
-	t.Run("a silent holder is ended by the deadline", func(t *testing.T) {
+	pipe := func(t *testing.T) (*os.File, *os.File) {
+		t.Helper()
 		pr, pw, err := os.Pipe()
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { pr.Close(); pw.Close() })
+		return pr, pw
+	}
+	t.Run("a silent holder is ended by the deadline", func(t *testing.T) {
+		pr, _ := pipe(t)
 		if err := awaitHold(pr, time.Now().Add(100*time.Millisecond)); !errors.Is(err, os.ErrDeadlineExceeded) {
 			t.Fatalf("got %v, want the deadline to end a holder that never answers", err)
 		}
 	})
 	t.Run("a late answer is not a failure", func(t *testing.T) {
-		pr, pw, err := os.Pipe()
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { pr.Close(); pw.Close() })
+		pr, pw := pipe(t)
 		go func() {
 			time.Sleep(300 * time.Millisecond)
 			pw.WriteString("1")
@@ -208,34 +183,25 @@ func TestAwaitHold(t *testing.T) {
 		}
 	})
 	t.Run("a closed writer is EOF", func(t *testing.T) {
-		pr, pw, err := os.Pipe()
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { pr.Close() })
+		pr, pw := pipe(t)
 		pw.Close()
 		if err := awaitHold(pr, time.Now().Add(time.Hour)); !errors.Is(err, io.EOF) {
 			t.Fatalf("got %v, want EOF from a writer that closed without an answer", err)
 		}
 	})
 	t.Run("a wrong byte is not an answer", func(t *testing.T) {
-		pr, pw, err := os.Pipe()
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { pr.Close(); pw.Close() })
+		pr, pw := pipe(t)
 		pw.WriteString("0")
 		if err := awaitHold(pr, time.Now().Add(time.Hour)); err == nil {
-			t.Fatal("a holder that answered \"0\" must not read as a landed hold")
+			t.Fatal(`a holder that answered "0" must not read as a landed hold`)
 		}
 	})
 }
 
-// TestHoldProcWaitsOutAHolderThatLocksLate is the reviewer's pause-before-flock
-// case: a healthy holder delayed after it started must still land. The users
-// file is held exclusively for a second, so the child's shared lock cannot be
-// taken before the release; the assertion is causal — holdProc returned only
-// once the release had happened — never a wall-clock bound (#998).
+// TestHoldProcWaitsOutAHolderThatLocksLate is the reviewer's pause-before-flock case:
+// the users file is locked exclusively for a second, so holdProc returning proves the
+// child's shared lock waited for the release — a causal assertion, never a wall-clock
+// bound (#998).
 func TestHoldProcWaitsOutAHolderThatLocksLate(t *testing.T) {
 	t.Parallel()
 	users := filepath.Join(t.TempDir(), ".p.bridge.users")
@@ -257,76 +223,61 @@ func TestHoldProcWaitsOutAHolderThatLocksLate(t *testing.T) {
 	}
 }
 
-// argvOf keeps the argument boundaries the joined command line loses: one
-// argument holding spaces is one element (#408). The process it reads stays
-// running until it is read (holdProc), because a process that exits on its own
-// arguments has no command line left to read on Linux.
+// TestArgvOfKeepsArgumentBoundaries: one argument holding spaces is one element, read
+// from a process still running (holdProc), because an exited one has no command line
+// left to read on Linux (#408).
 func TestArgvOfKeepsArgumentBoundaries(t *testing.T) {
 	t.Parallel()
 	users := filepath.Join(t.TempDir(), ".p.bridge.users")
 	p := holdProc(t, os.Args[0], users, "argv0", "60", "a b", "c")
-	argv, ok := argvOf(p.Process.Pid)
-	if !ok || len(argv) != 4 || argv[0] != "argv0" || argv[1] != "60" || argv[2] != "a b" || argv[3] != "c" {
+	if argv, ok := argvOf(p.Process.Pid); !ok || len(argv) != 4 || argv[0] != "argv0" || argv[1] != "60" || argv[2] != "a b" || argv[3] != "c" {
 		t.Fatalf("argv must read one element per argument, got %q %v", argv, ok)
 	}
 }
 
-// endHold signals a holder PID only while the process table shows the core's
-// route hold on the users file, proven by the executable (comm ccmorph-core)
-// and the exact operands: a number the system reused, or a program whose argv
-// carries the same words, may be another session's process, whose hold — and
-// the bridge that hold keeps alive — would end with it (#408).
+// TestEndRouteHoldSignalsOnlyTheRouteHold: endHold signals a PID only while the process
+// table shows the core's route hold on the users file, proven by the executable (comm
+// ccmorph-core) and the exact operands — a reused PID or a look-alike argv may be
+// another session's process, whose hold, and the bridge it keeps alive, would end with
+// it (#408).
 func TestEndRouteHoldSignalsOnlyTheRouteHold(t *testing.T) {
 	t.Parallel()
 	users := filepath.Join(t.TempDir(), ".p.bridge.users")
-	t.Run("a PID the system reused", func(t *testing.T) {
-		t.Parallel()
-		other := exec.Command("sleep", "60")
-		if err := other.Start(); err != nil {
-			t.Fatal(err)
-		}
-		go other.Wait()
-		t.Cleanup(func() { other.Process.Kill() })
-		EndRouteHold(strconv.Itoa(other.Process.Pid), users)
-		// A signalled sleep turns zombie until reaped, and Kill alone reads a
-		// zombie as alive, so the check must reap: waitGone polls Wait4.
-		if waitGone(other.Process.Pid, 1e9) {
-			t.Fatal("endHold must never signal a PID that does not run the route's hold")
-		}
-	})
-	core, self := coreCopy(t), os.Args[0]
-	survives := func(name string, start func(t *testing.T) *exec.Cmd) {
+	other := exec.Command("sleep", "60") // a PID the system reused
+	if err := other.Start(); err != nil {
+		t.Fatal(err)
+	}
+	go other.Wait()
+	t.Cleanup(func() { other.Process.Kill() })
+	EndRouteHold(strconv.Itoa(other.Process.Pid), users)
+	if waitGone(other.Process.Pid, 1e9) {
+		t.Fatal("endHold must never signal a PID that does not run the route's hold")
+	}
+	core := coreCopy(t)
+	survives := func(name string, p *exec.Cmd) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			p := start(t)
 			EndRouteHold(strconv.Itoa(p.Process.Pid), users)
+			// a signalled process turns zombie until reaped, and Kill alone reads a
+			// zombie as alive, so the check must reap: waitGone polls Wait4.
 			if waitGone(p.Process.Pid, 1e9) {
 				t.Fatal("endHold must never signal a process that is not the route's own hold")
 			}
 		})
 	}
-	survives("another program with the words in one argument", func(t *testing.T) *exec.Cmd {
-		return holdProc(t, self, users, self, "-c", "import time; time.sleep(60)", "util route-hold "+users)
-	})
-	survives("another program under the name ccmorph-core", func(t *testing.T) *exec.Cmd {
-		return holdProc(t, self, users, core, "util", "route-hold", users)
-	})
-	survives("ccmorph-core holding another users file", func(t *testing.T) *exec.Cmd {
-		return holdProc(t, core, users+"x", core, "util", "route-hold", users+"x")
-	})
-	survives("ccmorph-core with an extra operand", func(t *testing.T) *exec.Cmd {
-		return holdProc(t, core, users, core, "util", "route-hold", users, "more")
-	})
-	// The joined command line cannot tell this one operand from the words it
-	// spells: the process holds another file whose name ends the way a route's
-	// argv does.
-	survives("ccmorph-core holding a file named like the route's argv", func(t *testing.T) *exec.Cmd {
-		other := t.TempDir() + "/ccmorph-core util route-hold " + users
-		if err := os.MkdirAll(filepath.Dir(other), 0o700); err != nil {
+	survives("another program with the words in one argument", holdProc(t, os.Args[0], users, os.Args[0], "-c", "import time; time.sleep(60)", "util route-hold "+users))
+	survives("another program under the name ccmorph-core", holdProc(t, os.Args[0], users, core, "util", "route-hold", users))
+	survives("ccmorph-core holding another users file", holdProc(t, core, users+"x", core, "util", "route-hold", users+"x"))
+	survives("ccmorph-core with an extra operand", holdProc(t, core, users, core, "util", "route-hold", users, "more"))
+	// the joined command line cannot tell one operand from the words it spells: this
+	// process holds another file whose name ends the way a route's argv does.
+	survives("ccmorph-core holding a file named like the route's argv", func() *exec.Cmd {
+		look := filepath.Join(t.TempDir(), "ccmorph-core util route-hold "+users)
+		if err := os.MkdirAll(filepath.Dir(look), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		return holdProc(t, core, other, core, "util", "route-hold", other)
-	})
+		return holdProc(t, core, look, core, "util", "route-hold", look)
+	}())
 	t.Run("the route's own holder", func(t *testing.T) {
 		t.Parallel()
 		h := holdProc(t, core, users, core, "util", "route-hold", users)
@@ -337,22 +288,19 @@ func TestEndRouteHoldSignalsOnlyTheRouteHold(t *testing.T) {
 	})
 }
 
-// TestRouteHoldFlag runs the real verb through a core-named copy of this test
-// binary, with CCMORPH_TEST_HOLD_USERS emptied so TestMain takes the argv
-// dispatch: the readiness byte comes before any watch, EOF ends a flagged hold,
-// the unflagged form ignores stdin and still ends on SIGTERM, and a bad or extra
-// operand is a usage error (#1022).
+// TestRouteHoldFlag runs the real verb through a core-named copy with
+// CCMORPH_TEST_HOLD_USERS emptied, so TestMain takes the argv dispatch: the readiness
+// byte comes before any watch, EOF ends a flagged hold, the unflagged form ignores
+// stdin and still ends on SIGTERM, and a bad or extra operand is a usage error (#1022).
 func TestRouteHoldFlag(t *testing.T) {
 	t.Parallel()
 	core := coreCopy(t)
 	users := filepath.Join(t.TempDir(), ".gw.bridge.users")
-
-	// start runs the real verb as a child and hands back its stdout and the
-	// result of its Wait; cleanup kills a child a failed subtest left behind.
+	env := append(os.Environ(), "CCMORPH_TEST_HOLD_USERS=")
 	start := func(t *testing.T, stdin io.Reader, args ...string) (*exec.Cmd, io.Reader, <-chan error) {
 		t.Helper()
 		cmd := exec.Command(core, append([]string{"util", "route-hold"}, args...)...)
-		cmd.Env = append(os.Environ(), "CCMORPH_TEST_HOLD_USERS=")
+		cmd.Env = env
 		cmd.Stdin = stdin
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
@@ -378,53 +326,46 @@ func TestRouteHoldFlag(t *testing.T) {
 			t.Fatalf("the hold must print its readiness byte first: %v %q", err, one)
 		}
 	}
-
-	for _, tc := range []struct {
-		name string
-		args []string
-	}{
-		{"a flagged hold ends on stdin EOF", []string{users, routeHoldExitStdin}},
-		{"a subagent's flagged hold ends on stdin EOF", []string{users, routeHoldExitStdin, routeHoldSubagent}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	// the wait is bounded by a verdict, never by the suite's own panic: a hold that
+	// ignores its exit trigger fails here, not at the -timeout panic.
+	exited := func(t *testing.T, done <-chan error) error {
+		t.Helper()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(10 * time.Second):
+			t.Fatal("the hold did not end within the bound")
+			return nil
+		}
+	}
+	for _, flags := range [][]string{{routeHoldExitStdin}, {routeHoldExitStdin, routeHoldSubagent}} {
+		t.Run("a hold flagged "+strings.Join(flags, " ")+" ends on stdin EOF", func(t *testing.T) {
 			pr, pw, err := os.Pipe()
 			if err != nil {
 				t.Fatal(err)
 			}
-			cmd, stdout, done := start(t, pr, tc.args...)
+			cmd, stdout, done := start(t, pr, append([]string{users}, flags...)...)
 			pr.Close() // the child holds its own read end
 			readiness(t, stdout)
 			if syscall.Kill(cmd.Process.Pid, 0) != nil {
 				t.Fatal("the hold must stay up while its stdin is open")
 			}
 			pw.Close()
-			select {
-			case err := <-done:
-				if err != nil {
-					t.Fatalf("a hold whose stdin reached EOF must exit 0: %v", err)
-				}
-			case <-time.After(10 * time.Second):
-				t.Fatal("the hold did not end when its stdin reached EOF")
+			if err := exited(t, done); err != nil {
+				t.Fatalf("a hold whose stdin reached EOF must exit 0: %v", err)
 			}
 		})
 	}
 	t.Run("usage", func(t *testing.T) {
-		for _, args := range [][]string{
-			{users, "--bogus"},
-			{users, "a", "b"},
-			{users, routeHoldExitStdin, "--bogus"},
-		} {
+		for _, args := range [][]string{{users, "--bogus"}, {users, "a", "b"}, {users, routeHoldExitStdin, "--bogus"}} {
 			cmd := exec.Command(core, append([]string{"util", "route-hold"}, args...)...)
-			cmd.Env = append(os.Environ(), "CCMORPH_TEST_HOLD_USERS=")
+			cmd.Env = env
 			var stderr strings.Builder
 			cmd.Stderr = &stderr
 			err := cmd.Run()
 			var exit *exec.ExitError
-			if !errors.As(err, &exit) || exit.ExitCode() != 2 {
-				t.Errorf("%v: exit %v, want 2", args, err)
-			}
-			if !strings.Contains(stderr.String(), "usage: ccmorph-core util route-hold") {
-				t.Errorf("%v: stderr %q, want the usage line", args, stderr.String())
+			if !errors.As(err, &exit) || exit.ExitCode() != 2 || !strings.Contains(stderr.String(), "usage: ccmorph-core util route-hold") {
+				t.Errorf("%v: exit %v, stderr %q: want 2 and the usage line", args, err, stderr.String())
 			}
 		}
 	})
@@ -436,23 +377,12 @@ func TestRouteHoldFlag(t *testing.T) {
 		defer devnull.Close()
 		cmd, stdout, done := start(t, devnull, users)
 		readiness(t, stdout)
-		// EOF has long been read; only a process still running can be signalled.
-		time.Sleep(300 * time.Millisecond)
-		select {
-		case err := <-done:
-			t.Fatalf("the unflagged hold must survive stdin EOF, exited %v", err)
-		default:
-		}
+		time.Sleep(300 * time.Millisecond) // EOF has long been read; only a running process can be signalled
 		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
-			t.Fatal(err)
+			t.Fatalf("the unflagged hold must survive stdin EOF: %v", err)
 		}
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Fatalf("a signalled hold must exit 0: %v", err)
-			}
-		case <-time.After(10 * time.Second):
-			t.Fatal("the hold did not end on SIGTERM")
+		if err := exited(t, done); err != nil {
+			t.Fatalf("a signalled hold must exit 0: %v", err)
 		}
 	})
 }

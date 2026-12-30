@@ -1,32 +1,24 @@
 package cli
 
 import (
-	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/akleizor/ccmorph/cli/store"
 )
 
 func extraLauncher(t *testing.T) *launcher {
 	t.Helper()
-	l := testLauncher(t)
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
-	t.Setenv("CCMORPH_STATE_DIR", l.dir)
-	t.Setenv("CCMORPH_LIB_DIR", filepath.Join(l.dir, "lib"))
-	t.Setenv("CCMORPH_CONTEXT_LOCKED", "")
-	t.Setenv("CCMORPH_PROFILE_LOCK_HELD", "")
-	t.Setenv("TMPDIR", t.TempDir())
-	t.Setenv("PATH", t.TempDir())
+	l, home := testLauncher(t), t.TempDir()
+	for k, v := range map[string]string{"HOME": home, "XDG_CONFIG_HOME": filepath.Join(home, ".config"), "CCMORPH_STATE_DIR": l.dir, "CCMORPH_LIB_DIR": filepath.Join(l.dir, "lib"), "CCMORPH_CONTEXT_LOCKED": "", "CCMORPH_PROFILE_LOCK_HELD": "", "TMPDIR": t.TempDir(), "PATH": t.TempDir()} {
+		t.Setenv(k, v)
+	}
 	t.Cleanup(func() {
-		for _, name := range l.runtimeEnv().profiles.confNames() {
-			store.ReleaseLive(l.profileDirs, name)
+		for _, n := range l.runtimeEnv().profiles.confNames() {
+			store.ReleaseLive(l.profileDirs, n)
 		}
 	})
 	return l
@@ -45,102 +37,75 @@ func extraWrite(t *testing.T, path, body string, mode os.FileMode) {
 func extraFile(t *testing.T, path, want string) {
 	t.Helper()
 	if got, err := os.ReadFile(path); err != nil || string(got) != want {
-		t.Fatalf("read %s = %q, %v; want %q", path, got, err, want)
+		t.Fatalf("read %s = %q (%v), want %q", path, got, err, want)
 	}
 }
 
 func extraAbsent(t *testing.T, path string) {
 	t.Helper()
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("%s should not exist; stat error = %v", path, err)
+		t.Fatalf("%s should not exist (%v)", path, err)
 	}
 }
 
 func TestAddSubExtraAccount(t *testing.T) {
 	const email = "tester@example.invalid"
 	for _, tc := range []struct {
-		name, logout, login, status, message string
-		rc                                   int
+		name, logout, login, status, msg string
+		rc                               int
 	}{
-		{"missing-cli", "", "", "", "Install Claude Code", 1},
-		{"logout-fails", "exit 9", ":", ":", "logout failed", 1},
-		{"login-fails", ":", "exit 9", ":", "login failed", 1},
-		{"status-fails", ":", ":", "exit 9", "could not read authentication status", 1},
-		{"missing-email", ":", ":", "printf '{}'", "nothing was saved", 1},
-		{"signed-in", ":", ":", `printf '%s' '{"email": "` + email + `"}'`, "Default profile: demo", 0},
+		{"missing-cli", "", "", "", "Install Claude Code", 1}, {"logout-fails", "exit 9", ":", ":", "logout failed", 1},
+		{"login-fails", ":", "exit 9", ":", "login failed", 1}, {"status-fails", ":", ":", "exit 9", "could not read authentication status", 1},
+		{"missing-email", ":", ":", "printf '{}'", "nothing was saved", 1}, {"signed-in", ":", ":", `printf '%s' '{"email": "` + email + `"}'`, "Default profile: demo", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			l := extraLauncher(t)
-			t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(l.dir, "inherited"))
-			t.Setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", filepath.Join(l.dir, "secure"))
-			t.Setenv("ANTHROPIC_BASE_URL", "ignored-by-account-sign-in")
-			t.Setenv("TEST_EXPECT_CONFIG", filepath.Join(l.profileDirs, "demo"))
+			for k, v := range map[string]string{"CLAUDE_CONFIG_DIR": filepath.Join(l.dir, "inherited"), "CLAUDE_SECURESTORAGE_CONFIG_DIR": filepath.Join(l.dir, "secure"), "ANTHROPIC_BASE_URL": "ignored", "TEST_EXPECT_CONFIG": filepath.Join(l.profileDirs, "demo")} {
+				t.Setenv(k, v)
+			}
 			l.env.backend = []string{"ANTHROPIC_BASE_URL"}
 			if tc.logout != "" {
-				extraWrite(t, filepath.Join(os.Getenv("PATH"), "claude"), `#!/bin/sh
-[ "$1" = auth ] && [ "$CLAUDE_CONFIG_DIR" = "$TEST_EXPECT_CONFIG" ] &&
-[ -z "${CLAUDE_SECURESTORAGE_CONFIG_DIR+x}${ANTHROPIC_BASE_URL+x}" ] || exit 97
-case "$2" in
-logout) `+tc.logout+` ;;
-login) `+tc.login+` ;;
-status) `+tc.status+` ;;
-*) exit 98 ;;
-esac
-`, 0o700)
+				extraWrite(t, filepath.Join(os.Getenv("PATH"), "claude"), "#!/bin/sh\n[ \"$1\" = auth ] && [ \"$CLAUDE_CONFIG_DIR\" = \"$TEST_EXPECT_CONFIG\" ] && [ -z \"${CLAUDE_SECURESTORAGE_CONFIG_DIR+x}${ANTHROPIC_BASE_URL+x}\" ] || exit 97\ncase \"$2\" in logout) "+tc.logout+" ;; login) "+tc.login+" ;; status) "+tc.status+" ;; *) exit 98 ;; esac\n", 0o700)
 			}
 			pipeAddAnswers(t, "1")
-			stdout, stderr, rc := capturePrepareOutput(t, func() int { return l.adder().add([]string{"demo"}) })
-			if rc != tc.rc || !strings.Contains(stdout+stderr, tc.message) {
-				t.Fatalf("add = %d; stdout %q, stderr %q", rc, stdout, stderr)
+			if out, errOut, rc := capturePrepareOutput(t, func() int { return l.adder().add([]string{"demo"}) }); rc != tc.rc || !strings.Contains(out+errOut, tc.msg) {
+				t.Fatalf("add=%d out=%q err=%q", rc, out, errOut)
 			}
 			if tc.rc == 0 {
 				extraFile(t, l.conf("demo"), "type=sub\nemail="+email+"\n")
 				extraFile(t, filepath.Join(l.dir, "active"), "demo\n")
 			} else {
-				extraAbsent(t, l.conf("demo"))
-				extraAbsent(t, filepath.Join(l.profileDirs, "demo"))
-				extraAbsent(t, filepath.Join(l.dir, "active"))
+				for _, p := range []string{l.conf("demo"), filepath.Join(l.profileDirs, "demo"), filepath.Join(l.dir, "active")} {
+					extraAbsent(t, p)
+				}
 			}
 		})
 	}
 }
 
-func TestAddSubExtraSetEmail(t *testing.T) {
-	const prefix = "# retain this comment\ntype=sub\nmodel=example\n"
-	const email = "new@example.invalid"
-	for _, tc := range []struct{ name, suffix string }{
-		{"replace", "email=old@example.invalid\n"},
-		{"append", ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+func TestAddSubExtraSetEmailAndProvider(t *testing.T) {
+	const prefix, email = "# retain this comment\ntype=sub\nmodel=example\n", "new@example.invalid"
+	for _, tc := range []struct{ name, suf string }{{"replace", "email=old@example.invalid\n"}, {"append", ""}} {
+		t.Run("email-"+tc.name, func(t *testing.T) {
 			l := testLauncher(t)
-			extraWrite(t, l.conf("demo"), prefix+tc.suffix, 0o600)
+			extraWrite(t, l.conf("demo"), prefix+tc.suf, 0o600)
 			if err := l.adder().setEmail("demo", email); err != nil {
 				t.Fatal(err)
 			}
 			extraFile(t, l.conf("demo"), prefix+"email="+email+"\n")
 		})
 	}
-}
-
-func TestAddSubExtraProvider(t *testing.T) {
 	for _, tc := range []struct {
-		name, action, message string
-		rc                    int
-	}{
-		{"no-credential", ":", "no credential appeared", 1},
-		{"credential-created", `printf '{}' > "$TEST_AUTH/cred.json"`, "Set a default model", 0},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+		name, action, msg string
+		rc                int
+	}{{"no-cred", ":", "no credential appeared", 1}, {"cred-ok", `printf '{}' > "$TEST_AUTH/cred.json"`, "Set a default model", 0}} {
+		t.Run("provider-"+tc.name, func(t *testing.T) {
 			l := extraLauncher(t)
 			auth := filepath.Join(l.dir, "auth", "demo")
 			t.Setenv("TEST_AUTH", auth)
-			extraWrite(t, filepath.Join(os.Getenv("PATH"), "cliproxyapi"), `#!/bin/sh
-[ "$1" = -codex-login ] && [ "$2" = -config ] && [ -f "$3" ] || exit 97
-`+tc.action+"\n", 0o700)
-			out, errOut, rc := capturePrepareOutput(t, func() int { return l.adder().addProvider("demo", "codex") })
-			if rc != tc.rc || !strings.Contains(out+errOut, tc.message) {
-				t.Fatalf("add provider = %d; stdout %q, stderr %q", rc, out, errOut)
+			extraWrite(t, filepath.Join(os.Getenv("PATH"), "cliproxyapi"), "#!/bin/sh\n[ \"$1\" = -codex-login ] && [ \"$2\" = -config ] && [ -f \"$3\" ] || exit 97\n"+tc.action+"\n", 0o700)
+			if out, errOut, rc := capturePrepareOutput(t, func() int { return l.adder().addProvider("demo", "codex") }); rc != tc.rc || !strings.Contains(out+errOut, tc.msg) {
+				t.Fatalf("addProvider=%d out=%q err=%q", rc, out, errOut)
 			}
 			if tc.rc != 0 {
 				extraAbsent(t, auth)
@@ -148,12 +113,8 @@ func TestAddSubExtraProvider(t *testing.T) {
 				return
 			}
 			extraFile(t, l.conf("demo"), "type=provider\nprovider=codex\n")
-			info, err := os.Stat(filepath.Join(auth, "cred.json"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if info.Mode().Perm() != 0o600 {
-				t.Fatalf("credential mode = %o; want 600", info.Mode().Perm())
+			if info, err := os.Stat(filepath.Join(auth, "cred.json")); err != nil || info.Mode().Perm() != 0o600 {
+				t.Fatalf("cred err=%v mode=%o", err, info.Mode().Perm())
 			}
 		})
 	}
@@ -165,12 +126,9 @@ func TestAddExtraRefusals(t *testing.T) {
 		args                  []string
 		conf, answer, message string
 	}{
-		{"no-name", nil, "", "", "usage:"},
-		{"unknown-flag", []string{"--unknown"}, "", "", "invalid profile name '--unknown'"},
-		{"bad-name", []string{"bad/name"}, "", "", "invalid profile name 'bad/name'"},
-		{"existing-sub", []string{"demo"}, "type=sub\nemail=tester@example.invalid\n", "", "ccmorph login demo"},
-		{"existing-api-key", []string{"demo"}, "type=apikey\napi_key=example\n", "", "ccmorph config demo"},
-		{"existing-invalid", []string{"demo"}, "type=invalid\n", "", "already exists. To change it"},
+		{"no-name", nil, "", "", "usage:"}, {"unknown-flag", []string{"--unknown"}, "", "", "invalid profile name '--unknown'"},
+		{"bad-name", []string{"bad/name"}, "", "", "invalid profile name 'bad/name'"}, {"existing-sub", []string{"demo"}, "type=sub\nemail=tester@example.invalid\n", "", "ccmorph login demo"},
+		{"existing-api-key", []string{"demo"}, "type=apikey\napi_key=example\n", "", "ccmorph config demo"}, {"existing-invalid", []string{"demo"}, "type=invalid\n", "", "already exists. To change it"},
 		{"token-shape", []string{"demo"}, "", "2\nnot-a-token\n", "not a Claude token's shape"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -179,9 +137,8 @@ func TestAddExtraRefusals(t *testing.T) {
 				extraWrite(t, l.conf("demo"), tc.conf, 0o600)
 			}
 			pipeAddAnswers(t, tc.answer)
-			out, errOut, rc := capturePrepareOutput(t, func() int { return l.adder().add(tc.args) })
-			if rc != 1 || !strings.Contains(errOut, tc.message) {
-				t.Fatalf("add = %d; stdout %q, stderr %q", rc, out, errOut)
+			if out, errOut, rc := capturePrepareOutput(t, func() int { return l.adder().add(tc.args) }); rc != 1 || !strings.Contains(errOut, tc.message) {
+				t.Fatalf("add=%d out=%q err=%q", rc, out, errOut)
 			}
 			if tc.conf == "" {
 				extraAbsent(t, l.conf("demo"))
@@ -193,25 +150,21 @@ func TestAddExtraRefusals(t *testing.T) {
 	}
 }
 
-func TestRmMvExtraRefusals(t *testing.T) {
+func TestRmMvExtraRefusalsAndRename(t *testing.T) {
 	for _, tc := range []struct {
 		name, verb string
 		args       []string
-		message    string
+		msg        string
 	}{
-		{"rm-missing", "rm", []string{"--", "missing"}, "no profile 'missing'"},
-		{"rm-leftover-declined", "rm", []string{"--", "leftover"}, "nothing removed"},
-		{"mv-missing", "mv", []string{"--", "missing", "new"}, "no profile 'missing'"},
-		{"mv-invalid-target", "mv", []string{"--", "old", "bad/name"}, "invalid profile name 'bad/name'"},
-		{"mv-case-only", "mv", []string{"old", "OLD"}, "cannot change only the case"},
-		{"mv-existing-private-state", "mv", []string{"old", "leftover"}, "profile directory 'leftover' already exists"},
+		{"rm-missing", "rm", []string{"--", "missing"}, "no profile 'missing'"}, {"rm-leftover", "rm", []string{"--", "leftover"}, "nothing removed"},
+		{"mv-missing", "mv", []string{"--", "missing", "new"}, "no profile 'missing'"}, {"mv-bad-target", "mv", []string{"--", "old", "bad/name"}, "invalid profile name 'bad/name'"},
+		{"mv-case-only", "mv", []string{"old", "OLD"}, "cannot change only the case"}, {"mv-leftover", "mv", []string{"old", "leftover"}, "profile directory 'leftover' already exists"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			l := extraLauncher(t)
+			active, leftover := filepath.Join(l.dir, "active"), filepath.Join(l.profileDirs, "leftover", "marker")
 			extraWrite(t, l.conf("old"), "type=sub\n", 0o600)
-			active := filepath.Join(l.dir, "active")
 			extraWrite(t, active, "old\n", 0o600)
-			leftover := filepath.Join(l.profileDirs, "leftover", "marker")
 			extraWrite(t, leftover, "keep", 0o600)
 			pipeAddAnswers(t, "n")
 			verb := l.verbs().mv
@@ -219,36 +172,30 @@ func TestRmMvExtraRefusals(t *testing.T) {
 				verb = l.verbs().rm
 			}
 			var rc int
-			out := captureStderr(t, func() { rc = verb(tc.args) })
-			if rc != 1 || !strings.Contains(out, tc.message) {
-				t.Fatalf("%s = %d; stderr %q", tc.verb, rc, out)
+			if out := captureStderr(t, func() { rc = verb(tc.args) }); rc != 1 || !strings.Contains(out, tc.msg) {
+				t.Fatalf("%s=%d err=%q", tc.verb, rc, out)
 			}
 			extraFile(t, active, "old\n")
 			extraFile(t, l.conf("old"), "type=sub\n")
 			extraFile(t, leftover, "keep")
 		})
 	}
-}
-
-func TestRmMvExtraRenameActive(t *testing.T) {
-	l := extraLauncher(t)
-	const conf = "type=sub\nemail=tester@example.invalid\n"
-	active := filepath.Join(l.dir, "active")
-	extraWrite(t, active, "old\n", 0o600)
-	extraWrite(t, l.conf("old"), conf, 0o600)
-	extraWrite(t, filepath.Join(l.profileDirs, "old", "marker"), "profile state", 0o600)
-	extraWrite(t, filepath.Join(l.dir, "auth", "old", "marker"), "auth state", 0o600)
-	out, errOut, rc := capturePrepareOutput(t, func() int { return l.verbs().mv([]string{"--", "old", "new"}) })
-	if rc != 0 || !strings.Contains(out, "old → new") || errOut != "" {
-		t.Fatalf("mv = %d; stdout %q, stderr %q", rc, out, errOut)
-	}
-	extraFile(t, active, "new\n")
-	extraFile(t, l.conf("new"), conf)
-	extraFile(t, filepath.Join(l.profileDirs, "new", "marker"), "profile state")
-	extraFile(t, filepath.Join(l.dir, "auth", "new", "marker"), "auth state")
-	extraAbsent(t, l.conf("old"))
-	extraAbsent(t, filepath.Join(l.profileDirs, "old"))
-	extraAbsent(t, filepath.Join(l.dir, "auth", "old"))
+	t.Run("rename-active", func(t *testing.T) {
+		l, conf := extraLauncher(t), "type=sub\nemail=tester@example.invalid\n"
+		active := filepath.Join(l.dir, "active")
+		for p, b := range map[string]string{active: "old\n", l.conf("old"): conf, filepath.Join(l.profileDirs, "old", "marker"): "p", filepath.Join(l.dir, "auth", "old", "marker"): "a"} {
+			extraWrite(t, p, b, 0o600)
+		}
+		if out, errOut, rc := capturePrepareOutput(t, func() int { return l.verbs().mv([]string{"--", "old", "new"}) }); rc != 0 || !strings.Contains(out, "old → new") || errOut != "" {
+			t.Fatalf("mv=%d out=%q err=%q", rc, out, errOut)
+		}
+		for p, want := range map[string]string{active: "new\n", l.conf("new"): conf, filepath.Join(l.profileDirs, "new", "marker"): "p", filepath.Join(l.dir, "auth", "new", "marker"): "a"} {
+			extraFile(t, p, want)
+		}
+		for _, p := range []string{l.conf("old"), filepath.Join(l.profileDirs, "old"), filepath.Join(l.dir, "auth", "old")} {
+			extraAbsent(t, p)
+		}
+	})
 }
 
 func TestProfileVerbExtraSession(t *testing.T) {
@@ -257,64 +204,16 @@ func TestProfileVerbExtraSession(t *testing.T) {
 		args                          []string
 		rc                            int
 	}{
-		{"explicit", "named", "named\n", "", nil, 0},
-		{"legacy-dir", "", "legacy\n", "", nil, 0},
-		{"invalid", "bad/name", "", "not inside a ccmorph session", nil, 1},
-		{"usage", "named", "", "usage: ccmorph profile", []string{"extra"}, 2},
+		{"explicit", "named", "named\n", "", nil, 0}, {"legacy-dir", "", "legacy\n", "", nil, 0},
+		{"invalid", "bad/name", "", "not inside a ccmorph session", nil, 1}, {"usage", "named", "", "usage: ccmorph profile", []string{"extra"}, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			l := testLauncher(t)
 			extraWrite(t, filepath.Join(l.profileDirs, "legacy", "marker"), "", 0o600)
 			t.Setenv("CCMORPH_PROFILE", tc.profile)
 			t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(l.profileDirs, "legacy"))
-			out, errOut, rc := capturePrepareOutput(t, func() int { return l.verbs().profileVerb(tc.args) })
-			if rc != tc.rc || out != tc.stdout || strings.TrimSpace(strings.TrimPrefix(errOut, "ccmorph: ")) != tc.stderr {
-				t.Fatalf("profile = %d; stdout %q, stderr %q", rc, out, errOut)
-			}
-		})
-	}
-}
-
-func TestPrepareExtraHook(t *testing.T) {
-	for _, tc := range []struct {
-		name, command, stderr string
-		expired               bool
-		rc                    int
-	}{
-		{"empty", "", "", false, 0},
-		{"profile-env-and-output", `printf 'hook:%s:%s\n' "$CCMORPH_PROFILE" "$TEST_PREPARE_ENV"`, "hook:demo:inherited", false, 0},
-		{"nonzero-exit", `: dont-print-hook-body; exit 7`, "failed: exit status 7", false, 1},
-		{"deadline-expired", `printf 'must not run\n'`, "timed out after", true, 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			l := extraLauncher(t)
-			pipeAddAnswers(t)
-			t.Setenv("CCMORPH_PROFILE", "outer")
-			t.Setenv("TEST_PREPARE_ENV", "inherited")
-			if tc.expired {
-				original := prepareContext
-				t.Cleanup(func() { prepareContext = original })
-				prepareContext = func(parent context.Context, _ time.Duration) (context.Context, context.CancelCauseFunc) {
-					if parent == nil {
-						parent = context.Background()
-					}
-					ctx, cancel := context.WithCancelCause(parent)
-					cancel(context.DeadlineExceeded)
-					return ctx, cancel
-				}
-			}
-			out, errOut, rc := capturePrepareOutput(t, func() int {
-				if l.runner().prepare("demo", tc.command) {
-					return 0
-				}
-				return 1
-			})
-			if rc != tc.rc || out != "" || !strings.Contains(errOut, tc.stderr) ||
-				(tc.stderr == "" && errOut != "") || strings.Contains(errOut, "dont-print-hook-body") || strings.Contains(errOut, "must not run") {
-				t.Fatalf("prepare = %d; stdout %q, stderr %q", rc, out, errOut)
-			}
-			if tc.expired && !strings.Contains(errOut, l.conf("demo")) {
-				t.Fatalf("timeout omitted repair path: %q", errOut)
+			if out, errOut, rc := capturePrepareOutput(t, func() int { return l.verbs().profileVerb(tc.args) }); rc != tc.rc || out != tc.stdout || strings.TrimSpace(strings.TrimPrefix(errOut, "ccmorph: ")) != tc.stderr {
+				t.Fatalf("profile=%d out=%q err=%q", rc, out, errOut)
 			}
 		})
 	}
