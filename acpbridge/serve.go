@@ -51,13 +51,7 @@ func (s *Server) Serve(args []string) int {
 	fmt.Printf("PORT=%d\n", ln.Addr().(*net.TCPAddr).Port)
 
 	key := os.Getenv("CCMORPH_BRIDGE_KEY")
-	if key == "" && b.LegacyKeyEnv != "" {
-		key = os.Getenv(b.LegacyKeyEnv)
-	}
 	_ = os.Unsetenv("CCMORPH_BRIDGE_KEY")
-	if b.LegacyKeyEnv != "" {
-		_ = os.Unsetenv(b.LegacyKeyEnv)
-	}
 	baseCtx, cancelAll := context.WithCancel(sigCtx)
 	defer cancelAll()
 

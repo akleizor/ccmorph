@@ -390,7 +390,7 @@ func (cp contextPlanner) projectContextSettings(name string, acwArg, penv []stri
 			return false
 		}
 	} else {
-		saved, src := l.profiles.configStore("model-settings", name, "")
+		saved, src := l.profiles.storeModelSettings(name, os.Stderr)
 		if src != 0 {
 			return false
 		}

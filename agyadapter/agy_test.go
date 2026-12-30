@@ -533,7 +533,6 @@ func TestAgySystemPromptHelpersAndListModelsError(t *testing.T) {
 func TestServeEndToEnd(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("CCMORPH_BRIDGE_KEY", "e2e-bridge-key")
-	t.Setenv("CCMORPH_AGY_KEY", "")
 	t.Setenv("AGY_SYSTEM_PROMPT", "append")
 	t.Setenv("NO_PROXY", "")
 	t.Setenv("no_proxy", "")

@@ -317,7 +317,7 @@ func (lp launchPlanner) readLaunchRoute(name string) (launchRoute, int) {
 			}
 		}
 		var rc int
-		if route.defaultModel, rc = l.env.profiles.configStore("seed-model-defaults", name, "model"); rc != 0 {
+		if route.defaultModel, rc = l.env.profiles.runStore(l.env.profiles.storeArgs("seed-model-defaults", name, "model"), os.Stderr); rc != 0 {
 			return route, 1
 		}
 	}

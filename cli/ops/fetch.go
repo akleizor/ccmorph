@@ -23,6 +23,39 @@ func listingURL(base string) string {
 	return ctxwindow.APIURL(base, "/v1/models?limit=1000")
 }
 
+func readConf(path string) (map[string]string, error) {
+	_, fields, err := ctxwindow.ReadConf(path)
+	return fields, err
+}
+
+func keyedHeaders(key string) [][2]string {
+	return [][2]string{{"x-api-key", key}, {"Authorization", "Bearer " + key}}
+}
+
+func listingHeaders(key string, extra ...string) [][2]string {
+	out := keyedHeaders(key)
+	for _, h := range extra {
+		if k, v, ok := strings.Cut(h, ":"); ok {
+			out = append(out, [2]string{strings.TrimSpace(k), strings.TrimSpace(v)})
+		}
+	}
+	return out
+}
+
+func listingBody(base, key string, strip []string, connect, window time.Duration, extra ...string) (string, bool) {
+	res := store.NativeReq{
+		URL:     listingURL(base),
+		Headers: listingHeaders(key, extra...),
+		Strip:   strip,
+		Connect: connect,
+		Window:  window,
+	}.Do(context.Background())
+	if res.Err != nil || !res.Answered || res.Status < 200 || res.Status >= 300 {
+		return "", false
+	}
+	return string(res.Body), true
+}
+
 // LaunchListing is the per-launch /v1/models listing: GET <base>/v1/models?limit=1000
 // with x-api-key and Bearer headers, sending anthropic-version, the body
 // undisguised. ok is false on a non-2xx answer or nothing. The ambient HTTPS_PROXY

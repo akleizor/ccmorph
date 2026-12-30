@@ -231,10 +231,10 @@ func TestDispatchExtraCases(t *testing.T) {
 		{"_backend_env", []string{"_backend_env"}, 0, "FIXTURE_BACKEND\nFIXTURE_SECOND", ""}, {"router-dispatch", []string{"router", "dispatch", "--help", "--", "--help"}, 0, "ccmorph router dispatch", ""},
 		{"list-help-extra", []string{"list", "--help", "extra"}, 0, "Usage: ccmorph list", ""}, {"quota-extra", []string{"quota", "spend", "--task", "one", "two", "extra"}, 2, "", "unexpected argument 'extra'"},
 		{"hop-extra", []string{"hop", "--slash", "work", "extra"}, 2, "", "unexpected argument 'extra'"}, {"rm-extra", []string{"rm", "--", "--help", "extra"}, 2, "", "unexpected argument 'extra'"},
-		{"--hlep", []string{"--hlep"}, 1, "", "Run: ccmorph --help"}, {"--nonsense", []string{"--nonsense"}, 1, "", "ccmorph run --nonsense"},
-		{"remove", []string{"remove", "work"}, 1, "", "Run: ccmorph rm work"}, {"work", []string{"work"}, 1, "", "To launch that profile: ccmorph run work"},
-		{"lsit", []string{"lsit"}, 1, "", "Run: ccmorph list"}, {"unlikely", []string{"unlikely-verb"}, 1, "", "Run: ccmorph --help"},
-		{"bad-name", []string{"bad/name"}, 1, "", "Run: ccmorph --help"}, {"_secure", []string{"_secure"}, 0, "", ""},
+		{"--hlep", []string{"--hlep"}, 1, "", "Launch flags go after the verb"}, {"--nonsense", []string{"--nonsense"}, 1, "", "ccmorph run --nonsense"},
+		{"remove", []string{"remove", "work"}, 1, "", "unknown command 'remove'"}, {"work", []string{"work"}, 1, "", "To launch that profile: ccmorph run work"},
+		{"lsit", []string{"lsit"}, 1, "", "unknown command 'lsit'"}, {"unlikely", []string{"unlikely-verb"}, 1, "", "Run: ccmorph --help"},
+		{"bad-name", []string{"bad/name"}, 1, "", "Run: ccmorph --help"}, {"_secure", []string{"_secure"}, 1, "", "unknown command '_secure'"},
 		{"list", []string{"list"}, 0, "work", ""}, {"run-help", []string{"run", "work", "--help"}, 1, "", "cannot start the launch"},
 	})
 	if code, handled := (cliDispatcher{env: l.runtimeEnv()}).dispatchHelpAndArity("router", []string{"dispatch", "--", "--help"}); handled || code != 0 {

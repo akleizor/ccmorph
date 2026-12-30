@@ -3,7 +3,6 @@ package cli
 import (
 	"errors"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,10 +17,6 @@ import (
 	"github.com/akleizor/ccmorph/util/wire"
 )
 
-// retiredVerb is the retired window verb, spelled without writing it: still
-// reserved (never a profile name, never forwarded to Claude Code).
-const retiredVerb = "mea" + "sure"
-
 // routerSubHelp maps router subcommands with their own help pages. Kept out of
 // dispatch's switch cases because TestDispatchAnswersExactlyTheListedVerbs
 // inspects dispatch's AST for top-level CLI verbs.
@@ -31,75 +26,22 @@ var routerSubHelp = map[string]string{
 	"task":     router.TaskHelp,
 }
 
-// verbArity is the most words each public command takes after the verb itself.
-// One more is refused before anything runs. run, router, models and doctor are
-// handled apart: run's words after the profile are Claude Code's, and the
-// others parse their own subcommands and flags.
-var verbArity = map[string]int{"list": 0, "use": 1, "inspect": 1,
-	"rm": 1, "mv": 2, "get": 2, "set": 3, "config": 1, "add": 1, "login": 1,
-	"hop": 1, "quota": 2, "update": 1, "uninstall": 0, "version": 0, "help": 1,
-	"profile": 0, "sessions": 1, "reload": 3}
-
 // cliDispatcher owns top-level help, arity, state-dir hardening, and run-verb
 // argument parsing before a command executes.
 type cliDispatcher struct{ env *runtimeEnv }
 
-// unboundedVerbs are the public verbs verbArity does not count: run's words
-// after the profile are Claude Code's, and doctor, models and router parse
-// their own subcommands and options.
-var unboundedVerbs = []string{"doctor", "models", "router", "run", "serve"}
-
-// retiredVerbs answer only to name the command that replaced them; they stay
-// reserved, never a profile name and never forwarded to Claude Code. An empty
-// replacement is a credential lookup whose profile comes from the arguments.
-var retiredVerbs = map[string]string{
-	"start":     "run",
-	"default":   "use",
-	"show":      "inspect",
-	"cred":      "",
-	"creds":     "",
-	"secret":    "",
-	"price":     "models price",
-	"context":   "models context",
-	"probe":     "models probe",
-	retiredVerb: "models probe",
-	"check":     "doctor check",
-}
-
-// realVerbs is every verb `ccmorph <verb>` answers to, for the typo hint and
-// the help: a word one edit away from exactly one of these is told to run it.
-// It is built from verbArity and unboundedVerbs, so a new verb is listed once.
-var realVerbs = func() []string {
-	v := slices.Concat(slices.Collect(maps.Keys(verbArity)), unboundedVerbs)
-	slices.Sort(v)
-	return v
-}()
-
-// topFlags are the flags ccmorph itself takes before the verb.
-var topFlags = []string{"--help", "--home", "--version"}
-
-// sharedClaudeVerbs are ccmorph top-level verbs that Claude Code also defines
-// as subcommands, so `ccmorph run <verb>` forwards them to Claude Code.
+// sharedClaudeVerbs are ccmorph commands Claude Code also defines.
 var sharedClaudeVerbs = map[string]bool{"doctor": true, "update": true}
 
 // ownVerbs win over any Claude Code verb of the same name.
-var ownVerbs = func() map[string]bool {
-	verbs := make(map[string]bool, len(realVerbs)+len(retiredVerbs))
-	for _, verb := range realVerbs {
-		if !sharedClaudeVerbs[verb] {
-			verbs[verb] = true
+func ownVerbs() map[string]bool {
+	verbs := make(map[string]bool)
+	for word := range commandArity {
+		if !sharedClaudeVerbs[word] {
+			verbs[word] = true
 		}
 	}
-	for verb := range retiredVerbs {
-		verbs[verb] = true
-	}
 	return verbs
-}()
-
-// guessedVerbs are the words a newcomer guesses at ccmorph's terser verbs; each
-// names the command that does what it says.
-var guessedVerbs = map[string]string{
-	"ls": "list", "remove": "rm", "delete": "rm", "rename": "mv", "switch": "use",
 }
 
 // dispatch is the `ccmorph` command: every verb, help and the launch's own argv.
@@ -142,32 +84,17 @@ func (l *launchController) dispatch(args []string) int {
 		l.env.err("cannot secure ccmorph directories")
 		return 1
 	}
-	if replacement, ok := retiredVerbs[first]; ok {
-		if replacement == "" {
-			target := "<profile>"
-			if len(args) > 1 {
-				target = strings.Join(args[1:], " ")
-			}
-			return l.retired(first, "get "+target+" api_key", nil)
-		}
-		return l.retired(first, replacement, args)
-	}
-	switch first {
-	case "run":
-		return l.runVerb(args[1:])
-	case "list", "use", "inspect", "models", "_models", "rm", "mv", "get", "set",
-		"_menu", "_ui", "config", "add", "login", "hop", "profile", "sessions", "reload", "quota", "router", "serve":
+	if _, ok := commandArity[first]; ok {
 		return l.verb(args)
 	}
-	// Keep public verb cases here: TestDispatchAnswersExactlyTheListedVerbs
-	// checks this function against the public command lists.
+	if first == "_menu" || first == "_ui" {
+		return l.verb(args)
+	}
 	return dispatchInternal(l, first, args)
 }
 
 func dispatchInternal(l *launchController, first string, args []string) int {
 	switch first {
-	case "_secure": // Secure the state directories without launching.
-		return 0
 	case "_route_env":
 		return l.routeEnv(args[1:])
 	case "_route_stop":
@@ -244,8 +171,8 @@ func (d cliDispatcher) dispatchHelpAndArity(first string, rest []string) (int, b
 		}
 		return (&verbCLI{env: l}).usage("router"), true
 	}
-	n, public := verbArity[first]
-	if !public {
+	n, public := commandArity[first]
+	if !public || n < 0 {
 		return 0, false
 	}
 	// rm and mv take a leading `--` separator, so a skipped conf whose
@@ -273,89 +200,20 @@ func (d cliDispatcher) dispatchHelpAndArity(first string, rest []string) (int, b
 	return 0, false
 }
 
-// unknown answers a word no verb matched. A word that names a command — a
-// common guess, or one typo away from a real verb — is told which one; the
-// profile list waits for a word that could itself be a profile, so it never
-// runs under a command guess or a flag.
+// unknown never treats an unrecognized command as a launch.
 func (l *launchController) unknown(first string, args []string) int {
 	if strings.HasPrefix(first, "-") {
-		if now := oneEditFrom(first, topFlags); now != "" {
-			l.env.err("unknown option '" + first + "'. Run: ccmorph " + now)
-		} else {
-			l.env.err("unknown option '" + first + "'. Launch flags go after the verb: ccmorph run " + first)
-		}
-		return 1 // a flag is never a profile name
-	}
-	// The guess wins over a profile of the same name: a bare verb-shaped word
-	// is what a newcomer typing a command produces.
-	if now := guessedVerbs[first]; now != "" {
-		return l.retired(first, now, args)
-	}
-	if l.env.exists(first) {
-		l.env.err("unknown command '" + first + "'. Run: ccmorph --help")
-		fmt.Fprintln(os.Stderr, "  To launch that profile: ccmorph run "+first)
-		(profileGuard{env: l.env}).accountsHint()
+		l.env.err("unknown option '" + first + "'. Launch flags go after the verb: ccmorph run " + first)
 		return 1
 	}
-	if now := oneEditFrom(first, realVerbs); now != "" {
-		return l.retired(first, now, args)
-	}
 	l.env.err("unknown command '" + first + "'. Run: ccmorph --help")
+	if l.env.exists(first) {
+		fmt.Fprintln(os.Stderr, "  To launch that profile: ccmorph run "+first)
+	}
 	if profile.ValidName(first) {
 		(profileGuard{env: l.env}).accountsHint()
 	}
 	return 1
-}
-
-// retired answers a word ccmorph does not run — a retired verb, a common
-// guess, or a typo — by naming the command that does what it says.
-func (l *launchController) retired(verb, now string, args []string) int {
-	msg := "unknown command '" + verb + "'. Run: ccmorph " + now
-	if len(args) > 1 {
-		msg += " " + strings.Join(args[1:], " ")
-	}
-	l.env.err(msg)
-	return 1
-}
-
-// oneEditFrom returns the word one insertion, deletion, substitution or
-// adjacent transposition from word — the shape of a typo — when exactly one of
-// words is, and "" when none or several are (a tie says nothing).
-func oneEditFrom(word string, words []string) string {
-	hit, ties := "", 0
-	for _, w := range words {
-		if oneEdit(word, w) {
-			hit, ties = w, ties+1
-		}
-	}
-	if ties == 1 {
-		return hit
-	}
-	return ""
-}
-
-// oneEdit reports whether a and b are at most one insertion, deletion,
-// substitution or adjacent transposition apart.
-func oneEdit(a, b string) bool {
-	x, y := []rune(a), []rune(b)
-	i := 0
-	for i < len(x) && i < len(y) && x[i] == y[i] {
-		i++
-	}
-	if i == len(x) && i == len(y) {
-		return true
-	}
-	tail := func(ai, bi int) bool { return slices.Equal(x[ai:], y[bi:]) }
-	switch {
-	case len(x) == len(y): // a substitution, or one swapped pair
-		return tail(i+1, i+1) ||
-			i+1 < len(x) && x[i] == y[i+1] && x[i+1] == y[i] && tail(i+2, i+2)
-	case len(x) == len(y)+1: // one rune x has and y lacks
-		return tail(i+1, i)
-	case len(y) == len(x)+1: // one rune y has and x lacks
-		return tail(i, i+1)
-	}
-	return false
 }
 
 // secureDirs refuses symlinked roots, creates the state directories, applies
@@ -477,11 +335,6 @@ func (l *launchController) runVerb(args []string) int {
 	if l.env.claudeArgs.hasClaudeSubcommand(args) {
 		sub = "1"
 	}
-	// The launch replaces this process, so the PID the caller holds is the launcher.
-	env := append(l.env.handoff(), "_CCMORPH_LAUNCHER_PID="+strconv.Itoa(l.env.launcherPID),
-		"_CCMORPH_NOTICE="+l.session.run.notice, "_CCMORPH_LAUNCH_PROFILE="+account, "_CCMORPH_NATIVE_ARGS=1",
-		"_CCMORPH_INTERACTIVE="+map[bool]string{true: "1", false: "0"}[interactive],
-		"CCMORPH_SUBCOMMAND_LAUNCH="+sub)
 	core := filepath.Join(l.env.libexec, "ccmorph-core")
 	// When the configured core is this same executable (the normal case for
 	// `ccmorph run`), stay in-process: same PID, no extra execve, and the
@@ -489,13 +342,19 @@ func (l *launchController) runVerb(args []string) int {
 	// A different target (a test stub or a redirected CCMORPH_LIB_DIR install)
 	// still execs that binary.
 	if exe, err := os.Executable(); err == nil && paths.SameFile(exe, core) {
-		for _, e := range env {
-			if k, v, ok := strings.Cut(e, "="); ok {
-				os.Setenv(k, v)
-			}
-		}
-		return Main(args)
+		os.Setenv("CCMORPH_SUBCOMMAND_LAUNCH", sub)
+		launchEnv := *l.env
+		launchEnv.profiles = profileStore{env: &launchEnv, cache: &cacheState{}}
+		launch := newLaunchController(&launchEnv)
+		launch.request = &launchRequest{profile: account, interactive: interactive, native: true}
+		launch.session.run.notice = l.session.run.notice
+		return launch.launchMain(args)
 	}
+	// Only a different executable needs the environment handoff.
+	env := append(l.env.handoff(), "_CCMORPH_LAUNCHER_PID="+strconv.Itoa(l.env.launcherPID),
+		"_CCMORPH_NOTICE="+l.session.run.notice, "_CCMORPH_LAUNCH_PROFILE="+account, "_CCMORPH_NATIVE_ARGS=1",
+		"_CCMORPH_INTERACTIVE="+map[bool]string{true: "1", false: "0"}[interactive],
+		"CCMORPH_SUBCOMMAND_LAUNCH="+sub)
 	base := os.Environ()
 	for _, e := range env {
 		k, _, _ := strings.Cut(e, "=")

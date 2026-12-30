@@ -350,7 +350,7 @@ def test_a_symlinked_default_pointer_never_blocks_list_or_a_named_run(box, targe
     pointer.symlink_to(target)
 
     # The install-facing state check still refuses a symlinked pointer.
-    secure = box.run('_secure')
+    secure = box.run('inspect', 'solo')
     assert secure.returncode == 1, (secure.stdout, secure.stderr)
     assert 'cannot secure ccmorph directories' in secure.stderr, secure.stderr
 
@@ -1174,55 +1174,38 @@ def test_run_uses_the_default_profile_when_none_is_named(box):
     assert 'TOKEN=sk-ant-oat-canary' in box.log()
 
 
-def test_retired_verbs_point_at_their_replacement_and_launch_nothing(box):
+def test_retired_verbs_are_unknown_commands_and_launch_nothing(box):
     seed(box)
-    for old, new in (('start', 'run'), ('default', 'use'), ('show', 'inspect'),
-                     ('price', 'models price'), ('context', 'models context'),
-                     ('probe', 'models probe'), ('check', 'doctor check')):
+    for old in ('start', 'default', 'show', 'price', 'context', 'probe',
+                'measure', 'check', 'cred', 'creds', 'secret', 'key'):
         out = box.run(old, 'tok')
         assert out.returncode == 1, old
-        assert f"unknown command '{old}'. Run: ccmorph {new} tok" in out.stderr, (old, out.stderr)
-    for old in ('cred', 'creds', 'secret'):
-        out = box.run(old, 'tok')
-        assert out.returncode == 1, old
-        assert f"unknown command '{old}'. Run: ccmorph get tok api_key" in out.stderr, (old, out.stderr)
+        assert f"unknown command '{old}'. Run: ccmorph --help" in out.stderr, (old, out.stderr)
     assert box.log() == '' and box.active is None
 
 
-# A guessed or mistyped command names the real one, and the profile list stays
-# for a word that could be a profile (#266).
-@pytest.mark.parametrize('argv, hint', [
-    (('ls',), 'Run: ccmorph list'),
-    (('lst',), 'Run: ccmorph list'),
-    (('remove', 'gw'), 'Run: ccmorph rm gw'),
-    (('delete', 'gw'), 'Run: ccmorph rm gw'),
-    (('rename', 'a', 'b'), 'Run: ccmorph mv a b'),
-    (('switch', 'gw'), 'Run: ccmorph use gw'),
-    (('profil',), 'Run: ccmorph profile'),
+@pytest.mark.parametrize('argv', [
+    ('ls',), ('lst',), ('remove', 'gw'), ('delete', 'gw'),
+    ('rename', 'a', 'b'), ('switch', 'gw'), ('profil',),
 ], ids=['ls-issue-266', 'lst-issue-266', 'remove-issue-266',
         'delete-issue-266', 'rename-issue-266', 'switch-issue-266',
         'profil-issue-413'])
-def test_a_guessed_command_names_the_real_one_and_prints_no_profile_list(box, argv, hint):
+def test_a_guessed_command_is_unknown_and_launches_nothing(box, argv):
     seed(box)
     out = box.run(*argv)
     assert out.returncode == 1, out.stderr
-    assert f"unknown command '{argv[0]}'" in out.stderr
-    assert hint in out.stderr, out.stderr
-    assert 'profiles:' not in out.stderr
+    assert f"unknown command '{argv[0]}'. Run: ccmorph --help" in out.stderr
     assert box.log() == '' and box.active is None
 
 
-@pytest.mark.parametrize('flag, near', [
-    ('--versoin', '--version'),
-    ('--helpp', '--help'),
-], ids=['versoin-issue-266', 'helpp-issue-266'])
-def test_a_mistyped_flag_is_an_unknown_option_not_a_command(box, flag, near):
+@pytest.mark.parametrize('flag', ['--versoin', '--helpp'],
+                         ids=['versoin-issue-266', 'helpp-issue-266'])
+def test_a_mistyped_flag_is_an_unknown_option_not_a_command(box, flag):
     seed(box)
     out = box.run(flag)
     assert out.returncode == 1, out.stderr
     assert f"unknown option '{flag}'" in out.stderr
-    assert f'Run: ccmorph {near}' in out.stderr
-    assert 'go after the verb' not in out.stderr
+    assert f'Launch flags go after the verb: ccmorph run {flag}' in out.stderr
     assert 'profiles:' not in out.stderr
 
 

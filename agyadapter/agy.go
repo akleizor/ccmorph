@@ -40,7 +40,6 @@ func Backend() acpbridge.Backend {
 		ThoughtSignature:   wire.AgyThoughtSignature,
 		DefaultBinary:      "agy",
 		BinaryFlag:         "agy",
-		LegacyKeyEnv:       "CCMORPH_AGY_KEY",
 		SystemPromptEnv:    []string{"AGY_SYSTEM_PROMPT", "CCMORPH_AGY_SYSTEM_PROMPT"},
 		PrepareCommand:     prepareAgyCommand,
 		ListModels:         listAgyModels,

@@ -22,6 +22,12 @@ import (
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
+type addWizard struct{ env *runtimeEnv }
+type configFlow struct{ env *runtimeEnv }
+type contextProjector struct{ env *runtimeEnv }
+type doctorRunner struct{ env *runtimeEnv }
+type verbCLI struct{ env *runtimeEnv }
+
 // Verb is `ccmorph-core cli <verb> [args]`: the `ccmorph` verbs that run in the
 // core. Entry, or the test library's dispatcher, calls it.
 func Verb(args []string) int {
@@ -62,22 +68,29 @@ func Verb(args []string) int {
 	return l.verb(args)
 }
 
-func (l *launchController) verb(args []string) int {
-	switch args[0] {
-	case "hop":
-		return (hopFlow{env: l.env, routes: l.session.routes}).hop(args[1:])
-	case "reload":
-		return l.reload(args[1:])
-	case "_slash_prompt":
-		// The plugin's UserPromptSubmit hook (#1118); not a public verb.
-		return l.session.slashPrompt()
-	}
-	return (&verbCLI{env: l.env}).verb(args)
+// commandArity is the canonical public vocabulary and positional arity. A
+// negative arity means the command parses its own options or forwarded argv.
+var commandArity = map[string]int{
+	"list": 0, "use": 1, "inspect": 1, "rm": 1, "mv": 2, "profile": 0,
+	"sessions": 1, "serve": -1, "get": 2, "set": 3, "config": 1,
+	"add": 1, "login": 1, "models": -1, "quota": 2, "router": -1,
+	"hop": 1, "reload": 3, "run": -1, "doctor": -1, "update": 1,
+	"uninstall": 0, "help": 1, "version": 0,
 }
 
-func (flow *verbCLI) verb(args []string) int {
+func (l *launchController) verb(args []string) int {
 	verb, rest := args[0], args[1:]
+	env := l.env
+	flow := &verbCLI{env: env}
 	switch verb {
+	case "run":
+		return l.runVerb(rest)
+	case "hop":
+		return (hopFlow{env: env, routes: l.session.routes}).hop(rest)
+	case "reload":
+		return l.reload(rest)
+	case "_slash_prompt":
+		return l.session.slashPrompt()
 	case "list":
 		return flow.list(rest)
 	case "use":
@@ -93,36 +106,28 @@ func (flow *verbCLI) verb(args []string) int {
 	case "profile":
 		return flow.profileVerb(rest)
 	case "sessions":
-		return (&liveSessions{env: flow.env}).sessions(rest)
+		return (&liveSessions{env: env}).sessions(rest)
 	case "serve":
 		return flow.serve(rest)
-	}
-	return flow.auxiliaryVerb(verb, rest)
-}
-
-func (flow *verbCLI) auxiliaryVerb(verb string, args []string) int {
-	env := flow.env
-	switch verb {
 	case "get", "set":
-		return (&configFlow{env: env}).getSet(verb, args)
+		return (&configFlow{env: env}).getSet(verb, rest)
 	case "_menu":
-		return (&configFlow{env: env}).modelMenu(args)
+		return (&configFlow{env: env}).modelMenu(rest)
 	case "config":
-		return (&configFlow{env: env}).config(args)
+		return (&configFlow{env: env}).config(rest)
 	case "add":
-		return (&addWizard{env: env}).add(args)
+		return (&addWizard{env: env}).add(rest)
 	case "login":
-		return (&addWizard{env: env}).login(args)
-	case "models", "_models":
-		return (&contextProjector{env: env}).models(args)
+		return (&addWizard{env: env}).login(rest)
+	case "models":
+		return (&contextProjector{env: env}).models(rest)
 	case "quota":
-		return (&contextProjector{env: env}).quota(args)
+		return (&contextProjector{env: env}).quota(rest)
 	case "_plugin_dirs":
-		// Launchers that exec Claude themselves take the session's plugin path here.
 		fmt.Println(env.pluginDirs())
 		return 0
 	case "router":
-		return router.Main(args, os.Stdin, os.Stdout, os.Stderr, (&contextProjector{env: env}).quotaInput)
+		return router.Main(rest, os.Stdin, os.Stdout, os.Stderr, (&contextProjector{env: env}).quotaInput)
 	}
 	fmt.Fprintln(os.Stderr, "usage: ccmorph-core cli <verb>")
 	return 2

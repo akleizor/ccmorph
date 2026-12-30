@@ -2,6 +2,7 @@ package cli
 
 import (
 	"io"
+	"os"
 	"sync"
 
 	"github.com/akleizor/ccmorph/cli/store"
@@ -136,12 +137,33 @@ func (l *launcher) runStore(a store.StoreArgs, errw io.Writer) (string, int) {
 	return l.runtimeEnv().profiles.runStore(a, errw)
 }
 
+// configStore and configStoreQ are the fixture's verb-worded store calls: the
+// memo tests name a store call by verb, while production reaches the store
+// through its typed helpers, so the switch lives here and not in production.
 func (l *launcher) configStore(verb, name, key string) (string, int) {
-	return l.runtimeEnv().profiles.configStore(verb, name, key)
+	e := l.runtimeEnv()
+	switch verb {
+	case "get":
+		return e.profiles.storeGet(name, key, os.Stderr)
+	case "model-settings":
+		return e.profiles.storeModelSettings(name, os.Stderr)
+	case "snapshot":
+		return e.profiles.storeSnapshot(name, os.Stderr)
+	}
+	return e.profiles.runStore(e.profiles.storeArgs(verb, name, key), os.Stderr)
 }
 
 func (l *launcher) configStoreQ(verb, name, key string) (string, int) {
-	return l.runtimeEnv().profiles.storeCall(verb, name, key, io.Discard)
+	e := l.runtimeEnv()
+	switch verb {
+	case "get":
+		return e.profiles.storeGet(name, key, io.Discard)
+	case "model-settings":
+		return e.profiles.storeModelSettings(name, io.Discard)
+	case "snapshot":
+		return e.profiles.storeSnapshot(name, io.Discard)
+	}
+	return e.profiles.runStore(e.profiles.storeArgs(verb, name, key), io.Discard)
 }
 
 func (s *sessionState) usageHookFor(name, typ, usageRoute string) string {

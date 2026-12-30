@@ -84,6 +84,12 @@ type proxyState struct {
 type launchController struct {
 	env     *runtimeEnv
 	session *sessionState
+	request *launchRequest
+}
+
+type launchRequest struct {
+	profile             string
+	interactive, native bool
 }
 
 // newAdapterSession constructs the route-only session used by check and models.
@@ -262,12 +268,15 @@ func (l *launchController) runLaunchMain(args []string, ticket *budget.TicketBud
 	if rc, handled := dispatchLaunchStage(l, args, ticket); handled {
 		return rc
 	}
-	profileName := os.Getenv("_CCMORPH_LAUNCH_PROFILE")
-	interactive := os.Getenv("_CCMORPH_INTERACTIVE") == "1"
-	native := os.Getenv("_CCMORPH_NATIVE_ARGS") == "1"
-	for _, k := range []string{"_CCMORPH_LAUNCH_PROFILE", "_CCMORPH_INTERACTIVE", "_CCMORPH_NATIVE_ARGS"} {
-		os.Unsetenv(k)
+	request := l.request
+	if request == nil {
+		request = &launchRequest{profile: os.Getenv("_CCMORPH_LAUNCH_PROFILE"),
+			interactive: os.Getenv("_CCMORPH_INTERACTIVE") == "1", native: os.Getenv("_CCMORPH_NATIVE_ARGS") == "1"}
+		for _, k := range []string{"_CCMORPH_LAUNCH_PROFILE", "_CCMORPH_INTERACTIVE", "_CCMORPH_NATIVE_ARGS"} {
+			os.Unsetenv(k)
+		}
 	}
+	profileName, interactive, native := request.profile, request.interactive, request.native
 	// The relay pass's origin: which profile the conversation came from, and the
 	// session a failed switch must point back at.
 	from, relaySession := "", ""
@@ -672,33 +681,39 @@ func (l *profileStore) storeRead(name string, errw io.Writer) (store.StoreRead, 
 	return a.r, 0
 }
 
-// storeCall is the one way the cli reaches the store: a read op is answered from
-// the per-profile memo, anything else runs the store — a save, which drops the
-// memo so the next read sees what it wrote (#478).
-func (l *profileStore) storeCall(verb, name, key string, errw io.Writer) (string, int) {
-	switch verb {
-	case "get", "model-settings", "snapshot":
-		r, rc := l.storeRead(name, errw)
-		if rc != 0 {
-			return "", rc
-		}
-		switch verb {
-		case "get":
-			return r.Values[key], 0
-		case "model-settings":
-			return r.Projection, 0
-		}
-		return r.Snapshot, 0
+// storeGet is one saved value of a profile, storeModelSettings its projection
+// and storeSnapshot its snapshot: each answers from the per-profile memo
+// (#478), and a broken profile's refusal reaches errw worded as the store
+// words it. A save is a store call of its own — runStore over storeArgs,
+// which drops the memo so the next read sees what it wrote.
+func (l *profileStore) storeGet(name, key string, errw io.Writer) (string, int) {
+	r, rc := l.storeRead(name, errw)
+	if rc != 0 {
+		return "", rc
 	}
-	return l.runStore(l.storeArgs(verb, name, key), errw)
+	return r.Values[key], 0
 }
 
-func (l *profileStore) configStore(verb, name, key string) (string, int) {
-	return l.storeCall(verb, name, key, os.Stderr)
+func (l *profileStore) storeModelSettings(name string, errw io.Writer) (string, int) {
+	r, rc := l.storeRead(name, errw)
+	if rc != 0 {
+		return "", rc
+	}
+	return r.Projection, 0
 }
 
+func (l *profileStore) storeSnapshot(name string, errw io.Writer) (string, int) {
+	r, rc := l.storeRead(name, errw)
+	if rc != 0 {
+		return "", rc
+	}
+	return r.Snapshot, 0
+}
+
+// configStoreQ is a storeGet with the refusal unsaid: the verbs that ask it
+// word their own miss.
 func (l *profileStore) configStoreQ(name, key string) (string, int) {
-	return l.storeCall("get", name, key, io.Discard)
+	return l.storeGet(name, key, io.Discard)
 }
 
 func posInt(s string) (int64, bool) {
