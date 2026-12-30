@@ -113,17 +113,21 @@ func (m *RouteEnv) UnmarshalJSON(data []byte) error {
 // keys with modelid.IsTier keeps unrelated fields out of state JSON.
 type TierMap map[string]string
 
-func validateTierMap(tiers map[string]string) error {
-	for key := range tiers {
+func validateTierKeys(field string, m map[string]string) error {
+	for key := range m {
 		if !modelid.IsTier(key) {
-			return fmt.Errorf("rc: tiers key %q is not a known model tier alias", key)
+			kind := "model alias"
+			if field == "tiers" {
+				kind = "model tier alias"
+			}
+			return fmt.Errorf("rc: %s key %q is not a known %s", field, key, kind)
 		}
 	}
 	return nil
 }
 
 func (m TierMap) MarshalJSON() ([]byte, error) {
-	if err := validateTierMap(m); err != nil {
+	if err := validateTierKeys("tiers", m); err != nil {
 		return nil, err
 	}
 	return json.Marshal(map[string]string(m))
@@ -134,7 +138,7 @@ func (m *TierMap) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	if err := validateTierMap(raw); err != nil {
+	if err := validateTierKeys("tiers", raw); err != nil {
 		return err
 	}
 	*m = TierMap(raw)
@@ -145,17 +149,8 @@ func (m *TierMap) UnmarshalJSON(data []byte) error {
 // ccmorph-rc-hosts from ALIAS_ENV. Only modelid tier aliases are representable.
 type OverrideMap map[string]string
 
-func validateOverrideMap(overrides map[string]string) error {
-	for key := range overrides {
-		if !modelid.IsTier(key) {
-			return fmt.Errorf("rc: hosted overrides key %q is not a known model alias", key)
-		}
-	}
-	return nil
-}
-
 func (m OverrideMap) MarshalJSON() ([]byte, error) {
-	if err := validateOverrideMap(m); err != nil {
+	if err := validateTierKeys("hosted overrides", m); err != nil {
 		return nil, err
 	}
 	return json.Marshal(map[string]string(m))
@@ -166,7 +161,7 @@ func (m *OverrideMap) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	if err := validateOverrideMap(raw); err != nil {
+	if err := validateTierKeys("hosted overrides", raw); err != nil {
 		return err
 	}
 	*m = OverrideMap(raw)

@@ -65,7 +65,7 @@ func (p price) estimate(u usageRow) (float64, bool) {
 	var write1h float64
 	for _, n := range u {
 		if n.key == "cache_creation" && len(n.raw) > 0 && n.raw[0] == '{' {
-			ms, _ := Object(n.raw, 0)
+			ms := Object(n.raw, 0)
 			if sp, ok := lastMember(ms, "ephemeral_1h_input_tokens"); ok {
 				if f, fin := finiteNumber(n.raw[sp.Start:sp.End]); fin && f > 0 {
 					write1h = f

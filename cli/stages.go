@@ -125,7 +125,11 @@ var stages = map[string]func(l *launchController, args []string) int{
 	},
 	// <id> <dst>: rc 1 when nothing was carried
 	"--carry-session": func(l *launchController, args []string) int {
-		return rc(l.env.history().carrySessionFor(args[1], args[2], true))
+		if err := l.env.history().carrySessionFor(args[1], args[2], true); err != nil {
+			l.env.err(fmt.Sprintf("could not carry session %s: %v", args[1], err))
+			return 1
+		}
+		return 0
 	},
 	"--models-json": func(l *launchController, args []string) int { // <profile> [base] [key]: the /v1/models listing
 		out, ok := (&contextProjector{env: l.env}).modelsJSON(args[1], args[2:]...)

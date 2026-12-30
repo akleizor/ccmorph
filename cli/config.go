@@ -163,8 +163,7 @@ func (ed settingEditor) getProfileDetails(name, key string) int {
 		return 1
 	}
 	if key == "--json" {
-		ed.printProfileJSON(name, f)
-		return 0
+		return ed.printProfileJSON(name, f)
 	}
 	if f["base_url"] == "" {
 		say(name + ": no base_url — it connects to the provider directly")
@@ -174,7 +173,7 @@ func (ed settingEditor) getProfileDetails(name, key string) int {
 	return 0
 }
 
-func (ed settingEditor) printProfileJSON(name string, f map[string]string) {
+func (ed settingEditor) printProfileJSON(name string, f map[string]string) int {
 	l := ed.env
 	// The object carries the profile's configuration, never its
 	// credential: a key or token here is one paste away from an issue,
@@ -185,8 +184,11 @@ func (ed settingEditor) printProfileJSON(name string, f map[string]string) {
 		out["provider"] = f["provider"]
 		out["bridge"] = bridge.BridgeDriverForIn(l.dir, f["provider"]).DisplayBinary()
 	}
-	out["model"], _ = l.profiles.configStoreQ(name, "model")
-	out["effort"], _ = l.profiles.configStoreQ(name, "effort")
+	read, rc := l.profiles.storeRead(name, os.Stderr)
+	if rc != 0 {
+		return rc
+	}
+	out["model"], out["effort"] = read.Values["model"], read.Values["effort"]
 	if b := strings.TrimSpace(f["monthly_budget_usd"]); b != "" {
 		out["monthly_budget_usd"] = b
 	}
@@ -217,6 +219,7 @@ func (ed settingEditor) printProfileJSON(name string, f map[string]string) {
 	}
 	b, _ := json.Marshal(out)
 	fmt.Println(string(b))
+	return 0
 }
 
 func (ed settingEditor) getProfileSetting(name, key string, args []string) int {

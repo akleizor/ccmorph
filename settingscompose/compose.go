@@ -155,12 +155,10 @@ func backup(profileDir string, content []byte) {
 func locked(profileDir string, fn func()) {
 	path := join(profileDir, lockFile)
 	require(os.MkdirAll(filepath.Dir(path), 0o700))
-	fd, err := syscall.Open(path, syscall.O_CREAT|syscall.O_RDWR|syscall.O_CLOEXEC, 0o600)
-	if err != nil {
-		require(&fs.PathError{Op: "open", Path: path, Err: err})
-	}
-	defer syscall.Close(fd)
-	require(paths.FlockFile(fd, syscall.LOCK_EX))
+	f, err := paths.OpenRegularFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	require(err)
+	defer f.Close()
+	require(paths.FlockFile(int(f.Fd()), syscall.LOCK_EX))
 	fn()
 }
 

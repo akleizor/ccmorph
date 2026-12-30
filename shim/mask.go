@@ -511,12 +511,12 @@ func (t *requestTargets) leaves(sp Span, depth int) {
 	case '"':
 		t.addString(sp, false)
 	case '{':
-		ms, _ := Object(t.b, sp.Start)
+		ms := Object(t.b, sp.Start)
 		for _, mb := range ms {
 			t.leaves(mb.Value, depth+1)
 		}
 	case '[':
-		es, _ := Array(t.b, sp.Start)
+		es := Array(t.b, sp.Start)
 		for _, e := range es {
 			t.leaves(e, depth+1)
 		}
@@ -533,7 +533,7 @@ func (t *requestTargets) content(sp Span, fetched bool, depth int) {
 	case '"':
 		t.addString(sp, fetched)
 	case '[':
-		es, _ := Array(t.b, sp.Start)
+		es := Array(t.b, sp.Start)
 		for _, e := range es {
 			if t.b[e.Start] == '{' {
 				t.block(e, fetched, depth+1)
@@ -543,7 +543,7 @@ func (t *requestTargets) content(sp Span, fetched bool, depth int) {
 }
 
 func (t *requestTargets) block(sp Span, fetched bool, depth int) {
-	ms, _ := Object(t.b, sp.Start)
+	ms := Object(t.b, sp.Start)
 	typ := ""
 	if v, ok := lastMember(ms, "type"); ok {
 		typ, _ = str(t.b, v)
@@ -577,7 +577,7 @@ func (t *requestTargets) block(sp Span, fetched bool, depth int) {
 
 // commandOf is a tool_use block's input.command, if it has one.
 func commandOf(b []byte, sp Span) (id, command string) {
-	ms, _ := Object(b, sp.Start)
+	ms := Object(b, sp.Start)
 	if v, ok := lastMember(ms, "type"); !ok {
 		return "", ""
 	} else if typ, _ := str(b, v); typ != "tool_use" {
@@ -590,7 +590,7 @@ func commandOf(b []byte, sp Span) (id, command string) {
 	if !ok || b[in.Start] != '{' {
 		return id, ""
 	}
-	ims, _ := Object(b, in.Start)
+	ims := Object(b, in.Start)
 	if v, ok := lastMember(ims, "command"); ok {
 		command, _ = str(b, v)
 	}
@@ -607,12 +607,12 @@ func (t *requestTargets) collectFetches(turns []Span) {
 		if body[turn.Start] != '{' {
 			continue
 		}
-		tms, _ := Object(body, turn.Start)
+		tms := Object(body, turn.Start)
 		c, ok := lastMember(tms, "content")
 		if !ok || body[c.Start] != '[' {
 			continue
 		}
-		blocks, _ := Array(body, c.Start)
+		blocks := Array(body, c.Start)
 		for _, bl := range blocks {
 			if body[bl.Start] != '{' {
 				continue
@@ -660,7 +660,7 @@ func (m *masker) maskRequest(d *doc) (out []byte, masked map[string]int, ok bool
 	t := &requestTargets{b: body, m: m, fetches: map[string]bool{}}
 	var turns []Span
 	if msgs, hasMsgs := d.last("messages"); hasMsgs && body[msgs.Start] == '[' {
-		turns, _ = Array(body, msgs.Start)
+		turns = Array(body, msgs.Start)
 	}
 	t.collectFetches(turns)
 	if sys, ok := d.last("system"); ok {
@@ -668,7 +668,7 @@ func (m *masker) maskRequest(d *doc) (out []byte, masked map[string]int, ok bool
 	}
 	for _, turn := range turns {
 		if body[turn.Start] == '{' {
-			tms, _ := Object(body, turn.Start)
+			tms := Object(body, turn.Start)
 			if c, ok := lastMember(tms, "content"); ok {
 				t.content(c, false, 2)
 			}
@@ -748,7 +748,7 @@ func (m *masker) collectRestoreEdits(b []byte, i, depth int, input bool, edits *
 	case '{':
 		m.collectRestoreObjectEdits(b, i, depth, input, edits)
 	case '[':
-		es, _ := Array(b, i)
+		es := Array(b, i)
 		for _, e := range es {
 			m.collectRestoreEdits(b, e.Start, depth+1, input, edits)
 		}
@@ -756,7 +756,7 @@ func (m *masker) collectRestoreEdits(b []byte, i, depth int, input bool, edits *
 }
 
 func (m *masker) collectRestoreObjectEdits(b []byte, i, depth int, input bool, edits *[]Edit) {
-	ms, _ := Object(b, i)
+	ms := Object(b, i)
 	typ := ""
 	if v, ok := lastMember(ms, "type"); ok {
 		typ, _ = str(b, v)
@@ -907,7 +907,7 @@ func deltaOf(ev [][]byte) (line int, d *doc, index int, field, text string, ok b
 		if !ok || !has || d.b[ds.Start] != '{' {
 			return 0, nil, 0, "", "", false
 		}
-		dms, _ := Object(d.b, ds.Start)
+		dms := Object(d.b, ds.Start)
 		for _, f := range []string{"text", "partial_json"} {
 			if v, has := lastMember(dms, f); has {
 				if s, isStr := str(d.b, v); isStr {
@@ -984,7 +984,7 @@ func (u *unmaskStream) emit(ev [][]byte, text, field string, quoted bool, at int
 		at, d, _, _, _, _ = deltaOf(ev)
 	}
 	ds, _ := d.last("delta")
-	dms, _ := Object(d.b, ds.Start)
+	dms := Object(d.b, ds.Start)
 	sp, _ := lastMember(dms, field)
 	orig, _ := str(d.b, sp)
 	text = u.m.restore(text, quoted)

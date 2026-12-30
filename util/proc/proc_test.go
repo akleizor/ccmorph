@@ -322,7 +322,8 @@ func TestBoundedHelpersReapDescendantsAndBoundWaits(t *testing.T) {
 	if err := cmd.Cancel(); err != nil {
 		t.Fatalf("Cancel before Start: %v", err)
 	}
-	gcmd := IsolateGracefulCmd(exec.CommandContext(context.Background(), "true"), time.Second)
+	gcmd := exec.CommandContext(context.Background(), "true")
+	IsolateGracefulCmd(gcmd, time.Second)
 	if err := gcmd.Cancel(); err != nil {
 		t.Fatalf("IsolateGracefulCmd Cancel before Start: %v", err)
 	}

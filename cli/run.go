@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -553,7 +554,7 @@ func (lp launchPlanner) carryResumeModel(p launchPlan, routed bool) (string, boo
 		return p.model.defaultID, false
 	}
 	if (routeInspector{env: l.env}).modelKnown(p.name, m) == 1 {
-		fmt.Printf("%sccmorph:%s %s%s%s is not served by %s%s%s; using its default model.\n",
+		fmt.Fprintf(os.Stderr, "%sccmorph:%s %s%s%s is not served by %s%s%s; using its default model.\n",
 			l.env.colors.yellow, l.env.colors.reset, l.env.colors.bold, m, l.env.colors.reset, l.env.colors.bold, p.name, l.env.colors.reset)
 		return p.model.defaultID, false
 	}
@@ -904,7 +905,7 @@ func (rp runtimePrep) finishNamedRuntime(p launchPlan, penv []string) ([]string,
 		os.Stderr.WriteString("ccmorph: Gateway ready; starting Claude Code…\n")
 	}
 	if p.model.resume != "" {
-		l.env.history().carrySessionFor(p.model.resume, filepath.Join(l.env.profileDirs, name, "projects"), sanitizeForeignThinkingFor(l.env.conf(name), isProvider))
+		l.env.carryResumeSession(p.model.resume, filepath.Join(l.env.profileDirs, name, "projects"), sanitizeForeignThinkingFor(l.env.conf(name), isProvider))
 	}
 	setLayers := rp.selectedTuningLayers()
 	if rp.needsAgentProxy(p) {
@@ -1012,13 +1013,19 @@ func (rp runtimePrep) launchEffort(p launchPlan) ([]string, map[string]string) {
 	return args, table
 }
 
+func (l *runtimeEnv) carryResumeSession(id, dst string, sanitize bool) {
+	if err := l.history().carrySessionFor(id, dst, sanitize); err != nil && !errors.Is(err, errSessionTranscriptMissing) {
+		l.warn(fmt.Sprintf("warning: could not carry session %s: %v", id, err))
+	}
+}
+
 func (rp runtimePrep) prepareBarePass(p launchPlan) claudePass {
 	l := rp.session
 	resume, flags, opensSession := p.model.resume, p.flags, p.opensSession
 	edge := nestedEdgeEnv("CLAUDE_CODE_DISABLE_ADVISOR_TOOL", "CLAUDE_CODE_MODEL_CAPABILITIES", "CLAUDE_CODE_ALWAYS_ENABLE_EFFORT")
 	l.routes.stopForeignBridge("", false)
 	if resume != "" {
-		l.env.history().carrySessionFor(resume, filepath.Join(paths.ClaudeHome(), "projects"), true)
+		l.env.carryResumeSession(resume, filepath.Join(paths.ClaudeHome(), "projects"), true)
 	}
 	args, table := l.inheritResumePermission(p.args, resume, flags, opensSession, p.arity)
 	if opensSession {

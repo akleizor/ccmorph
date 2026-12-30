@@ -246,7 +246,7 @@ func extractRowCost(d *doc, us Span) (*float64, *float64) {
 	// separate number under a separate key, never billed spend.
 	var estimate *float64
 	if cost == nil {
-		if ms, _ := Object(d.b, us.Start); ms != nil {
+		if ms := Object(d.b, us.Start); ms != nil {
 			if sp, ok := lastMember(ms, "estimated_cost"); ok {
 				if f, fin := finiteNumber(d.b[sp.Start:sp.End]); fin && f >= 0 && f < costLimit {
 					estimate = &f

@@ -89,9 +89,9 @@ func scanValue(b []byte, i int) int {
 	return i
 }
 
-// Object lists the members of the object that opens at b[i] and returns the
-// index past it. b must be valid JSON.
-func Object(b []byte, i int) ([]Member, int) {
+// Object lists the members of the object that opens at b[i].
+// b must be valid JSON.
+func Object(b []byte, i int) []Member {
 	var ms []Member
 	i = skipWS(b, i+1)
 	for i < len(b) && b[i] != '}' {
@@ -106,12 +106,12 @@ func Object(b []byte, i int) ([]Member, int) {
 			i = skipWS(b, i+1)
 		}
 	}
-	return ms, i + 1
+	return ms
 }
 
-// Array lists the elements of the array that opens at b[i] and returns the
-// index past it. b must be valid JSON.
-func Array(b []byte, i int) ([]Span, int) {
+// Array lists the elements of the array that opens at b[i].
+// b must be valid JSON.
+func Array(b []byte, i int) []Span {
 	var es []Span
 	i = skipWS(b, i+1)
 	for i < len(b) && b[i] != ']' {
@@ -122,7 +122,7 @@ func Array(b []byte, i int) ([]Span, int) {
 			i = skipWS(b, i+1)
 		}
 	}
-	return es, i + 1
+	return es
 }
 
 // Unquote decodes the JSON string literal in raw (quotes included). A lone
@@ -181,7 +181,7 @@ var parseDoc = func(b []byte) *doc {
 	if b[i] != '{' {
 		return nil
 	}
-	ms, _ := Object(b, i)
+	ms := Object(b, i)
 	return &doc{b, ms}
 }
 

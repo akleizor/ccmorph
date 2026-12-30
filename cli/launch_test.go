@@ -480,8 +480,8 @@ func TestAResumeHintFollowsACarriedSessionLink(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := &launcher{profileDirs: profiles, run: sessionRunState{ended: "s1"}}
-	if !l.runtimeEnv().history().carrySessionFor("s1", filepath.Join(profiles, "work", "projects"), true) {
-		t.Fatal("the session must be carried into the target profile")
+	if err := l.runtimeEnv().history().carrySessionFor("s1", filepath.Join(profiles, "work", "projects"), true); err != nil {
+		t.Fatal("the session must be carried into the target profile", err)
 	}
 	link := filepath.Join(profiles, "work", "projects", "proj", "s1.jsonl")
 	if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
@@ -3257,8 +3257,8 @@ func TestASessionEndStoreSpelledThroughALinkKeepsItsLine(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := &launcher{profileDirs: profiles}
-	if !l.runtimeEnv().history().carrySessionFor("s1", filepath.Join(profiles, "work", "projects"), true) {
-		t.Fatal("the session must be carried into the target profile")
+	if err := l.runtimeEnv().history().carrySessionFor("s1", filepath.Join(profiles, "work", "projects"), true); err != nil {
+		t.Fatal("the session must be carried into the target profile", err)
 	}
 	for _, c := range []struct{ name, path, want string }{
 		{"the carried link", filepath.Join(profiles, "work", "projects", "proj", "s1.jsonl"), hint},

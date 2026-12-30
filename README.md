@@ -19,8 +19,8 @@
   another profile, keeping its model and effort; without a profile it names the
   others to choose from. The status line names the profile a session runs on,
   and `ccmorph profile` answers from the prompt.
-- **Any endpoint.** Gateways that do not speak Anthropic's API are translated
-  automatically through a per-launch adapter.
+- **Any endpoint.** A shared local adapter translates gateways that do not speak
+  Anthropic's API.
 - **Model router.** Opt-in subagent routing across your profiles (disabled by
   default). `ccmorph router on` enables it, `ccmorph router status` shows each
   profile's standing, and every enabled route passes `Authorize` policy checks.

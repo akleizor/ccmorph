@@ -212,8 +212,8 @@ func TestCarrySessionSanitizesForeignThinkingOnAnthropicSwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if !l.runtimeEnv().history().carrySessionFor(dirtyID, dstProjects, true) {
-		t.Fatal("dirty transcript was not carried")
+	if err := l.runtimeEnv().history().carrySessionFor(dirtyID, dstProjects, true); err != nil {
+		t.Fatal("dirty transcript was not carried", err)
 	}
 
 	dstFile := filepath.Join(dstDir, dirtyID+".jsonl")
@@ -243,8 +243,8 @@ func TestCarrySessionSanitizesForeignThinkingOnAnthropicSwitch(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(srcDir, cleanID+".jsonl"), []byte(cleanLine), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if !l.runtimeEnv().history().carrySessionFor(cleanID, dstProjects, true) {
-		t.Fatal("clean transcript was not carried")
+	if err := l.runtimeEnv().history().carrySessionFor(cleanID, dstProjects, true); err != nil {
+		t.Fatal("clean transcript was not carried", err)
 	}
 	fiClean, err := os.Lstat(filepath.Join(dstDir, cleanID+".jsonl"))
 	if err != nil {

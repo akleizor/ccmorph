@@ -212,7 +212,7 @@ func TestNoLibraryOsExitFixture(t *testing.T) {
 	}
 }
 
-func isAllowedBlockingFileOpen(filename, fnName string, call *ast.CallExpr, info *types.Info) bool {
+func isAllowedBlockingFileOpen(filename, pkgName, fnName string, call *ast.CallExpr, info *types.Info) bool {
 	if strings.HasPrefix(filename, "util/paths/") || strings.HasPrefix(filename, "cmd/testdata/") {
 		return true
 	}
@@ -220,6 +220,22 @@ func isAllowedBlockingFileOpen(filename, fnName string, call *ast.CallExpr, info
 		// Function-value references (e.g. `var r = os.ReadFile`) bypass call-site
 		// argument checks and are never allowed outside util/paths.
 		return false
+	}
+	if pkgName == "syscall" && fnName == "Open" {
+		if len(call.Args) < 2 {
+			return false
+		}
+		if guardMember(guardIdent(call.Args[0]), info, "os") == "DevNull" {
+			return true
+		}
+		var safe bool
+		ast.Inspect(call.Args[1], func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && guardMember(id, info, "syscall") == "O_NONBLOCK" {
+				safe = true
+			}
+			return !safe
+		})
+		return safe
 	}
 	switch fnName {
 	case "ReadFile":
@@ -230,11 +246,8 @@ func isAllowedBlockingFileOpen(filename, fnName string, call *ast.CallExpr, info
 		// util/paths.AtomicWrite or util/paths.OpenRegularFile.
 		return false
 	case "Open":
-		// os.DevNull and directory opens (for Sync/Readdirnames) are safe.
-		if len(call.Args) == 1 && guardMember(guardIdent(call.Args[0]), info, "os") == "DevNull" {
-			return true
-		}
-		return filename == "shim/compact.go"
+		// Only os.DevNull is allowed directly; directories use util/paths.OpenDir.
+		return len(call.Args) == 1 && guardMember(guardIdent(call.Args[0]), info, "os") == "DevNull"
 	case "OpenFile":
 		if len(call.Args) < 2 {
 			return false
@@ -282,19 +295,21 @@ func scanBlockingStateFileOpens(fset *token.FileSet, files []*ast.File, pkg *typ
 			if !ok {
 				return true
 			}
-			fnName := guardMember(id, info, "os")
-			switch fnName {
-			case "ReadFile", "Open", "OpenFile", "WriteFile", "Create":
-			default:
+			pkgName, fnName := "", ""
+			if name := guardMember(id, info, "os"); name == "ReadFile" || name == "Open" || name == "OpenFile" || name == "WriteFile" || name == "Create" {
+				pkgName, fnName = "os", name
+			} else if guardMember(id, info, "syscall") == "Open" {
+				pkgName, fnName = "syscall", "Open"
+			} else {
 				return true
 			}
 			call := callForIdent[id]
-			if !isAllowedBlockingFileOpen(filename, fnName, call, info) {
+			if !isAllowedBlockingFileOpen(filename, pkgName, fnName, call, info) {
 				pos := id.Pos()
 				if call != nil {
 					pos = call.Pos()
 				}
-				findings = append(findings, fmt.Sprintf("%s: blocking os.%s on state file; use util/paths.ReadRegularFile, OpenRegular, OpenRegularFile, or AtomicWrite", fset.PositionFor(pos, false), fnName))
+				findings = append(findings, fmt.Sprintf("%s: blocking %s.%s on state file; use util/paths.ReadRegularFile, OpenRegular, OpenRegularFile, OpenDir, or AtomicWrite", fset.PositionFor(pos, false), pkgName, fnName))
 			}
 			return true
 		})
@@ -312,9 +327,11 @@ import (
 )
 var readVal = os.ReadFile
 var writeVal = os.WriteFile
+var sysOpenVal = syscall.Open
 func probe(p string) {
 	_, _ = readVal(p)
 	_ = writeVal(p, nil, 0o600)
+	_, _ = sysOpenVal(p, syscall.O_RDONLY, 0)
 	_, _ = os.ReadFile(p)
 	_, _ = os.Open(p)
 	_, _ = os.Open(os.DevNull)
@@ -324,6 +341,9 @@ func probe(p string) {
 	_, _ = os.OpenFile("/dev/tty", os.O_RDWR, 0)
 	_ = os.WriteFile(p, nil, 0o600)
 	_, _ = os.Create(p)
+	_, _ = syscall.Open(p, syscall.O_CREAT|syscall.O_RDWR, 0o600)
+	_, _ = syscall.Open(p, syscall.O_RDONLY|syscall.O_NONBLOCK, 0)
+	_, _ = syscall.Open(os.DevNull, syscall.O_RDONLY, 0)
 }
-`, scanBlockingStateFileOpens, 6, 7, 11, 12, 14, 18, 19)
+`, scanBlockingStateFileOpens, 6, 7, 8, 13, 14, 16, 20, 21, 22)
 }

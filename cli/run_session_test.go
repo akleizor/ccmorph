@@ -8,6 +8,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -218,8 +219,8 @@ func TestCarrySessionForP02(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if !l.runtimeEnv().history().carrySessionFor(id, dstProjects, true) {
-				t.Fatal("transcript was not carried")
+			if err := l.runtimeEnv().history().carrySessionFor(id, dstProjects, true); err != nil {
+				t.Fatal("transcript was not carried", err)
 			}
 			info, err := os.Lstat(dst)
 			if err != nil {
@@ -233,6 +234,59 @@ func TestCarrySessionForP02(t *testing.T) {
 			}
 			if got, err := os.ReadFile(src); err != nil || string(got) != tc.input {
 				t.Errorf("source transcript changed: %v", err)
+			}
+		})
+	}
+}
+
+func TestCarryResumeWarnsOnUnwritableHistoryAudit56(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can write to mode-0500 directories")
+	}
+	for _, tc := range []struct {
+		name, blocked string
+		existing      bool
+	}{
+		{"projects", "projects", false},
+		{"slug", "projects/project", false},
+		{"sanitize existing", "projects/project", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			l := testLauncher(t).runtimeEnv()
+			const id = "carry-audit-56"
+			const transcript = `{"type":"assistant","message":{"content":[{"type":"thinking","signature":"agy-thought"},{"type":"text","text":"keep"}]}}`
+			src := filepath.Join(l.profileDirs, "work", "projects", "project", id+".jsonl")
+			extraWrite(t, src, transcript, 0o600)
+			dst := filepath.Join(home, ".claude", "projects")
+			blocked := filepath.Join(home, ".claude", tc.blocked)
+			if err := os.MkdirAll(blocked, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if tc.existing {
+				if err := os.Symlink(src, filepath.Join(blocked, id+".jsonl")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Chmod(blocked, 0o500); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := os.Chmod(blocked, 0o700); err != nil {
+					t.Error(err)
+				}
+			})
+			if err := l.history().carrySessionFor(id, dst, true); !errors.Is(err, os.ErrPermission) {
+				t.Fatalf("carry should return a permission error, got %v", err)
+			}
+			out, stderr, _ := capturePrepareOutput(t, func() int {
+				l.carryResumeSession("absent", dst, true)
+				l.carryResumeSession(id, dst, true)
+				return 0
+			})
+			if out != "" || strings.Contains(stderr, "absent") || !strings.Contains(stderr, id) || !strings.Contains(stderr, blocked) {
+				t.Fatalf("expected only a named stderr warning: stdout=%q stderr=%q", out, stderr)
 			}
 		})
 	}

@@ -280,3 +280,36 @@ func TestGetJSONIncludesModelMapWhenSet(t *testing.T) {
 		t.Fatalf("plain get --json rc=%d out=%s", rc, out)
 	}
 }
+
+func TestMalformedProfileLayerNamesFileAudit56(t *testing.T) {
+	for _, args := range [][]string{
+		{"get", "demo", "--json"},
+		{"inspect", "demo"},
+		{"set", "demo", "model", "opus"},
+		{"run", "demo"},
+	} {
+		t.Run(args[0], func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			bin := t.TempDir()
+			extraWrite(t, filepath.Join(bin, "claude"), "#!/bin/sh\nexit 0\n", 0o700)
+			t.Setenv("PATH", bin)
+			l := testLauncher(t)
+			extraWrite(t, l.conf("demo"), "type=sub\nemail=fixture@example.invalid\nmodel=opus\n", 0o600)
+			layer := filepath.Join(l.profileDirs, "demo", "settings.profile.json")
+			extraWrite(t, layer, "{", 0o600)
+			out, stderr, rc := capturePrepareOutput(t, func() int {
+				if args[0] == "run" {
+					_, rc := l.controller().resolveLaunch(args[1], false, true, nil)
+					return rc
+				}
+				return l.dispatch(args)
+			})
+			if rc == 0 || !strings.Contains(stderr, layer) {
+				t.Fatalf("should fail and name %s: rc=%d stdout=%q stderr=%q", layer, rc, out, stderr)
+			}
+			if args[0] == "get" && out != "" {
+				t.Fatalf("get --json must not print a partial result: %q", out)
+			}
+		})
+	}
+}

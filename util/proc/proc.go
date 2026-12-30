@@ -207,7 +207,7 @@ func IsolateCmd(cmd *exec.Cmd) *exec.Cmd {
 // giving the child up to grace via WaitDelay to stop its own helpers. Callers
 // should follow Run/Output/CombinedOutput with DrainGroup to reap any
 // surviving group descendants.
-func IsolateGracefulCmd(cmd *exec.Cmd, grace time.Duration) *exec.Cmd {
+func IsolateGracefulCmd(cmd *exec.Cmd, grace time.Duration) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		if cmd.Process == nil {
@@ -216,7 +216,6 @@ func IsolateGracefulCmd(cmd *exec.Cmd, grace time.Duration) *exec.Cmd {
 		return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
 	}
 	cmd.WaitDelay = grace
-	return cmd
 }
 
 // BoundedCmd builds an exec.Cmd bound to ctx and isolated via IsolateCmd.

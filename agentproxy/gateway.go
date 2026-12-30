@@ -393,7 +393,7 @@ func gatewayModelSpan(plain []byte) (string, shim.Span, *ordjson.Obj) {
 	if plain[i] != '{' {
 		return "", shim.Span{}, nil
 	}
-	members, _ := shim.Object(plain, i)
+	members := shim.Object(plain, i)
 	var span shim.Span
 	for _, member := range members {
 		if member.Key != "model" {

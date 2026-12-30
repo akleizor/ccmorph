@@ -53,6 +53,24 @@ func OpenRegularFile(path string, flags int, perm os.FileMode) (*os.File, error)
 	return f, nil
 }
 
+// OpenDir opens a directory without waiting on a FIFO in its place.
+func OpenDir(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	if !info.IsDir() {
+		f.Close()
+		return nil, &os.PathError{Op: "open", Path: path, Err: syscall.ENOTDIR}
+	}
+	return f, nil
+}
+
 // ReadRegularFile is os.ReadFile through OpenRegular: a store file's bytes, or
 // a named refusal for a name that is not a regular file.
 func ReadRegularFile(path string) ([]byte, error) {

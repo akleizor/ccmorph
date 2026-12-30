@@ -237,9 +237,34 @@ func setupProvisionProfile(dir, name, kind string, withoutLive bool, log func(st
 	return true
 }
 
+// ValidateSharedLinks checks the links setup would refuse, without moving history.
+func ValidateSharedLinks(dir string) error {
+	canonical := paths.ClaudeHome()
+	if paths.IsSymlink(canonical) {
+		return fmt.Errorf("refusing symlinked shared store %s", canonical)
+	}
+	for _, item := range append(append([]string{}, sharedDirs...), sharedFiles...) {
+		link, src := filepath.Join(dir, item), filepath.Join(canonical, item)
+		if err := sharedLinkRefusal(src, link, item); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func sharedLinkRefusal(src, link, item string) error {
+	if !historyShares[item] && paths.IsSymlink(link) && resolved(link) != resolved(src) {
+		return fmt.Errorf("%s points outside the shared store; link it to %s instead", link, src)
+	}
+	return nil
+}
+
 func setupSharedItem(src, link, item, name string, unreachable, busy bool, log, errf func(string), fail func(string) bool) bool {
 	if unreachable {
 		return setupUnreachableShare(src, link, item, name, busy, fail)
+	}
+	if err := sharedLinkRefusal(src, link, item); err != nil {
+		return fail(err.Error())
 	}
 	if !paths.Lexists(src) {
 		return true
@@ -248,9 +273,6 @@ func setupSharedItem(src, link, item, name string, unreachable, busy bool, log, 
 	case paths.IsSymlink(link):
 		if resolved(link) == resolved(src) {
 			return true
-		}
-		if !historyShares[item] {
-			return fail("'" + item + "' for '" + name + "' points outside the shared store")
 		}
 		// #177: the profile's history lives on the user's own store,
 		// another disk. Its content merges into the shared store; the disk

@@ -51,7 +51,7 @@ func (b CompactBudget) spent() bool {
 // reads.
 func (b CompactBudget) overBudget(dir string) bool {
 	if b.MaxFiles > 0 {
-		if f, err := os.Open(dir); err == nil {
+		if f, err := paths.OpenDir(dir); err == nil {
 			names, _ := f.Readdirnames(b.MaxFiles + 1)
 			f.Close()
 			if len(names) > b.MaxFiles {
@@ -138,7 +138,7 @@ func closedDay(name, before string) bool {
 }
 
 func hasUncompactedClosedDays(base string, now time.Time) bool {
-	dir, err := os.Open(base)
+	dir, err := paths.OpenDir(base)
 	if err != nil {
 		return false
 	}
@@ -560,7 +560,7 @@ func writeUsageArchiveWithPrevious(path string, rows, previous []paths.UsageArch
 }
 
 func syncUsageDir(dir string) error {
-	f, err := os.Open(dir)
+	f, err := paths.OpenDir(dir)
 	if err != nil {
 		return err
 	}

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/akleizor/ccmorph/adapter"
@@ -71,6 +72,14 @@ func (flow *doctorRunner) doctorVerb(args []string) int {
 }
 
 func (flow *doctorRunner) diagnose(name string, verbose bool) int {
+	if _, err := checkStateDirs(flow.env, false); err != nil {
+		printStatus("FAIL", "state directory: "+err.Error())
+		return 1
+	}
+	return flow.diagnoseProfile(name, verbose)
+}
+
+func (flow *doctorRunner) diagnoseProfile(name string, verbose bool) int {
 	if name == "" {
 		// readActiveFile, the read the launch's readActive stands on — not
 		// readActive itself: doctor keeps its own reading of the default. An
@@ -81,16 +90,7 @@ func (flow *doctorRunner) diagnose(name string, verbose bool) int {
 		}
 	}
 	if name == "" {
-		if len(flow.env.profiles.confNames()) == 0 {
-			return flow.doctorEnvironment()
-		}
-		printStatus("FAIL", "profile: no profile selected (use: ccmorph doctor <profile>)")
-		// GH-2209: the daemon runs without needing any profile (serve starts
-		// it for the whole state dir), so a report that resolves no profile
-		// still has a daemon to answer for.
-		flow.doctorDaemonBinary()
-		(profileGuard{env: flow.env}).accountsHint()
-		return 1
+		return flow.diagnoseNoProfile()
 	}
 	if !profile.ValidName(name) {
 		return flow.env.badName("doctor", name)
@@ -115,6 +115,7 @@ func (flow *doctorRunner) diagnose(name string, verbose bool) int {
 	d.reportProfile(recreate)
 	d.home = filepath.Join(flow.env.profileDirs, name)
 	d.reportHome()
+	d.reportProfileFiles()
 	if f["private"] == "1" {
 		d.report("INFO", "history: deleted when the session ends (private=1)")
 	}
@@ -124,6 +125,16 @@ func (flow *doctorRunner) diagnose(name string, verbose bool) int {
 	d.reportMasking()
 	flow.doctorRemoteControl(name, f)
 	return d.verdict()
+}
+
+func (flow *doctorRunner) diagnoseNoProfile() int {
+	if len(flow.env.profiles.confNames()) == 0 {
+		return flow.doctorEnvironment()
+	}
+	printStatus("FAIL", "profile: no profile selected (use: ccmorph doctor <profile>)")
+	flow.doctorDaemonBinary()
+	(profileGuard{env: flow.env}).accountsHint()
+	return 1
 }
 
 func (flow *doctorRunner) readDoctorProfile(name, conf, recreate string) (map[string]string, bool) {
@@ -254,12 +265,7 @@ func (d *doctorDiagnosis) homeBlocker() (blocker, fix string) {
 			return err.Error(), "check the permissions on " + p
 		case fi.IsDir():
 		case fi.Mode()&os.ModeSymlink != 0:
-			// A symlink to a folder is transparent to the launch; a
-			// dangling one, or one to a file, is what blocks it.
-			if !paths.IsDir(p) {
-				return p + " is a symlink, not a folder",
-					"remove " + p + " so the first launch can create the profile home: ccmorph run " + d.name
-			}
+			return p + " is a symlink", "replace the symlink at " + p + " with a directory"
 		default:
 			return p + " is not a directory",
 				"remove " + p + " so the first launch can create the profile home: ccmorph run " + d.name
@@ -272,14 +278,14 @@ func (d *doctorDiagnosis) reportHome() {
 	name, home := d.name, d.home
 	blocker, fix := d.homeBlocker()
 	switch {
-	case paths.IsDir(home):
-		d.report("OK", "profile home: "+home)
 	case blocker != "":
 		// GH-291: a launch genuinely cannot make the home — something other
 		// than a folder sits at the home or where the state keeps its
 		// profiles, or a path cannot be read — so this is a real failed
 		// check, and its fix names the blocker and what clears it.
 		d.report("FAIL", "profile home: cannot be created — "+blocker, fix)
+	case paths.IsDir(home):
+		d.report("OK", "profile home: "+home)
 	default:
 		// GH-291: the home is the launch's own artefact — run makes it, and so
 		// does the login a refused key or a signed-out account needs — so a
@@ -287,6 +293,37 @@ func (d *doctorDiagnosis) reportHome() {
 		// missing folder is a note, not a failed check.
 		d.report("INFO", "profile home: not created yet ("+home+"); the first launch makes it: ccmorph run "+name)
 	}
+}
+
+func (d *doctorDiagnosis) reportProfileFiles() {
+	for _, file := range []string{"config.json", ".claude.json"} {
+		path := filepath.Join(d.home, file)
+		if err := store.ValidateProfileAuthFile(path); err != nil {
+			d.report("FAIL", "profile state: "+err.Error(), "restore a readable JSON object at "+path)
+		}
+	}
+	for _, path := range []string{paths.LiveLockPath(d.env.profileDirs, d.name), paths.WriterLockPath(d.env.dir, d.name)} {
+		if err := checkProfileLock(path); err != nil {
+			d.report("FAIL", "profile lock: "+err.Error(), "remove what blocks "+path)
+		}
+	}
+	if err := store.ValidateSharedLinks(d.home); err != nil {
+		d.report("FAIL", "shared store: "+err.Error(), "fix the shared store link")
+	}
+}
+
+func checkProfileLock(path string) error {
+	if _, err := os.Lstat(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+			return nil
+		}
+		return err
+	}
+	f, err := paths.OpenRegularFile(path, os.O_WRONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	return f.Close()
 }
 
 func (d *doctorDiagnosis) reportSettings() {
@@ -329,8 +366,9 @@ func (d *doctorDiagnosis) resolveModel() (model, tierMissing string) {
 
 func (d *doctorDiagnosis) reportSettingsFiles(settings string) bool {
 	broken, layerPresent := false, false
-	for _, path := range []string{d.env.canonical(), settings, filepath.Join(d.home, settingscompose.BaseFile)} {
-		err := store.ValidateSettingsFile(path)
+	generated := filepath.Join(d.home, settingscompose.GeneratedFile)
+	for _, path := range []string{d.env.canonical(), settings, filepath.Join(d.home, settingscompose.BaseFile), generated, filepath.Join(d.home, settingscompose.PolicyFile)} {
+		err := checkDoctorSettings(path, path == settings || path == generated)
 		if errors.Is(err, os.ErrNotExist) && !paths.Lexists(path) {
 			continue
 		}
@@ -356,6 +394,13 @@ func (d *doctorDiagnosis) reportSettingsFiles(settings string) bool {
 	return broken
 }
 
+func checkDoctorSettings(path string, rejectLink bool) error {
+	if rejectLink && paths.IsSymlink(path) {
+		return &os.PathError{Op: "cannot read", Path: path, Err: errors.New("profile settings must not be a symlink")}
+	}
+	return store.ValidateSettingsFile(path)
+}
+
 func (d *doctorDiagnosis) reportEffectiveDefaults(broken bool) {
 	l, name, typ, base := d.env, d.name, d.typ, d.base
 	model, savedModel := d.model, d.savedModel
@@ -363,32 +408,40 @@ func (d *doctorDiagnosis) reportEffectiveDefaults(broken bool) {
 	// the words every screen shares for the unsaved state (#381). They stand with
 	// or without a settings file — a profile never launched is ready (#291) — and
 	// only a broken file above, or a store that cannot answer, leaves them out.
-	if top, rc := l.profiles.configStoreQ(name, "effort"); rc == 0 && !broken {
-		if model != "" {
-			d.report("INFO", "effective model: "+model+" (profile default)")
-		} else {
-			d.report("INFO", "effective model: "+ui.UnsavedModelWords(ops.Maskable(typ, base))+" (no saved model)")
+	if broken {
+		return
+	}
+	var diagnostic strings.Builder
+	read, rc := l.profiles.storeRead(name, &diagnostic)
+	if rc != 0 {
+		d.report("FAIL", "profile settings: "+strings.TrimSpace(diagnostic.String()), "repair the profile configuration")
+		return
+	}
+	top := read.Values["effort"]
+	if model != "" {
+		d.report("INFO", "effective model: "+model+" (profile default)")
+	} else {
+		d.report("INFO", "effective model: "+ui.UnsavedModelWords(ops.Maskable(typ, base))+" (no saved model)")
+	}
+	// The level is the one a plain launch passes (#356): the override saved
+	// for the model it carries — a 1M claude model is sent under its [1m]
+	// send id, and the launch keys this lookup by that id (runLaunch), so
+	// doctor asks the resolver's own rule for it in place, as the launch's
+	// window lookup does — else the profile's own default (#449).
+	effortModel := savedModel
+	if strings.HasPrefix(effortModel, "claude-") &&
+		(typ == "provider" || (typ == "apikey" && !util.NativeBase(base))) {
+		if send := (windowReader{env: l}).modelWindow(name, effortModel).SendID; send != "" {
+			effortModel = send
 		}
-		// The level is the one a plain launch passes (#356): the override saved
-		// for the model it carries — a 1M claude model is sent under its [1m]
-		// send id, and the launch keys this lookup by that id (runLaunch), so
-		// doctor asks the resolver's own rule for it in place, as the launch's
-		// window lookup does — else the profile's own default (#449).
-		effortModel := savedModel
-		if strings.HasPrefix(effortModel, "claude-") &&
-			(typ == "provider" || (typ == "apikey" && !util.NativeBase(base))) {
-			if send := (windowReader{env: l}).modelWindow(name, effortModel).SendID; send != "" {
-				effortModel = send
-			}
-		}
-		switch effort := l.profiles.savedEffort(name, effortModel); effort {
-		case "":
-			d.report("INFO", "effective effort: "+ui.UnsavedEffortWords+" (no saved effort)")
-		case top:
-			d.report("INFO", "effective effort: "+effort+" (profile default)")
-		default:
-			d.report("INFO", "effective effort: "+effort+" (profile override for "+effortModel+")")
-		}
+	}
+	switch effort := l.profiles.savedEffort(name, effortModel); effort {
+	case "":
+		d.report("INFO", "effective effort: "+ui.UnsavedEffortWords+" (no saved effort)")
+	case top:
+		d.report("INFO", "effective effort: "+effort+" (profile default)")
+	default:
+		d.report("INFO", "effective effort: "+effort+" (profile override for "+effortModel+")")
 	}
 }
 

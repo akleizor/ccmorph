@@ -633,15 +633,16 @@ private endpoint".
 ### Gateway startup
 
 Custom endpoints use the automatic adapter path. Launch passes `--auto`; native
-Anthropic-compatible endpoints return a pass-through result, while other dialects
-get a per-launch translator. Protocol selection first uses the proven cache or an
-explicit per-model `supported_endpoints` declaration from `/v1/models`. If metadata
-is absent, selecting a model triggers bounded compatibility requests and caches the
-working protocol. A fresh terminal launch without a saved model opens the existing
-model picker; the choice applies only to that invocation. Headless launches require
-an explicit or saved model when no usable protocol is cached or declared. Resume
-and native subcommands never trigger this automatic picker. Endpoint failures still
-fail explicitly.
+Anthropic-compatible endpoints return a pass-through result. For other dialects,
+the local daemon hosts one adapter and its translator per profile and configuration
+stamp, shared across sessions and models. Protocol selection first uses the proven
+cache or an explicit per-model `supported_endpoints` declaration from `/v1/models`.
+If metadata is absent, selecting a model triggers bounded compatibility requests
+and caches the working protocol. A fresh terminal launch without a saved model
+opens the existing model picker; the choice applies only to that invocation.
+Headless launches require an explicit or saved model when no usable protocol is
+cached or declared. Resume and native subcommands never trigger this automatic
+picker. Endpoint failures still fail explicitly.
 
 OpenAI-compatible endpoints may include an API version, such as `/api/v4`.
 Anthropic-compatible bases must be the prefix before `/v1/messages`, as required by
@@ -662,10 +663,12 @@ a later request can retry. Native pass-through sessions remain unchanged.
 
 Startup identifies the connecting and native-Claude handoff stages. If adapter
 startup lasts over one second it shows progress, then repeats the wait status
-every five seconds. A selected-model startup that is not ready within 45 seconds
-stops with the log location instead of waiting silently for ten minutes. This
-bounds ccmorph's adapter wait, not Claude Code's subsequent MCP initialization
-or the gateway's time to answer a real prompt.
+every five seconds. The adapter readiness timeout defaults to 600 seconds; set
+`env.CCMORPH_ADAPTER_START_TIMEOUT` to change it. If readiness times out, the
+session does not start. The daemon reports a lease failure with the underlying
+timeout error; a standalone adapter reports `adapter timed out after <seconds>s;
+session not started.` This bounds ccmorph's adapter wait, not Claude Code's
+subsequent MCP initialization or the gateway's time to answer a real prompt.
 
 ### Guarded ticket launches
 

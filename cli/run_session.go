@@ -8,6 +8,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -291,56 +292,64 @@ func sanitizeForeignThinkingFor(confPath string, isProvider bool) bool {
 	return !isProvider || !bridge.BridgeDriverForConf(confPath).OwnsPlaceholderThinking
 }
 
-// carrySessionFor carries session <id> into dst. When sanitizeForeignThinking
-// is true (carrying onto any non-agy profile) and the transcript
-// contains foreign placeholder thinking signatures ("agy-thought"), it writes a
-// sanitized copy instead of symlinking so the target does not reject the resumed
-// conversation with HTTP 400. Clean transcripts keep a direct symlink.
-func (flow sessionHistory) carrySessionFor(id, dst string, sanitizeForeignThinking bool) bool {
+var errSessionTranscriptMissing = errors.New("no transcript found")
+
+// carrySessionFor writes a sanitized copy when a target cannot accept foreign
+// placeholder thinking signatures; clean transcripts keep a direct symlink.
+func (flow sessionHistory) carrySessionFor(id, dst string, sanitizeForeignThinking bool) error {
 	if !sessionID.MatchString(id) {
-		return false
+		return fmt.Errorf("invalid session ID %q", id)
 	}
 	hits, _ := filepath.Glob(filepath.Join(paths.GlobQuote(dst), "*", id+".jsonl"))
 	for _, h := range hits {
 		if paths.IsFile(h) {
 			if sanitizeForeignThinking {
-				// Atomically replace any symlink in dst rather than mutating
-				// another profile's source transcript.
-				_, _ = writeSanitizedTranscript(h, h)
+				// Replace the destination link, not the source it points to.
+				_, err := writeSanitizedTranscript(h, h)
+				return err
 			}
-			return true
+			return nil
 		}
 	}
 	f, ok := flow.sessionFile(id)
 	if !ok {
-		return false
+		return errSessionTranscriptMissing
 	}
-	slug := filepath.Base(filepath.Dir(f))
-	if os.MkdirAll(filepath.Join(dst, slug), 0o777) != nil {
-		return false
+	dir := filepath.Join(dst, filepath.Base(filepath.Dir(f)))
+	if err := os.MkdirAll(dir, 0o777); err != nil {
+		return err
 	}
-	link := filepath.Join(dst, slug, id+".jsonl")
-	os.Remove(link)
-	wroteSanitized := false
-	if sanitizeForeignThinking {
-		var err error
-		wroteSanitized, err = writeSanitizedTranscript(f, link)
-		if err != nil {
-			return false
+	if err := carryTranscript(f, filepath.Join(dir, id+".jsonl"), sanitizeForeignThinking); err != nil {
+		return err
+	}
+	return carrySessionSidecar(strings.TrimSuffix(f, ".jsonl"), filepath.Join(dir, id))
+}
+
+func carryTranscript(src, dst string, sanitize bool) error {
+	if sanitize {
+		if wrote, err := writeSanitizedTranscript(src, dst); wrote || err != nil {
+			return err
 		}
 	}
-	if !wroteSanitized {
-		if os.Symlink(f, link) != nil {
-			return false
+	if paths.IsSymlink(dst) {
+		if err := os.Remove(dst); err != nil {
+			return err
 		}
 	}
-	side := strings.TrimSuffix(f, ".jsonl")
-	if os.MkdirAll(side, 0o777) == nil {
-		if _, err := os.Lstat(filepath.Join(dst, slug, id)); os.IsNotExist(err) {
-			os.Symlink(side, filepath.Join(dst, slug, id))
-		}
+	return os.Symlink(src, dst)
+}
+
+func carrySessionSidecar(src, dst string) error {
+	if err := os.MkdirAll(src, 0o777); err != nil {
+		return err
 	}
-	return true
+	if _, err := os.Lstat(dst); err != nil {
+		if os.IsNotExist(err) {
+			return os.Symlink(src, dst)
+		}
+		return err
+	}
+	return nil
 }
 
 const agyPlaceholderSignature = wire.AgyThoughtSignature
@@ -380,14 +389,14 @@ func fileContainsBytes(path string, needle []byte) (bool, error) {
 }
 
 // writeSanitizedTranscript reads the whole source only when it may need a
-// rewrite. Unreadable sources are skipped; only a failed write returns an error.
+// rewrite. Read and write failures are returned to the caller.
 func writeSanitizedTranscript(src, dst string) (bool, error) {
 	if has, err := fileContainsBytes(src, agyPlaceholderNeedle); err != nil || !has {
-		return false, nil
+		return false, err
 	}
 	raw, err := paths.ReadRegularFile(src)
 	if err != nil {
-		return false, nil
+		return false, err
 	}
 	clean, changed := sanitizeForeignThinkingJSONL(raw)
 	if !changed {

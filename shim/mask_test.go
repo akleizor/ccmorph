@@ -36,8 +36,8 @@ func maskOne(t *testing.T, m *masker, text string) string {
 	}
 	d := parseDoc(out)
 	msgs, _ := d.last("messages")
-	turns, _ := Array(out, msgs.Start)
-	ms, _ := Object(out, turns[0].Start)
+	turns := Array(out, msgs.Start)
+	ms := Object(out, turns[0].Start)
 	c, _ := lastMember(ms, "content")
 	got, _ := str(out, c)
 	return got

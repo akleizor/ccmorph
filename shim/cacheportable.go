@@ -67,12 +67,12 @@ func cacheMarkerEdits(d *doc) []Edit {
 		if sp.End <= sp.Start || d.b[sp.Start] != '[' {
 			return
 		}
-		elems, _ := Array(d.b, sp.Start)
+		elems := Array(d.b, sp.Start)
 		for _, el := range elems {
 			if el.End <= el.Start || d.b[el.Start] != '{' {
 				continue
 			}
-			ms, _ := Object(d.b, el.Start)
+			ms := Object(d.b, el.Start)
 			for _, m := range ms {
 				switch m.Key {
 				case "cache_control":
@@ -104,7 +104,7 @@ func appendPortableMarker(ed *[]Edit, b []byte, sp Span) {
 	if sp.End <= sp.Start || b[sp.Start] != '{' {
 		return
 	}
-	ms, _ := Object(b, sp.Start)
+	ms := Object(b, sp.Start)
 	drop := false
 	for _, m := range ms {
 		if m.Key == "ttl" || m.Key == "scope" {

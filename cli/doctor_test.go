@@ -9,12 +9,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/akleizor/ccmorph/adapter"
 	"github.com/akleizor/ccmorph/settingscompose"
 	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/daemonclient"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // doctorOutput runs doctor for one profile and returns what it printed with its
@@ -416,6 +418,7 @@ func TestDoctorRefusesBrokenSettingsFiles(t *testing.T) {
 	}{
 		{settingscompose.LayerFile, `{}`, "cannot read", 0},
 		{settingscompose.BaseFile, `{`, "invalid JSON or not an object", 0o600},
+		{settingscompose.GeneratedFile, `{}`, "cannot read", 0},
 	} {
 		t.Run(tc.file, func(t *testing.T) {
 			if tc.mode == 0 && os.Geteuid() == 0 {
@@ -441,6 +444,65 @@ func TestDoctorRefusesBrokenSettingsFiles(t *testing.T) {
 			got, rc := doctorOutput(t, l, "demo")
 			if rc != 1 || !strings.Contains(got, "FAIL profile settings: "+tc.want) || !strings.Contains(got, path) || strings.Contains(got, "OK ready") {
 				t.Fatalf("doctor must fail and name %s (%s), got rc=%d:\n%s", path, tc.want, rc, got)
+			}
+		})
+	}
+}
+
+func TestDoctorRefusesUnsafeLaunchStateAudit56(t *testing.T) {
+	for _, tc := range []struct{ path, kind string }{
+		{"profiles/demo/settings.json", "fifo"},
+		{"profiles/demo/settings.json", "garbage"},
+		{"profiles/demo/config.json", "fifo"},
+		{"profiles/demo/config.json", "garbage"},
+		{"profiles/demo/.claude.json", "fifo"},
+		{"profiles/demo/.claude.json", "garbage"},
+		{".locks/demo.live", "fifo"},
+		{".locks/demo.lock", "fifo"},
+		{"profiles/demo/CLAUDE.md", "link"},
+		{"profiles/demo/skills", "link"},
+		{"sub.conf", "link"},
+		{"active", "link"},
+	} {
+		t.Run(tc.path+"/"+tc.kind, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			bin := t.TempDir()
+			extraWrite(t, filepath.Join(bin, "claude"), "#!/bin/sh\nexit 0\n", 0o700)
+			t.Setenv("PATH", bin)
+			l := testLauncher(t)
+			extraWrite(t, l.conf("demo"), "type=sub\nemail=fixture@example.invalid\n", 0o600)
+			path := filepath.Join(l.dir, tc.path)
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			switch tc.kind {
+			case "fifo":
+				err = syscall.Mkfifo(path, 0o600)
+			case "garbage":
+				err = os.WriteFile(path, []byte("{"), 0o600)
+			case "link":
+				err = os.Symlink(filepath.Join(t.TempDir(), "missing"), path)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, rc := doctorOutput(t, l, "demo")
+			if rc != 1 || !strings.Contains(out, "FAIL") || !strings.Contains(out, path) || strings.Contains(out, "OK ready") {
+				t.Fatalf("doctor should fail and name %s: rc=%d stdout=%q", path, rc, out)
+			}
+			if !paths.Lexists(path) || paths.Lexists(paths.LiveLockPath(l.profileDirs, "demo")) != (tc.path == ".locks/demo.live") {
+				t.Fatal("doctor modified the profile state")
+			}
+			if tc.path == "sub.conf" || tc.path == "active" {
+				verb := "run"
+				if tc.path == "active" {
+					verb = "inspect" // Explicit run can bypass an invalid active pointer.
+				}
+				_, stderr, rc := capturePrepareOutput(t, func() int { return l.dispatch([]string{verb, "demo"}) })
+				if rc != 1 || !strings.Contains(stderr, path) || !strings.Contains(stderr, "replace it with a regular file") {
+					t.Fatalf("%s should name the rejected symlink and remedy: rc=%d stderr=%q", verb, rc, stderr)
+				}
 			}
 		})
 	}

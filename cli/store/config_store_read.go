@@ -32,7 +32,7 @@ func readStoreState(a StoreArgs) (*storeState, error) {
 	}
 	doc, err := parseStoreLayer(originals[1])
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s: %w", a.Settings, err)
 	}
 	lines, fields, err := parseStoreConf(strings.TrimSuffix(filepath.Base(a.Conf), ".conf"), originals[0])
 	if err != nil {
@@ -123,7 +123,7 @@ func storeConfDefaults(fields *ordjson.Obj, mappingKeys []string) *ordjson.Obj {
 func inheritStoreDefaults(defaults, doc *ordjson.Obj, sharedName string, mappingKeys []string) error {
 	shared, err := readSharedStoreSettings(sharedName)
 	if err != nil {
-		return err
+		return fmt.Errorf("%s: %w", sharedName, err)
 	}
 	native := dictMerge(shared, doc)
 	rows, err := objField(native, "modelSettings", "modelSettings must be an object")

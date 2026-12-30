@@ -132,16 +132,14 @@ func objectAt(b []byte, s shim.Span) []shim.Member {
 	if b[s.Start] != '{' {
 		return nil
 	}
-	ms, _ := shim.Object(b, s.Start)
-	return ms
+	return shim.Object(b, s.Start)
 }
 
 func arrayAt(b []byte, s shim.Span) []shim.Span {
 	if b[s.Start] != '[' {
 		return nil
 	}
-	es, _ := shim.Array(b, s.Start)
-	return es
+	return shim.Array(b, s.Start)
 }
 
 // topObject is the body's top-level members, or false when it is not an object.
@@ -153,8 +151,7 @@ func topObject(b []byte) ([]shim.Member, bool) {
 	if i >= len(b) || b[i] != '{' {
 		return nil, false
 	}
-	ms, _ := shim.Object(b, i)
-	return ms, true
+	return shim.Object(b, i), true
 }
 
 // --- dangling tool_reference -------------------------------------------------

@@ -48,6 +48,19 @@ func loadObj(path string, def *ordjson.Obj) (*ordjson.Obj, error) {
 	return o, nil
 }
 
+// ValidateProfileAuthFile reads an optional auth file as provisioning does.
+func ValidateProfileAuthFile(path string) error {
+	_, err := loadProfileAuth(path)
+	return err
+}
+
+func loadProfileAuth(path string) (*ordjson.Obj, error) {
+	if paths.IsSymlink(path) {
+		return nil, errors.New(path + ": symbolic links are not allowed")
+	}
+	return loadObj(path, nil)
+}
+
 func atomicJSON(path string, data *ordjson.Obj) error {
 	return paths.AtomicWrite(paths.WriteIn{Path: path, Temp: ".ccmorph.*", Data: append(ordjson.Marshal(data, false), '\n'), Mode: 0o600, Sync: true})
 }
@@ -162,10 +175,7 @@ func ProvisionOK(profiles, name, kind string) bool {
 	dir := filepath.Join(profiles, name)
 	appCfg, seeds := provisionSeeds()
 	cfg := filepath.Join(dir, "config.json")
-	if paths.IsSymlink(cfg) {
-		return false
-	}
-	cfgExisting, err := loadObj(cfg, nil)
+	cfgExisting, err := loadProfileAuth(cfg)
 	if err != nil {
 		return false
 	}
@@ -173,10 +183,7 @@ func ProvisionOK(profiles, name, kind string) bool {
 		return false
 	}
 	claudeJSON := filepath.Join(dir, ".claude.json")
-	if paths.IsSymlink(claudeJSON) {
-		return false
-	}
-	claudeExisting, err := loadObj(claudeJSON, nil)
+	claudeExisting, err := loadProfileAuth(claudeJSON)
 	if err != nil {
 		return false
 	}
@@ -206,17 +213,11 @@ func provisionProfile(pdir, kind string) error {
 	// take the live lock must still refuse an invalid file — a symlink or
 	// unparseable JSON — rather than read the contention as the harmless busy
 	// skip and start claude over it (#938).
-	if paths.IsSymlink(cfg) {
-		return errors.New(cfg + ": symbolic links are not allowed")
-	}
-	cfgExisting, err := loadObj(cfg, nil)
+	cfgExisting, err := loadProfileAuth(cfg)
 	if err != nil {
 		return err
 	}
-	if paths.IsSymlink(claudeJSON) {
-		return errors.New(claudeJSON + ": symbolic links are not allowed")
-	}
-	claudeExisting, err := loadObj(claudeJSON, nil)
+	claudeExisting, err := loadProfileAuth(claudeJSON)
 	if err != nil {
 		return err
 	}
@@ -242,10 +243,7 @@ func provisionConfigJSON(profiles, name, cfg, kind, appCfg string, write, chmod 
 	switch {
 	case write:
 		return provisionJSON(profiles, name, cfg, func() error {
-			if paths.IsSymlink(cfg) {
-				return errors.New(cfg + ": symbolic links are not allowed")
-			}
-			existing, err := loadObj(cfg, nil)
+			existing, err := loadProfileAuth(cfg)
 			if err != nil {
 				return err
 			}
@@ -272,10 +270,7 @@ func provisionClaudeJSON(profiles, name, claudeJSON, kind string, seeds []string
 		return os.Chmod(claudeJSON, 0o600)
 	}
 	return provisionJSON(profiles, name, claudeJSON, func() error {
-		if paths.IsSymlink(claudeJSON) {
-			return errors.New(claudeJSON + ": symbolic links are not allowed")
-		}
-		existing, err := loadObj(claudeJSON, nil)
+		existing, err := loadProfileAuth(claudeJSON)
 		if err != nil {
 			return err
 		}

@@ -388,11 +388,10 @@ func oneEdit(a, b string) bool {
 // permissions on a best-effort basis, and migrates stored state.
 func (d cliDispatcher) secureDirs(allowInvalidActive bool) bool {
 	l := d.env
-	for _, root := range []string{l.dir, l.profileDirs} {
-		if paths.IsSymlink(root) {
-			l.err("refusing symlinked state root '" + root + "'")
-			return false
-		}
+	confs, err := checkStateDirs(l, allowInvalidActive)
+	if err != nil {
+		l.err(err.Error())
+		return false
 	}
 	for _, root := range []string{l.dir, l.profileDirs} {
 		if err := os.MkdirAll(root, 0o700); err != nil {
@@ -408,22 +407,57 @@ func (d cliDispatcher) secureDirs(allowInvalidActive bool) bool {
 	os.Chmod(l.dir, 0o700)
 	os.Chmod(l.profileDirs, 0o700)
 	active := filepath.Join(l.dir, "active")
-	if fi, err := os.Lstat(active); err == nil {
-		if fi.Mode()&os.ModeSymlink == 0 {
-			os.Chmod(active, 0o600)
-		} else if !allowInvalidActive {
-			return false
-		}
+	if !paths.IsSymlink(active) {
+		os.Chmod(active, 0o600)
 	}
-	confs, _ := filepath.Glob(filepath.Join(paths.GlobQuote(l.dir), "*.conf"))
 	for _, c := range confs {
-		if paths.IsSymlink(c) {
-			return false
-		}
 		os.Chmod(c, 0o600)
 	}
 	d.migrateCredentials(confs)
 	return true
+}
+
+// checkStateDirs checks security without creating directories or migrating state.
+func checkStateDirs(l *runtimeEnv, allowInvalidActive bool) ([]string, error) {
+	for _, root := range []string{l.dir, l.profileDirs} {
+		fi, err := os.Lstat(root)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+		case err != nil:
+			return nil, err
+		case fi.Mode()&os.ModeSymlink != 0:
+			return nil, fmt.Errorf("refusing symlinked state root '%s'", root)
+		case !fi.IsDir():
+			return nil, fmt.Errorf("state root '%s' is not a directory", root)
+		}
+	}
+	entries, err := os.ReadDir(l.dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	active := filepath.Join(l.dir, "active")
+	if !allowInvalidActive && paths.IsSymlink(active) {
+		return nil, symlinkedConfig(active)
+	}
+	var confs []string
+	for _, entry := range entries {
+		if !strings.HasSuffix(entry.Name(), ".conf") {
+			continue
+		}
+		path := filepath.Join(l.dir, entry.Name())
+		if entry.Type()&os.ModeSymlink != 0 {
+			return nil, symlinkedConfig(path)
+		}
+		confs = append(confs, path)
+	}
+	return confs, nil
+}
+
+func symlinkedConfig(path string) error {
+	return fmt.Errorf("refusing symlinked configuration '%s'; remove or replace it with a regular file", path)
 }
 
 func (d cliDispatcher) normalizePluginIndex() {

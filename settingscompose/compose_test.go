@@ -120,41 +120,45 @@ func TestPolicyReadFailurePreservesTheGeneratedSandbox(t *testing.T) {
 }
 
 func TestMaterializeNamesBadSettingsFiles(t *testing.T) {
+	type testCase struct{ name, fault string }
+	cases := []testCase{{lockFile, "fifo"}}
 	for _, name := range []string{GeneratedFile, LayerFile, BaseFile} {
-		for _, fault := range []string{"fifo", "json"} {
-			t.Run(name+"/"+fault, func(t *testing.T) {
-				f := newFixture(t)
-				path := filepath.Join(f.profile, name)
+		cases = append(cases, testCase{name, "fifo"}, testCase{name, "json"})
+	}
+	for _, tc := range cases {
+		t.Run(tc.name+"/"+tc.fault, func(t *testing.T) {
+			f := newFixture(t)
+			path := filepath.Join(f.profile, tc.name)
+			want := "invalid JSON"
+			if tc.fault == "fifo" {
+				if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := syscall.Mkfifo(path, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				want = (&os.PathError{Op: "open", Path: path, Err: paths.ErrNotRegular}).Error()
+			} else {
 				write(t, path, "{")
-				want := "invalid JSON"
-				if fault == "fifo" {
-					if err := os.Remove(path); err != nil {
-						t.Fatal(err)
-					}
-					if err := syscall.Mkfifo(path, 0o600); err != nil {
-						t.Fatal(err)
-					}
-					want = paths.ErrNotRegular.Error()
+			}
+			type result struct {
+				code   int
+				stderr string
+			}
+			done := make(chan result, 1)
+			go func() {
+				code, stderr := f.run("materialize")
+				done <- result{code, stderr}
+			}()
+			select {
+			case r := <-done:
+				if r.code == 0 || !strings.Contains(r.stderr, path) || !strings.Contains(r.stderr, want) {
+					t.Fatalf("expected %q for %s, got %d %q", want, path, r.code, r.stderr)
 				}
-				type result struct {
-					code   int
-					stderr string
-				}
-				done := make(chan result, 1)
-				go func() {
-					code, stderr := f.run("materialize")
-					done <- result{code, stderr}
-				}()
-				select {
-				case r := <-done:
-					if r.code == 0 || !strings.Contains(r.stderr, path) || !strings.Contains(r.stderr, want) {
-						t.Fatalf("expected %q for %s, got %d %q", want, path, r.code, r.stderr)
-					}
-				case <-time.After(paths.LockWait):
-					t.Fatalf("materialize blocked on %s", path)
-				}
-			})
-		}
+			case <-time.After(paths.LockWait):
+				t.Fatalf("materialize blocked on %s", path)
+			}
+		})
 	}
 }
 

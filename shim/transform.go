@@ -84,7 +84,7 @@ func (w *walker) planObject(ms []Member, noDrop bool, mode int) (toolUse bool, i
 }
 
 func (w *walker) object(i, depth int, noDrop bool, mode int) {
-	ms, _ := Object(w.b, i)
+	ms := Object(w.b, i)
 	toolUse, idIdx, contentIdx, msgIdx, modelIdx := w.planObject(ms, noDrop, mode)
 	for k, m := range ms {
 		switch k {
@@ -103,7 +103,7 @@ func (w *walker) object(i, depth int, noDrop bool, mode int) {
 }
 
 func (w *walker) array(i, depth int, noDrop, filter bool) {
-	es, _ := Array(w.b, i)
+	es := Array(w.b, i)
 	dropTrailingFrom := len(es)
 	if filter {
 		trailStart := len(es)
@@ -133,7 +133,7 @@ func isTextBlock(b []byte, sp Span) bool {
 	if b[sp.Start] != '{' {
 		return false
 	}
-	ms, _ := Object(b, sp.Start)
+	ms := Object(b, sp.Start)
 	t, ok := lastMember(ms, "type")
 	if !ok {
 		return false
@@ -148,7 +148,7 @@ func emptyThinking(b []byte, sp Span) bool {
 	if b[sp.Start] != '{' {
 		return false
 	}
-	ms, _ := Object(b, sp.Start)
+	ms := Object(b, sp.Start)
 	t, ok := lastMember(ms, "type")
 	if !ok {
 		return false
@@ -168,7 +168,7 @@ func hasSignature(b []byte, sp Span) bool {
 	if b[sp.Start] != '{' {
 		return false
 	}
-	ms, _ := Object(b, sp.Start)
+	ms := Object(b, sp.Start)
 	if sg, ok := lastMember(ms, "signature"); ok {
 		if s, isStr := str(b, sg); isStr && s != "" {
 			return true
@@ -281,7 +281,7 @@ func directErrorMessage(body []byte) string {
 		return ""
 	}
 	if body[i] == '[' {
-		es, _ := Array(body, i)
+		es := Array(body, i)
 		for _, e := range es {
 			if body[e.Start] == '{' {
 				if msg := objectErrorMessage(body, e.Start); msg != "" {
@@ -298,7 +298,7 @@ func directErrorMessage(body []byte) string {
 }
 
 func objectErrorMessage(body []byte, start int) string {
-	ms, _ := Object(body, start)
+	ms := Object(body, start)
 	d := &doc{b: body, ms: ms}
 	sp, ok := d.last("error")
 	if !ok || body[sp.Start] != '{' {
@@ -349,7 +349,7 @@ func upstreamMessage(body []byte) string {
 
 // docAt is the doc of the object at span sp.
 func docAt(b []byte, sp Span) *doc {
-	ms, _ := Object(b, sp.Start)
+	ms := Object(b, sp.Start)
 	return &doc{b: b, ms: ms}
 }
 
@@ -418,7 +418,7 @@ func userIDs(d *doc) (inner []byte, user Span, ok bool) {
 	if !found || d.b[meta.Start] != '{' {
 		return nil, Span{}, false
 	}
-	ms, _ := Object(d.b, meta.Start)
+	ms := Object(d.b, meta.Start)
 	user, found = lastMember(ms, "user_id")
 	if !found || d.b[user.Start] != '"' {
 		return nil, Span{}, false
@@ -442,7 +442,7 @@ func rememberSession(d *doc, session *string) (inner []byte, ms []Member, user S
 	if !ok {
 		return nil, nil, Span{}, false
 	}
-	ms, _ = Object(inner, skipWS(inner, 0))
+	ms = Object(inner, skipWS(inner, 0))
 	if sp, found := lastMember(ms, "session_id"); found {
 		if sid, isStr := str(inner, sp); isStr && *session == "" {
 			*session = sid

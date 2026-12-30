@@ -90,7 +90,7 @@ func bucketsOf(b []byte, usage Span, ok bool) usageRow {
 	if !ok || b[usage.Start] != '{' {
 		return nil
 	}
-	ms, _ := Object(b, usage.Start)
+	ms := Object(b, usage.Start)
 	row := numbers(b, ms, usageBuckets)
 	if sp, ok := lastMember(ms, "cost"); ok {
 		if f, fin := finiteNumber(b[sp.Start:sp.End]); fin && f >= 0 && f < costLimit {
@@ -98,7 +98,7 @@ func bucketsOf(b []byte, usage Span, ok bool) usageRow {
 		}
 	}
 	if sp, ok := lastMember(ms, "cache_creation"); ok && b[sp.Start] == '{' {
-		cms, _ := Object(b, sp.Start)
+		cms := Object(b, sp.Start)
 		if nested := numbers(b, cms, creationNames); len(nested) > 0 {
 			row = append(row, kv{"cache_creation", nested.json()})
 		}
@@ -174,7 +174,7 @@ func cacheable(b []byte, blk Span) bool {
 	case '"':
 		return Unquote(b[blk.Start:blk.End]) != ""
 	case '{':
-		ms, _ := Object(b, blk.Start)
+		ms := Object(b, blk.Start)
 		typ := ""
 		if sp, ok := lastMember(ms, "type"); ok {
 			typ, _ = str(b, sp)
@@ -225,7 +225,7 @@ func lineageMembers(body []byte, d *doc) ([]Member, bool) {
 	if body[i] != '{' {
 		return nil, false
 	}
-	ms, _ := Object(body, i)
+	ms := Object(body, i)
 	return ms, true
 }
 
@@ -300,7 +300,7 @@ func (w *lineageWalker) markCC(pos string, cc Span) {
 	if w.body[cc.Start] != '{' {
 		return
 	}
-	cms, _ := Object(w.body, cc.Start)
+	cms := Object(w.body, cc.Start)
 	if dg := w.digest(); dg != "" {
 		w.entries = append(w.entries, pos+":"+cacheTTL(w.body, cms)+":"+dg)
 	}
@@ -310,7 +310,7 @@ func (w *lineageWalker) mark(pos string, blk Span) {
 	if w.body[blk.Start] != '{' {
 		return
 	}
-	bms, _ := Object(w.body, blk.Start)
+	bms := Object(w.body, blk.Start)
 	if cc, ok := lastMember(bms, "cache_control"); ok {
 		w.markCC(pos, cc)
 	}
@@ -334,7 +334,7 @@ func (w *lineageWalker) walkPrefix(ms []Member) {
 	sp, ok := lastMember(ms, "model")
 	w.feed("model", sp, ok)
 	if tsp, ok := lastMember(ms, "tools"); ok && body[tsp.Start] == '[' {
-		es, _ := Array(body, tsp.Start)
+		es := Array(body, tsp.Start)
 		for i, e := range es {
 			w.feed("tool", e, true)
 			w.mark("t"+strconv.Itoa(i), e)
@@ -344,7 +344,7 @@ func (w *lineageWalker) walkPrefix(ms []Member) {
 		w.feed("tools", tsp, ok)
 	}
 	if ssp, ok := lastMember(ms, "system"); ok && body[ssp.Start] == '[' {
-		es, _ := Array(body, ssp.Start)
+		es := Array(body, ssp.Start)
 		for i, e := range es {
 			w.feed("system", e, true)
 			w.mark("s"+strconv.Itoa(i), e)
@@ -379,7 +379,7 @@ func (w *lineageWalker) headHash(ms []Member) string {
 
 func (w *lineageWalker) walkMessages(ms []Member) {
 	if msp, ok := lastMember(ms, "messages"); ok && w.body[msp.Start] == '[' {
-		es, _ := Array(w.body, msp.Start)
+		es := Array(w.body, msp.Start)
 		for i, m := range es {
 			w.feedMessage(i, m)
 		}
@@ -392,7 +392,7 @@ func (w *lineageWalker) feedMessage(i int, m Span) {
 		w.feed("msg", m, true)
 		return
 	}
-	mms, _ := Object(body, m.Start)
+	mms := Object(body, m.Start)
 	rsp, ok := lastMember(mms, "role")
 	w.feed("role", rsp, ok)
 	csp, ok := lastMember(mms, "content")
@@ -401,7 +401,7 @@ func (w *lineageWalker) feedMessage(i int, m Span) {
 		return
 	}
 	if body[csp.Start] == '[' {
-		bs, _ := Array(body, csp.Start)
+		bs := Array(body, csp.Start)
 		for j, blk := range bs {
 			pos := "m" + strconv.Itoa(i) + "." + strconv.Itoa(j)
 			w.feed("block", blk, true)
@@ -424,7 +424,7 @@ func (w *lineageWalker) finish() string {
 		if w.autoState == nil {
 			w.autoPos, w.autoState = "none", w.snap()
 		}
-		ams, _ := Object(w.body, w.autoCC.Start)
+		ams := Object(w.body, w.autoCC.Start)
 		if dg := w.sumOf(w.autoState); dg != "" {
 			w.entries = append(w.entries, "auto@"+w.autoPos+":"+cacheTTL(w.body, ams)+":"+dg)
 		}
@@ -799,7 +799,7 @@ func (u *UsageSidecar) observe(d *doc, rec *record, requested *string) *record {
 	switch {
 	case kind == "message_start":
 		if sp, ok := d.last("message"); ok && d.b[sp.Start] == '{' {
-			ms, _ := Object(d.b, sp.Start)
+			ms := Object(d.b, sp.Start)
 			if idSpan, ok := lastMember(ms, "id"); ok {
 				if id, isStr := str(d.b, idSpan); isStr {
 					var model *string

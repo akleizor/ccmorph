@@ -224,7 +224,7 @@ func serverToolBodyNeedsDrop(b []byte, d *doc) bool {
 		return false
 	}
 	if tsp, ok := lastMember(d.ms, "tools"); ok && b[tsp.Start] == '[' {
-		decls, _ := Array(b, tsp.Start)
+		decls := Array(b, tsp.Start)
 		for _, sp := range decls {
 			if serverToolSpan(b, sp) {
 				return true
@@ -239,7 +239,7 @@ func messagesHaveServerTool(b []byte, d *doc) bool {
 	if !ok || b[msp.Start] != '[' {
 		return false
 	}
-	msgs, _ := Array(b, msp.Start)
+	msgs := Array(b, msp.Start)
 	for _, msg := range msgs {
 		if msgHasServerToolBlock(b, msg) {
 			return true
@@ -252,17 +252,17 @@ func msgHasServerToolBlock(b []byte, msg Span) bool {
 	if b[msg.Start] != '{' {
 		return false
 	}
-	ms, _ := Object(b, msg.Start)
+	ms := Object(b, msg.Start)
 	csp, ok := lastMember(ms, "content")
 	if !ok || b[csp.Start] != '[' {
 		return false
 	}
-	blocks, _ := Array(b, csp.Start)
+	blocks := Array(b, csp.Start)
 	for _, blk := range blocks {
 		if b[blk.Start] != '{' {
 			continue
 		}
-		bms, _ := Object(b, blk.Start)
+		bms := Object(b, blk.Start)
 		bsp, ok := lastMember(bms, "type")
 		if !ok {
 			continue
@@ -280,7 +280,7 @@ func serverToolSpan(b []byte, sp Span) bool {
 	if b[sp.Start] != '{' {
 		return false
 	}
-	ms, _ := Object(b, sp.Start)
+	ms := Object(b, sp.Start)
 	if isp, ok := lastMember(ms, "input_schema"); ok && !isJSONNull(b, isp) {
 		return false
 	}

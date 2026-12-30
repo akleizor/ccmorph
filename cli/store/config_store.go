@@ -19,13 +19,20 @@ import (
 // content is one file read as bytes; nil means it does not exist.
 func content(path string) ([]byte, error) {
 	b, err := paths.ReadRegularFile(path)
-	if os.IsNotExist(err) {
+	if os.IsNotExist(err) && !paths.Lexists(path) {
 		return nil, nil
 	}
-	if err == nil && b == nil {
+	if err != nil {
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) && pathErr.Path == path {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if b == nil {
 		b = []byte{}
 	}
-	return b, err
+	return b, nil
 }
 
 func sameBytes(a, b []byte) bool {
