@@ -112,6 +112,42 @@
   },
   {
    "paths": [
+    "cli/verbs.go"
+   ],
+   "features": [
+    "profiles",
+    "default"
+   ]
+  },
+  {
+   "paths": [
+    "cli/run.go"
+   ],
+   "features": [
+    "launch"
+   ]
+  },
+  {
+   "paths": [
+    "cli/main_help.go"
+   ],
+   "features": [
+    "help"
+   ]
+  },
+  {
+   "paths": [
+    "cli/ops/picker.go"
+   ],
+   "features": [
+    "profiles",
+    "settings",
+    "launch",
+    "doctor"
+   ]
+  },
+  {
+   "paths": [
     "profile/profile.go"
    ],
    "features": [

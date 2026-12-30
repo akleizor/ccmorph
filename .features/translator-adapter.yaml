@@ -1,0 +1,17 @@
+feature_name: translator-adapter
+purpose: Translate Anthropic Messages requests and responses for compatible non-Anthropic endpoints.
+user_flow: Launch an API key profile configured for a non-Anthropic API dialect.
+entry_points:
+  - cli/ops/adapter_start.go
+  - adapter/adapter.go
+  - adapter/instance.go
+  - translator/server.go
+  - translator/codec.go
+packages:
+  - adapter
+  - translator
+related_features:
+  - profiles
+  - session-launch
+  - http-shim
+  - bridge-acp

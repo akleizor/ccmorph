@@ -1,0 +1,21 @@
+feature_name: bridge-acp
+purpose: Connect a profile to a provider through a managed local bridge or external driver.
+user_flow: Launch a provider profile that needs a bridge, such as an Antigravity profile.
+entry_points:
+  - cli/run_bridge.go
+  - util/bridge/bridge.go
+  - acpbridge/serve.go
+  - agyadapter/agy.go
+  - cmd/ccmorph-driver-agy/main.go
+  - share/drivers/agy.json
+packages:
+  - util/bridge
+  - acpbridge
+  - agyadapter
+  - util/agymodel
+  - cmd/ccmorph-driver-agy
+related_features:
+  - profiles
+  - session-launch
+  - translator-adapter
+  - remote-control

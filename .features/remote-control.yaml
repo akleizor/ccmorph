@@ -1,0 +1,16 @@
+feature_name: remote-control
+purpose: Run and supervise Claude Code Remote Control hosts using ccmorph profiles.
+user_flow: Start a host with ccmorph-rc and attach to its session from a Claude client.
+entry_points:
+  - cmd/ccmorph-core/main.go
+  - rc/launcher.go
+  - rc/hosts.go
+  - rc/runtime.go
+  - rc/inference.go
+packages:
+  - rc
+related_features:
+  - profiles
+  - session-launch
+  - bridge-acp
+  - subagent-router

@@ -656,7 +656,7 @@ func cliStubIsInert(fn *ast.FuncDecl) bool {
 
 var productionCoreCommands = []string{
 	"translator", "adapter", "daemon", "rc", "rc-hosts", "edge-proxy", "tether", "settings-compose",
-	"launch", "ccmorph", "cli", "install", "util", "usage-row", "usage-compact", "shim", "quota", "usage-export",
+	"launch", "ccmorph", "cli", "util", "usage-row", "usage-compact", "shim", "quota", "usage-export",
 }
 
 var internalStateWrites = map[string]string{

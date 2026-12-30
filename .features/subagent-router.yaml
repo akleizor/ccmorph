@@ -1,0 +1,20 @@
+feature_name: subagent-router
+purpose: Route subagents without overriding an explicit model choice and serve profile routes through one gateway.
+user_flow: Enable subagent routing with ccmorph router on, or run ccmorph serve to expose profile routes.
+entry_points:
+  - router/cli.go
+  - router/dispatch.go
+  - cli/serve.go
+  - cli/gatewayd/serve.go
+  - agentproxy/edgeroute.go
+  - util/daemonclient/daemonclient.go
+packages:
+  - agentproxy
+  - router
+  - cli/gatewayd
+  - util/daemonclient
+related_features:
+  - profiles
+  - session-launch
+  - http-shim
+  - remote-control

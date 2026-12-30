@@ -38,6 +38,8 @@ in [docs/adr/README.md](adr/README.md).
     `TestLeaseRoleUsesNamedConstants`
   - `cmd/ccmorph-core/doc_guards_test.go`:
     `TestDocCommentsMatchDeclaration`, `TestEntropyProgressListsAllCoreGuards`
+  - `cmd/ccmorph-core/feature_map_guard_test.go`:
+    `TestFeatureMapPathsAndCoverage`, `TestVerifyFeatureRoutingPathsExist`
   - `cmd/ccmorph-core/complexity_guard_test.go`:
     `TestNoFunctionExceedsComplexityOrLength`, `TestNoStructExceedsFieldLimit`,
     `TestNoTypeExceedsMethodLimit`, `TestUtilPackageScopeBudget`,
