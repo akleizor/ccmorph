@@ -1,9 +1,11 @@
 """Worker concurrency budget for `make gate` / `make test-go` (#2257).
 
-`make gate` runs pytest and six Go variant passes at once. The budgets computed
-by scripts/ci/gate-budget and passed through the Makefile must keep the total
-Go + Python worker count at or below the host core count, while the gate still
-launches gate-py and test-go in parallel rather than chaining them.
+`make gate` runs pytest, the zsh launch suite and six Go variant passes at
+once. The budgets computed by scripts/ci/gate-budget and passed through the
+Makefile must keep the total Go + Python + zsh worker count at or below the
+host core count, while the gate still launches the suites in parallel rather
+than chaining them. The guards also pin the fast `make check` and the
+delegation `make test` uses so a rig-aware make on PATH can offload the gate.
 """
 from __future__ import annotations
 
@@ -60,11 +62,11 @@ def test_low_core_floors_keep_every_worker_count_positive(cpus):
     assert variants >= 1 and workers >= 1 and p >= 1
 
 
-def _make_dry_run(target, cpus):
-    env = step_subprocess_env(CCMORPH_GATE_CPUS=str(cpus))
+def _make_dry_run(target, cpus, extra_env=None):
+    env = step_subprocess_env(CCMORPH_GATE_CPUS=str(cpus), **(extra_env or {}))
     for var in (
-        "GATE_CPUS", "GATE_PY_WORKERS", "GATE_GO_BUDGET", "TEST_GO_BUDGET",
-        "GATE_GO_VARIANTS", "GATE_GO_WORKERS", "GATE_GO_P",
+        "GATE_CPUS", "GATE_PY_WORKERS", "GATE_ZSH_JOBS", "GATE_GO_BUDGET",
+        "TEST_GO_BUDGET", "GATE_GO_VARIANTS", "GATE_GO_WORKERS", "GATE_GO_P",
         "MAKEFLAGS", "MFLAGS", "MAKELEVEL", "GNUMAKEFLAGS",
     ):
         env.pop(var, None)
@@ -407,3 +409,236 @@ def test_conftest_rejects_invalid_pytest_worker_cap(monkeypatch):
     monkeypatch.setenv("CCMORPH_PYTEST_WORKERS", "0")
     with pytest.raises(pytest.UsageError):
         conftest.pytest_cmdline_main(_FakeConfig())
+
+
+CHECK_CHANGED_SCRIPT = ROOT / "scripts" / "ci" / "check-changed"
+
+
+def _shim_tree(tmp_path):
+    """A PATH that puts a rig-aware `make` shim in front of the real make.
+
+    The shim records each invocation (target, MAKELEVEL, RIG_LOCAL) and then
+    behaves as the delegation comment in the Makefile promises: in "offload"
+    mode it answers as a held rig would and never runs the command locally;
+    in "local" mode it execs the real make (with -n, so the nested call proves
+    the gate expands here without re-running it), as no-rig fallback does.
+    `shutil.which` resolves the real make before the PATH is changed."""
+    shim_dir = tmp_path / "shim-bin"
+    shim_dir.mkdir(parents=True)
+    log = tmp_path / "shim.log"
+    shim = shim_dir / "make"
+    shim.write_text(
+        "#!/bin/sh\n"
+        'echo "args=$* MAKELEVEL=${MAKELEVEL:-0} RIG_LOCAL=${RIG_LOCAL:-}" >> "$SHIM_LOG"\n'
+        'case "$SHIM_MODE" in\n'
+        "  offload) exit 0 ;;\n"
+        '  local) exec "$SHIM_REAL_MAKE" -n "$@" ;;\n'
+        "esac\n"
+        'echo "fake make shim: unknown SHIM_MODE" >&2\n'
+        "exit 9\n",
+        encoding="utf-8")
+    shim.chmod(0o755)
+    return shim_dir, log
+
+
+def _run_make_test_with_shim(tmp_path, mode, extra_env=None):
+    real_make = shutil.which("make")
+    assert real_make, "no real make to place behind the shim"
+    shim_dir, log = _shim_tree(tmp_path)
+    env = step_subprocess_env(
+        PATH=f"{shim_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+        SHIM_MODE=mode, SHIM_LOG=str(log), SHIM_REAL_MAKE=real_make,
+        CCMORPH_GATE_CPUS="4", **(extra_env or {}))
+    for var in (
+        "GATE_CPUS", "GATE_PY_WORKERS", "GATE_ZSH_JOBS", "GATE_GO_BUDGET",
+        "TEST_GO_BUDGET", "GATE_GO_VARIANTS", "GATE_GO_WORKERS", "GATE_GO_P",
+        "MAKEFLAGS", "MFLAGS", "MAKELEVEL", "GNUMAKEFLAGS",
+    ):
+        env.pop(var, None)
+    proc = subprocess.run(
+        [real_make, "-C", str(ROOT), "test"], cwd=ROOT, env=env,
+        capture_output=True, text=True, timeout=HANG_TIMEOUT)
+    return proc, (log.read_text(encoding="utf-8") if log.exists() else "")
+
+
+def test_make_test_delegation_reaches_path_shim_as_nested_make(tmp_path):
+    """The rig-aware make on PATH is the delegating surface: `make test` must
+    hand the gate to it as a nested `make gate`, never as prerequisites of the
+    outer make (which would run the whole gate before any shim is consulted)."""
+    proc, log = _run_make_test_with_shim(tmp_path, "local")
+    assert proc.returncode == 0, (
+        f"make test with a path shim failed (rc={proc.returncode}):\n"
+        f"{proc.stdout}\n{proc.stderr}")
+    assert "args=gate MAKELEVEL=1" in log, (
+        f"the gate must reach PATH's make as a nested call:\n{log}")
+    assert "zsh tests/ccmorph_test.zsh" in proc.stdout, (
+        "with no rig to hold (the shim's local branch), the nested make must "
+        f"expand the gate on this host:\n{proc.stdout}")
+
+
+def test_make_test_offload_branch_runs_no_gate_locally(tmp_path):
+    """When the shim holds (offload available), `make test` must schedule the
+    whole gate with it: nothing of the gate — not one recipe line — may also
+    run on this host."""
+    proc, log = _run_make_test_with_shim(tmp_path, "offload")
+    assert proc.returncode == 0, (
+        f"make test with an offloading shim failed (rc={proc.returncode}):\n"
+        f"{proc.stdout}\n{proc.stderr}")
+    assert "args=gate MAKELEVEL=1" in log, (
+        f"make test must hand `make gate` to PATH's make:\n{log}")
+    combined = proc.stdout + proc.stderr
+    for forbidden in ("test-go-variant", "pytest tests/", "zsh tests/ccmorph_test.zsh",
+                      "go build", "deadcode"):
+        assert forbidden not in combined, (
+            f"make test ran the gate locally instead of leaving it with the shim: {forbidden}")
+
+
+def test_make_test_fallback_still_hands_gate_to_path_make_with_rig_local(tmp_path):
+    """RIG_LOCAL=1 is a decision of the PATH shim, so the delegation must not
+    bypass it: the shim sees the nested `make gate` and RIG_LOCAL together, and
+    takes its local branch there. MAKELEVEL>=1 alone must not re-offload."""
+    for idx, extra in enumerate(({"RIG_LOCAL": "1"}, {})):
+        proc, log = _run_make_test_with_shim(tmp_path / f"case{idx}", "local", extra)
+        assert proc.returncode == 0, (
+            f"make test under {extra} failed:\n{proc.stdout}\n{proc.stderr}")
+        assert "MAKELEVEL=1" in log, (
+            f"the nested gate call must carry MAKELEVEL>=1 for the shim's no-re-offload rule:\n{log}")
+        if extra.get("RIG_LOCAL"):
+            assert "RIG_LOCAL=1" in log, (
+                f"the shim must still see RIG_LOCAL at the nested call:\n{log}")
+
+
+def test_makefile_keeps_rig_needs_header_in_first_4096_bytes():
+    """The rig places `make` by reading the `# rig-needs:` header in the first
+    4096 bytes; `make test` delegates to the gate through that shim, so the
+    header must stay where the shim can read it."""
+    head = (ROOT / "Makefile").read_text(encoding="utf-8")[:4096]
+    assert "# rig-needs:" in head
+
+
+@pytest.mark.parametrize("cpus", [18, 8, 4, 3])
+def test_make_gate_dry_run_bounds_zsh_shards_within_host_cores(cpus):
+    out = _make_dry_run("gate", cpus)
+    budget = _budget_module()
+    expected_zsh = budget.gate_zsh_budget(cpus)
+    zsh_jobs = int(_find(
+        r"CCMORPH_TEST_JOBS=(\d+)\s+zsh tests/ccmorph_test\.zsh",
+        out, "gate-launch zsh shard bound").group(1))
+    assert zsh_jobs == expected_zsh and zsh_jobs >= 1
+
+    gate_line = next((line for line in out.splitlines()
+                      if "GATE_PY_WORKERS=" in line and "TEST_GO_BUDGET=" in line), "")
+    budget_match = re.search(r"GATE_PY_WORKERS=(\d+) TEST_GO_BUDGET=(\d+)", gate_line)
+    assert budget_match, f"gate worker budget missing: {gate_line}"
+    gate_py_workers, gate_go_budget = (int(budget_match.group(i)) for i in (1, 2))
+    expected_py, expected_go = budget.gate_budget(cpus)
+    assert (gate_py_workers, gate_go_budget) == (expected_py, expected_go)
+
+    go_line = _find(
+        r"--no-print-directory -j(\d+) GATE_GO_WORKERS=(\d+) GATE_GO_P=(\d+) test-go-default",
+        out, "test-go recursive make line")
+    variants, workers, go_p = (int(go_line.group(i)) for i in (1, 2, 3))
+    go_concurrency = variants * (workers - 1 + go_p)
+    assert gate_py_workers + go_concurrency + zsh_jobs <= cpus, (
+        f"make gate on {cpus} cores schedules {gate_py_workers} pytest + "
+        f"{go_concurrency} Go + {zsh_jobs} zsh shards")
+
+
+@pytest.mark.parametrize("cpus", [1, 2, 3, 4, 8, 18])
+def test_gate_zsh_budget_is_positive(cpus):
+    budget = _budget_module()
+    zsh = budget.gate_zsh_budget(cpus)
+    assert zsh >= 1
+    py, go = budget.gate_budget(cpus)
+    assert py >= 1 and go >= 1
+    if cpus >= 3:
+        assert py + zsh + go <= cpus
+
+
+@pytest.mark.parametrize("cpus", [18, 4])
+def test_make_check_dry_run_is_lightweight_and_does_not_launch_gate(cpus):
+    out = _make_dry_run("check", cpus)
+    assert "scripts/ci/check-changed" in out
+    for forbidden in (
+        "test-go-variant", "gate-py", "GATE_PY_WORKERS=", "GATE_GO_WORKERS=",
+        "TEST_GO_BUDGET=", "CCMORPH_PYTEST_WORKERS=", "boundaries", "deadcode",
+    ):
+        assert forbidden not in out, f"make check expands the full gate: {forbidden}\n{out}"
+
+
+def test_make_test_delegates_to_rig_offloadable_gate():
+    out = _make_dry_run("test", 18)
+    lines = [line.strip() for line in out.splitlines() if line.strip()]
+    assert "make gate" in lines, f"make test must delegate through the shim: {lines}"
+    assert not any(
+        token in line
+        for line in lines
+        for token in ("test-go-variant", "gate-py", "GATE_PY_WORKERS=", "boundaries")
+    ), f"make test ran the gate locally instead of delegating: {lines}"
+
+
+def test_check_changed_plan_with_no_changes_keeps_fast_static_check(tmp_path):
+    mod = load_script(CHECK_CHANGED_SCRIPT, "check_changed_under_test")
+    steps = mod.plan(tmp_path, [], cpus=4)
+    assert [step["name"] for step in steps] == ["gofmt"]
+    assert steps[0]["argv"] == ["gofmt", "-l", "."]
+
+
+def test_check_changed_plan_runs_static_checks_and_only_touched_tests(tmp_path):
+    root = tmp_path
+    (root / "util").mkdir()
+    (root / "util" / "x.go").write_text("package util\n", encoding="utf-8")
+    (root / "tests").mkdir()
+    (root / "tests" / "demo_test.py").write_text("", encoding="utf-8")
+    (root / "tests" / "gate_worker_budget_test.py").write_text("", encoding="utf-8")
+    (root / "Makefile").write_text("", encoding="utf-8")
+    mod = load_script(CHECK_CHANGED_SCRIPT, "check_changed_under_test")
+    steps = mod.plan(root, ["util/x.go", "tests/demo_test.py", "Makefile"], cpus=2)
+    commands = [step["argv"] for step in steps]
+
+    assert any(argv and "gofmt" in argv[0] for argv in commands), commands
+    go_steps = [argv for argv in commands if argv[:2] == ["go", "test"]]
+    assert go_steps, commands
+    assert "./util" in go_steps[0]
+    assert "-p" in go_steps[0]
+
+    pytest_steps = [argv for argv in commands if "pytest" in " ".join(argv)]
+    assert pytest_steps, commands
+    pytest_argv = pytest_steps[0]
+    assert "tests/demo_test.py" in pytest_argv
+    assert "tests/gate_worker_budget_test.py" in pytest_argv
+    assert "tests/" not in pytest_argv
+    assert "-n" in pytest_argv
+    n = int(pytest_argv[pytest_argv.index("-n") + 1])
+    assert 0 <= n <= 2, f"xdist workers {n} exceed the touched-test count"
+
+
+def test_check_changed_dry_run_never_runs_commands(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "util").mkdir()
+    (repo / "util" / "x.go").write_text("package util\n", encoding="utf-8")
+    (repo / "tests").mkdir()
+    (repo / "tests" / "demo_test.py").write_text("", encoding="utf-8")
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True,
+                   env=step_subprocess_env(), timeout=HANG_TIMEOUT)
+    subprocess.run(["git", "config", "user.email", "t@example.invalid"],
+                   cwd=repo, check=True, env=step_subprocess_env(), timeout=HANG_TIMEOUT)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True,
+                   env=step_subprocess_env(), timeout=HANG_TIMEOUT)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True,
+                   env=step_subprocess_env(), timeout=HANG_TIMEOUT)
+    subprocess.run(["git", "commit", "-qm", "base"], cwd=repo, check=True,
+                   env=step_subprocess_env(), timeout=HANG_TIMEOUT)
+    (repo / "tests" / "demo_test.py").write_text("# changed\n", encoding="utf-8")
+    (repo / "util" / "x.go").write_text("package util\n// changed\n", encoding="utf-8")
+
+    proc = subprocess.run(
+        [str(CHECK_CHANGED_SCRIPT), "--root", str(repo), "--dry-run"],
+        cwd=repo, env=step_subprocess_env(), capture_output=True, text=True,
+        timeout=HANG_TIMEOUT)
+    assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+    assert "go test" in proc.stdout and "./util" in proc.stdout
+    assert "tests/demo_test.py" in proc.stdout
+    assert "gate-py" not in proc.stdout and "test-go-variant" not in proc.stdout
+    assert not (repo / ".pytest_cache").exists(), "dry-run executed the pytest step"

@@ -281,9 +281,11 @@ def test_the_full_set_is_one_parallel_command():
     test` runs them at once; chained one after another they take about three
     minutes. A `test` target that lists them, or a doc that chains them with
     `&&`, sends every later change back down the sequential path."""
-    rule = re.search(r"^test:(.*)$", (ROOT / "Makefile").read_text(encoding="utf-8"), re.M)
-    assert rule and rule.group(1).split() == ["gate"], (
-        "Makefile's `test` target must be the parallel gate, not a chain of suites")
+    rule = re.search(
+        r"^test:[ \t]*\n\t@?make gate[ \t]*$", (ROOT / "Makefile").read_text(encoding="utf-8"), re.M)
+    assert rule, (
+        "Makefile's `test` target must delegate to the parallel gate through a nested make, "
+        "not a chain of suites and not an inlined gate")
     chained = re.compile(r"zsh tests/[\w./]+ &&")
     for doc in (GUIDE, ARCHITECTURE, ROOT / ".github/CONTRIBUTING.md", ROOT / "README.md"):
         assert not chained.search(doc.read_text(encoding="utf-8")), (

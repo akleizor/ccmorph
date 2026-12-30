@@ -107,10 +107,21 @@ test-harness:
 	  { cmp -s "$$stage/ccmorph-test" libexec/ccmorph-test 2>/dev/null || \
 	    mv -f "$$stage/ccmorph-test" libexec/ccmorph-test; }
 
-test: gate
+# `make test` runs the gate through a nested `make` rather than as a make
+# prerequisite, so the rig-aware `make` on PATH sees the `make gate` command and
+# can place the whole gate on a pool node (the `# rig-needs:` header at the top
+# of this file is what it routes by). The nested call carries MAKELEVEL>=1, and
+# a rig-aware make treats that as "the offload decision is already made": it
+# runs the gate on the node it is already on and never offloads again. With
+# RIG_LOCAL=1, or with a plain make on PATH, the same line runs the gate on this
+# host. Either way the gate itself is never inlined into `make test`.
+test:
+	@make gate
 
-# The Hive repo contract's fast pre-push check: this repo's whole gate is the fast check (~1 minute at once on a quiet host).
-check: gate
+# The Hive repo contract's fast pre-push check: cheap static checks plus only
+# the tests this branch's change touches; the full suite stays `make test`.
+check:
+	@scripts/ci/check-changed
 
 # The suite runs a second time under umask 077, which catches mode-vs-umask
 # fixture tests by name: os.WriteFile filters the mode it asks for through the
@@ -123,16 +134,17 @@ check: gate
 # And once more under the env a live ccmorph session itself carries, so a test
 # that reads the session's ANTHROPIC_BASE_URL or https_proxy fails on the dev
 # machine that runs it from inside a session, not only on that machine (#973).
-# `make gate` runs gate-py and test-go at the same time, and each test-go pass
-# spawns a Go test/compile pool. scripts/ci/gate-budget is the single budget:
-# it splits host cores between pytest-xdist and Go when the two overlap, then
-# splits the Go share across the six variants so `variants x (workers - 1 + -p)`
-# never exceeds it. Build checks run first inside that Go share so their go run
-# builds never overlap the suites. CCMORPH_GATE_CPUS overrides detection (dry
-# runs and tests).
+# `make gate` runs gate-py, gate-launch and test-go at the same time, and each
+# test-go pass spawns a Go test/compile pool. scripts/ci/gate-budget is the
+# single budget: it splits host cores between pytest-xdist, the zsh suite's
+# shards and Go when they overlap, then splits the Go share across the six
+# variants so `variants x (workers - 1 + -p)` never exceeds it. Build checks
+# run first inside that Go share so their go run builds never overlap the
+# suites. CCMORPH_GATE_CPUS overrides detection (dry runs and tests).
 GATE_BUDGET := scripts/ci/gate-budget
 GATE_CPUS ?= $(shell $(GATE_BUDGET) --cpus)
 GATE_PY_WORKERS ?= $(shell $(GATE_BUDGET) --mode gate --cpus-count $(GATE_CPUS) --get py)
+GATE_ZSH_JOBS ?= $(shell $(GATE_BUDGET) --mode gate --cpus-count $(GATE_CPUS) --get zsh)
 GATE_GO_BUDGET ?= $(shell $(GATE_BUDGET) --mode gate --cpus-count $(GATE_CPUS) --get go)
 # test-go standalone gets the whole host; gate passes its Go share as TEST_GO_BUDGET.
 TEST_GO_BUDGET ?= $(GATE_CPUS)
@@ -198,10 +210,10 @@ test-go-legacyhome:
 # minute at once on a quiet host. Never chain the suites.
 gate: build check-psgrace
 	@$(MAKE) --no-print-directory -j1 GATE_GO_BUDGET=$(GATE_GO_BUDGET) boundaries deadcode check-coverage
-	@$(MAKE) -j6 GATE_PY_WORKERS=$(GATE_PY_WORKERS) TEST_GO_BUDGET=$(GATE_GO_BUDGET) gate-launch gate-configure gate-py test-go
+	@$(MAKE) -j6 GATE_PY_WORKERS=$(GATE_PY_WORKERS) TEST_GO_BUDGET=$(GATE_GO_BUDGET) GATE_ZSH_JOBS=$(GATE_ZSH_JOBS) gate-launch gate-configure gate-py test-go
 
 gate-launch: test-harness
-	@zsh tests/ccmorph_test.zsh
+	@CCMORPH_TEST_JOBS=$(GATE_ZSH_JOBS) zsh tests/ccmorph_test.zsh
 
 gate-configure: test-harness
 	@zsh tests/cli_configure_test.zsh
