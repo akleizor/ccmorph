@@ -550,6 +550,34 @@ jobs:
           fi
           CCMORPH_LIB_DIR="$PWD/lib" /tmp/ccmorph-py313-venv/bin/python -m pytest -n 8 --dist worksteal -q --durations=10 \
             $(python scripts/ci/shard-tests ${{ matrix.shard }} 2)
+      # GH-2300: the python-floor job below runs only after landing, so without
+      # a cheap on-floor check here a Python 3.9+ test-floor break —
+      # str.removeprefix in a fixture, an evaluated Iterator[Path] annotation —
+      # lands and burns the 3.8 floor on main. One PR shard smokes the actual
+      # floor before the merge: whole-suite collection plus the two fixtures
+      # that class broke (the doctor rc-state record builder, the fake daemon's
+      # core-version read). Steps come last so they cannot move `python` out
+      # from under the 3.13 venv build or the shard deal above.
+      - name: set up python 3.8 for the floor smoke
+        if: matrix.shard == 1
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.8"
+      - name: cache python 3.8 floor smoke venv
+        if: matrix.shard == 1
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /tmp/ccmorph-py3.8-floor-venv
+          key: py38-floor-venv-linux-${{ runner.arch }}-${{ hashFiles('scripts/ci/requirements-test.txt') }}
+      - name: python 3.8 floor smoke (collection + fixtures)
+        if: matrix.shard == 1
+        run: |
+          venv="/tmp/ccmorph-py3.8-floor-venv"
+          if [ ! -x "$venv/bin/pytest" ]; then
+            python -m venv "$venv"
+            "$venv/bin/pip" install -q -r scripts/ci/requirements-test.txt
+          fi
+          CCMORPH_LIB_DIR="$PWD/lib" "$venv/bin/python" scripts/ci/py38-floor-smoke
 
   # Python 3.8 + 3.12 floor (runs on push:main & workflow_dispatch; PRs verify Python 3.13).
   python-floor:

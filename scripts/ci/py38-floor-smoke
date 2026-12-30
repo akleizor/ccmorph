@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""Actual-3.8 pre-landing floor smoke (GH-2300).
+
+The suite's supported floor is Python 3.8, but PR CI verifies Python 3.13 and
+the python-floor job runs only after landing — so a Python 3.9+ API in the
+suite lands and burns main unchecked. The two failure classes that hide from
+collection alone: `str.removeprefix` inside the doctor rc-state fixture
+(crashes 26 hosted-edge cases on 3.8, invisible to collection) and an
+evaluated `Iterator[Path]` annotation in tests/docs_refs_test.py (a
+collection-time TypeError). Run this with the 3.8 floor interpreter (CI does;
+`--python` points at it) and it drives the two things the floor job hits that
+collection alone cannot prove:
+
+  phase collection      `pytest --collect-only tests/` under 3.8 (~3 s): every
+                        module-level/def-time construct the floor will import.
+  phase fixture-smoke   runs the doctor rc-state record builder over the
+                        rc-hosts forms the hosted-edge cases feed it, and
+                        fake_daemon.read_core_version against the real
+                        bin/ccmorph — the read whose `except Exception` turned
+                        a 3.8 AttributeError into a silent "" on the floor.
+
+A failing phase prints the floor diagnosis: the incompatible method/type and
+its floor-compatible replacement. Never fix a red by bumping the floor or
+skipping cases (see the workflow tests pinning both).
+
+Self-test: tests/py38_floor_test.py re-lands each landed 3.9+ form on a copy and
+asserts this script exits nonzero naming that form.
+"""
+import argparse
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT_DEFAULT = Path(__file__).resolve().parents[2]
+PHASE_TIMEOUT = 600
+
+# Substrings of the two 3.9+ failure classes, each paired with the floor
+# diagnosis the gate asked for: method/type named, floor replacement named.
+FLOOR_HINTS = (
+    ("removeprefix",
+     "HINT: incompatible method str.removeprefix (str.removesuffix is the other) — Python 3.9+, "
+     "absent on the 3.8 floor; floor-compatible replacement: a slice guarded by startswith, "
+     "e.g. line[len(p):] if line.startswith(p) else line (tests/usage_export_test.py: _unprefixed)"),
+    ("not subscriptable",
+     "HINT: incompatible type — a subscripted generic in an annotation Python 3.8 evaluates at def "
+     "time (collections.abc.Iterator[Path], dict[str, str], list[str]: PEP 585 generics are 3.9+); "
+     "floor-compatible replacement: `from __future__ import annotations` at the module top, "
+     "or the typing.Iterator / typing.Dict forms"),
+)
+
+# Runs under the floor interpreter inside the repo. 3.8-safe like everything here:
+# each check reports rather than raises, so one floor break does not hide the next.
+RUNNER = '''\
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+repo = Path(sys.argv[1])
+sys.path.insert(0, str(repo / "tests"))
+core = repo / "bin" / "ccmorph"
+if not core.exists():
+    print("FAIL core: %s is not built — the fixture stamps process starts through it and the "
+          "daemon version reads it (run `make build` first)" % core)
+    sys.exit(1)
+
+import doctor_test
+import fake_daemon
+
+ok = True
+
+
+def report(name, got, want):
+    if got == want:
+        print("ok   %s" % name)
+    else:
+        fail(name, got, want)
+
+
+def hosted_record(hosts):
+    with tempfile.TemporaryDirectory() as td:
+        state = Path(td)
+        doctor_test.rc_state(hosts=hosts, tiers=None)(state)
+        record = json.loads((state / "profiles" / ".rc-bridge" / "hosted.json").read_text())
+    return {key: record.get(key) for key in ("routes", "overrides")}
+
+
+def fail(name, got, want):
+    global ok
+    ok = False
+    print("FAIL %s: got %s, want %s" % (name, got, want))
+
+
+def hosted_check(name, hosts, want_routes, want_overrides):
+    try:
+        got = hosted_record(hosts)
+    except Exception as exc:
+        fail(name, "raised %s: %s" % (type(exc).__name__, exc), "a parsed record")
+        return
+    report(name, got, {"routes": want_routes, "overrides": want_overrides})
+
+
+# The rc-hosts forms the hosted-edge cases feed the fixture: the route= line
+# with a permission= line that parses away to nothing, the tier.<alias>=
+# override line, and the inline `folder -- route=X` form the forwarded-arg case
+# uses (the arg is not a hosted route; the record must keep the default).
+hosted_check("doctor rc-state: route line + permission line",
+             doctor_test.RC_HOSTS, ["demo"], {})
+hosted_check("doctor rc-state: tier override line",
+             "route=demo\\n~/proj\\ntier.opus=gpt-6-astra\\n", ["demo"], {"opus": "gpt-6-astra"})
+hosted_check("doctor rc-state: a forwarded -- route arg is not a hosted route",
+             "route=other\\n~/proj -- route=demo --name work\\n", ["other"], {})
+
+# The floor-silent read: on 3.8 a 3.9+ str.removeprefix here raised
+# AttributeError and the `except Exception` turned it into "". A real core must
+# answer with its real version, byte-equal to `ccmorph --version` minus prefix.
+raw = subprocess.check_output([str(core), "--version"], text=True).strip()
+prefix = "ccmorph "
+want = (raw[len(prefix):] if raw.startswith(prefix) else raw).strip()
+try:
+    got = fake_daemon.read_core_version(str(core))
+except Exception as exc:
+    got = "raised %s: %s" % (type(exc).__name__, exc)
+if not got or got != want:
+    fail(
+        "fake_daemon.read_core_version(bin/ccmorph)",
+        "%r — a 3.9+ str.removeprefix in that read raises AttributeError under 3.8 and its "
+        "`except Exception` returns the silent empty string; floor-compatible replacement: a "
+        "slice guarded by startswith" % (got,), want)
+else:
+    print("ok   fake_daemon.read_core_version(bin/ccmorph) = %r" % (got,))
+
+sys.exit(0 if ok else 1)
+'''
+
+
+def floor_version(exe):
+    try:
+        proc = subprocess.run(
+            [exe, "-c", "import sys; print('.'.join(map(str, sys.version_info[:2])))"],
+            capture_output=True, text=True, timeout=60,
+        )
+    except OSError:
+        return None
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def report_phase(name, proc, verdict_ok=None, echo=False):
+    """True when the phase is green; a red phase echoes its output plus the floor hints.
+    Collected node ids can spell FAIL inside their names, so the collection phase
+    keeps only the exit code (verdict_ok=True); the fixture runner prints its own
+    ok/FAIL lines and must exit 0 without a FAIL line (verdict_ok=None). The
+    fixture runner's few lines are short enough to echo even when green (echo)."""
+    out = (proc.stdout + proc.stderr).rstrip()
+    if proc.returncode == 0 and (verdict_ok is True or "FAIL" not in out):
+        print("ok   phase %s" % name)
+        if echo:
+            print(out)
+        return True
+    print("FAIL phase %s (exit %s):\n%s" % (name, proc.returncode, out))
+    for key, hint in FLOOR_HINTS:
+        if key in out:
+            print(hint)
+    return False
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(
+        prog="py38-floor-smoke", description="Actual-3.8 collection and fixture smoke (GH-2300)")
+    parser.add_argument("--repo", default=str(ROOT_DEFAULT),
+                        help="repo root to smoke (default: the checkout this script lives in)")
+    parser.add_argument("--python", default=sys.executable,
+                        help="interpreter the phases run under (must be the actual 3.8 floor)")
+    args = parser.parse_args(argv)
+    repo = Path(args.repo).resolve()
+    version = floor_version(args.python)
+    if version != "3.8":
+        print("py38-floor-smoke: RED — the check itself did not run on the actual 3.8 floor: "
+              "--python %s reports %s. Install/setup the floor (CI uses actions/setup-python "
+              "3.8; locally `uv python find 3.8`); the floor is what this smoke exists to prove."
+              % (args.python, version or "no answer"))
+        return 2
+
+    green = True
+    collection = subprocess.run(
+        [args.python, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", "tests/"],
+        cwd=str(repo), capture_output=True, text=True, timeout=PHASE_TIMEOUT,
+    )
+    green &= report_phase("collection (pytest --collect-only tests/)", collection, verdict_ok=True)
+
+    handle = tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False)
+    try:
+        handle.write(RUNNER)
+        handle.close()
+        fixtures = subprocess.run(
+            [args.python, handle.name, str(repo)],
+            cwd=str(repo), capture_output=True, text=True, timeout=PHASE_TIMEOUT,
+        )
+    finally:
+        os.unlink(handle.name)
+    green &= report_phase("fixture-smoke (doctor rc-state + fake daemon core version)",
+                          fixtures, echo=True)
+
+    if not green:
+        print("py38-floor-smoke: RED — this tree carries a Python 3.9+ construct the 3.8 floor "
+              "job will hit after landing (GH-2300). Fix it for the floor; do not bump the "
+              "floor, skip cases, or weaken the promises.")
+        return 1
+    print("py38-floor-smoke: green on Python 3.8")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
