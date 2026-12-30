@@ -60,11 +60,29 @@ def test_low_core_floors_keep_every_worker_count_positive(cpus):
     assert variants >= 1 and workers >= 1 and p >= 1
 
 
+@pytest.mark.parametrize("cpus", [18, 8, 4, 3, 2, 1])
+def test_gate_zsh_share_and_parallel_phase_fit_host_cores(cpus):
+    budget = _budget_module()
+    py, go = budget.gate_budget(cpus)
+    zsh = budget.gate_zsh_workers(cpus)
+    assert 1 <= zsh <= cpus
+    assert py >= 1 and go >= 1
+    if budget.gate_zsh_concurrent(cpus):
+        assert zsh + py + go <= cpus, (
+            f"gate on {cpus} cores budgets {zsh} zsh + {py} pytest + {go} Go workers")
+    else:
+        assert cpus < 3
+        assert not budget.gate_zsh_concurrent(cpus)
+        if cpus == 2:
+            assert py + go <= cpus
+
+
 def _make_dry_run(target, cpus):
     env = step_subprocess_env(CCMORPH_GATE_CPUS=str(cpus))
     for var in (
         "GATE_CPUS", "GATE_PY_WORKERS", "GATE_GO_BUDGET", "TEST_GO_BUDGET",
         "GATE_GO_VARIANTS", "GATE_GO_WORKERS", "GATE_GO_P",
+        "GATE_ZSH_WORKERS", "GATE_HARNESS_READY", "CCMORPH_TEST_JOBS",
         "MAKEFLAGS", "MFLAGS", "MAKELEVEL", "GNUMAKEFLAGS",
     ):
         env.pop(var, None)
@@ -82,11 +100,12 @@ def _find(pattern, text, what):
     return match
 
 
-@pytest.mark.parametrize("cpus", [18, 4])
+@pytest.mark.parametrize("cpus", [18, 4, 2])
 def test_make_gate_dry_run_passes_bounded_workers_and_keeps_suites_parallel(cpus):
     out = _make_dry_run("gate", cpus)
     budget = _budget_module()
     expected_py, expected_go = budget.gate_budget(cpus)
+    expected_zsh = budget.gate_zsh_workers(cpus)
     expected_variants, expected_workers, expected_p = budget.test_go_budget(expected_go)
 
     gate_line = next((line for line in out.splitlines()
@@ -99,6 +118,7 @@ def test_make_gate_dry_run_passes_bounded_workers_and_keeps_suites_parallel(cpus
     assert match, f"gate did not pass the worker budget to its sub-make: {gate_line}"
     gate_py_workers, gate_go_budget = int(match.group(1)), int(match.group(2))
     targets = match.group(3).split()
+    target_names = [t for t in targets if "=" not in t]
     assert "gate-py" in targets and "test-go" in targets, (
         f"gate must keep gate-py and test-go in one parallel invocation: {targets}")
     assert "&&" not in gate_line, f"gate chains its suites instead of overlapping them: {gate_line}"
@@ -152,6 +172,52 @@ def test_make_gate_dry_run_passes_bounded_workers_and_keeps_suites_parallel(cpus
     assert max(arch_lint_p, deadcode_p) <= expected_go, (
         f"gate build checks exceed the Go budget {expected_go}: {arch_lint_p}, {deadcode_p}")
     assert max(arch_lint_p, deadcode_p) <= cpus
+
+    # Whole-schedule accounting: gate-configure and the test-harness build run
+    # serially in the build-check phase, test-harness carries an explicit -p
+    # bound, and the remaining parallel phase plus any serialized zsh phase
+    # stay inside the host core count.
+    assert "gate-configure" in build_line.split(), (
+        f"gate-configure must be serialized with the build checks: {build_line}")
+    assert "test-harness" in build_line.split(), (
+        f"test-harness must be built in the serial phase before the suites: {build_line}")
+    assert "gate-configure" not in target_names, (
+        f"gate-configure must not run alongside the budgeted suites: {target_names}")
+    assert "test-harness" not in target_names, (
+        f"test-harness must not build alongside the budgeted suites: {target_names}")
+    harness_p = int(_find(r"^go build -p (\d+) -tags ccmorph_test_harness ", out,
+                          "test-harness go build -p").group(1))
+    assert 1 <= harness_p <= cpus
+
+    zsh_lines = [line for line in out.splitlines() if "zsh tests/ccmorph_test.zsh" in line]
+    assert len(zsh_lines) == 1, (
+        f"expected one gate-launch command, got {len(zsh_lines)}:\n{out}")
+    zsh_jobs = int(_find(r"CCMORPH_TEST_JOBS=(\d+)\s+zsh tests/ccmorph_test\.zsh",
+                         zsh_lines[0], "gate-launch shard cap").group(1))
+    assert zsh_jobs == expected_zsh, (
+        f"gate-launch shards {zsh_jobs} do not match the budgeted {expected_zsh}")
+    assert 1 <= zsh_jobs <= cpus
+    if budget.gate_zsh_concurrent(cpus):
+        assert "gate-launch" in target_names
+        concurrent_zsh = zsh_jobs
+    else:
+        assert "gate-launch" not in target_names, (
+            f"on {cpus} cores gate-launch must be serialized, not parallel: {target_names}")
+        zsh_phase_line = next((line for line in out.splitlines()
+                               if "-j1" in line and "gate-launch" in line.split()), "")
+        assert zsh_phase_line, f"serialized gate-launch phase not found:\n{out}"
+        assert out.splitlines().index(zsh_phase_line) > out.splitlines().index(gate_line), (
+            f"gate-launch must run after the budgeted suite phase: {zsh_phase_line} / {gate_line}")
+        concurrent_zsh = 0
+
+    go_peak = max(gate_go_budget, concurrency)
+    assert gate_py_workers + go_peak + concurrent_zsh <= cpus, (
+        f"make gate on {cpus} cores schedules {gate_py_workers} pytest + "
+        f"{go_peak} Go + {concurrent_zsh} zsh workers")
+    assert gate_py_workers + max(vet_p, build_p) + concurrent_zsh <= cpus
+    all_ps = [int(v) for v in re.findall(r"(?<![\w-])-p (\d+)\b", out)]
+    assert all_ps and max(all_ps) <= cpus, (
+        f"make gate on {cpus} cores asks for {max(all_ps)} workers in one go")
 
 
 @pytest.mark.parametrize("cpus", [18, 8, 3])
