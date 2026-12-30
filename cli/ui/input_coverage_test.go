@@ -197,6 +197,19 @@ func TestSearchUsesFZFOnlyWithTerminal(t *testing.T) {
 	}
 }
 
+func TestSearchChildSIGHUPReportsInputEnded(t *testing.T) {
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	t.Setenv("TERM", "xterm")
+	if err := os.WriteFile(filepath.Join(bin, "fzf"), []byte("#!/bin/sh\nkill -HUP $$\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	got, rc, out := withPTY(t, "", func() (string, int) { return Select("search", "Choose", "a\tAlpha\nb\tBeta", "labels", nil) })
+	if got != "" || rc != InputEnded || !strings.Contains(out, "Cancelled") {
+		t.Errorf("Select on child SIGHUP = %q, %d (want rc=%d); output %q", got, rc, InputEnded, out)
+	}
+}
+
 func TestNonTerminalRefusalUsesBareIDs(t *testing.T) {
 	defer pipeAnswers(t)()
 	out := captureStderr(t, func() {
