@@ -13,7 +13,7 @@
 //
 // Contract with ccmorph (unchanged from the Python adapter):
 //
-//	ccmorph-core adapter <profile> [flags]
+//	ccmorph --internal adapter <profile> [flags]
 //
 // prints exactly one line to stdout when ready ("PORT=<n>", preceded by
 // "TOKEN=<t>" only for a minted --inbound-token), after its own health check

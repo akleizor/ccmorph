@@ -72,7 +72,7 @@ def test_claude_project_memory_include_resolves_issue_21():
 
 
 def test_libexec_tracks_no_build_output():
-    # libexec/ is filled by `make shim` and `make dist`; a committed binary
+    # libexec/ is filled by `make build` and `make dist`; a committed binary
     # once shipped inside the v0.4.0 tag and every brew install.
     tracked = subprocess.run(
         ["git", "ls-files", "--", "libexec"], cwd=ROOT,
@@ -150,11 +150,11 @@ def test_slim_19_retired_rc_helpers_removed():
     util = ROOT / "util"
     for name in ("rcrules.go", "rcrules_test.go"):
         assert not (util / name).exists(), f"util/{name} must be deleted"
-    main_src = (ROOT / "cmd" / "ccmorph-core" / "main.go").read_text()
+    main_src = (ROOT / "cmd" / "ccmorph" / "main.go").read_text()
     for verb in (*SLIM_19_RETIRED_RC_VERBS, "rc-conf", "rc-probe", "rc-bridge-refusal"):
-        assert f'"{verb}"' not in main_src, f"ccmorph-core still registers {verb}"
+        assert f'"{verb}"' not in main_src, f"cmd/ccmorph still registers {verb}"
     assert re.search(r'"rc-proc-started":\s+agentproxy\.RCProcStarted,', main_src), \
-        "ccmorph-core must register rc-proc-started"
+        "cmd/ccmorph must register rc-proc-started"
     assert "ScriptedPopen" not in (ROOT / "tests" / "support.py").read_text(), \
         "tests/support.py still defines ScriptedPopen"
     me = Path(__file__).resolve()

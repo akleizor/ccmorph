@@ -49,13 +49,13 @@ func TestGCKeepsALiveAgyBridgeScratchDir(t *testing.T) {
 		}
 	}
 	scan := strings.Join([]string{
-		"/opt/homebrew/bin/ccmorph-core agy-serve --port 501 --tmp " + liveAgy + " --agy /Users/x/.local/bin/agy",
-		"ccmorph-core agy-serve --port 502 --tmp=" + liveAgyEq + " --agy /Users/x/.local/bin/agy",
+		"/opt/homebrew/bin/ccmorph agy-serve --port 501 --tmp " + liveAgy + " --agy /Users/x/.local/bin/agy",
+		"ccmorph agy-serve --port 502 --tmp=" + liveAgyEq + " --agy /Users/x/.local/bin/agy",
 		"cliproxyapi -config " + liveClip + "/config.yaml",
-		"ccmorph-core agy-serve --port 503 --tmp " + prefixDead + "2 --agy /Users/x/.local/bin/agy",
+		"ccmorph agy-serve --port 503 --tmp " + prefixDead + "2 --agy /Users/x/.local/bin/agy",
 		"other-tool --tmp " + nonAgy + " --flag",
 		"other-tool --tmp=" + nonAgyEq + " --flag",
-		"ccmorph-core adapter --tmp " + otherSub,
+		"ccmorph --internal adapter --tmp " + otherSub,
 		"other-tool agy-serve --port 504 --tmp " + nonCore + " --agy /Users/x/.local/bin/agy",
 	}, "\n")
 	liveFile := filepath.Join(root, "ps-out")

@@ -187,7 +187,7 @@ func startClipBridge(_ BridgeDriver, l bridgeLaunch) int {
 		return fail("bridge for '" + profile + "': cannot write its config " + conf + ": " + err.Error())
 	}
 	// Keep the config operand visible to SharedBridge, but never the key.
-	cmd := exec.Command(exe, "translator", "-bridge", strconv.Itoa(port), "-internal", strconv.Itoa(internal), "-provider", ProviderOf(confPath), "--", bin, "-config", conf)
+	cmd := exec.Command(exe, "--internal", "translator", "-bridge", strconv.Itoa(port), "-internal", strconv.Itoa(internal), "-provider", ProviderOf(confPath), "--", bin, "-config", conf)
 	cmd.Stdin = strings.NewReader(key)
 	client := modelListingClient()
 	defer client.CloseIdleConnections()
@@ -354,7 +354,7 @@ func currentCoreFingerprint() string {
 	return currentCoreFP
 }
 
-// CurrentCoreIdentity is this running ccmorph-core process's identity, captured
+// CurrentCoreIdentity is this running ccmorph process's identity, captured
 // once per process so an in-place binary overwrite after startup cannot make old
 // running code advertise the new binary's identity.
 func CurrentCoreIdentity(version string) string {

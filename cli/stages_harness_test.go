@@ -58,7 +58,7 @@ func TestStagesDispatchFixtures(t *testing.T) {
 		code        int
 		out, stderr string
 	}{
-		{[]string{"--profile-ok"}, 2, "", "usage: ccmorph-core launch --profile-ok <profile>"},
+		{[]string{"--profile-ok"}, 2, "", "usage: ccmorph --internal launch --profile-ok <profile>"},
 		{[]string{"--run-claude", "EXAMPLE=1"}, 2, "", ""},
 		{[]string{"--project-picker", "work", "", ""}, 0, "", ""},
 		{[]string{"--project", "one", "work", "--model=x"}, 2, "", ""},
@@ -109,7 +109,7 @@ func TestStagesDispatchFixtures(t *testing.T) {
 		t.Fatal(err)
 	}
 	verbsExtraContains(t, string(log), "stage message\n")
-	if usage, short := stageShort([]string{"--model-window", "work"}); !short || usage != "usage: ccmorph-core launch --model-window <profile> <model>" {
+	if usage, short := stageShort([]string{"--model-window", "work"}); !short || usage != "usage: ccmorph --internal launch --model-window <profile> <model>" {
 		t.Errorf("short model-window usage = %q, %v", usage, short)
 	}
 }

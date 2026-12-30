@@ -28,8 +28,8 @@ type contextProjector struct{ env *runtimeEnv }
 type doctorRunner struct{ env *runtimeEnv }
 type verbCLI struct{ env *runtimeEnv }
 
-// Verb is `ccmorph-core cli <verb> [args]`: the `ccmorph` verbs that run in the
-// core. Entry, or the test library's dispatcher, calls it.
+// Verb is `ccmorph --internal cli <verb> [args]`: the `ccmorph` verbs.
+// Entry, or the test library's dispatcher, calls it.
 func Verb(args []string) int {
 	if len(args) == 0 {
 		return 2
@@ -129,7 +129,7 @@ func (l *launchController) verb(args []string) int {
 	case "router":
 		return router.Main(rest, os.Stdin, os.Stdout, os.Stderr, (&contextProjector{env: env}).quotaInput)
 	}
-	fmt.Fprintln(os.Stderr, "usage: ccmorph-core cli <verb>")
+	fmt.Fprintln(os.Stderr, "usage: ccmorph --internal cli <verb>")
 	return 2
 }
 

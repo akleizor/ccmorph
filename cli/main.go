@@ -335,10 +335,9 @@ func (l *launchController) runVerb(args []string) int {
 	if l.env.claudeArgs.hasClaudeSubcommand(args) {
 		sub = "1"
 	}
-	core := filepath.Join(l.env.libexec, "ccmorph-core")
-	// When the configured core is this same executable (the normal case for
-	// `ccmorph run`), stay in-process: same PID, no extra execve, and the
-	// process keeps its `ccmorph` name (so tmux/ps never see `ccmorph-core`).
+	core := coreBin(l.env.libexec)
+	// When the configured binary is this same executable (the normal case for
+	// `ccmorph run`), stay in-process: same PID, no extra execve.
 	// A different target (a test stub or a redirected CCMORPH_LIB_DIR install)
 	// still execs that binary.
 	if exe, err := os.Executable(); err == nil && paths.SameFile(exe, core) {
@@ -360,7 +359,7 @@ func (l *launchController) runVerb(args []string) int {
 		k, _, _ := strings.Cut(e, "=")
 		base = wire.EnvDrop(base, k) // getenv takes the first copy, so ours must be the only one
 	}
-	err := syscall.Exec(core, append([]string{core, "launch"}, args...), append(base, env...))
+	err := syscall.Exec(core, append([]string{core, "--internal", "launch"}, args...), append(base, env...))
 	l.env.err("cannot start the launch: " + err.Error())
 	return 1
 }

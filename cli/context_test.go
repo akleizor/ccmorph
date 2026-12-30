@@ -85,19 +85,25 @@ func TestTheNotServedAdviceNamesAVerbTheProfileAccepts(t *testing.T) {
 }
 
 // GH-561: both the save and the read forms of `models context` run in-process
-// through windowCall without spawning ccmorph-core, pinning
+// through windowCall without spawning ccmorph, pinning
 // MODEL_WINDOW_PROFILE_CONF to the target profile and dropping any ambient
 // CLAUDE_CODE_MAX_CONTEXT_TOKENS ceiling.
 func TestBothContextFormsSpellOneCoreCallIssue561(t *testing.T) {
 	dir := t.TempDir()
+	libexec, binDir := filepath.Join(dir, "libexec"), filepath.Join(dir, "bin")
+	for _, d := range []string{libexec, binDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
 	logPath := filepath.Join(dir, "argv.log")
 	body := "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '" + logPath + "'\nexit 99\n"
-	if err := os.WriteFile(filepath.Join(dir, "ccmorph-core"), []byte(body), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(binDir, "ccmorph"), []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	l := storeTestLauncher(t, "ctx",
 		"type=apikey\nbase_url=https://gw.test\napi_key={{SECRET_p9v3h8dqz2w4}}\n", "")
-	l.libexec = dir
+	l.libexec = libexec
 	decoyConf := filepath.Join(dir, "decoy.conf")
 	t.Setenv("CCMORPH_CONTEXT_LOCKED", "ctx")
 	t.Setenv("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "999999")
@@ -122,7 +128,7 @@ func TestBothContextFormsSpellOneCoreCallIssue561(t *testing.T) {
 	}
 	if _, err := os.Stat(logPath); !os.IsNotExist(err) {
 		got, _ := os.ReadFile(logPath)
-		t.Fatalf("models context spawned ccmorph-core unexpectedly: %q", got)
+		t.Fatalf("models context spawned ccmorph unexpectedly: %q", got)
 	}
 }
 
@@ -248,7 +254,13 @@ func TestProbeNudgeStartsOnlyAnExecutableCore(t *testing.T) {
 	t.Parallel()
 	probesWith := func(t *testing.T, mode os.FileMode) int {
 		dir := t.TempDir()
-		core := filepath.Join(dir, "ccmorph-core")
+		libexec, binDir := filepath.Join(dir, "libexec"), filepath.Join(dir, "bin")
+		for _, d := range []string{libexec, binDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		core := filepath.Join(binDir, "ccmorph")
 		// Hold syscall.ForkLock across open+write+close so a concurrent t.Parallel() fork
 		// on Linux cannot inherit the write fd and trigger ETXTBSY (golang/go#22315);
 		// matches cli/ops/adapter_start_test.go:fakeCore.
@@ -261,7 +273,7 @@ func TestProbeNudgeStartsOnlyAnExecutableCore(t *testing.T) {
 		if err := os.Chmod(core, mode); err != nil { // pin the mode: WriteFile filters it through the host umask
 			t.Fatal(err)
 		}
-		l := &launcher{libexec: dir, logPath: filepath.Join(dir, "launch.log"), launcherPID: os.Getpid()}
+		l := &launcher{libexec: libexec, logPath: filepath.Join(dir, "launch.log"), launcherPID: os.Getpid()}
 		session := l.runner()
 		session.startProbe("p")
 		l.mu.Lock()

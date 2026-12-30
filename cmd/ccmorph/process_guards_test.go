@@ -310,7 +310,7 @@ func scanBoundedCmd(fset *token.FileSet, files []*ast.File, pkg *types.Package, 
 func TestBoundedCmdSingleOwner(t *testing.T) { t.Parallel(); walkTypedPackages(t, scanBoundedCmd) }
 
 var hardExitOwners = map[string]string{
-	"cmd/ccmorph-core/main.go:main": "os.Exit", "cmd/ccmorph-driver-agy/main.go:main": "os.Exit",
+	"cmd/ccmorph/main.go:main": "os.Exit", "cmd/ccmorph-driver-agy/main.go:main": "os.Exit",
 	"cli/main.go:launchController.runVerb": "syscall.Exec",
 	"cli/ops/session.go:claudeSession":     "syscall.Exec", "cli/sessions.go:execInstalled": "cli.execSyscall",
 	"rc/launcher.go:launcherSession.execHost": "syscall.Exec",

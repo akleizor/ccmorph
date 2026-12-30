@@ -78,12 +78,12 @@ reach each other's copy. It must take those callers in the same change.
 - `.go-arch-lint.yml` (checked via `make boundaries` and
   `TestArchLintGrantsAreMinimal`) enforces the exact import-tier graph and
   fails if any component declares an unused dependency grant.
-- Go AST single-owner guards in `cmd/ccmorph-core/arch_guards_test.go`
+- Go AST single-owner guards in `cmd/ccmorph/arch_guards_test.go`
   (`TestLivenessProbeSingleOwner`, `TestFlockSingleOwner`,
   `TestShellQuoteSingleOwner`, `TestClaudeHomeSingleOwner`,
   `TestRootEnvVarsOwnedByPaths`,
   `TestSettingsFileNamesSingleOwner`, `TestWindowMarkerSingleOwner`) and
-  `cmd/ccmorph-core/process_guards_test.go` (`TestTermSignalsSingleOwner`,
+  `cmd/ccmorph/process_guards_test.go` (`TestTermSignalsSingleOwner`,
   `TestBoundedCmdSingleOwner`) prevent duplicate leaf rules outside their owning
   packages. `TestNoPureForwardingWrappers` in `arch_guards_test.go` prevents
   wrappers that merely forward to the owning function. Where a rule depends

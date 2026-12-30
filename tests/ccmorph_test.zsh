@@ -30,22 +30,22 @@ ccmorph_test_scrub_runner_env
 readonly SCRIPT_DIR="${0:A:h}"
 readonly REPO_ROOT="${SCRIPT_DIR:h}"
 readonly CCMORPH_SOURCE="$REPO_ROOT/tests/core_lib.zsh"
-# The launch and cli paths run in the compiled core, so a checkout has no
-# libexec/ccmorph-core until `make shim` builds it. Entered without it, every
+# The launch and cli paths run in the compiled binary, so a checkout has no
+# bin/ccmorph until `make build` builds it. Entered without it, every
 # launch test fails through its 120 s backstop instead: a healthy 40 s suite
 # becomes six minutes of failing waits. Refuse at the door, before the shard
 # fan-out multiplies the confusion, with the one command that fixes it. It
 # stands before the env-key read below, which would otherwise misreport a
-# missing core as an empty list.
-[[ -x "$REPO_ROOT/libexec/ccmorph-core" ]] || {
-  print -u2 -- "no libexec/ccmorph-core: a checkout has none until 'make shim' builds it (needs Go)"
+# missing binary as an empty list.
+[[ -x "$REPO_ROOT/bin/ccmorph" ]] || {
+  print -u2 -- "no bin/ccmorph: a checkout has none until 'make build' builds it (needs Go)"
   exit 1
 }
-if [[ -f "$REPO_ROOT/Makefile" && -d "$REPO_ROOT/cmd/ccmorph-core" ]]; then
+if [[ -f "$REPO_ROOT/Makefile" && -d "$REPO_ROOT/cmd/ccmorph" ]]; then
   source "$SCRIPT_DIR/harness/ccmorph-launch.zsh" || exit 1
   _ccm_ensure_test_core "$REPO_ROOT" || exit 1
-elif [[ ! -x "$REPO_ROOT/libexec/ccmorph-test-core" ]]; then
-  print -u2 -- "no executable libexec/ccmorph-test-core"
+elif [[ ! -x "$REPO_ROOT/libexec/ccmorph-test" ]]; then
+  print -u2 -- "no executable libexec/ccmorph-test"
   exit 1
 fi
 # The core's env-key lists, read once for every test (tests/core_helpers.zsh).
@@ -57,7 +57,7 @@ if [[ "${_CCM_TEST_KEYS_ROOT:-}" != "${REPO_ROOT:A}" ]] \
     local n v cache
     for n v in TUNING tuning PROFILE profile LAUNCH launch BACKEND backend MODEL_MAPPING mapping; do
       # One line, space-joined: a multi-line env value reads as extra variables to `env`.
-      export _CCM_TEST_KEYS_$n="${(j: :)${(f)"$(env -u _CCMORPH_DIR "$REPO_ROOT/libexec/ccmorph-test-core" cli main _env_keys $v)"}}"
+      export _CCM_TEST_KEYS_$n="${(j: :)${(f)"$(env -u _CCMORPH_DIR "$REPO_ROOT/libexec/ccmorph-test" --internal cli main _env_keys $v)"}}"
       cache=_CCM_TEST_KEYS_$n
       [[ -n "${(P)cache:-}" ]] || {
         print -u2 -- "env-key list '$v' is empty: the core answered nothing — every sweep test would iterate zero keys and pass"
@@ -121,10 +121,10 @@ readonly CCMORPH_TEST_HANG_TIMEOUT="${CCMORPH_TEST_HANG_TIMEOUT:-120}"
 # this suite no test relies on a warm fake_daemon lingering across separate launches,
 # so keep the linger short and avoid 1.5-2.5s of sweep polling after every launch test.
 export CCMORPH_TEST_FAKE_DAEMON_IDLE_SECS="${CCMORPH_TEST_FAKE_DAEMON_IDLE_SECS:-0.15}"
-# Capture the compiled core version once so fake_daemon does not spawn
-# `ccmorph-core --version` on every launch (~150+ times per suite run).
+# Capture the compiled binary version once so fake_daemon does not spawn
+# `ccmorph --version` on every launch (~150+ times per suite run).
 if [[ "${_CCM_TEST_CORE_VER_ROOT:-}" != "${REPO_ROOT:A}" ]]; then
-  _ccm_ver=$("$REPO_ROOT/libexec/ccmorph-core" --version 2>/dev/null) || _ccm_ver=""
+  _ccm_ver=$("$REPO_ROOT/bin/ccmorph" --version 2>/dev/null) || _ccm_ver=""
   export _CCM_TEST_CORE_VERSION="${_ccm_ver#ccmorph }"
   export _CCM_TEST_CORE_VER_ROOT="${REPO_ROOT:A}"
   unset _ccm_ver
@@ -482,7 +482,7 @@ setup_home() {
     "$HOME/bin" \
     "$HOME/.config/ccmorph" \
     "$HOME/.config/ccmorph/profiles" \
-    "$HOME/.config/ccmorph/lib" "$HOME/.config/ccmorph/libexec" "$HOME/.config/ccmorph/share" \
+    "$HOME/.config/ccmorph/bin" "$HOME/.config/ccmorph/lib" "$HOME/.config/ccmorph/libexec" "$HOME/.config/ccmorph/share" \
     "$HOME/.claude/projects" \
     "$HOME/.agents/runtime/policies"
   # A scratch HOME does not isolate macOS's login keychain: a fixture conf's
@@ -5739,6 +5739,7 @@ test_every_state_file_is_gitignored() {
     run/ccmorph-private.abc       # the private session's view, same fallback root (#140)
     version.go.bak-20260713  # hand-made copy of a source file, mode 0600
     version.go.orig          # a merge/patch leftover of the same
+    bin/ccmorph               # compiled binary built by make build
     dist/ccmorph-v1.0.0.tar.gz   # release artifact
     .verify/20260101T000000Z/launch.json  # verify-ccmorph evidence
     .pi/tasks/session/result.output  # local background-check evidence
@@ -5755,7 +5756,7 @@ test_every_state_file_is_gitignored() {
   # change could silently stop shipping it. The modules are derived from the same
   # runtime layout enumerates — a name listed here by hand is a name a later
   # module can be forgotten from, which is the drift this whole split is about.
-  local -a shipped=(bin/ccmorph tests/harness/ccmorph.sh cli/version.go)
+  local -a shipped=(bin/.gitkeep cmd/ccmorph/main.go tests/harness/ccmorph.sh cli/version.go)
   for f in "${shipped[@]}"; do
     if git -C "$REPO_ROOT" check-ignore -q --no-index "$f"; then
       print -u2 -- "FAIL: shipped component '$f' is gitignored"
@@ -6279,15 +6280,15 @@ test_quota_hands_every_profile_to_the_core_with_no_key_in_argv() {
   printf '%s\n' 'type=token' 'token=token-test' > "$HOME/.config/ccmorph/token.conf"
   printf '%s\n' 'type=provider' 'provider=codex' > "$HOME/.config/ccmorph/cx.conf"
   source "$CCMORPH_SOURCE"
-  # ccmorph-core quota echoes its argv and stdin: credentials must arrive on stdin
+  # ccmorph --internal quota echoes its argv and stdin: credentials must arrive on stdin
   # only, and an api_key must never be handed over at all.
-  mkdir -p "$test_home/libexec"
-  # Everything but quota reaches the real core (the conf reader parses each conf).
-  printf '%s\n' '#!/bin/sh' '[ "$1" = quota ] || exec "'"$_CCMORPH_LIBEXEC_DIR"'/ccmorph-core" "$@"' 'echo "argv:$*"' 'cat' > "$test_home/libexec/ccmorph-core"
-  chmod +x "$test_home/libexec/ccmorph-core"
+  mkdir -p "$test_home/bin" "$test_home/libexec"
+  # Everything but --internal quota reaches the real binary (the conf reader parses each conf).
+  printf '%s\n' '#!/bin/sh' '[ "$1" = --internal ] && [ "$2" = quota ] || exec "'"${_CCMORPH_LIBEXEC_DIR:h}"'/bin/ccmorph" "$@"' 'echo "argv:$*"' 'cat' > "$test_home/bin/ccmorph"
+  chmod +x "$test_home/bin/ccmorph"
   local _CCMORPH_LIBEXEC_DIR="$test_home/libexec"
   out=$(ccmorph quota)
-  local want="argv:quota"$'\n'
+  local want="argv:--internal quota"$'\n'
   # An API-key row carries its base URL and key (fifth field) for the balance
   # read; like a token, the key travels on stdin only, never in argv.
   want+="apikey"$'\t'"gateway"$'\t'$'\t'$'\t'"sk-test-apikey"$'\n'
@@ -6299,11 +6300,11 @@ test_quota_hands_every_profile_to_the_core_with_no_key_in_argv() {
   [[ "$out" == "$want" ]] || { print -u2 -- "unexpected quota input: $out"; rc=1; }
   [[ "${${(f)out}[1]}" != *sk-test* ]] || { print -u2 -- 'an API key reached argv'; rc=1; }
   out=$(ccmorph quota --json apikey)
-  [[ "$out" == "argv:quota --json"$'\n'"apikey"$'\t'"gateway"$'\t'$'\t'$'\t'"sk-test-apikey" ]] || {
+  [[ "$out" == "argv:--internal quota --json"$'\n'"apikey"$'\t'"gateway"$'\t'$'\t'$'\t'"sk-test-apikey" ]] || {
     print -u2 -- "unexpected --json quota input: $out"; rc=1
   }
   out=$(ccmorph quota apikey --json)
-  [[ "$out" == "argv:quota --json"$'\n'"apikey"$'\t'"gateway"$'\t'$'\t'$'\t'"sk-test-apikey" ]] || {
+  [[ "$out" == "argv:--internal quota --json"$'\n'"apikey"$'\t'"gateway"$'\t'$'\t'$'\t'"sk-test-apikey" ]] || {
     print -u2 -- "a flag after the profile must work too: $out"; rc=1
   }
   ccmorph quota --bogus >/dev/null 2>&1 && { print -u2 -- 'an unknown flag must be refused'; rc=1 }
@@ -7241,7 +7242,7 @@ _double_dies_with_a_killed_launcher() {
   else
     parent=(--parent-pid "$launcher")
   fi
-  "$HOME/.config/ccmorph/libexec/ccmorph-core" adapter gw "${parent[@]}" >"$out" 2>&1 &
+  "$HOME/.config/ccmorph/bin/ccmorph" --internal adapter gw "${parent[@]}" >"$out" 2>&1 &
   double=$!
   for (( i = 0; i < CCMORPH_TEST_HANG_TIMEOUT * 10; i++ )); do [[ -s "$out" ]] && break; sleep 0.1; done
   first=$(head -n 1 "$out" 2>/dev/null)
@@ -10058,13 +10059,13 @@ test_profile_local_harness_content_survives_an_upgrade() {
 
 # Record background sizing nudges without starting work.
 fake_context_refresh() {
-  # The launch and add spawn background sizing through the core: this wrapper records it.
-  mkdir -p "$HOME/core"
-  printf '%s\n' '#!/bin/sh' "real='$_CCMORPH_LIBEXEC_DIR/ccmorph-core'" \
-    'if [ "$1 $2 $3 $4" = "cli models probe --declared-only" ]; then printf "%s\n" "$*" >> "$HOME/background.args"; exit 0; fi' \
-    'exec "$real" "$@"' > "$HOME/core/ccmorph-core"
-  chmod +x "$HOME/core/ccmorph-core"
-  _CCMORPH_LIBEXEC_DIR="$HOME/core"  # the caller's local
+  # The launch and add spawn background sizing through the binary: this wrapper records it.
+  mkdir -p "$HOME/core/bin" "$HOME/core/libexec"
+  printf '%s\n' '#!/bin/sh' "real='${_CCMORPH_LIBEXEC_DIR:h}/bin/ccmorph'" \
+    'if [ "$1 $2 $3 $4 $5" = "--internal cli models probe --declared-only" ]; then printf "%s\n" "$*" >> "$HOME/background.args"; exit 0; fi' \
+    'exec "$real" "$@"' > "$HOME/core/bin/ccmorph"
+  chmod +x "$HOME/core/bin/ccmorph"
+  _CCMORPH_LIBEXEC_DIR="$HOME/core/libexec"  # the caller's local
 }
 
 test_add_context_refresh_is_background_and_declared_only() {
@@ -10117,13 +10118,13 @@ test_context_refresh_does_not_wait_for_metadata() {
   local _CCMORPH_LIBEXEC_DIR="$_CCMORPH_LIBEXEC_DIR"
   # Exercise the actual background probe spawn with a bounded slow executable,
   # not network traffic. Its completion belongs to the log, never to the caller.
-  mkdir -p "$HOME/core"
-  printf '%s\n' '#!/bin/sh' "real='$_CCMORPH_LIBEXEC_DIR/ccmorph-core'" \
-    'if [ "$1 $2 $3 $4" = "cli models probe --declared-only" ]; then exec python3 -c '\''import time; time.sleep(2); print("metadata complete", flush=True)'\''; fi' \
+  mkdir -p "$HOME/core/bin" "$HOME/core/libexec"
+  printf '%s\n' '#!/bin/sh' "real='${_CCMORPH_LIBEXEC_DIR:h}/bin/ccmorph'" \
+    'if [ "$1 $2 $3 $4 $5" = "--internal cli models probe --declared-only" ]; then exec python3 -c '\''import time; time.sleep(2); print("metadata complete", flush=True)'\''; fi' \
     'exec "$real" "$@"' \
-    > "$HOME/core/ccmorph-core"
-  chmod +x "$HOME/core/ccmorph-core"
-  _CCMORPH_LIBEXEC_DIR="$HOME/core"
+    > "$HOME/core/bin/ccmorph"
+  chmod +x "$HOME/core/bin/ccmorph"
+  _CCMORPH_LIBEXEC_DIR="$HOME/core/libexec"
   local _CCMORPH_LOG="$HOME/refresh.log"
   local rc=0
   _ccm_probe_nudge gw
@@ -10862,7 +10863,7 @@ exit 1'
   # the numbered provider menu and, as a separate control, at Endpoint.
   run_under_a_terminal "$HOME/hup-provider.log" \
     --answer 'Sign-in method' '3\n' --wait-for 'Provider —' --signal HUP \
-    env TERM=dumb "$REPO_ROOT/libexec/ccmorph-core" cli main add termhp
+    env TERM=dumb "$REPO_ROOT/bin/ccmorph" --internal cli main add termhp
   st=$?
   (( st == 1 )) || { print -u2 -- "a SIGHUP at the provider menu must end the add (status $st)"; rc=1; }
   out=$(<"$HOME/hup-provider.log")
@@ -10873,7 +10874,7 @@ exit 1'
   run_under_a_terminal "$HOME/hup.log" \
     --answer 'Sign-in method' '3\n' --answer 'Provider —' 'custom\n' \
     --wait-for 'Endpoint (http://' --signal HUP \
-    env TERM=dumb "$REPO_ROOT/libexec/ccmorph-core" cli main add termh
+    env TERM=dumb "$REPO_ROOT/bin/ccmorph" --internal cli main add termh
   st=$?
   (( st == 1 )) || { print -u2 -- "a SIGHUP hangup must end the add (status $st)"; rc=1; }
   out=$(<"$HOME/hup.log")
@@ -10886,7 +10887,7 @@ exit 1'
   write_apikey_conf cfg1030 'api_key=sk-config-not-real' 'base_url=https://gw.invalid'
   run_under_a_terminal "$HOME/config-esc.log" \
     --answer 'Settings —' '\x1b' \
-    env TERM=dumb "$REPO_ROOT/libexec/ccmorph-core" cli main config cfg1030
+    env TERM=dumb "$REPO_ROOT/bin/ccmorph" --internal cli main config cfg1030
   st=$?
   (( st == 1 )) || { print -u2 -- "Esc at config's menu must still leave (status $st)"; rc=1; }
   out=$(<"$HOME/config-esc.log")
@@ -10954,8 +10955,8 @@ test_pickers_keep_ended_input_status_through_numbered_and_fzf_issue_1612() {
   # The same fallback with SIGHUP keeps the hangup status.
   run_under_a_terminal "$HOME/num-hup.log" \
     --wait-file "$HOME/num-hup.err" 'Select [' --signal HUP \
-    sh -c 'exec "$1" cli main _ui numbered Pick "$2" 2>"$3"' _ \
-      "$REPO_ROOT/libexec/ccmorph-core" $'1\tone' "$HOME/num-hup.err"
+    sh -c 'exec "$1" --internal cli main _ui numbered Pick "$2" 2>"$3"' _ \
+      "$REPO_ROOT/bin/ccmorph" $'1\tone' "$HOME/num-hup.err"
   st=$?
   (( st == 129 )) || { print -u2 -- "a SIGHUP at the numbered fallback must return the hangup status (status $st)"; rc=1; }
   assert_contains "$(<"$HOME/num-hup.err")" 'Cancelled' 'the numbered fallback keeps its own line on SIGHUP' || rc=1
@@ -10964,7 +10965,7 @@ test_pickers_keep_ended_input_status_through_numbered_and_fzf_issue_1612() {
   chmod +x "$HOME/bin/fzf"
   run_under_a_terminal "$HOME/fzf-hup.log" \
     --answer 'Sign-in method' '\x1b[B\x1b[B\r' --wait-for 'FZF_WAITING' --signal HUP \
-    env TERM=xterm "$REPO_ROOT/libexec/ccmorph-core" cli main add fzfhup
+    env TERM=xterm "$REPO_ROOT/bin/ccmorph" --internal cli main add fzfhup
   st=$?
   (( st == 1 )) || { print -u2 -- "a SIGHUP while fzf waits must end the add (status $st)"; rc=1; }
   out=$(<"$HOME/fzf-hup.log")
@@ -10976,7 +10977,7 @@ test_pickers_keep_ended_input_status_through_numbered_and_fzf_issue_1612() {
   # A closed terminal ends the same wait even when fzf is still running.
   run_under_a_terminal "$HOME/fzf-close.log" \
     --answer 'Sign-in method' '\x1b[B\x1b[B\r' --end-input-at 'FZF_WAITING' \
-    env TERM=xterm "$REPO_ROOT/libexec/ccmorph-core" cli main add fzfclose
+    env TERM=xterm "$REPO_ROOT/bin/ccmorph" --internal cli main add fzfclose
   st=$?
   (( st == 1 )) || { print -u2 -- "a closed terminal while fzf waits must end the add (status $st)"; rc=1; }
   out=$(<"$HOME/fzf-close.log")
@@ -11696,18 +11697,18 @@ test_the_command_reports_a_library_it_cannot_load() {
 }
 
 
-# The launch is `exec ccmorph-core launch`: this core records each launch's
+# The launch is `exec ccmorph --internal launch`: this wrapper records each launch's
 # profile, argv and subcommand mark in $HOME/launch.rec instead, and runs every
 # other verb for real. run_rec runs ccmorph and appends the record to $calls/$flagged.
 fake_launch_recorder() {
-  mkdir -p "$HOME/core"
-  printf '%s\n' '#!/bin/zsh' "real='$_CCMORPH_LIBEXEC_DIR/ccmorph-core'" \
-    'if [[ "$1" == launch ]]; then shift' \
+  mkdir -p "$HOME/core/bin" "$HOME/core/libexec"
+  printf '%s\n' '#!/bin/zsh' "real='${_CCMORPH_LIBEXEC_DIR:h}/bin/ccmorph'" \
+    'if [[ "$1" == --internal && "$2" == launch ]]; then shift 2' \
     '  print -rn -- "[${_CCMORPH_LAUNCH_PROFILE:-}:${(j: :)${(q)@}}]" >> "$HOME/launch.rec"' \
     '  print -rn -- "${CCMORPH_SUBCOMMAND_LAUNCH:-0}" >> "$HOME/launch.flag"; exit 0; fi' \
-    'exec "$real" "$@"' > "$HOME/core/ccmorph-core"
-  chmod +x "$HOME/core/ccmorph-core"
-  _CCMORPH_LIBEXEC_DIR="$HOME/core"  # the caller's local
+    'exec "$real" "$@"' > "$HOME/core/bin/ccmorph"
+  chmod +x "$HOME/core/bin/ccmorph"
+  _CCMORPH_LIBEXEC_DIR="$HOME/core/libexec"  # the caller's local
 }
 run_rec() {
   rm -f "$HOME/launch.rec" "$HOME/launch.flag"
@@ -11914,21 +11915,26 @@ test_source_names_no_operator_profile() {
   return $rc
 }
 
-# The real compiled core, placed where the product looks for it
-# ($_CCMORPH_DIR/libexec/ccmorph-core under the scratch $HOME) — these tests pin
+# The real compiled binary, placed where the product looks for it
+# ($_CCMORPH_DIR/bin/ccmorph under the scratch $HOME) — these tests pin
 # the true integration, not a stand-in's reading of the contract.
 install_model_window() {
-  # ccmorph-core is a dispatcher here: a stub placed beside it under a helper's
-  # name (for example libexec/ccmorph-adapter) overrides that subcommand;
-  # anything unstubbed runs in the real compiled core.
+  # bin/ccmorph is a dispatcher here: a stub placed in ../libexec under a helper's
+  # name (for example libexec/ccmorph-adapter) overrides that internal subcommand;
+  # anything unstubbed runs in the real compiled binary.
+  mkdir -p "$HOME/.config/ccmorph/bin" "$HOME/.config/ccmorph/libexec"
   printf '%s\n' '#!/bin/sh' \
-    'sub=$1; shift; here=$(dirname "$0"); stub=$sub' \
-    '[ "$sub" = daemon ] && exec python3 "'"$REPO_ROOT"'/tests/fake_daemon.py" "$0" "'"ver:${_CCM_TEST_CORE_VERSION:-}"'" "$@"' \
-    '[ "$sub" = adapter ] && stub=ccmorph-adapter' \
-    '[ -x "$here/$stub" ] && exec "$here/$stub" "$@"' \
-    "exec '$REPO_ROOT/libexec/ccmorph-core' \"\$sub\" \"\$@\"" \
-    > "$HOME/.config/ccmorph/libexec/ccmorph-core"
-  chmod +x "$HOME/.config/ccmorph/libexec/ccmorph-core"
+    'here=$(dirname "$0")/../libexec' \
+    'if [ "$1" = --internal ]; then' \
+    '  sub=$2; shift 2; stub=$sub' \
+    '  [ "$sub" = daemon ] && exec python3 "'"$REPO_ROOT"'/tests/fake_daemon.py" "$0" "'"ver:${_CCM_TEST_CORE_VERSION:-}"'" "$@"' \
+    '  [ "$sub" = adapter ] && stub=ccmorph-adapter' \
+    '  [ -x "$here/$stub" ] && exec "$here/$stub" "$@"' \
+    "  exec '$REPO_ROOT/bin/ccmorph' --internal \"\$sub\" \"\$@\"" \
+    'fi' \
+    "exec '$REPO_ROOT/bin/ccmorph' \"\$@\"" \
+    > "$HOME/.config/ccmorph/bin/ccmorph"
+  chmod +x "$HOME/.config/ccmorph/bin/ccmorph"
 }
 
 test_picker_without_a_registry_offers_rows() {
@@ -15562,13 +15568,13 @@ test_ensure_test_core_skips_make_when_binary_is_fresh() {
   local work repo rc=0
   work=$(mktemp -d)
   repo="$work/repo"
-  mkdir -p "$work/bin" "$repo/cmd/ccmorph-core" "$repo/libexec"
+  mkdir -p "$work/bin" "$repo/cmd/ccmorph" "$repo/libexec"
   : > "$repo/Makefile"
-  : > "$repo/cmd/ccmorph-core/main.go"
-  printf '%s\n' '#!/bin/sh' 'exit 0' > "$repo/libexec/ccmorph-test-core"
-  chmod +x "$repo/libexec/ccmorph-test-core"
-  touch -t 202001010000 "$repo/Makefile" "$repo/cmd/ccmorph-core/main.go"
-  touch -t 202501010000 "$repo/libexec/ccmorph-test-core"
+  : > "$repo/cmd/ccmorph/main.go"
+  printf '%s\n' '#!/bin/sh' 'exit 0' > "$repo/libexec/ccmorph-test"
+  chmod +x "$repo/libexec/ccmorph-test"
+  touch -t 202001010000 "$repo/Makefile" "$repo/cmd/ccmorph/main.go"
+  touch -t 202501010000 "$repo/libexec/ccmorph-test"
   printf '%s\n' '#!/bin/sh' "touch '$work/make-called'" 'exit 0' > "$work/bin/make"
   chmod +x "$work/bin/make"
 
@@ -15577,17 +15583,17 @@ test_ensure_test_core_skips_make_when_binary_is_fresh() {
     PATH="$work/bin:$PATH" _ccm_ensure_test_core "$repo"
   ) || rc=1
   [[ ! -e "$work/make-called" ]] || {
-    print -u2 -- '_ccm_ensure_test_core called make when libexec/ccmorph-test-core was newer than sources'
+    print -u2 -- '_ccm_ensure_test_core called make when libexec/ccmorph-test was newer than sources'
     rc=1
   }
 
-  touch -t 202601010000 "$repo/cmd/ccmorph-core/main.go"
+  touch -t 202601010000 "$repo/cmd/ccmorph/main.go"
   (
     _CCM_TEST_CORE_BUILT_ROOT=""
     PATH="$work/bin:$PATH" _ccm_ensure_test_core "$repo"
   ) || rc=1
   [[ -e "$work/make-called" ]] || {
-    print -u2 -- '_ccm_ensure_test_core skipped make after a .go file became newer than libexec/ccmorph-test-core'
+    print -u2 -- '_ccm_ensure_test_core skipped make after a .go file became newer than libexec/ccmorph-test'
     rc=1
   }
   rm -rf "$work"
@@ -15802,18 +15808,18 @@ test_a_sub_profile_never_announces_a_gateway_on_a_terminal() {
 run_test test_a_sub_profile_launch_for_the_terminal_check
 run_test test_a_sub_profile_never_announces_a_gateway_on_a_terminal
 
-# libexec/ccmorph-core is build output, so a fresh worktree or checkout has
+# bin/ccmorph is build output, so a fresh worktree or checkout has
 # none, and the suite entered there used to fail through every launch test's
 # 120 s backstop: a healthy 40 s suite became six minutes of failing waits with
 # nothing naming the missing piece. The door check must refuse the run instead.
-# The fixture is a copy of the tree with the core removed -- a bare checkout --
+# The fixture is a copy of the tree with the binary removed -- a bare checkout --
 # so sibling shards keep theirs. The filter matches no test: with the door check
 # broken, the child would run zero tests and exit 0, failing this regression
 # rather than crawling through the six minutes it exists to prevent.
 test_the_suite_refuses_a_checkout_without_the_compiled_core() {
   local rc=0 out st bare
   bare="$(mktemp -d)/repo"
-  mkdir -p "$bare/tests" "$bare/libexec"
+  mkdir -p "$bare/tests" "$bare/bin" "$bare/libexec"
   cp "$SCRIPT_DIR/ccmorph_test.zsh" "$bare/tests/"
   out=$(CCMORPH_TEST_FILTER=no_such_test CCMORPH_TEST_SHARD=0/1 \
     zsh "$bare/tests/ccmorph_test.zsh" 2>&1)
@@ -15821,10 +15827,10 @@ test_the_suite_refuses_a_checkout_without_the_compiled_core() {
   rm -rf "$bare:h"
   (( st != 0 )) || { print -u2 -- 'the bare-checkout run exited 0'; rc=1 }
   assert_contains "$out" \
-    "no libexec/ccmorph-core: a checkout has none until 'make shim' builds it" \
-    'a checkout without the compiled core must be refused at the door' || rc=1
+    "no bin/ccmorph: a checkout has none until 'make build' builds it" \
+    'a checkout without the compiled binary must be refused at the door' || rc=1
   assert_not_contains "$out" 'PASS: ' \
-    'no test may run once the core is missing' || rc=1
+    'no test may run once the binary is missing' || rc=1
   return $rc
 }
 run_test test_the_suite_refuses_a_checkout_without_the_compiled_core
@@ -15840,12 +15846,12 @@ run_test test_the_suite_refuses_a_checkout_without_the_compiled_core
 test_the_suite_refuses_an_empty_env_key_list() {
   local rc=0 out st repo src_out src_st
   repo="$(mktemp -d)/repo"
-  mkdir -p "$repo/tests" "$repo/libexec"
+  mkdir -p "$repo/tests" "$repo/bin" "$repo/libexec"
   cp -R "$SCRIPT_DIR/harness" "$repo/tests/"
   cp "$SCRIPT_DIR/"{ccmorph_test,core_lib,core_helpers}.zsh "$repo/tests/"
-  ln -s "$REPO_ROOT/libexec/ccmorph-core" "$repo/libexec/ccmorph-core"
-  printf '%s\n' '#!/bin/sh' 'exit 0' > "$repo/libexec/ccmorph-test-core"
-  chmod +x "$repo/libexec/ccmorph-test-core"
+  ln -s "$REPO_ROOT/bin/ccmorph" "$repo/bin/ccmorph"
+  printf '%s\n' '#!/bin/sh' 'exit 0' > "$repo/libexec/ccmorph-test"
+  chmod +x "$repo/libexec/ccmorph-test"
   out=$(CCMORPH_TEST_FILTER=no_such_test CCMORPH_TEST_SHARD=0/1 \
     zsh "$repo/tests/ccmorph_test.zsh" 2>&1)
   st=$?
@@ -15883,11 +15889,11 @@ test_the_suite_refuses_an_unexported_tmpdir_local() {
   local -x CCMORPH_TEST_FILTER=test_the_launcher_fifo_reads_are_bounded
   local -x CCMORPH_TEST_SHARD=1/2 CCMORPH_TEST_SHARD_AUTO=1 CCMORPH_TEST_JOBS=1
   repo="$(mktemp -d)/repo"
-  mkdir -p "$repo/tests" "$repo/libexec"
+  mkdir -p "$repo/tests" "$repo/bin" "$repo/libexec"
   cp -R "$SCRIPT_DIR/harness" "$repo/tests/"
   cp "$SCRIPT_DIR/"{ccmorph_test,core_lib,core_helpers,suite_cleanup}.zsh "$repo/tests/"
-  ln -s "$REPO_ROOT/libexec/ccmorph-core" "$repo/libexec/ccmorph-core"
-  ln -s "$REPO_ROOT/libexec/ccmorph-test-core" "$repo/libexec/ccmorph-test-core"
+  ln -s "$REPO_ROOT/bin/ccmorph" "$repo/bin/ccmorph"
+  ln -s "$REPO_ROOT/libexec/ccmorph-test" "$repo/libexec/ccmorph-test"
   local -x _CCM_TEST_CORE_BUILT_ROOT="${repo:A}"
   out=$(zsh "$repo/tests/ccmorph_test.zsh" 2>&1) || {
     print -ru2 -- "the unmodified fixture must exit 0: $out"

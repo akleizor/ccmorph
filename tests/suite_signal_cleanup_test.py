@@ -215,9 +215,10 @@ class Case:
         self.tmp = tmp_path
         self.box = tmp_path / "suite"
         (self.box / "tests").mkdir(parents=True)
-        # Point the scratch checkout's libexec at the built one: the worker
-        # refuses to start without it, and the env-key probe runs the core.
-        (self.box / "libexec").symlink_to(CORE.parent)
+        # Point the scratch checkout's bin and libexec at the built ones: the worker
+        # refuses to start without bin/ccmorph, and the env-key probe runs libexec/ccmorph-test.
+        (self.box / "bin").symlink_to(CORE.parent)
+        (self.box / "libexec").symlink_to(CORE.parent.parent / "libexec")
         self.oob = tmp_path / "oob"
         self.oob.mkdir()
         self.hometmp = tmp_path / "tmp dir"
@@ -347,7 +348,7 @@ class Case:
 
 needs_worker = pytest.mark.skipif(
     ZSH is None or not CORE.exists(),
-    reason="the worker is a zsh script and its probe needs libexec/ccmorph-core (`make shim`)")
+    reason="the worker is a zsh script and its probe needs bin/ccmorph (`make build`)")
 
 
 def _cancel_case(tmp_path, full, first, second=None):

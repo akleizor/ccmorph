@@ -162,7 +162,7 @@ func TestRuntimeDefaults(t *testing.T) {
 }
 
 // Go RC is the production default since #2160; the add-on entrypoints are thin
-// POSIX sh wrappers that exec ccmorph-core with zero Python runtime dependency.
+// POSIX sh wrappers that exec ccmorph with zero Python runtime dependency.
 func TestRCAddOnWrappersArePOSIXSh(t *testing.T) {
 	for _, name := range []string{"ccmorph-rc", "ccmorph-rc-hosts"} {
 		path := filepath.Join("..", "addons", "remote-control", name)
@@ -180,8 +180,8 @@ func TestRCAddOnWrappersArePOSIXSh(t *testing.T) {
 		if !strings.HasPrefix(string(body), "#!/bin/sh\n") {
 			t.Errorf("%s must start with #!/bin/sh", name)
 		}
-		if !strings.Contains(string(body), "ccmorph-core") {
-			t.Errorf("%s must exec ccmorph-core", name)
+		if !strings.Contains(string(body), "bin/ccmorph") || !strings.Contains(string(body), "--internal") {
+			t.Errorf("%s must exec bin/ccmorph with --internal", name)
 		}
 	}
 }
@@ -356,7 +356,7 @@ func TestRuntimeBoundariesConfig(t *testing.T) {
 		"ops":            "cli/ops",
 		"ui":             "cli/ui",
 		"cli":            "cli",
-		"cmd":            "cmd/ccmorph-core",
+		"cmd":            "cmd/ccmorph",
 		"cmd-testdata":   "cmd/testdata/**",
 		"cmd-driver-agy": "cmd/ccmorph-driver-agy",
 	}

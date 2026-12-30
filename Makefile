@@ -33,11 +33,11 @@ override MAIN_COMMIT := $(call exact_commit,$(MAIN_REF))
 DIST := dist
 TARBALL := $(DIST)/ccmorph-$(TAG).tar.gz
 
-.PHONY: help shim test-harness test test-go test-go-vet test-go-race test-go-default test-go-umask test-go-proxy test-go-session test-go-tier test-go-legacyhome test-file verify gate check gate-launch gate-configure gate-py check-psgrace check-coverage boundaries deadcode check-version tag-on-main dist release clean
+.PHONY: help build test-harness test test-go test-go-vet test-go-race test-go-default test-go-umask test-go-proxy test-go-session test-go-tier test-go-legacyhome test-file verify gate check gate-launch gate-configure gate-py check-psgrace check-coverage boundaries deadcode check-version tag-on-main dist release clean
 
 help:
 	@echo "ccmorph $(VERSION)"
-	@echo "  make shim           build the core and bundled driver (needs Go)"
+	@echo "  make build          build bin/ccmorph and bundled driver (needs Go)"
 	@echo "  make test           run every suite"
 	@echo "  make test-file FILES=...  run the named python test files"
 	@echo "  make verify         drive every gate feature of verify-ccmorph"
@@ -45,68 +45,67 @@ help:
 	@echo "  make check-version  version, changelog and tag must agree"
 	@echo "  make release        verify, then build $(TARBALL) + the stable ccmorph.tar.gz"
 
-# The compiled helpers used by the source launcher and tests.
+# The compiled binaries used by the source checkout and tests.
 # macOS keys privacy grants to an ad-hoc binary's hash, so each build asks again;
 # a real identity (CCMORPH_CODESIGN_IDENTITY) keeps them.
-# The core is built and signed in a private directory inside libexec/, then
-# renamed into place only after both steps succeed, so libexec/ccmorph-core only
-# ever names a finished, signed build: a build that fails, is killed or times out
-# leaves the published core as it was, and nothing reads a half-written or
-# unsigned file (#714). Same directory, so the rename is atomic; it also gives
-# the new core its own inode, never the bytes of a copy still running.
+# Both binaries are built and signed in a private directory on the same filesystem,
+# then renamed into place only after both steps succeed, so bin/ccmorph only ever
+# names a finished, signed build: a build that fails, is killed or times out
+# leaves the published binary as it was, and nothing reads a half-written or
+# unsigned file (#714). Same filesystem, so the rename is atomic; it also gives
+# the new binary its own inode, never the bytes of a copy still running.
 # A sandbox that refuses new names in the checkout — the landing gate's runner
-# answers `mkdir libexec/.shim-build.<pid>`, and the same name in the checkout
+# answers `mkdir bin/.build.<pid>`, and the same name in the checkout
 # root, with "Operation not permitted" — still gets the same build: the staging
-# name is tried in libexec/ first (main's, unchanged), then without the leading
-# dot, then in the checkout root, then under ${TMPDIR} (made with mkdir -p, so
-# a temp root that does not exist yet works), then as a plain file named
-# ccmorph-core. Every candidate is on libexec's filesystem (device numbers
-# compared, so a cross-filesystem `mv` — a copy, not a rename — is never used)
-# and the publish is one atomic rename, never a write in place; when no staging
-# name can be made, or the rename is refused, the build fails and the published
-# core is left exactly as it was. A staging name is reserved only by `mkdir`,
-# which refuses any entry already at that name — a file, a FIFO or a directory
-# — without opening it, so a shared ${TMPDIR} can never make the build write
-# into or wait on something it did not make. Cleanup removes only the staging
-# directory this run created; the caller's ${TMPDIR} is not this build's to
-# remove.
+# name is tried in bin/ first, then without the leading dot, then in libexec/,
+# then in the checkout root, then under ${TMPDIR} (made with mkdir -p, so
+# a temp root that does not exist yet works). Every candidate is on bin/libexec's
+# filesystem (device numbers compared, so a cross-filesystem `mv` — a copy, not a
+# rename — is never used) and the publish is one atomic rename, never a write in
+# place; when no staging name can be made, or the rename is refused, the build
+# fails and the published binary is left exactly as it was. A staging name is
+# reserved only by `mkdir`, which refuses any entry already at that name — a file,
+# a FIFO or a directory — without opening it, so a shared ${TMPDIR} can never make
+# the build write into or wait on something it did not make. Cleanup removes only
+# the staging directory this run created; the caller's ${TMPDIR} is not this
+# build's to remove.
 # An identity this Mac no longer holds (a stale CCMORPH_CODESIGN_IDENTITY in
 # the environment) is named and skipped rather than failing the build: Go's
-# darwin linker already gives the core an ad-hoc signature, and a build that
+# darwin linker already gives the binary an ad-hoc signature, and a build that
 # cannot run is a worse answer than the grant-less one.
-shim:
+build:
 	@ident="$(CCMORPH_CODESIGN_IDENTITY)"; \
 	sign() { [ -z "$$ident" ] && return 0; \
 	if [ "$$(command -v codesign)" = /usr/bin/codesign ] && \
 	   ! security find-identity -v -p codesigning 2>/dev/null | grep -qF "$$ident"; then \
-	  echo "shim: no codesigning identity $$ident on this Mac; leaving the linker's ad-hoc signature" >&2; return 0; fi; \
+	  echo "build: no codesigning identity $$ident on this Mac; leaving the linker's ad-hoc signature" >&2; return 0; fi; \
 	codesign -f -s "$$ident" -i "$${1##*/}" "$$1"; }; \
 	buildit() { go build -trimpath -ldflags "-X main.version=$(VERSION)" -o "$$1" "./cmd/$${1##*/}" && sign "$$1"; }; \
 	dev() { stat -c %d "$$1" 2>/dev/null || stat -f %d "$$1" 2>/dev/null; }; \
-	same() { [ -n "$$(dev "$$1")" ] && [ "$$(dev "$$1")" = "$$(dev libexec)" ]; }; \
+	same() { [ -n "$$(dev "$$1")" ] && [ "$$(dev "$$1")" = "$$(dev bin)" ] && [ "$$(dev "$$1")" = "$$(dev libexec)" ]; }; \
 	stage=; made=; \
-	for d in libexec/.shim-build.$$$$ libexec/shim-build.$$$$ .shim-build.$$$$ shim-build.$$$$ "$${TMPDIR:-/tmp}/ccmorph-shim.$$$$"; do \
+	for d in bin/.build.$$$$ bin/build.$$$$ libexec/.build.$$$$ libexec/build.$$$$ .build.$$$$ build.$$$$ "$${TMPDIR:-/tmp}/ccmorph-build.$$$$"; do \
 	  rm -rf "$$d"; \
-	  if mkdir -p "$$d" 2>/dev/null && same "$$d"; then made="$$d"; stage="$$d/ccmorph-core"; break; fi; \
+	  if mkdir -p "$$d" 2>/dev/null && same "$$d"; then made="$$d"; stage="$$d/ccmorph"; break; fi; \
 	  rm -rf "$$d"; \
 	done; \
 	if [ -z "$$stage" ]; then \
-	  echo "shim: no staging name on libexec's filesystem can be made; libexec/ccmorph-core is untouched" >&2; exit 1; \
+	  echo "build: no staging name on bin/libexec's filesystem can be made; bin/ccmorph is untouched" >&2; exit 1; \
 	fi; \
 	driver="$$made/ccmorph-driver-agy"; \
 	buildit "$$driver" && buildit "$$stage" && \
-	  mv -f "$$driver" libexec/ccmorph-driver-agy && mv -f "$$stage" libexec/ccmorph-core; \
+	  mv -f "$$driver" libexec/ccmorph-driver-agy && mv -f "$$stage" bin/ccmorph; \
 	rc=$$?; rm -f "$$stage"; if [ -n "$$made" ]; then rm -rf "$$made"; fi; exit $$rc
 
-# Test-only commands never enter shim or the release tarball. Build privately
+# Test-only commands never enter build or the release tarball. Build privately
 # beside the destination, then publish the finished binary by atomic rename.
 test-harness:
 	@stage=$$(mktemp -d libexec/.test-harness.XXXXXX) || exit 1; \
 	trap 'rm -rf "$$stage"' EXIT; trap 'exit 1' HUP INT TERM; \
 	go build -tags ccmorph_test_harness -trimpath -ldflags "-X main.version=$(VERSION)" \
-	  -o "$$stage/ccmorph-test-core" ./cmd/ccmorph-core && \
-	  { cmp -s "$$stage/ccmorph-test-core" libexec/ccmorph-test-core 2>/dev/null || \
-	    mv -f "$$stage/ccmorph-test-core" libexec/ccmorph-test-core; }
+	  -o "$$stage/ccmorph-test" ./cmd/ccmorph && \
+	  { cmp -s "$$stage/ccmorph-test" libexec/ccmorph-test 2>/dev/null || \
+	    mv -f "$$stage/ccmorph-test" libexec/ccmorph-test; }
 
 test: gate
 
@@ -197,7 +196,7 @@ test-go-legacyhome:
 # the suites. The suites then overlap: each works in its own scratch homes and
 # mostly waits on process spawns, so one after another is 185 s but about a
 # minute at once on a quiet host. Never chain the suites.
-gate: shim check-psgrace
+gate: build check-psgrace
 	@$(MAKE) --no-print-directory -j1 GATE_GO_BUDGET=$(GATE_GO_BUDGET) boundaries deadcode check-coverage
 	@$(MAKE) -j6 GATE_PY_WORKERS=$(GATE_PY_WORKERS) TEST_GO_BUDGET=$(GATE_GO_BUDGET) gate-launch gate-configure gate-py test-go
 
@@ -216,7 +215,7 @@ test-file: test-harness
 
 # The real CLI, feature by feature, in disposable homes (.agents/skills/verify-ccmorph): every gate feature.
 # Evidence lands in .verify/<UTC stamp>/.
-verify: shim
+verify: build
 	@.agents/skills/verify-ccmorph/bin/verify-ccmorph all
 
 # Import boundaries (.go-arch-lint.yml, docs/ARCHITECTURE.md "Import boundaries"): a package imports only
@@ -307,8 +306,9 @@ check-version:
 # the stable name ccmorph.tar.gz.
 # Split out of `release` because its own `test` prerequisite would recurse into
 # the suite that tests this step.
-# The tarball also carries one ccmorph-core per platform, built from the same
-# tag export (never the working tree), so a user's install needs no Go.
+# The tarball also carries one bin/ccmorph and libexec/ccmorph-driver-agy per
+# platform, built from the same tag export (never the working tree), so a user's
+# install needs no Go.
 PLATFORMS := darwin/arm64 darwin/amd64 linux/arm64 linux/amd64
 STAGE := $(DIST)/stage/ccmorph-$(TAG)
 
@@ -331,9 +331,11 @@ dist: tag-on-main
 	git archive --format=tar "$(TAG_COMMIT)" | tar -x -C $(STAGE)
 	@pids=""; fail=0; for p in $(PLATFORMS); do \
 	  os=$${p%/*}; arch=$${p#*/}; \
-	  (cd $(STAGE) && for bin in ccmorph-core ccmorph-driver-agy; do \
+	  (cd $(STAGE) && \
 	    CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch go build -trimpath -ldflags "-X main.version=$(VERSION)" \
-	      -o libexec/$$bin-$$os-$$arch ./cmd/$$bin || exit 1; done) \
+	      -o bin/ccmorph-$$os-$$arch ./cmd/ccmorph && \
+	    CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch go build -trimpath -ldflags "-X main.version=$(VERSION)" \
+	      -o libexec/ccmorph-driver-agy-$$os-$$arch ./cmd/ccmorph-driver-agy) \
 	    > $(DIST)/build-$$os-$$arch.log 2>&1 & \
 	  pids="$$pids $$!"; \
 	done; \

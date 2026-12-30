@@ -50,12 +50,19 @@ func gw862(t *testing.T, extraConf, shared string) (state, profiles, libexec str
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+":/usr/bin:/bin")
-	libexec = t.TempDir()
+	install := t.TempDir()
+	libexec = filepath.Join(install, "libexec")
+	installBin := filepath.Join(install, "bin")
+	for _, d := range []string{libexec, installBin} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
 	log := filepath.Join(libexec, "calls.log")
-	if err := os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte(
+	if err := os.WriteFile(filepath.Join(installBin, "ccmorph"), []byte(
 		"#!/bin/sh\n{ for a do printf '%s\\n' \"$a\"; done; printf '.\\n'; } >> '"+log+"'\n"+
 			fakeDaemonExec(t, state)+
-			"if [ \"$1\" = adapter ]; then\n"+
+			"if [ \"$1\" = --internal ] && [ \"$2\" = adapter ]; then\n"+
 			"  echo \"ccmorph: 'gw862': adapter exited before readiness; session not started.\" >&2\n"+
 			"  exit 1\nfi\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
@@ -671,11 +678,11 @@ func TestDoctorAndRunStopOnAListingWithNoModelToPickIssue862(t *testing.T) {
 }
 
 // adapterStarted is whether a stub core's call log shows a launch starting the
-// single daemon or a private adapter: a call whose first argument is `daemon`
+// single daemon or a private adapter: a call whose internal verb is `daemon`
 // or `adapter`.
 func adapterStarted(calls string) bool {
-	return strings.HasPrefix(calls, "daemon\n") || strings.Contains(calls, ".\ndaemon\n") ||
-		strings.HasPrefix(calls, "adapter\n") || strings.Contains(calls, ".\nadapter\n")
+	return strings.HasPrefix(calls, "--internal\ndaemon\n") || strings.Contains(calls, ".\n--internal\ndaemon\n") ||
+		strings.HasPrefix(calls, "--internal\nadapter\n") || strings.Contains(calls, ".\n--internal\nadapter\n")
 }
 
 // confBaseURL reads one profile's base_url from the state dir's conf.

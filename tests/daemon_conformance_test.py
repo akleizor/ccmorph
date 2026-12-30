@@ -1,5 +1,5 @@
 """Unix-socket conformance contract shared by tests/fake_daemon.py and the
-compiled `libexec/ccmorph-core daemon`.
+compiled `bin/ccmorph --internal daemon`.
 
 Both backends speak the wire schema defined in util/daemonclient/daemonclient.go
 and served by cli/gatewayd/daemon.go:
@@ -189,7 +189,7 @@ def _reap_daemon(proc: subprocess.Popen, sock_path: Path) -> None:
 def daemon_env(backend: str, tmp_path: Path):
     if backend == "real":
         if not CORE.exists():
-            pytest.skip(f"{CORE} is not built: run `make shim` first")
+            pytest.skip(f"{CORE} is not built: run `make build` first")
         if not can_bind_loopback():
             pytest.skip("SKIP: loopback bind denied in this sandbox (runs in CI)")
 
@@ -209,7 +209,7 @@ def daemon_env(backend: str, tmp_path: Path):
     else:
         upstream = _LoopbackUpstream()
         _write_gateway_profile(state, upstream.url)
-        cmd = [str(CORE), "daemon", "--state-dir", str(state),
+        cmd = [str(CORE), "--internal", "daemon", "--state-dir", str(state),
                "--profile-dirs", str(state / "profiles")]
 
     sock_path = Path(fake_daemon.daemon_socket_path(str(state)))

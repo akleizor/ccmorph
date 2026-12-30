@@ -31,7 +31,13 @@ func TestAgentProxyServesProvidersAndAccounts(t *testing.T) {
 // fixed handle and counts its calls.
 func proxyFixture(t *testing.T, confs map[string]string) (*launcher, *agentHop, string) {
 	t.Helper()
-	dir, libexec, bin := t.TempDir(), t.TempDir(), t.TempDir()
+	dir, install, bin := t.TempDir(), t.TempDir(), t.TempDir()
+	libexec, installBin := filepath.Join(install, "libexec"), filepath.Join(install, "bin")
+	for _, d := range []string{libexec, installBin} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for name, body := range confs {
 		if err := os.WriteFile(filepath.Join(dir, name+".conf"), []byte(body), 0o600); err != nil {
 			t.Fatal(err)
@@ -46,9 +52,9 @@ func proxyFixture(t *testing.T, confs map[string]string) (*launcher, *agentHop, 
 		_ = bridge.Wait()
 	})
 	count := filepath.Join(libexec, "starts")
-	core := "#!/bin/sh\n[ \"$2\" = bridge-start ] || exit 1\necho x >> '" + count + "'\n" +
+	core := "#!/bin/sh\n[ \"$1\" = --internal ] && [ \"$2\" = util ] && [ \"$3\" = bridge-start ] || exit 1\necho x >> '" + count + "'\n" +
 		"printf 'PID=%s\\nPORT=4242\\nKEY=k-bridge\\nTMPDIR=%s\\n' '" + strconv.Itoa(bridge.Process.Pid) + "' '" + libexec + "/ccmorph-bridge-x'\n"
-	if err := os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte(core), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(installBin, "ccmorph"), []byte(core), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(bin, "cliproxyapi"), []byte("#!/bin/sh\n"), 0o755); err != nil {

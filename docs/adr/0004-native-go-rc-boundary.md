@@ -16,8 +16,8 @@ packages would tangle core launches with Remote Control state.
 
 ## Decision
 
-Remote Control is compiled into `ccmorph-core` as a dedicated top-level
-extension package `rc/` (`cmd/ccmorph-core/main.go` dispatches `rc` / `rc-hosts`
+Remote Control is compiled into `bin/ccmorph` as a dedicated top-level
+extension package `rc/` (`cmd/ccmorph/main.go` dispatches `--internal rc` / `--internal rc-hosts`
 and symlink argv0 `ccmorph-rc` / `ccmorph-rc-hosts`), while preserving strict
 one-way isolation:
 
@@ -25,12 +25,12 @@ one-way isolation:
   `util/daemonclient`, and `agentproxy` (the `rc` row of `.go-arch-lint.yml`).
 - `rc` never imports `cli`, `shim`, `quota`, `router`, `quirks`, `translator`,
   or `adapter`.
-- **Only `cmd/ccmorph-core` may import `rc`.** Neither `cli` nor any lower tier
+- **Only `cmd/ccmorph` may import `rc`.** Neither `cli` nor any lower tier
   may depend on `rc`.
 - `addons/remote-control/ccmorph-rc` and `addons/remote-control/ccmorph-rc-hosts`
   are thin POSIX `#!/bin/sh` exec wrappers that preserve the existing `install.sh`
   and LaunchAgent paths. They follow file symlinks without dereferencing Homebrew
-  `opt/` ancestors, then exec `ccmorph-core rc` or `ccmorph-core rc-hosts`,
+  `opt/` ancestors, then exec `ccmorph --internal rc` or `ccmorph --internal rc-hosts`,
   respectively.
 
 ## Enforcement
@@ -47,10 +47,10 @@ one-way isolation:
 - All Remote Control runtime logic runs in Go (`rc/`). Removing the parallel
   Python implementation eliminates cross-language drift in profile parsing,
   liveness probing, edge route rules, and daemon lease acquisition.
-- Neither ccmorph-core nor the optional Remote Control add-on has a Python
+- Neither `bin/ccmorph` nor the optional Remote Control add-on has a Python
   runtime dependency, including when launched through the wrappers.
 - Uninstalling the add-on stops the LaunchAgent and removes the wrapper links;
   it leaves the compiled Go commands intact. Removing Remote Control from the
   codebase touches `addons/remote-control/`, `rc/`, the RC subcommand and argv0
-  dispatch entries in `cmd/ccmorph-core/main.go`, the edge proxy in
+  dispatch entries in `cmd/ccmorph/main.go`, the edge proxy in
   `agentproxy/edge*.go`, and the diagnostics in `cli/doctor_rc.go`.

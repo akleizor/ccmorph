@@ -68,8 +68,8 @@ func TestLaunchMainSIGINTSubprocess(t *testing.T) {
 	}
 	if os.Getenv("CCMORPH_BRIDGE_START_HELPER") == "1" {
 		for i, a := range os.Args {
-			if a == "--" && i+3 < len(os.Args) && os.Args[i+1] == "util" && os.Args[i+2] == "bridge-start" {
-				os.Exit(bridge.NewBridgeStartVerb(bridge.GatewayHooks{})(os.Args[i+3:], os.Stdin, os.Stdout, os.Stderr))
+			if a == "--" && i+4 < len(os.Args) && os.Args[i+1] == "--internal" && os.Args[i+2] == "util" && os.Args[i+3] == "bridge-start" {
+				os.Exit(bridge.NewBridgeStartVerb(bridge.GatewayHooks{})(os.Args[i+4:], os.Stdin, os.Stdout, os.Stderr))
 			}
 		}
 		os.Exit(2)
@@ -271,7 +271,7 @@ func TestLaunchMainSIGINTCancelsBlockedDaemonLease(t *testing.T) {
 					_, _ = w.Write([]byte(`{"data":[{"id":"m1"}]}`))
 				}
 			}))
-			profiles, libexec := filepath.Join(tc.state, "profiles"), t.TempDir()
+			profiles, libexec := filepath.Join(tc.state, "profiles"), filepath.Join(t.TempDir(), "libexec")
 			conf := "type=apikey\nbase_url=http://" + gwLn.Addr().String() + "\napi_key=sk-test\n"
 			mustWrite(t, filepath.Join(tc.state, "siggw.conf"), conf, 0o600)
 			mustWrite(t, filepath.Join(profiles, "siggw", ".claude.json"), `{"customApiKeyResponses":{"approved":["sk-test"],"rejected":[]}}`, 0o600)
@@ -301,7 +301,7 @@ func TestLaunchMainSIGINTCancelsBlockedDaemonLease(t *testing.T) {
 				}
 			}))
 			t.Cleanup(func() { close(release) })
-			mustWrite(t, filepath.Join(libexec, "ccmorph-core"), "#!/bin/sh\nexit 0\n", 0o755)
+			mustWrite(t, coreBin(libexec), "#!/bin/sh\nexit 0\n", 0o755)
 			runSignalCase(t, sigRun{
 				helper: "TestLaunchMainSIGINTSubprocess", phase: "/lease", wantSig: true, ready: inLease, forbidStderr: "Check the route:",
 				env: signalEnv(tc.state, profiles, libexec), setup: func(c *exec.Cmd) { vouchHome(t, c, tc.state) },
@@ -323,7 +323,7 @@ func TestSignalStopsUnrecordedProviderBridge(t *testing.T) {
 			mustWrite(t, driverBin, "#!/bin/sh\necho $$ > "+paths.ShellSingleQuote(pidFile)+"\nexec sleep 30\n", 0o755)
 			mustWrite(t, filepath.Join(state, "drivers", "sigprov.json"), `{"schema_version":1,"provider":"sigprov","name":"SigProv","binary":`+strconv.Quote(driverBin)+`,"uses_auth_dir":true,"start_args":["--tmp={{tmp}}"]}`, 0o600)
 			mustWrite(t, filepath.Join(state, "sigprov.conf"), "type=provider\nprovider=sigprov\n", 0o600)
-			mustWrite(t, filepath.Join(libexec, "ccmorph-core"), "#!/bin/sh\nexec env CCMORPH_SIGINT_HELPER=1 CCMORPH_BRIDGE_START_HELPER=1 "+paths.ShellSingleQuote(os.Args[0])+" -test.run=^TestLaunchMainSIGINTSubprocess$ -- \"$@\"\n", 0o755)
+			mustWrite(t, coreBin(libexec), "#!/bin/sh\nexec env CCMORPH_SIGINT_HELPER=1 CCMORPH_BRIDGE_START_HELPER=1 "+paths.ShellSingleQuote(os.Args[0])+" -test.run=^TestLaunchMainSIGINTSubprocess$ -- \"$@\"\n", 0o755)
 			runSignalCase(t, sigRun{
 				helper: "TestLaunchMainSIGINTSubprocess", phase: "bridge-start", wantSig: true,
 				env:      append(signalEnv(state, profiles, libexec, "CCMORPH_TEST_PROFILE=sigprov", "TMPDIR="+tmpRoot), tc.extra...),
@@ -344,11 +344,11 @@ func TestSignalStopsPrelaunchAndPrepareHooks(t *testing.T) {
 	} {
 		forEachSignalTarget(t, tc.name, func(t *testing.T, sig syscall.Signal, pgrp bool) {
 			state := t.TempDir()
-			profiles, libexec := filepath.Join(state, "profiles"), t.TempDir()
+			profiles, libexec := filepath.Join(state, "profiles"), filepath.Join(state, "libexec")
 			mustMkdirs(t, filepath.Join(profiles, tc.profile))
 			hookPIDFile, childPIDFile, claudePIDFile := filepath.Join(state, "hook.pid"), filepath.Join(state, "child.pid"), filepath.Join(state, "claude.pid")
 			hookCmd := "sleep 30 & echo $! > " + paths.ShellSingleQuote(childPIDFile) + "; echo $$ > " + paths.ShellSingleQuote(hookPIDFile) + "; wait"
-			mustWrite(t, filepath.Join(libexec, "ccmorph-core"), "#!/bin/sh\necho $$ > "+paths.ShellSingleQuote(claudePIDFile)+"\nexec sleep 30\n", 0o755)
+			mustWrite(t, coreBin(libexec), "#!/bin/sh\necho $$ > "+paths.ShellSingleQuote(claudePIDFile)+"\nexec sleep 30\n", 0o755)
 			env, phase := append(signalEnv(state, profiles, libexec, "CCMORPH_TEST_PROFILE="+tc.profile), tc.extra...), "prepare_cmd"
 			if tc.prelaunch {
 				phase = "prelaunch"

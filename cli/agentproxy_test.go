@@ -77,15 +77,21 @@ func gatewayHopFixture(t *testing.T) (*launcher, *agentHop, string) {
 	if err := os.WriteFile(conf, []byte("type=apikey\nbase_url=https://gw.test\napi_"+"key=k\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	bin := t.TempDir()
-	core := filepath.Join(bin, "ccmorph-core")
+	install := t.TempDir()
+	libexec, bin := filepath.Join(install, "libexec"), filepath.Join(install, "bin")
+	for _, d := range []string{libexec, bin} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	core := filepath.Join(bin, "ccmorph")
 	script := "#!/bin/sh\n" + fakeDaemonExec(t, state) +
-		"if [ \"$1\" = util ]; then export CCMORPH_TEST_HOLD_USERS=1; exec " + paths.ShellSingleQuote(coreCopy(t)) + " \"$@\"; fi\n" +
+		"if [ \"$1\" = --internal ] && [ \"$2\" = util ]; then export CCMORPH_TEST_HOLD_USERS=1; exec " + paths.ShellSingleQuote(coreCopy(t)) + " \"$@\"; fi\n" +
 		"trap 'kill $!; exit 0' TERM; echo PORT=$$; sleep 60 & wait\n"
 	if err := os.WriteFile(core, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	l := &launcher{dir: state, profileDirs: profiles, libexec: bin}
+	l := &launcher{dir: state, profileDirs: profiles, libexec: libexec}
 	h := &agentHop{}
 	t.Cleanup(h.stop)
 	return l, h, conf
@@ -422,8 +428,10 @@ func startHopTestDaemon(t *testing.T, ports map[string]int) (state, profiles, li
 	t.Setenv("HOME", home)
 	state = filepath.Join(home, ".config", "ccmorph")
 	profiles = filepath.Join(state, "profiles")
-	libexec = t.TempDir()
-	for _, d := range []string{state, profiles} {
+	install := t.TempDir()
+	libexec = filepath.Join(install, "libexec")
+	binDir := filepath.Join(install, "bin")
+	for _, d := range []string{state, profiles, libexec, binDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -443,8 +451,8 @@ func startHopTestDaemon(t *testing.T, ports map[string]int) (state, profiles, li
 	if err := os.WriteFile(filepath.Join(state, "native.conf"), []byte("type=token\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	coreScript := "#!/bin/sh\nif [ \"$1\" = util ] && [ \"$2\" = claude-session ]; then\n  if [ -n \"$HOP_ENV_DUMP\" ] && [ -r \"$7\" ]; then tr '\\0' '\\n' < \"$7\" > \"$HOP_ENV_DUMP\"; fi\n  sleep 0.1\nfi\nexit 0\n"
-	if err := os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte(coreScript), 0o755); err != nil {
+	coreScript := "#!/bin/sh\nif [ \"$1\" = --internal ] && [ \"$2\" = util ] && [ \"$3\" = claude-session ]; then\n  if [ -n \"$HOP_ENV_DUMP\" ] && [ -r \"$8\" ]; then tr '\\0' '\\n' < \"$8\" > \"$HOP_ENV_DUMP\"; fi\n  sleep 0.1\nfi\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(binDir, "ccmorph"), []byte(coreScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	srv := newDaemonServer(state, profiles, true, func(string, ...any) {})
@@ -594,8 +602,10 @@ func TestAgentHopStopCancelsInFlightOriginAcquire(t *testing.T) {
 	t.Setenv("HOME", home)
 	state := filepath.Join(home, ".config", "ccmorph")
 	profiles := filepath.Join(state, "profiles")
-	libexec := t.TempDir()
-	for _, d := range []string{state, profiles} {
+	install := t.TempDir()
+	libexec := filepath.Join(install, "libexec")
+	binDir := filepath.Join(install, "bin")
+	for _, d := range []string{state, profiles, libexec, binDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -603,7 +613,7 @@ func TestAgentHopStopCancelsInFlightOriginAcquire(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(state, "a.conf"), []byte("type=apikey\nbase_url=https://a.invalid\napi_key=sk-a\nmodel=m1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(binDir, "ccmorph"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 

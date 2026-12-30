@@ -783,7 +783,7 @@ func TestProtocolRCImportBoundary(t *testing.T) {
 func TestProtocolDispatchOnlyInCore(t *testing.T) {
 	root := ".."
 	rcRoot := filepath.Clean(filepath.Join(root, "rc"))
-	core := filepath.Join(root, "cmd", "ccmorph-core", "main.go")
+	core := filepath.Join(root, "cmd", "ccmorph", "main.go")
 	var offenders []string
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {

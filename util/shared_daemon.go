@@ -152,12 +152,12 @@ func routeHoldUsers(pid int) (users string, role holdRole, ok bool) {
 		!isLauncherComm(filepath.Base(argv[0])) {
 		return "", holdNone, false
 	}
-	if len(argv) < 4 || argv[1] != "util" || argv[2] != "route-hold" {
+	if len(argv) < 5 || argv[1] != "--internal" || argv[2] != "util" || argv[3] != "route-hold" {
 		return "", holdNone, false
 	}
-	role = routeHoldRole(argv[4:])
+	role = routeHoldRole(argv[5:])
 	if role != holdNone {
-		return argv[3], role, true
+		return argv[4], role, true
 	}
 	return "", holdNone, false
 }
@@ -187,7 +187,7 @@ func holdsRoute(pid int, users string) bool {
 // Routes hold until signaled; --exit-on-stdin-eof also exits when stdin closes.
 func RouteHold(args []string, in io.Reader, out, errw io.Writer) int {
 	if len(args) == 0 || routeHoldRole(args[1:]) == holdNone {
-		fmt.Fprintln(errw, "usage: ccmorph-core util route-hold <users-file> ["+routeHoldExitStdin+" ["+routeHoldSubagent+"]]")
+		fmt.Fprintln(errw, "usage: ccmorph --internal util route-hold <users-file> ["+routeHoldExitStdin+" ["+routeHoldSubagent+"]]")
 		return 2
 	}
 	watch := len(args) > 1

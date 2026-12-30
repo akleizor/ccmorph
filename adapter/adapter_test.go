@@ -53,8 +53,8 @@ const testStateRootEnv = "CCMORPH_TEST_STATE_ROOT"
 // with `translator -bridge ...`. Dispatch that child straight to translator.Main
 // so it never recurses into the test suite.
 func TestMain(m *testing.M) {
-	if len(os.Args) > 2 && os.Args[1] == "translator" {
-		os.Exit(translator.Main(os.Args[2:], func(int) error { return nil }))
+	if len(os.Args) > 3 && os.Args[1] == "--internal" && os.Args[2] == "translator" {
+		os.Exit(translator.Main(os.Args[3:], func(int) error { return nil }))
 	}
 	if gorace := os.Getenv("GORACE"); !strings.Contains(gorace, "atexit_sleep_ms") {
 		if gorace != "" {
@@ -1721,7 +1721,7 @@ func TestTetherWatchesEveryChildOfOneAdapter(t *testing.T) { // test_sigkilled_a
 	}
 	if got := strings.Split(strings.TrimSpace(read("argv")), "\n"); len(got) != 1 {
 		t.Fatalf("one tether per adapter: started %d: %q", len(got), read("argv"))
-	} else if want := fmt.Sprintf("tether %d %s", os.Getpid(), state); got[0] != want {
+	} else if want := fmt.Sprintf("--internal tether %d %s", os.Getpid(), state); got[0] != want {
 		t.Fatalf("tether argv %q, want %q", got[0], want)
 	}
 	var want []string

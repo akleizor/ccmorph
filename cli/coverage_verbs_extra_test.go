@@ -366,7 +366,7 @@ func TestPackageInstructions(t *testing.T) {
 	}{
 		{"brew update", "update", "brew upgrade ccmorph", false},
 		{"brew uninstall", "uninstall", "brew uninstall ccmorph", false},
-		{"source update", "update", "git -C %s pull && make -C %s shim", true},
+		{"source update", "update", "git -C %s pull && make -C %s build", true},
 		{"source uninstall", "uninstall", "Remove %s/bin from PATH", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

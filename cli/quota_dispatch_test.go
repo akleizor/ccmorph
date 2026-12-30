@@ -14,12 +14,16 @@ func TestQuotaDispatchSameExecutable(t *testing.T) {
 	// run the test suite and cannot masquerade as a successful direct call.
 	t.Setenv("CCMORPH_TEST_QUOTA_NO_EXEC", "1")
 	l := testLauncher(t)
-	l.libexec = t.TempDir()
+	root := t.TempDir()
+	l.libexec = filepath.Join(root, "libexec")
+	if err := os.MkdirAll(filepath.Join(root, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(exe, filepath.Join(l.libexec, "ccmorph-core")); err != nil {
+	if err := os.Symlink(exe, coreBin(l.libexec)); err != nil {
 		t.Fatal(err)
 	}
 	stdout, stderr, rc := capturePrepareOutput(t, func() int {
@@ -33,7 +37,11 @@ func TestQuotaDispatchSameExecutable(t *testing.T) {
 func TestQuotaDispatchExternalExecutable(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	l := testLauncher(t)
-	l.libexec = t.TempDir()
+	root := t.TempDir()
+	l.libexec = filepath.Join(root, "libexec")
+	if err := os.MkdirAll(filepath.Join(root, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	security := t.TempDir()
 	t.Setenv("PATH", security)
 	t.Setenv("LOOKUP_LOG_DIR", security)
@@ -54,7 +62,7 @@ esac
 		t.Fatal(err)
 	}
 	var wantOut, wantErr strings.Builder
-	wantOut.WriteString("argv:quota\nargv:--json\n")
+	wantOut.WriteString("argv:--internal\nargv:quota\nargv:--json\n")
 	var accounts []string
 	for i := range 5 {
 		bad, ok := fmt.Sprintf("bad_%d", i), fmt.Sprintf("ok_%d", i)
@@ -71,7 +79,7 @@ esac
 	}
 	wantErr.WriteString("stub stderr\n")
 	stub := "#!/bin/sh\nprintf 'argv:%s\\n' \"$@\"\nwhile IFS= read -r row; do printf 'stdin:%s\\n' \"$row\"; done\nprintf 'stub stderr\\n' >&2\nexit 7\n"
-	if err := os.WriteFile(filepath.Join(l.libexec, "ccmorph-core"), []byte(stub), 0o700); err != nil {
+	if err := os.WriteFile(coreBin(l.libexec), []byte(stub), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	stdout, stderr, rc := capturePrepareOutput(t, func() int {

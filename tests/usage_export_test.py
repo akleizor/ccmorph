@@ -707,11 +707,11 @@ def test_the_exported_timestamp_is_utc_with_milliseconds_and_z(tmp_path):
 
 
 def test_the_exporter_is_a_shim_over_the_core_not_a_program():
-    """The export is `ccmorph-core usage-export`, one implementation of the receipt
-    count shared with quota; share/usage-export only finds the core and execs it."""
+    """The export is `ccmorph --internal usage-export`, one implementation of the receipt
+    count shared with quota; share/usage-export only finds the binary and execs it."""
     text = EXPORTER.read_text()
     assert text.startswith("#!/bin/sh\n")
-    assert 'exec "$core" usage-export "$@"' in text
+    assert 'exec "$core" --internal usage-export "$@"' in text
     assert os.access(EXPORTER, os.X_OK)
     assert len(text.splitlines()) < 40, "the shim grew into a program"
 
@@ -841,8 +841,8 @@ def test_a_source_behind_an_unsearchable_parent_refuses_naming_the_folder_issue_
         script.parent.mkdir()
         shutil.copyfile(EXPORTER, script)
         script.chmod(0o755)
-        (root / "libexec").mkdir()
-        (root / "libexec" / "ccmorph-core").symlink_to(EXPORTER.parent.parent / "libexec" / "ccmorph-core")
+        (root / "bin").mkdir()
+        (root / "bin" / "ccmorph").symlink_to(EXPORTER.parent.parent / "bin" / "ccmorph")
         who = {}
         if os.geteuid() == 0:
             root.chmod(0o755)  # let an unprivileged reader reach its own paths

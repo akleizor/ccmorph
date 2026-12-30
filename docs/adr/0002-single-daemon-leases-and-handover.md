@@ -21,7 +21,7 @@ deduplicate and reap gateway processes. That design had three structural flaws:
 
 ## Decision
 
-A single per-state-dir daemon (`ccmorph-core daemon`, implemented in `cli/gatewayd`,
+A single per-state-dir daemon (`ccmorph --internal daemon`, implemented in `cli/gatewayd`,
 or supervised via `ccmorph serve`) owns every active gateway adapter pool, exposed
 over a Unix domain socket (`<state-dir>/run/daemon.sock`) with mode `0600`.
 Production code carries no script-file or test-double bypass; black-box test
@@ -90,9 +90,9 @@ suites exercise the real `daemon.sock` protocol via `tests/fake_daemon.py`.
 
 ## Enforcement
 
-- `cmd/ccmorph-core/runtime_guards_test.go` — `TestHTTPServersSetReadHeaderTimeout`
+- `cmd/ccmorph/runtime_guards_test.go` — `TestHTTPServersSetReadHeaderTimeout`
   and `TestNoLibraryOsExit` enforce header timeouts and keep process exits out of libraries.
-- `cmd/ccmorph-core/arch_guards_test.go` — `TestHTTPServersHandleServeErrors`
+- `cmd/ccmorph/arch_guards_test.go` — `TestHTTPServersHandleServeErrors`
   and `TestHTTPServersUseBoundedShutdown` enforce serve-error handling and bounded shutdown.
 - `tests/daemon_conformance_test.py` black-box checks the `daemon.sock`
   protocol: the `/health` contract, NDJSON `/lease` and `/sessions` release,

@@ -13,7 +13,7 @@ import (
 const ArchiveCopySuffix = "\x00archive"
 
 // SameNamedRows is the store's one merge rule, shared by all three readers —
-// quota's tallies, libexec/ccmorph-core's report, and share/usage-export.
+// quota's tallies, bin/ccmorph's report, and share/usage-export.
 // Two rows that share a file name are one turn, and the newer one wins, only
 // when their identity agrees: a non-empty response_id both hold, a turn_id
 // that must match whenever it is there, and an empty turn only when both

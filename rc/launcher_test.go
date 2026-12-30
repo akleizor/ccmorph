@@ -278,7 +278,7 @@ func TestNativeProxyValidatesBinaryBeforeWritingKey(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := launcherTestSession(t)
-			s.rt.CorePath = filepath.Join(t.TempDir(), "ccmorph-core")
+			s.rt.CorePath = filepath.Join(t.TempDir(), "ccmorph")
 			tc.setup(t, s.rt.CorePath)
 			// Creating and unlinking a temporary entry also changes the directory mtime.
 			past := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -369,6 +369,9 @@ func TestNativeRCChild(t *testing.T) {
 		return
 	}
 	args := os.Args[i+1:]
+	if len(args) > 0 && args[0] == "--internal" {
+		args = args[1:]
+	}
 	switch args[0] {
 	case "edge-proxy":
 		os.Exit(agentproxy.EdgeMain(args[1:], "", os.Stdout, os.Stderr))
@@ -382,8 +385,8 @@ func TestNativeRCChild(t *testing.T) {
 			switch args[0] {
 			case "_env":
 				return CoreResult{Stdout: "CLAUDE_CONFIG_DIR=" + os.Getenv("CCMORPH_NATIVE_TEST_ACCOUNT") + "\n"}, nil
-			case "cli":
-				if slices.Equal(args, []string{"cli", "_plugin_dirs"}) {
+			case "--internal":
+				if slices.Equal(args, []string{"--internal", "cli", "_plugin_dirs"}) {
 					return CoreResult{Stdout: "/test/plugins\n"}, nil
 				}
 			}

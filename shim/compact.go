@@ -19,7 +19,7 @@ import (
 )
 
 // CompactBudget bounds a compaction a hot path takes (INTENT 8, #654). The zero
-// value is unbounded: `ccmorph-core usage-compact` drains whatever is there.
+// value is unbounded: `ccmorph --internal usage-compact` drains whatever is there.
 type CompactBudget struct {
 	// Deadline is checked before each day, before a day's publication and
 	// before each removal; once it has passed, the walk stops and a later pass
@@ -229,10 +229,10 @@ func CompactFailures(err error) []error {
 	return []error{err}
 }
 
-// UsageCompactMain is ccmorph-core usage-compact.
+// UsageCompactMain is ccmorph --internal usage-compact.
 func UsageCompactMain(args []string, stdout, stderr io.Writer) int {
 	if len(args) != 0 {
-		fmt.Fprintln(stderr, "usage: ccmorph-core usage-compact")
+		fmt.Fprintln(stderr, "usage: ccmorph --internal usage-compact")
 		return 2
 	}
 	base := usageBase()

@@ -6,13 +6,13 @@ Status: accepted (2026-12-29; documents shipped design)
 
 `provider` profiles bridge Claude Code's Anthropic Messages API onto external
 harnesses or OAuth runtimes (such as `cliproxyapi` or the Antigravity CLI).
-Linking vendor-specific adapters directly into `ccmorph-core` would:
+Linking vendor-specific adapters directly into `bin/ccmorph` would:
 
-1. Couple the generic core binary to third-party CLIs, OAuth flows, and rapidly
+1. Couple the generic binary to third-party CLIs, OAuth flows, and rapidly
    changing wire quirks.
-2. Require rebuilding and re-releasing `ccmorph-core` for every new harness or
+2. Require rebuilding and re-releasing `bin/ccmorph` for every new harness or
    vendor protocol change.
-3. Expand the core binary's attack surface and dependency graph.
+3. Expand the binary's attack surface and dependency graph.
 
 ## Decision
 
@@ -31,12 +31,12 @@ via JSON manifests (schema version 1, specified in
   `/v1/models`, and `/v1/messages`.
 - Reusable ACP-to-Messages translation lives in `acpbridge/`, while
   Antigravity-specific wiring stays isolated in `agyadapter/` and
-  `cmd/ccmorph-driver-agy`. `ccmorph-core` never imports `acpbridge` or
+  `cmd/ccmorph-driver-agy`. `cmd/ccmorph` never imports `acpbridge` or
   `agyadapter`.
 
 ## Enforcement
 
-- `.go-arch-lint.yml` enforces that `cmd/ccmorph-core`, `cli`, `shim`, and
+- `.go-arch-lint.yml` enforces that `cmd/ccmorph`, `cli`, `shim`, and
   gateway packages cannot import `acpbridge` or `agyadapter`.
 - `docs/BRIDGE_CONTRACT.md` defines schema version 1, validated by bridge driver
   unit tests and `cmd/ccmorph-driver-agy/main_test.go`.

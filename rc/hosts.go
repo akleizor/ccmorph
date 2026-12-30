@@ -105,7 +105,11 @@ func (m *managedRC) spawn(core string, now time.Time) error {
 		return err
 	}
 	defer f.Close()
-	cmd := exec.Command(core, m.args...)
+	args := m.args
+	if len(args) > 0 && args[0] == "rc" {
+		args = append([]string{"--internal"}, args...)
+	}
+	cmd := exec.Command(core, args...)
 	cmd.Dir, cmd.Stdout, cmd.Stderr = m.folder, f, f
 	if err := cmd.Start(); err != nil {
 		return err
@@ -122,11 +126,11 @@ func IsOurEdge(argv []string, route string) bool {
 		return false
 	}
 	switch filepath.Base(argv[0]) {
-	case "ccmorph-core":
-		if argv[1] != "rc" {
+	case "ccmorph":
+		if len(argv) < 3 || argv[1] != "--internal" || argv[2] != "rc" {
 			return false
 		}
-		argv = argv[1:]
+		argv = argv[2:]
 	case "ccmorph-rc":
 	default:
 		return false

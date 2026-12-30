@@ -1,1 +1,1 @@
-# Holds the compiled Go binaries (make shim / make dist); they are not tracked.
+# Holds the compiled Go helper binaries (make build / make test-harness / make dist); they are not tracked.

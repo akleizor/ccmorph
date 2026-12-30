@@ -89,7 +89,7 @@ func AdapterFiles(root, name string) []string {
 }
 
 func startAdapterCmd(core, profile, bare string, lifetime []string, detach bool, ready, logf *os.File, tb *budget.TicketBudget) (*exec.Cmd, error) {
-	argv := []string{"adapter", profile, "--auto"}
+	argv := []string{"--internal", "adapter", profile, "--auto"}
 	if bare != "" {
 		argv = append(argv, "--model", bare)
 	}
@@ -253,7 +253,7 @@ func execIndex(args []string) int {
 
 // runningAdapter is "<pid>\t<holder>:<name>,..." for the profile's running adapter,
 // "" when there is none, and __UNKNOWN__ when the process table cannot be read.
-// The holders are the spawned children worth checking (`ccmorph-core translator`,
+// The holders are the spawned children worth checking (`ccmorph --internal translator`,
 // any other child) and, when no other child exists, the adapter process itself
 // as "shim": the shim is served in-process, so its listener is the adapter's own.
 func runningAdapter(profile string) string {
@@ -302,7 +302,7 @@ func adapterChildren(t map[int]psRow, pid int, readArgv func(int) ([]string, boo
 		if ci := execIndex(argv); ci >= 0 {
 			base := filepath.Base(argv[ci])
 			if util.IsLauncherComm(base) {
-				if ci+1 < len(argv) && argv[ci+1] == "translator" {
+				if ci+2 < len(argv) && argv[ci+1] == "--internal" && argv[ci+2] == "translator" {
 					children = append(children, fmt.Sprintf("%d:translator", cpid))
 				}
 				continue

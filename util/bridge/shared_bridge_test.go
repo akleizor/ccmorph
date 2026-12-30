@@ -155,7 +155,7 @@ func TestOwnsReadsTheAgyBridgesTmpOperand(t *testing.T) {
 	tmp := filepath.Join(t.TempDir(), "ccmorph-bridge-2")
 	orig := argvOfPID
 	argvOfPID = func(int) ([]string, bool) {
-		return []string{"/x/ccmorph-core", "agy-serve", "--port", "4101", "--tmp", tmp, "--agy", "/y/agy"}, true
+		return []string{"/x/ccmorph", "agy-serve", "--port", "4101", "--tmp", tmp, "--agy", "/y/agy"}, true
 	}
 	t.Cleanup(func() { argvOfPID = orig })
 	if yours, known := owns("", 4242, tmp); !known || !yours {
@@ -1074,7 +1074,7 @@ func TestAcquireBridgeReplacesStaleAgyServe(t *testing.T) {
 		selfCoreID = func(string) string { return idV2 }
 		probeAgyCore = func(string) (string, bool) { return idV2, true }
 		argvOfPID = func(pid int) ([]string, bool) {
-			return []string{"/opt/homebrew/Cellar/ccmorph/0.6.21/libexec/ccmorph-core", "agy-serve", "--tmp", filepath.Join(root, "tmp-1")}, true
+			return []string{"/opt/homebrew/Cellar/ccmorph/0.6.21/libexec/bin/ccmorph", "agy-serve", "--tmp", filepath.Join(root, "tmp-1")}, true
 		}
 
 		starts := 0
@@ -1107,7 +1107,7 @@ func TestAcquireBridgeReplacesStaleAgyServe(t *testing.T) {
 		selfCoreID = func(string) string { return idV2 } // older resident caller
 		probeAgyCore = func(string) (string, bool) { return idV3, true }
 		argvOfPID = func(pid int) ([]string, bool) {
-			return []string{"ccmorph-core", "agy-serve", "--tmp", filepath.Join(root, "tmp-v3")}, true
+			return []string{"ccmorph", "agy-serve", "--tmp", filepath.Join(root, "tmp-v3")}, true
 		}
 
 		files := BridgeFiles(root, "agy")
@@ -1150,7 +1150,7 @@ func TestAcquireBridgeReplacesStaleAgyServe(t *testing.T) {
 		probeAgyCore = func(string) (string, bool) { return idV3, true }
 		argvOfPID = func(pid int) ([]string, bool) {
 			if pid == oldCmd.Process.Pid {
-				return []string{"/opt/homebrew/Cellar/ccmorph/0.6.28/libexec/ccmorph-core", "agy-serve", "--tmp", oldTmp}, true
+				return []string{"/opt/homebrew/Cellar/ccmorph/0.6.28/libexec/bin/ccmorph", "agy-serve", "--tmp", oldTmp}, true
 			}
 			return origArgv(pid)
 		}
@@ -1194,7 +1194,7 @@ func TestAcquireBridgeReplacesStaleAgyServe(t *testing.T) {
 		probeAgyCore = func(string) (string, bool) { return "", false } // transient error / timeout
 		argvOfPID = func(pid int) ([]string, bool) {
 			if pid == oldCmd.Process.Pid {
-				return []string{"/opt/homebrew/Cellar/ccmorph/0.6.22/libexec/ccmorph-core", "agy-serve", "--tmp", oldTmp}, true
+				return []string{"/opt/homebrew/Cellar/ccmorph/0.6.22/libexec/bin/ccmorph", "agy-serve", "--tmp", oldTmp}, true
 			}
 			return origArgv(pid)
 		}
@@ -1244,7 +1244,7 @@ func TestAcquireBridgeReplacesStaleAgyServe(t *testing.T) {
 		}
 		argvOfPID = func(pid int) ([]string, bool) {
 			if pid == oldCmd.Process.Pid {
-				return []string{"/opt/homebrew/Cellar/ccmorph/0.5.58/libexec/ccmorph-core", "agy-serve", "--tmp", oldTmp}, true
+				return []string{"/opt/homebrew/Cellar/ccmorph/0.5.58/libexec/bin/ccmorph", "agy-serve", "--tmp", oldTmp}, true
 			}
 			return origArgv(pid)
 		}
@@ -1311,9 +1311,9 @@ func TestAcquireBridgeReplacesStaleAgyServe(t *testing.T) {
 		}
 		argvOfPID = func(pid int) ([]string, bool) {
 			if pid == oldCmd.Process.Pid {
-				return []string{"/opt/homebrew/Cellar/ccmorph/0.6.20/libexec/ccmorph-core", "agy-serve", "--tmp", oldTmp}, true
+				return []string{"/opt/homebrew/Cellar/ccmorph/0.6.20/libexec/bin/ccmorph", "agy-serve", "--tmp", oldTmp}, true
 			}
-			return []string{"/opt/homebrew/Cellar/ccmorph/0.6.21/libexec/ccmorph-core", "agy-serve", "--tmp", filepath.Join(root, "ccmorph-bridge-new")}, true
+			return []string{"/opt/homebrew/Cellar/ccmorph/0.6.21/libexec/bin/ccmorph", "agy-serve", "--tmp", filepath.Join(root, "ccmorph-bridge-new")}, true
 		}
 
 		// Simulate an older session still holding .agy.bridge.users.
@@ -1416,9 +1416,9 @@ func TestAcquireBridgeReplacesStaleAgyServe(t *testing.T) {
 		argvOfPID = func(pid int) ([]string, bool) {
 			switch pid {
 			case oldCmd.Process.Pid:
-				return []string{"ccmorph-core", "agy-serve", "--tmp", oldTmp}, true
+				return []string{"ccmorph", "agy-serve", "--tmp", oldTmp}, true
 			case newCmd.Process.Pid:
-				return []string{"ccmorph-core", "agy-serve", "--tmp", newTmp}, true
+				return []string{"ccmorph", "agy-serve", "--tmp", newTmp}, true
 			default:
 				return origArgv(pid)
 			}
@@ -1475,7 +1475,7 @@ func TestAcquireBridgeReplacesStaleAgyServe(t *testing.T) {
 		selfCoreID = func(string) string { return idV2 }
 		// Live bridge reports newer idV3, but its Cellar binary path was deleted.
 		probeAgyCore = func(string) (string, bool) { return idV3, true }
-		deletedBin := filepath.Join(root, "ccmorph-core")
+		deletedBin := filepath.Join(root, "ccmorph")
 		argvOfPID = func(pid int) ([]string, bool) {
 			if pid == oldCmd.Process.Pid {
 				return []string{deletedBin, "agy-serve", "--tmp", oldTmp}, true

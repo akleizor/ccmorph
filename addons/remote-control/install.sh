@@ -69,7 +69,7 @@ CONF
 
 mkdir -p "${PLIST:h}" "${LOG:h}"
 # A stably signed launcher, when installed, owns the supervisor's macOS privacy grants:
-# without it, upgrades to an ad-hoc-signed ccmorph-core would make every bridge
+# without it, upgrades to an ad-hoc-signed ccmorph binary would make every bridge
 # session ask for removable volumes, Accessibility and the LAN again.
 xml_escape() {
   local v=$1

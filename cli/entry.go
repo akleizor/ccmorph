@@ -47,10 +47,9 @@ func extractHomeFlag(args []string, errw io.Writer) ([]string, bool) {
 	return args, true
 }
 
-// Entry is the `ccmorph` command: the core run under that name (bin/ccmorph is
-// a link to it). It finds the install's lib/ directory, applies the host's
-// local.sh, and runs the verb. No shell sits between the person and the core,
-// so the install needs no zsh at run time.
+// Entry is the `ccmorph` command (bin/ccmorph). It finds the install's lib/
+// directory, applies the host's local.sh, and runs the verb. No shell sits
+// between the person and the binary, so the install needs no zsh at run time.
 func Entry(args []string, errw io.Writer) (rc int) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -124,8 +123,8 @@ func readOnlyRequest(args []string) bool {
 // entryLibDir is the install's lib/ directory, <root>/lib: an explicit
 // CCMORPH_LIB_DIR is authoritative and fails when it is not one, rather than
 // quietly running another install; otherwise it is the lib/ beside the
-// libexec/ holding this binary. An install is recognized by its libexec/
-// (ccmorph-core itself), the one directory every install and checkout has.
+// bin/ or libexec/ holding this binary. An install is recognized by its
+// libexec/ directory, the one directory every install and checkout has.
 func entryLibDir(errw io.Writer) (string, bool) {
 	lib := paths.LibDirOverride()
 	explicit := lib != ""

@@ -1,4 +1,4 @@
-// Package cli is the `ccmorph` command in the core. `ccmorph-core launch` is the
+// Package cli is the `ccmorph` command. `ccmorph --internal launch` is the
 // run loop. It resolves the profile and model, starts
 // the provider bridge or adapter, projects settings, runs Claude Code as a child
 // with TERM/HUP forwarded, and relaunches on a hop's relay request. Each step it
@@ -368,8 +368,8 @@ func newLauncherFromEnv() *launchController {
 }
 
 // libexecForExecutable maps a resolved binary path to the install's libexec/
-// directory. When bin/ccmorph is hard-linked to libexec/ccmorph-core, exe sits
-// in <root>/bin; otherwise it sits directly in <root>/libexec.
+// directory. Normally bin/ccmorph sits in <root>/bin; the test harness binary
+// sits directly in <root>/libexec.
 func libexecForExecutable(exe string) string {
 	dir := filepath.Dir(exe)
 	if filepath.Base(dir) == "bin" {
@@ -386,10 +386,10 @@ func (l *runtimeEnv) handoff() []string {
 }
 
 // defaultPaths fills what no caller handed over, so
-// the core also runs on its own: state from the one profile-root ladder
+// the binary also runs on its own: state from the one profile-root ladder
 // (paths.ProfileRoot, which carries the account-home fallback and the HOME
-// re-export #138 put there), code beside this executable (libexec/ccmorph-core,
-// with lib/ next to libexec/).
+// re-export #138 put there), code beside this executable (bin/ccmorph,
+// with lib/ and libexec/ next to bin/).
 func (l *runtimeEnv) defaultPaths() {
 	home := paths.Home() // $HOME, else the account's own, re-exported for every later reader
 	if l.dir == "" {

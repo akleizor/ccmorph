@@ -68,12 +68,12 @@ From source:
 ```sh
 git clone https://github.com/akleizor/ccmorph
 cd ccmorph
-make shim
+make build
 ./bin/ccmorph doctor
 ```
 
 Add the checkout's `bin` directory to `PATH` to use `ccmorph` by name. To update,
-run `git pull` and `make shim` from the checkout root. To stop using the checkout,
+run `git pull` and `make build` from the checkout root. To stop using the checkout,
 remove its `bin` directory from `PATH` if you added it. Homebrew removal and the
 source workflow leave profiles, credentials and shared Claude Code history in place.
 

@@ -174,9 +174,9 @@ func TestPluginDirsQueriesCoreWithEnv(t *testing.T) {
 	var gotArgs []string
 	var gotEnv []string
 	s := &EnvSession{
-		CorePath: "/opt/ccmorph/libexec/ccmorph-core",
+		CorePath: "/opt/ccmorph/bin/ccmorph",
 		Runner: func(_ context.Context, corePath, argv0 string, args []string, env []string) (CoreResult, error) {
-			if corePath != "/opt/ccmorph/libexec/ccmorph-core" || argv0 != corePath {
+			if corePath != "/opt/ccmorph/bin/ccmorph" || argv0 != corePath {
 				t.Fatalf("unexpected core invocation: path=%q argv0=%q", corePath, argv0)
 			}
 			gotArgs = args
@@ -192,7 +192,7 @@ func TestPluginDirsQueriesCoreWithEnv(t *testing.T) {
 	if dirs != "/opt/ccmorph/plugins/a:/opt/ccmorph/plugins/b" {
 		t.Fatalf("dirs = %q", dirs)
 	}
-	if !slices.Equal(gotArgs, []string{"cli", "_plugin_dirs"}) {
+	if !slices.Equal(gotArgs, []string{"--internal", "cli", "_plugin_dirs"}) {
 		t.Fatalf("args = %v", gotArgs)
 	}
 	if !slices.Contains(gotEnv, "CCMORPH_LIB_DIR=/opt/ccmorph/lib") {

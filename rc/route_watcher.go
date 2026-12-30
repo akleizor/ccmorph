@@ -27,7 +27,7 @@ const (
 	// or a different process reuses its PID, the watcher execs _route_stop.
 	// An unavailable token leaves the owner's identity unknown, not changed.
 	routeWatcherIdentityScript = `while kill -0 "$3" 2>/dev/null; do
-  if cur=$("$1" util rc-proc-started "$3" 2>/dev/null) && [ -n "$cur" ] && [ "$cur" != "$5" ]; then
+  if cur=$("$1" --internal util rc-proc-started "$3" 2>/dev/null) && [ -n "$cur" ] && [ "$cur" != "$5" ]; then
     break
   fi
   sleep "$4"

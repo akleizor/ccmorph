@@ -1,7 +1,7 @@
 """The core runs on no interpreter (#36 step 4).
 
 Everything but the Remote Control launcher (addons/remote-control)
-is zsh and the compiled `ccmorph-core`. This pins that: no core file names python3,
+is zsh and the compiled `ccmorph` binary. This pins that: no core file names python3,
 and nothing in the core path runs the Python helper files that step 5 deletes.
 """
 import os
@@ -14,9 +14,10 @@ PYTHON_HELPERS = re.compile(r"LIBEXEC_DIR/(model-window|settings-compose|ccmorph
 
 
 def test_the_core_files_exist():
-    # The command is ccmorph-core itself (bin/ccmorph links to it); the shell
-    # files left are the zsh test harness.
-    assert os.readlink(ROOT / "bin/ccmorph") == "../libexec/ccmorph-core"
+    # The command is the compiled bin/ccmorph binary (built from cmd/ccmorph);
+    # the shell files left are the zsh test harness.
+    assert (ROOT / "cmd/ccmorph/main.go").is_file()
+    assert not (ROOT / "bin/ccmorph").is_symlink()
     assert {f.relative_to(ROOT).as_posix() for f in CORE_FILES} >= {
         "tests/harness/ccmorph.sh", "tests/harness/ccmorph-launch.zsh"}
 
@@ -31,4 +32,4 @@ def test_no_core_file_runs_a_python_helper():
     hits = [f"{f.relative_to(ROOT)}:{n}" for f in CORE_FILES
             for n, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1)
             if PYTHON_HELPERS.search(line) and not line.lstrip().startswith("#")]
-    assert not hits, f"the core runs a Python helper; use `ccmorph-core <verb>`: {hits}"
+    assert not hits, f"the core runs a Python helper; use `ccmorph --internal <verb>`: {hits}"

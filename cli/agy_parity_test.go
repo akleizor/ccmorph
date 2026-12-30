@@ -92,7 +92,7 @@ func TestAgyDoctorReportsAgyBridge(t *testing.T) {
 
 func TestAgyAddProvidersAndLogin(t *testing.T) {
 	binDir := t.TempDir()
-	// Go-only CI runs from a source checkout without make shim.
+	// Go-only CI runs from a source checkout without make build.
 	if _, err := os.Stat("../libexec/ccmorph-driver-agy"); os.IsNotExist(err) {
 		cmd := exec.Command("go", "build", "-o", filepath.Join(binDir, "ccmorph-driver-agy"), "../cmd/ccmorph-driver-agy")
 		if out, err := cmd.CombinedOutput(); err != nil {

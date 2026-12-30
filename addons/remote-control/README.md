@@ -8,15 +8,15 @@ account, and every model call is served by the route profile.
 
 This optional add-on provides command wrappers and a LaunchAgent installer.
 Deleting this directory removes those files; the Go `rc` and `rc-hosts`
-subcommands remain compiled into `ccmorph-core` (see [Boundary](#boundary)).
+subcommands remain compiled into `bin/ccmorph` (see [Boundary](#boundary)).
 
 ## Requirements
 
 - macOS: the supervisor is a launchd LaunchAgent (`com.ccmorph.rc-hosts`).
 - The `claude` CLI. Only `addons/remote-control/install.sh` requires `zsh`;
   ccmorph and the Remote Control runtime do not.
-- The launcher and supervisor are the compiled `ccmorph-core` (`rc`, `rc-hosts`).
-  The proxy is ccmorph's own (`ccmorph-core edge-proxy`); there is nothing else to
+- The launcher and supervisor are the compiled `ccmorph` binary (`--internal rc`, `--internal rc-hosts`).
+  The proxy is ccmorph's own (`ccmorph --internal edge-proxy`); there is nothing else to
   install.
 - Two ccmorph profiles: a Claude account profile (the account the phone
   signs in with) and an endpoint profile (the route that serves inference).
@@ -40,7 +40,7 @@ into a temporary directory it deletes afterwards, so switch to Homebrew or a clo
 
   ```sh
   git clone https://github.com/akleizor/ccmorph && cd ccmorph
-  make shim                          # build libexec/ccmorph-core (needs Go)
+  make build                         # build bin/ccmorph (needs Go)
   ./install.sh                       # ccmorph itself, from this clone
   addons/remote-control/install.sh   # the add-on: commands on PATH + supervisor LaunchAgent
   ```
@@ -48,7 +48,7 @@ into a temporary directory it deletes afterwards, so switch to Homebrew or a clo
 Run the same `install.sh --uninstall` to stop the supervisor and remove what the
 installer added. The commands are symlinked into `~/.local/bin` and run from their
 install tree (the stable Homebrew `opt` path survives `brew upgrade`; a clone must
-stay on disk, updated via `git pull` and `make shim`).
+stay on disk, updated via `git pull` and `make build`).
 
 ## First use
 
@@ -183,8 +183,8 @@ The proxy takes a handoff within a second, not on the next request for that prof
 and only the proxy of the edge it names takes it: `--switch` waits until that proxy
 says it holds it, and removes the handoff and leaves the word as it was when it does
 not. What the proxy does with each request, the key and the endpoints are
-compiled into `ccmorph-core` (`agentproxy/edge*.go`), so a change to them, or to the
-launcher, needs the edge restarted after `make shim`. Restarting the edge alone (its fixed port and CA stay) does not stop
+compiled into `bin/ccmorph` (`agentproxy/edge*.go`), so a change to them, or to the
+launcher, needs the edge restarted after `make build`. Restarting the edge alone (its fixed port and CA stay) does not stop
 a session's process; restarting `ccmorph-rc-hosts` stops every host and its sessions.
 
 `ccmorph-rc-hosts` pins the route profile's tiers (each alias its profile maps outside
@@ -199,10 +199,10 @@ and start so a record a killed supervisor left behind is never believed; `ccmorp
 ## How it works
 
 Remote Control is offered only to a claude.ai-authenticated process talking to
-api.anthropic.com, so that stays true. A loopback proxy (`ccmorph-core edge-proxy`), trusted by this process
+api.anthropic.com, so that stays true. A loopback proxy (`ccmorph --internal edge-proxy`), trusted by this process
 tree only, moves `api.anthropic.com/v1/messages` to the route profile. When the
 route needs an adapter, the Go launcher prewarms a lease from the single
-`ccmorph-core` daemon via `util/daemonclient`; the edge proxy holds its own lease
+`ccmorph` daemon via `util/daemonclient`; the edge proxy holds its own lease
 while it runs. Bridge, OAuth and telemetry traffic
 reach Anthropic untouched; other hosts are not intercepted at all.
 
@@ -229,7 +229,7 @@ the Mac is never touched.
 
 ## Boundary
 
-The wrappers exec `ccmorph-core rc` and `ccmorph-core rc-hosts`. The Go
+The wrappers exec `ccmorph --internal rc` and `ccmorph --internal rc-hosts`. The Go
 launcher uses `ccmorph _route_env`/`_route_stop` for the route and its provider
 bridge, `ccmorph _env` for the account, and `ccmorph _backend_env` to identify
 variables it must not inherit. It uses the daemon lease path above for

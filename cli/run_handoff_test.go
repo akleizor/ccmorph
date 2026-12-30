@@ -20,8 +20,12 @@ func TestRunVerbInProcessKeepsPrivateHandoffOutOfEnvironment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	libexec := t.TempDir()
-	if err := os.Symlink(exe, filepath.Join(libexec, "ccmorph-core")); err != nil {
+	root := t.TempDir()
+	libexec := filepath.Join(root, "libexec")
+	if err := os.MkdirAll(filepath.Join(root, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(exe, coreBin(libexec)); err != nil {
 		t.Fatal(err)
 	}
 	env := &runtimeEnv{dir: t.TempDir(), profileDirs: t.TempDir(), libexec: libexec, launcherPID: os.Getpid()}

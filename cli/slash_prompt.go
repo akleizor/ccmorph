@@ -42,7 +42,7 @@ func skipJSONWhitespace(r *bufio.Reader) error {
 	}
 }
 
-// slashPrompt is `ccmorph-core cli _slash_prompt`: a hidden verb, like hop's
+// slashPrompt is `ccmorph --internal cli _slash_prompt`: a hidden verb, like hop's
 // --slash flag — never in help, usage or a public manifest. The hook session
 // id from the payload feeds hop's session guard; the relay guard reads
 // CCMORPH_RELAY_ID from the inherited environment, exactly as the shell that

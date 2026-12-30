@@ -56,7 +56,7 @@ var (
 )
 
 // initMaskRules compiles the extended detection rules once on first masking use
-// so non-masking ccmorph-core invocations (statusline, hooks, CLI verbs) pay
+// so non-masking ccmorph invocations (statusline, hooks, CLI verbs) pay
 // zero startup regex compilation cost.
 func initMaskRules() {
 	maskRulesOnce.Do(func() {

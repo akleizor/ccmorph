@@ -1,5 +1,5 @@
-// Command ccmorph-core is ccmorph's compiled core: one binary whose first word
-// picks the command, from the table below.
+// Command ccmorph is ccmorph's single Go binary: public CLI by default, or an
+// internal helper subcommand when invoked with --internal <cmd> ...
 package main
 
 import (
@@ -41,7 +41,7 @@ func utilMain(args []string, in io.Reader, out, errw io.Writer) int {
 			return verb(args[1:], in, out, errw)
 		}
 	}
-	fmt.Fprintln(errw, "usage: ccmorph-core util <verb> ...")
+	fmt.Fprintln(errw, "usage: ccmorph --internal util <verb> ...")
 	return 2
 }
 
@@ -98,14 +98,14 @@ func shimRun(args []string, errw io.Writer) int {
 }
 
 func usage(cmds map[string]func([]string) int) string {
-	return "usage: ccmorph-core " + strings.Join(slices.Sorted(maps.Keys(cmds)), "|") + " ..."
+	return "usage: ccmorph --internal " + strings.Join(slices.Sorted(maps.Keys(cmds)), "|") + " ..."
 }
 
 func main() {
-	os.Exit(dispatchMain(os.Args, os.Stdout, os.Stderr, commands, cli.Entry))
+	os.Exit(dispatchMain(os.Args, os.Stderr, commands, cli.Entry))
 }
 
-func dispatchMain(argv []string, out, errw io.Writer, cmds map[string]func([]string) int, entry func([]string, io.Writer) int) (code int) {
+func dispatchMain(argv []string, errw io.Writer, cmds map[string]func([]string) int, entry func([]string, io.Writer) int) (code int) {
 	defer func() {
 		if r := recover(); r != nil {
 			if err, ok := r.(error); ok && errors.Is(err, paths.ErrNoHome) {
@@ -117,33 +117,29 @@ func dispatchMain(argv []string, out, errw io.Writer, cmds map[string]func([]str
 		}
 	}()
 	paths.AnchorRootEnv()
-	// The public commands are links to this binary.
 	if len(argv) > 0 {
 		switch filepath.Base(argv[0]) {
-		case "ccmorph":
-			return entry(argv[1:], errw)
 		case "ccmorph-rc":
 			return cmds["rc"](argv[1:])
 		case "ccmorph-rc-hosts":
 			return cmds["rc-hosts"](argv[1:])
 		}
 	}
-	// The core also answers version queries without a public link.
-	if len(argv) == 2 {
-		switch argv[1] {
-		case "--version", "-v", "-V", "version":
-			fmt.Fprintln(out, "ccmorph "+cli.Version)
-			return 0
+	if len(argv) >= 2 && argv[1] == "--internal" {
+		if len(argv) < 3 {
+			fmt.Fprintln(errw, usage(cmds))
+			return 2
 		}
+		run, ok := cmds[argv[2]]
+		if !ok {
+			fmt.Fprintf(errw, "ccmorph --internal: unknown command %q\n", argv[2])
+			return 2
+		}
+		return run(argv[3:])
 	}
-	if len(argv) < 2 {
-		fmt.Fprintln(errw, usage(cmds))
-		return 2
+	var args []string
+	if len(argv) > 1 {
+		args = argv[1:]
 	}
-	run, ok := cmds[argv[1]]
-	if !ok {
-		fmt.Fprintf(errw, "ccmorph-core: unknown command %q\n", argv[1])
-		return 2
-	}
-	return run(argv[2:])
+	return entry(args, errw)
 }

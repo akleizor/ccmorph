@@ -140,12 +140,15 @@ func TestRunNamesARefusedGatewayTheSameWithAndWithoutATerminal(t *testing.T) {
 	outs, rcs := map[bool]string{}, map[bool]int{}
 	for _, terminal := range []bool{false, true} {
 		state, profiles := gatewayProfile(t, "gw260", "type=apikey\nbase_url="+base+"\napi_key=k")
-		libexec := t.TempDir()
+		root := t.TempDir()
+		libexec := filepath.Join(root, "libexec")
+		os.MkdirAll(filepath.Join(root, "bin"), 0o755)
+		os.MkdirAll(libexec, 0o755)
 		log := filepath.Join(libexec, "calls.log")
-		os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte(
+		os.WriteFile(coreBin(libexec), []byte(
 			"#!/bin/sh\n{ for a do printf '%s\\n' \"$a\"; done; printf '.\\n'; } >> '"+log+"'\n"+
 				fakeDaemonExec(t, state)+
-				"if [ \"$1\" = adapter ]; then\n"+
+				"if [ \"$1\" = --internal ] && [ \"$2\" = adapter ]; then\n"+
 				"  echo \"ccmorph: 'gw260': adapter exited before readiness; session not started.\" >&2\n"+
 				"  exit 1\nfi\nexit 0\n"), 0o755)
 		rc, out := launchAs(t, terminal, state, profiles, libexec, "gw260", nil)

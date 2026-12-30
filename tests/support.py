@@ -80,6 +80,7 @@ def write_fake_core(tmp_path: Path, port: str) -> Path:
     fake_core = tmp_path / "fake-core"
     fake_core.write_text(
         "#!/bin/sh\n"
+        "if [ \"$1\" = --internal ]; then shift; fi\n"
         "if [ \"$2\" = native ]; then echo 'NATIVE=1'; exit 0; fi\n"
         "if [ \"$2\" = refuse ]; then echo 'EXIT=bad model'; exit 1; fi\n"
         f"echo 'PORT={port}'\n"
@@ -405,21 +406,21 @@ def month_row_stamp(day_date, now, hour=9):
     return stamp
 
 
-# The compiled core (`make shim`): adapter, shim and helper verbs are its subcommands.
-CORE = Path(__file__).resolve().parent.parent / "libexec/ccmorph-core"
+# The compiled binary (`make build`): adapter, shim and helper verbs are internal subcommands.
+CORE = Path(__file__).resolve().parent.parent / "bin/ccmorph"
 # argv prefix of the stock shim.
-SHIM = [str(CORE), "shim"]
+SHIM = [str(CORE), "--internal", "shim"]
 # Module-level `pytestmark = needs_shim` skips a file that spawns the compiled shim.
 # pytest is imported here, not at the top: the zsh suite imports this module
 # for HANG_TIMEOUT under a python3 that has no pytest.
 def adapter_cmd(binary=None):
     """argv prefix that runs the adapter under test, optionally from a copied `binary`."""
-    return [str(binary or CORE), "adapter"]
+    return [str(binary or CORE), "--internal", "adapter"]
 
 
 def helper_cmd(name, binary=None):
     """argv prefix that runs the helper `name` under test, optionally from a copied `binary`."""
-    return [str(binary or CORE), name]
+    return [str(binary or CORE), "--internal", name]
 
 
 def write_discovered(state, profile, models):
@@ -443,10 +444,11 @@ def write_discovered(state, profile, models):
 
 def stub_core(lib):
     """Stand a fake `ccmorph` command in beside `lib` (a CCMORPH_LIB_DIR):
-    the core callers now run is ../libexec/ccmorph-core under the name
-    "ccmorph", so this one sources lib/ccmorph.sh — where a test writes its
-    `ccmorph() { ... }` stand-in — and calls it with the same arguments."""
-    core = Path(lib).parent / "libexec" / "ccmorph-core"
+    callers run ../bin/ccmorph, so this one sources lib/ccmorph.sh — where a test
+    writes its `ccmorph() { ... }` stand-in — and calls it with the same arguments."""
+    root = Path(lib).parent
+    (root / "libexec").mkdir(parents=True, exist_ok=True)
+    core = root / "bin" / "ccmorph"
     core.parent.mkdir(parents=True, exist_ok=True)
     core.write_text('#!/usr/bin/env zsh\n'
                     'source "${CCMORPH_LIB_DIR:-${0:A:h:h}/lib}/ccmorph.sh" && ccmorph "$@"\n')
@@ -476,7 +478,7 @@ def proxy_took(rc):
 def __getattr__(name):
     if name == "needs_shim":
         import pytest
-        return pytest.mark.skipif(not CORE.exists(), reason=f"{CORE} is not built: run `make shim` first")
+        return pytest.mark.skipif(not CORE.exists(), reason=f"{CORE} is not built: run `make build` first")
     if name == "needs_loopback":
         import pytest
         return pytest.mark.skipif(not can_bind_loopback(), reason=LOOPBACK_SKIP)

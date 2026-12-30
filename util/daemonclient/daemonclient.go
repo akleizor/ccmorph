@@ -445,7 +445,7 @@ func spawnDaemonChild(core, stateDir, profileDirs string, lf *os.File) (<-chan s
 		defer devNull.Close()
 	}
 
-	cmd := exec.Command(core, "daemon", "--state-dir", stateDir, "--profile-dirs", profileDirs)
+	cmd := exec.Command(core, "--internal", "daemon", "--state-dir", stateDir, "--profile-dirs", profileDirs)
 	cmd.Stdin = devNull
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile

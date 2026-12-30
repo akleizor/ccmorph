@@ -474,7 +474,7 @@ func (s *launcherSession) startProxy(ctx context.Context, args LauncherArgs, por
 	if args.Debug {
 		env[agentproxy.EdgeEnvLog] = filepath.Join(s.bridge, "debug.log")
 	}
-	cmd := exec.Command(core, "edge-proxy", "--listen", loopback(port), "--ca-dir", caDir)
+	cmd := exec.Command(core, "--internal", "edge-proxy", "--listen", loopback(port), "--ca-dir", caDir)
 	cmd.Env, cmd.Stdout, cmd.Stderr = envMapToSlice(env), ready, log
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {

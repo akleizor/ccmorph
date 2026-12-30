@@ -11,7 +11,7 @@ _ccm_env_keys_load() {
   _ccm_ensure_test_core "$_CCMORPH_ROOT" || return
   for n v in TUNING tuning PROFILE profile LAUNCH launch BACKEND backend MODEL_MAPPING mapping; do
     cache=_CCM_TEST_KEYS_$n
-    [[ -n "${(P)cache:-}" ]] || export $cache="${(j: :)${(f)"$("$_CCMORPH_ROOT/libexec/ccmorph-test-core" cli main _env_keys $v)"}}"
+    [[ -n "${(P)cache:-}" ]] || export $cache="${(j: :)${(f)"$("$_CCMORPH_ROOT/libexec/ccmorph-test" --internal cli main _env_keys $v)"}}"
     [[ -n "${(P)cache:-}" ]] || { print -u2 -- "core_helpers: env-key list '$v' is empty"; return 1; }
     typeset -ga _CCMORPH_${n}_ENV
     set -A _CCMORPH_${n}_ENV ${=${(P)cache}}
@@ -30,7 +30,7 @@ _ccm_dir_ok() { ( _ccm_stage_core --profile-ok "$1" ); }
 
 _ccm_listing_has_unsized() { ( _ccm_stage_core --listing-has-unsized "$1" "$2" ); }  # $1 = profile, $2 = /v1/models JSON
 
-# The launch's own seams, one stage of `ccmorph-test-core launch` each.
+# The launch's own seams, one stage of `ccmorph-test --internal launch` each.
 _ccm_invariant_warn() { ( _ccm_stage_core --invariant "$@" ); }
 _ccm_launch_window() { ( _ccm_stage_core --launch-window "$@" ); }
 _ccm_fold_settings() { ( _ccm_stage_core --fold "$@" ); }

@@ -35,7 +35,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FULL = "claude-sonnet-5-5[1m]"
 BARE = "claude-sonnet-5-5"
 LIB_FILES = (
-    "bin/ccmorph", "libexec/ccmorph-core",
+    "bin/ccmorph",
     "share/window-sources.json", "share/model-catalogue.json",
 )
 
@@ -138,6 +138,7 @@ def launch(tmp_path):
     bin_dir.mkdir()
     temp_dir = tmp_path / "tmp"
     temp_dir.mkdir()
+    (state / "libexec").mkdir(exist_ok=True)
     for name in LIB_FILES:
         (state / name).parent.mkdir(exist_ok=True)
         shutil.copy2(ROOT / name, state / name)

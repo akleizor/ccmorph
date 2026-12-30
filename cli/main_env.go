@@ -272,7 +272,7 @@ func (l *launchController) packageInstructions(verb string) int {
 	root := filepath.Dir(l.env.libDir)
 	if paths.Lexists(filepath.Join(root, ".git")) {
 		if verb == "update" {
-			l.env.err("Update this source checkout: git -C " + paths.ShellQuote(root) + " pull && make -C " + paths.ShellQuote(root) + " shim")
+			l.env.err("Update this source checkout: git -C " + paths.ShellQuote(root) + " pull && make -C " + paths.ShellQuote(root) + " build")
 		} else {
 			l.env.err("Remove " + paths.ShellQuote(filepath.Join(root, "bin")) + " from PATH to stop using this source checkout")
 		}

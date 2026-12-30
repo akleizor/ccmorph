@@ -11,10 +11,10 @@ disk, the listing, the `settings.json` the launch wrote into the profile's own h
 
 ## Launch
 
-No server, no daemon. Build the Go core once per worktree, then drive:
+No server, no daemon. Build the Go binary once per worktree, then drive:
 
 ```sh
-make verify          # builds libexec/ccmorph-core (make shim), then drives every gate feature
+make verify          # builds bin/ccmorph (make build), then drives every gate feature
 ```
 
 Ready = every line reads `PASS`. The whole `all` run is about 2 s: seven features, each in its own
@@ -49,11 +49,11 @@ Each disposable home is removed when its feature ends, pass or fail. The evidenc
 ## Doctor
 
 ```sh
-test -x libexec/ccmorph-core && bin/ccmorph --version   # the core is built and the CLI answers
+test -x bin/ccmorph && bin/ccmorph --version   # the binary is built and the CLI answers
 ```
 
 `bin/ccmorph --version` and `--help` take the read-only path (no host opt-in is sourced), so they are
-safe anywhere. If `--version` fails, run `make shim` before driving anything.
+safe anywhere. If `--version` fails, run `make build` before driving anything.
 
 ## Drive
 
@@ -115,7 +115,7 @@ once the proof it holds is no longer cited.
 The gate calls, on the landing tree:
 
 ```sh
-make shim
+make build
 .agents/skills/verify-ccmorph/bin/verify-ccmorph --changed <paths> --evidence <dir>
 ```
 

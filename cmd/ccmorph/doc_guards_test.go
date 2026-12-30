@@ -132,7 +132,7 @@ func TestEntropyProgressListsAllCoreGuards(t *testing.T) {
 	root := repoRoot(t)
 	raw, err := os.ReadFile(filepath.Join(root, "docs", "entropy-progress.md"))
 	must(err)
-	matches, err := filepath.Glob(filepath.Join(root, "cmd", "ccmorph-core", "*_guard*_test.go"))
+	matches, err := filepath.Glob(filepath.Join(root, "cmd", "ccmorph", "*_guard*_test.go"))
 	must(err)
 	for _, path := range matches {
 		f, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)

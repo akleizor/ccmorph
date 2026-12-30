@@ -1,6 +1,6 @@
 feature_name: http-shim
 purpose: Apply endpoint compatibility rules to Anthropic Messages traffic.
-user_flow: Run a profile that needs HTTP compatibility handling, or invoke ccmorph-core shim directly.
+user_flow: Run a profile that needs HTTP compatibility handling, or invoke ccmorph --internal shim directly.
 entry_points:
   - shim/main.go
   - shim/server.go

@@ -121,9 +121,10 @@ class Launch:
         for name in LIB_FILES:
             (self.state / name).parent.mkdir(exist_ok=True)
             shutil.copy(ROOT / name, self.state / name)
+        (self.state / 'bin').mkdir(exist_ok=True)
         (self.state / 'libexec').mkdir(exist_ok=True)
-        (self.state / 'libexec/ccmorph-core').write_text(ADAPTER)
-        (self.state / 'libexec/ccmorph-core').chmod(0o755)
+        (self.state / 'bin/ccmorph').write_text(ADAPTER)
+        (self.state / 'bin/ccmorph').chmod(0o755)
         (self.state / 'gw.conf').write_text(GW_CONF)
         # PATH carries no directory of this host's: the environment a launch is
         # handed is compared byte for byte against a golden (GH-433), and
@@ -177,7 +178,7 @@ def launch(tmp_path):
     # The launch leaves its adapter stub detached, and `--parent-pid` only
     # reaches it while the launcher's number stays dead (#347). The stub records
     # what it started as; this kills that exact pid.
-    fake_adapter.reap(made.state / 'libexec/ccmorph-core')
+    fake_adapter.reap(made.state / 'bin/ccmorph')
 
 
 def test_empty_caps_in_the_canon_layer_still_gets_the_route_default(launch):
@@ -447,12 +448,12 @@ def test_a_killed_launch_leaves_no_adapter_stub_behind(launch):
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     stub_pid = 0
     try:
-        stub = launch.state / 'libexec/ccmorph-core'
+        stub = launch.state / 'bin/ccmorph'
         pids = []
 
         def started():
             nonlocal pids
-            pids = subprocess.run(['pgrep', '-f', f'{stub} adapter gw '],
+            pids = subprocess.run(['pgrep', '-f', f'{stub} --internal adapter gw '],
                                   capture_output=True, text=True, timeout=HANG_TIMEOUT).stdout.split()
             return bool(pids)
         assert wait_until(started, HANG_TIMEOUT), 'the launch never started the adapter stub'

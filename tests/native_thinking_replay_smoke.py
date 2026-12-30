@@ -2,7 +2,7 @@
 """Native empty-thinking replay canary — not auto-run by pytest.
 
 Launches the real Claude Code binary against a fake loopback /v1/messages
-(no network, no spend), directly and through `ccmorph-core shim
+(no network, no spend), directly and through `ccmorph --internal shim
 --preserve-tool-ids`, and reads the SECOND main request's assistant content.
 That is the client's own assembly of the first reply, not a handmade SSE
 reader, so it shows whether the client retains and replays a streamed

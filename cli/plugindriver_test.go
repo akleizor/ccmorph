@@ -48,7 +48,8 @@ func TestExternalDriverProfile(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "demo.conf"), []byte("type=provider\nprovider=demo\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	l := &launcher{dir: dir, profileDirs: filepath.Join(dir, "profiles"), libexec: bin, version: "test", logPath: filepath.Join(dir, "bridge.log")}
+	libexec := filepath.Join(filepath.Dir(bin), "libexec")
+	l := &launcher{dir: dir, profileDirs: filepath.Join(dir, "profiles"), libexec: libexec, version: "test", logPath: filepath.Join(dir, "bridge.log")}
 	if got, _ := addProvidersIn(dir); !slices.Equal(got, []string{"demo"}) {
 		t.Fatalf("providers: %v", got)
 	}

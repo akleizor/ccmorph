@@ -6,11 +6,11 @@ in [docs/adr/README.md](adr/README.md).
 
 ## Current map
 
-- **Entry:** `bin/ccmorph` (symlink to `libexec/ccmorph-core`).
-  The `commands` map in `cmd/ccmorph-core/main.go` holds the core subcommand
+- **Entry:** `bin/ccmorph` (compiled directly from `cmd/ccmorph`).
+  The `commands` map in `cmd/ccmorph/main.go` holds the `--internal` subcommand
   handlers. The entry point wires runtime dependencies explicitly at startup
   (zero package `init()` registrations).
-- **Distribution:** Homebrew owns installation, upgrade and removal. `make shim`
+- **Distribution:** Homebrew owns installation, upgrade and removal. `make build`
   builds the source checkout; the CLI only prints package instructions.
 - **Package graph:** acyclic, tier-checked by `.go-arch-lint.yml`
   (`make boundaries`), with `TestArchLintGrantsAreMinimal` failing on any
@@ -18,10 +18,10 @@ in [docs/adr/README.md](adr/README.md).
 - **Ticket budgets:** `util/budget` owns parsing, environment projection,
   and the control keys; there is no second budget API in `profile`.
 - **Runtime and single-owner source guards:**
-  - `cmd/ccmorph-core/runtime_guards_test.go`:
+  - `cmd/ccmorph/runtime_guards_test.go`:
     `TestHTTPServersSetReadHeaderTimeout`, `TestNoLibraryOsExit`,
     `TestNoBlockingStateFileOpens`, `TestNoUnboundedLaunchLocks`
-  - `cmd/ccmorph-core/arch_guards_test.go`:
+  - `cmd/ccmorph/arch_guards_test.go`:
     `TestLivenessProbeSingleOwner`, `TestFlockSingleOwner`,
     `TestConfParsingSingleOwner`, `TestClaudeHomeSingleOwner`,
     `TestProtocolLiteralsSingleOwner`, `TestRootEnvVarsOwnedByPaths`,
@@ -32,15 +32,15 @@ in [docs/adr/README.md](adr/README.md).
     `TestNoNonTestInit`, `TestNoTestOnly`, `TestNoPureForwardingWrappers`,
     `TestNoExportedMutableHooks`, `TestArchLintPolicyIsLocked`,
     `TestArchLintGrantsAreMinimal`
-  - `cmd/ccmorph-core/process_guards_test.go`:
+  - `cmd/ccmorph/process_guards_test.go`:
     `TestTermSignalsSingleOwner`, `TestBoundedCmdSingleOwner`,
     `TestHardExitSingleOwner`, `TestIsolatedCommandsDrainGroup`,
     `TestLeaseRoleUsesNamedConstants`
-  - `cmd/ccmorph-core/doc_guards_test.go`:
+  - `cmd/ccmorph/doc_guards_test.go`:
     `TestDocCommentsMatchDeclaration`, `TestEntropyProgressListsAllCoreGuards`
-  - `cmd/ccmorph-core/feature_map_guard_test.go`:
+  - `cmd/ccmorph/feature_map_guard_test.go`:
     `TestFeatureMapPathsAndCoverage`, `TestVerifyFeatureRoutingPathsExist`
-  - `cmd/ccmorph-core/complexity_guard_test.go`:
+  - `cmd/ccmorph/complexity_guard_test.go`:
     `TestNoFunctionExceedsComplexityOrLength`, `TestNoStructExceedsFieldLimit`,
     `TestNoTypeExceedsMethodLimit`, `TestUtilPackageScopeBudget`,
     `TestCLIStructAndMethodLimits`
@@ -80,7 +80,7 @@ in [docs/adr/README.md](adr/README.md).
 | 4 | Bounded `ps` reads and pipe-grace handling owned solely by `psOutput` in `util/hop.go`. | `TestPsGraceIsDecidedOnlyInPsOutput` (`make check-psgrace`) | done |
 | 5 | Pass-through layers consolidated into leaf/domain packages (`paths.GlobQuote`, `ProcessTable`). | `make deadcode`, `make boundaries` | done |
 | 6 | Single source of truth for CLI verb arity and retired verbs in `cli/main.go` (`verbArity`, `unboundedVerbs`, `retiredVerbs`). | `TestDispatchAnswersExactlyTheListedVerbs` | done |
-| 7 | `cmd/ccmorph-core` usage line derived directly from the `commands` map. | Derived by construction | done |
+| 7 | `cmd/ccmorph` usage line derived directly from the `commands` map. | Derived by construction | done |
 | 8 | Single spelling of Claude settings filenames (`GeneratedFile`, `LocalFile`, `LayerFile`, `BaseFile`, `PolicyFile`) in `settingscompose`. | `TestSettingsFileNamesSingleOwner`, `TestProfileLayerFollowsTheComposedState` | done |
 | 9 | Helpers moved out of the root `util` package into dedicated packages (`util/wire`, `util/budget`, `util/agymodel`, `util/daemonclient`, `util/bridge`, `cli/gatewayd`, `cli/store`, `cli/ops`); `util/` shrunk from 10,041 to < 2,000 prod LOC with ≤ 5 CLI-only exports. | `.go-arch-lint.yml`, `TestArchLintGrantsAreMinimal`, `TestUtilPackageScopeBudget`, `TestNoFunctionExceedsComplexityOrLength` | done |
 | 10 | Single process liveness probe (`util/proc.Probe` returning `Alive`, `Gone`, or `Unknown`). | `TestLivenessProbeSingleOwner`, `TestProbeTellsTheThreeAnswersApart` | done |

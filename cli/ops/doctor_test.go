@@ -143,7 +143,7 @@ func TestRunningAdapterMatchesArgvAcrossSpaces(t *testing.T) {
 	t.Parallel()
 	profile := "ra" + strconv.Itoa(os.Getpid())
 	cmd := holdProc(t, os.Args[0], filepath.Join(t.TempDir(), ".p.bridge.users"),
-		"/x/my adapter/ccmorph-core", "adapter", profile)
+		"/x/my adapter/ccmorph", "--internal", "adapter", profile)
 	want := fmt.Sprintf("%d\t%d:shim", cmd.Process.Pid, cmd.Process.Pid)
 	// The table without runningAdapter's one-second bound: the match is under
 	// test, not how fast a loaded machine reads its process list (#902).
@@ -200,17 +200,17 @@ func TestAdapterChildrenReportsBuiltinTranslatorChild(t *testing.T) {
 	readArgv := func(pid int) ([]string, bool) {
 		switch pid {
 		case 101:
-			return []string{"/opt/bin/ccmorph-core", "translator", "-config", "/tmp/config.json"}, true
+			return []string{"/opt/bin/ccmorph", "--internal", "translator", "-config", "/tmp/config.json"}, true
 		case 102:
-			return []string{"/opt/bin/ccmorph-core", "tether", "100", "101"}, true
+			return []string{"/opt/bin/ccmorph", "--internal", "tether", "100", "101"}, true
 		default:
 			return nil, false
 		}
 	}
 	table := map[int]psRow{
-		100: {ppid: 1, args: "/opt/bin/ccmorph-core adapter demo"},
-		101: {ppid: 100, args: "/opt/bin/ccmorph-core translator -config /tmp/config.json"},
-		102: {ppid: 100, args: "/opt/bin/ccmorph-core tether 100 101"},
+		100: {ppid: 1, args: "/opt/bin/ccmorph --internal adapter demo"},
+		101: {ppid: 100, args: "/opt/bin/ccmorph --internal translator -config /tmp/config.json"},
+		102: {ppid: 100, args: "/opt/bin/ccmorph --internal tether 100 101"},
 	}
 	if got, want := adapterChildren(table, 100, readArgv), "100\t101:translator,100:shim"; got != want {
 		t.Fatalf("got %q, want %q", got, want)
@@ -220,13 +220,13 @@ func TestAdapterChildrenReportsBuiltinTranslatorChild(t *testing.T) {
 func TestAdapterChildrenReadsInterpreterHostTranslator(t *testing.T) {
 	readArgv := func(pid int) ([]string, bool) {
 		if pid == 101 {
-			return []string{"/usr/bin/python3.13", "/opt/bin/ccmorph-core", "translator", "-config", "/tmp/config.json"}, true
+			return []string{"/usr/bin/python3.13", "/opt/bin/ccmorph", "--internal", "translator", "-config", "/tmp/config.json"}, true
 		}
 		return nil, false
 	}
 	table := map[int]psRow{
-		100: {ppid: 1, args: "/usr/bin/python3.13 /opt/bin/ccmorph-core adapter demo"},
-		101: {ppid: 100, args: "/usr/bin/python3.13 /opt/bin/ccmorph-core translator -config /tmp/config.json"},
+		100: {ppid: 1, args: "/usr/bin/python3.13 /opt/bin/ccmorph --internal adapter demo"},
+		101: {ppid: 100, args: "/usr/bin/python3.13 /opt/bin/ccmorph --internal translator -config /tmp/config.json"},
 	}
 	if got, want := adapterChildren(table, 100, readArgv), "100\t101:translator,100:shim"; got != want {
 		t.Fatalf("got %q, want %q", got, want)

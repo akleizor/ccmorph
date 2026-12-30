@@ -33,7 +33,7 @@ func TestHopTargetSkipsTheCoreLauncher(t *testing.T) {
 	// zsh 203 (command shell) -> zsh 204 ($$). Ending the core forwards TERM to
 	// claude as a signal the launch sent, which discards the queued switch.
 	tab := map[int]psRow{
-		201: {ppid: 200, comm: "/Users/u/.config/ccmorph/libexec/ccmorph-core"},
+		201: {ppid: 200, comm: "/Users/u/.config/ccmorph/libexec/ccmorph-test"},
 		202: {ppid: 201, comm: "/opt/bin/claude"},
 		203: {ppid: 202, comm: "zsh"},
 		204: {ppid: 203, comm: "-zsh"},
@@ -69,10 +69,10 @@ func TestSessionAdapterFindsAReparentedAdapter(t *testing.T) {
 	// util adapter-start exits once the adapter is ready, so the running adapter
 	// is reparented to launchd: its --parent-pid argument is the only witness left.
 	tab := map[int]psRow{
-		50: {ppid: 1, args: "/x/libexec/ccmorph-core adapter gw --auto --model m --parent-pid 100"},
-		51: {ppid: 300, args: "/x/libexec/ccmorph-core adapter sub --auto"},
-		52: {ppid: 1, args: "/x/libexec/ccmorph-core adapter eq --auto --parent-pid=200"},
-		53: {ppid: 1, args: "/x/libexec/ccmorph-core adapter near --auto --parent-pid 1000"},
+		50: {ppid: 1, args: "/x/bin/ccmorph --internal adapter gw --auto --model m --parent-pid 100"},
+		51: {ppid: 300, args: "/x/bin/ccmorph --internal adapter sub --auto"},
+		52: {ppid: 1, args: "/x/bin/ccmorph --internal adapter eq --auto --parent-pid=200"},
+		53: {ppid: 1, args: "/x/bin/ccmorph --internal adapter near --auto --parent-pid 1000"},
 		54: {ppid: 1, args: "/bin/other --parent-pid 100"},
 	}
 	for _, c := range []struct {
@@ -98,7 +98,7 @@ func TestSessionAdapterFindsAReparentedProcessInTheRealTable(t *testing.T) {
 	// test and not the launcher it names.
 	const launcher = 424242
 	cmd := exec.Command("/bin/sleep", "30")
-	cmd.Args = []string{"/x/libexec/ccmorph-core adapter gw --auto --parent-pid 424242", "30"}
+	cmd.Args = []string{"/x/bin/ccmorph --internal adapter gw --auto --parent-pid 424242", "30"}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -121,9 +121,9 @@ func TestAdapterProfileReadsInterpreterHostArgv(t *testing.T) {
 		want string
 		ok   bool
 	}{
-		{"interpreter-hosted core", []string{"/usr/bin/python3.13", "/opt/bin/ccmorph-core", "adapter", "demo", "--auto"}, "demo", true},
+		{"interpreter-hosted core", []string{"/usr/bin/python3.13", "/opt/bin/ccmorph", "--internal", "adapter", "demo", "--auto"}, "demo", true},
 		{"interpreter-hosted legacy", []string{"/opt/python", "/opt/bin/ccmorph-adapter", "demo"}, "demo", true},
-		{"native core", []string{"/opt/bin/ccmorph-core", "adapter", "demo"}, "demo", true},
+		{"native core", []string{"/opt/bin/ccmorph", "--internal", "adapter", "demo"}, "demo", true},
 		{"another program", []string{"/usr/bin/python3.13", "/opt/bin/other", "adapter", "demo"}, "", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {

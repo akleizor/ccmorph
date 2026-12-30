@@ -254,7 +254,7 @@ func TestReloadDoesNotRepeatConfigWarningsOnRouteRetry(t *testing.T) {
 	env := NewEnvSession(nil)
 	reads := 0
 	env.Runner = func(_ context.Context, _, _ string, args []string, _ []string) (CoreResult, error) {
-		if !slices.Equal(args, []string{"cli", "get", "unread", "--json"}) {
+		if !slices.Equal(args, []string{"--internal", "cli", "get", "unread", "--json"}) {
 			t.Fatalf("unexpected profile read: %v", args)
 		}
 		reads++
@@ -300,8 +300,8 @@ func TestReloadProfileStampOnlyChangeUpdatesDesiredState(t *testing.T) {
 	profileB := `{"type":"gateway","tiers":{"opus":"model-v1","haiku":"claude-haiku-5"},"model_map":{"m-old":"target-v1"}}`
 	var calls []string
 	env.Runner = func(_ context.Context, _, _ string, args []string, _ []string) (CoreResult, error) {
-		calls = append(calls, args[2])
-		switch args[2] {
+		calls = append(calls, args[3])
+		switch args[3] {
 		case "a":
 			return CoreResult{Stdout: `{"tiers":{}}`}, nil
 		case "b":

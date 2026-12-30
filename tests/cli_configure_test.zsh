@@ -4,19 +4,19 @@
 # never writes settings.json again.
 setopt nounset pipefail
 readonly ROOT="${0:A:h:h}"
-# The cli verbs run in the compiled core, so a checkout has no
-# libexec/ccmorph-core until `make shim` builds it; without it every case below
+# The cli verbs run in the compiled binary, so a checkout has no
+# bin/ccmorph until `make build` builds it; without it every case below
 # fails on the missing binary instead of the contract under test.
-[[ -x "$ROOT/libexec/ccmorph-core" ]] || {
-  print -u2 -- "no libexec/ccmorph-core: a checkout has none until 'make shim' builds it (needs Go)"
+[[ -x "$ROOT/bin/ccmorph" ]] || {
+  print -u2 -- "no bin/ccmorph: a checkout has none until 'make build' builds it (needs Go)"
   exit 1
 }
 readonly TMP="${TMPDIR:-/tmp}/ccmorph-cli-configure.$$"
 trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/state/profiles/demo" "$TMP/home/.agents/runtime/policies"
 print -r -- '{"schemaVersion":1,"autoCompactAtPercent":80}' > "$TMP/home/.agents/runtime/policies/context.json"
-mkdir -p "$TMP/lib" "$TMP/libexec"
-cp "$ROOT/libexec/ccmorph-core" "$TMP/libexec/"
+mkdir -p "$TMP/bin" "$TMP/lib" "$TMP/libexec"
+cp "$ROOT/bin/ccmorph" "$TMP/bin/"
 export HOME="$TMP/home" CCMORPH_STATE_DIR="$TMP/state" CCMORPH_LIB_DIR="$TMP/lib"
 readonly CONF="$TMP/state/demo.conf"
 readonly SETTINGS="$TMP/state/profiles/demo/settings.json"

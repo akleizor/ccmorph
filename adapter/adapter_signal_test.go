@@ -243,14 +243,13 @@ func TestRunCommandSignals(t *testing.T) {
 				p         *sigChild
 			)
 			if serving {
-				lib, libexec := filepath.Join(root, "lib"), filepath.Join(root, "libexec")
-				if err := os.MkdirAll(lib, 0o700); err != nil {
-					t.Fatal(err)
+				lib, libexec, bin := filepath.Join(root, "lib"), filepath.Join(root, "libexec"), filepath.Join(root, "bin")
+				for _, dir := range []string{lib, libexec, bin} {
+					if err := os.MkdirAll(dir, 0o700); err != nil {
+						t.Fatal(err)
+					}
 				}
-				if err := os.MkdirAll(libexec, 0o700); err != nil {
-					t.Fatal(err)
-				}
-				writeFile(t, filepath.Join(libexec, "ccmorph-core"), "#!/bin/sh\n[ \"$1\" = \"_env\" ] || exit 2\nCCMORPH_TEST_SIG_MODE=sepgroup; export CCMORPH_TEST_SIG_MODE\nexec '"+strings.ReplaceAll(os.Args[0], "'", "'\\''")+"' -test.run='^TestSignalHelper$'\n", 0o700)
+				writeFile(t, filepath.Join(bin, "ccmorph"), "#!/bin/sh\n[ \"$1\" = \"_env\" ] || exit 2\nCCMORPH_TEST_SIG_MODE=sepgroup; export CCMORPH_TEST_SIG_MODE\nexec '"+strings.ReplaceAll(os.Args[0], "'", "'\\''")+"' -test.run='^TestSignalHelper$'\n", 0o700)
 				p, _ = startSigChild(t, sigCmd(ctx, "serving", append(env, "CCMORPH_LIB_DIR="+lib)...), false)
 				done, parentPID, stop = p.done, p.Process.Pid, func() { mustSig(t, p.Process, syscall.SIGTERM) }
 			} else {

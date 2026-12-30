@@ -134,7 +134,7 @@ SCOPE_GIT = """git() {
     (".go-arch-lint.yml", {"go", "shell", "python"}),
     pytest.param("docs/guide.md", {"go", "shell", "python"}, id="guide"),
     ("docs/ARCHITECTURE.md", {"go", "shell", "python"}),
-    ("libexec/ccmorph-core", {"go", "shell", "python"}),
+    ("bin/ccmorph", {"go", "shell", "python"}),
     ("lib/ccmorph.sh", {"go", "shell", "python"}),
     ("tests/harness/new-helper.zsh", {"go", "shell", "python"}),
     (".github/ci.toml", {"go", "shell", "python"}),

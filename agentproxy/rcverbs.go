@@ -12,7 +12,7 @@ import (
 // exit of 1 as "nothing here I can name", and neither may be taken for a start.
 func RCProcStarted(args []string, _ io.Reader, out, errw io.Writer) int {
 	if len(args) != 1 {
-		fmt.Fprintln(errw, "usage: ccmorph-core util rc-proc-started <pid>")
+		fmt.Fprintln(errw, "usage: ccmorph --internal util rc-proc-started <pid>")
 		return 2
 	}
 	pid, err := strconv.Atoi(args[0])

@@ -87,7 +87,7 @@ func EdgeTiers(base, routeEnv map[string]string, routeModels bool, overrides map
 	return tiers
 }
 
-// GetProfileJSON reads `ccmorph-core cli get <profile> --json` and caches the
+// GetProfileJSON reads `ccmorph --internal cli get <profile> --json` and caches the
 // result for the lifetime of this EnvSession (never in a process global).
 func (s *EnvSession) GetProfileJSON(ctx context.Context, profileName string) (map[string]any, bool) {
 	if s.profileJSON != nil {
@@ -104,14 +104,14 @@ func (s *EnvSession) GetProfileJSON(ctx context.Context, profileName string) (ma
 }
 
 func (s *EnvSession) fetchProfileJSON(ctx context.Context, profileName string) (map[string]any, bool) {
-	res, err := s.runCore(ctx, 30*time.Second, s.CorePath, []string{"cli", "get", profileName, "--json"}, nil)
+	res, err := s.runCore(ctx, 30*time.Second, s.CorePath, []string{"--internal", "cli", "get", profileName, "--json"}, nil)
 	if err != nil || res.ExitCode != 0 {
 		return nil, false
 	}
 	return parseJSONObject(res.Stdout)
 }
 
-// GetTiers returns the profile's tier map from `ccmorph-core cli get <profile> --json`,
+// GetTiers returns the profile's tier map from `ccmorph --internal cli get <profile> --json`,
 // stripping trailing window markers. Returns (nil, false) if unread or invalid.
 func (s *EnvSession) GetTiers(ctx context.Context, profileName string) (map[string]string, bool) {
 	doc, ok := s.GetProfileJSON(ctx, profileName)
@@ -132,7 +132,7 @@ func (s *EnvSession) GetTiers(ctx context.Context, profileName string) (map[stri
 }
 
 // GetModelMap returns the profile's exact-ID model_map from
-// `ccmorph-core cli get <profile> --json`, stripping trailing window markers.
+// `ccmorph --internal cli get <profile> --json`, stripping trailing window markers.
 // Returns (nil, false) if the profile JSON could not be read, or (empty map, true)
 // when model_map is unset.
 func (s *EnvSession) GetModelMap(ctx context.Context, profileName string) (map[string]string, bool) {
@@ -170,7 +170,7 @@ func HostTierMap(configText string, profileTiers map[string]string) map[string]s
 	return out
 }
 
-// ReadProfileTiers reads a route's tier map from `ccmorph-core cli get <route> --json`,
+// ReadProfileTiers reads a route's tier map from `ccmorph --internal cli get <route> --json`,
 // recording the route's profile type and exact-ID model_map on s. For a
 // provider route it prefers `tiers_route` (conf-only declarations) to match
 // `_route_env` 1:1. Returns (nil, false) on read failure.

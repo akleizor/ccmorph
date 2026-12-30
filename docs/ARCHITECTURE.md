@@ -10,7 +10,7 @@ Anything unmarked is a design statement, not a probe.
 Most `[src]` citations for provider OAuth bridges (`util/bridge/bridge.go`) and
 historical effort notes are against **cliproxyapi 7.2.110** (upgraded from
 7.2.70 on 2026-08-02) and **8.0.45**. Non-Anthropic `apikey` gateways no longer
-use `cliproxyapi`; they run the built-in `ccmorph-core translator`
+use `cliproxyapi`; they run the built-in `ccmorph --internal translator`
 (`translator/`). Re-verify provider-bridge citations after upgrading
 `cliproxyapi`; do not carry them forward unchecked.
 
@@ -105,7 +105,7 @@ how a backend sends a request.
    resolve the wire ID as described under **Explicit profile model map** below.
 3. **Backend drivers.** A route uses direct Anthropic HTTP, an HTTP dialect
    translator in `translator/` supervised by `adapter/`, or a managed local bridge. `bridge.BridgeDriver` (`util/bridge`)
-   uses the built-in `ccmorph-core translator` in front of `cliproxyapi` as the fallback.
+   uses the built-in `ccmorph --internal translator` in front of `cliproxyapi` as the fallback.
    The translator owns the published port and supervises the private loopback
    OAuth bridge. It passes model listings through and chooses the provider endpoint
    from the model ID, listing metadata and provider hint. External drivers serve
@@ -129,24 +129,24 @@ The machine-checked feature map in `.features/` links each capability to its
 entry points and Go packages. [`.go-arch-lint.yml`](../.go-arch-lint.yml) is the
 single source of truth for Go import rules.
 
-The `ccmorph` command is `ccmorph-core` itself: `bin/ccmorph` is a link to
-`libexec/ccmorph-core`, and the binary run under the name `ccmorph` (`cli/entry.go`)
-finds its install by following that link, reads the host's `local.sh` as `NAME=value`
+The `ccmorph` command is `bin/ccmorph` itself (`cmd/ccmorph/main.go` -> `cli/entry.go`):
+it finds its install beside `bin/`, reads the host's `local.sh` as `NAME=value`
 lines (read, never run), and dispatches the verb. No shell runs between the person and
-the core, and the core's own callers (the adapter, the context probe, the Remote Control
-add-on) run it the same way, under that name. No zsh library ships: the tests source
-`tests/harness/`, which only curries that vocabulary onto the core.
+the binary, and its own callers (the adapter, the context probe, the Remote Control
+add-on) run `bin/ccmorph` directly — either as a public CLI verb or under
+`--internal <subcommand>`. No zsh library ships: the tests source
+`tests/harness/`, which only curries that vocabulary onto the binary.
 
 The repository and the installed copy under `~/.config/ccmorph` share one layout:
-`bin/ccmorph` (the command, a link to the core), `libexec/`
-(Go binaries `ccmorph-core` and `ccmorph-driver-agy`, built by `make shim` from `cmd/`);
-`ccmorph-core` is the one binary every launch, install, daemon, Remote Control,
-and zsh caller runs (`cmd/ccmorph-core/main.go` owns its subcommand table);
+`bin/ccmorph` (compiled directly from `cmd/ccmorph` by `make build`), `libexec/`
+(helper binaries such as `ccmorph-driver-agy`, built by `make build` from `cmd/ccmorph-driver-agy`, and test-only `ccmorph-test`);
+`bin/ccmorph` is the one binary every launch, install, daemon, Remote Control,
+and zsh caller runs (`cmd/ccmorph/main.go` owns its `--internal` subcommand table);
 the CLI calls `ctxwindow/` directly for context discovery and resolution;
-`ccmorph-core shim` is the standalone stock shim, for a script that runs it directly.
+`ccmorph --internal shim` is the standalone stock shim, for a script that runs it directly.
 The install is recognized by its `libexec/`: the command finds it beside itself.
-No Python runs in the core or the usage export; the Remote Control launcher and supervisor are the compiled `ccmorph-core` (`rc`, `rc-hosts`). `share/` holds data (
-`model-catalogue.json`, `window-sources.json`) and `usage-export`, a POSIX sh script that execs `ccmorph-core usage-export`.
+No Python runs in the binary or the usage export; the Remote Control launcher and supervisor are compiled into `bin/ccmorph` (`--internal rc`, `--internal rc-hosts`). `share/` holds data (
+`model-catalogue.json`, `window-sources.json`) and `usage-export`, a POSIX sh script that execs `bin/ccmorph --internal usage-export`.
 `CCMORPH_LIB_DIR` still names the `lib/` beside it: the anchor every caller and
 older releases use.
 
@@ -194,7 +194,7 @@ One row per component: the May import column lists exactly the components the `.
 | gatewayd | `cli/gatewayd` | `leaf`, `netroute`, `domain`, `util`, `bridge`, `daemonclient`, `quota`, `agentproxy`, `adapter` |
 | ui | `cli/ui` | `leaf` |
 | cli | `cli` | `leaf`, `netroute`, `domain`, `util`, `bridge`, `daemonclient`, `shim`, `quota`, `agentproxy`, `router`, `adapter`, `gatewayd`, `store`, `ops`, `ui` |
-| cmd | `cmd/ccmorph-core` | `leaf`, `domain`, `util`, `bridge`, `shim`, `quota`, `agentproxy`, `quirks`, `adapter`, `translator`, `gatewayd`, `ops`, `cli`, `rc` |
+| cmd | `cmd/ccmorph` | `leaf`, `domain`, `util`, `bridge`, `shim`, `quota`, `agentproxy`, `quirks`, `adapter`, `translator`, `gatewayd`, `ops`, `cli`, `rc` |
 | external bridge base | `acpbridge` | `leaf`, `domain`, `bridge` |
 | external adapter | `agyadapter` | `leaf`, `agymodel`, `bridge`, `acpbridge` |
 | external command | `cmd/ccmorph-driver-agy` | `leaf`, `agymodel`, `bridge`, `agyadapter` |
@@ -478,7 +478,7 @@ dark-theme roles; native ANSI and fzf colors derive from the same values. Profil
 single `fzf` adapter, including Claude aliases and unavailable-list keep/custom
 choices. Both adapters share label rendering, column widths, and theme tokens.
 Only the module handles key reads, terminal modes, cursor movement, and fzf argv.
-It is Go code compiled from `cli/ui/` into `libexec/ccmorph-core` like every other
+It is Go code compiled from `cli/ui/` into `bin/ccmorph` like every other
 verb; no UI script ships beside the binaries.
 
 `TERM=dumb` and search without fzf use the module's numbered renderer. `NO_COLOR`
@@ -619,7 +619,7 @@ dial is a separate product: it starts a local CONNECT proxy, and the caller runs
 
 ccmorph's whole duty is to pass that ambient value through **unchanged** —
 `HTTPS_PROXY`, `https_proxy` and `NO_PROXY` reach the Claude child, the adapter,
-`ccmorph-core adapter`'s built-in translator, model listing, and `ccmorph models probe`
+`ccmorph --internal adapter`'s built-in translator, model listing, and `ccmorph models probe`
 exactly as exported; a `settings.json` spelling of any proxy URL or `NO_PROXY`/`no_proxy`
 var is stripped on projection so it never overrides what the launch exported. `HTTPS_PROXY` is deliberately absent from
 `ProfileEnv`, so [the launch sweep](#the-env-lists-and-the-sweep)
@@ -654,7 +654,7 @@ this side: ccmorph ships no transport file, path, or even name.
 
 Claude Code speaks exactly one dialect: Anthropic `/v1/messages`. A gateway that
 also serves OpenAI-shaped models needs translation. Automatic launch classification
-selects native pass-through or `ccmorph-core adapter`; nothing about it is specific to
+selects native pass-through or `ccmorph --internal adapter`; nothing about it is specific to
 a vendor or model list.
 
 Lifecycle, per adapter (shared by every session and model of one profile):
@@ -668,7 +668,7 @@ Lifecycle, per adapter (shared by every session and model of one profile):
    the selected model, using the serving client's URL convention. Headless launches
    without usable metadata/cache ask for an explicit model instead of probing the
    whole catalogue. Cache proven results.
-4. Inside the single `ccmorph` daemon (`ccmorph serve` when supervised, or auto-spawned `ccmorph-core daemon`), start an in-process `translator.Handler` and in-process `shim` (`adapter.StartInstance`) for the profile — zero child `translator`, zero `tether`, and zero temporary `config.json` on disk.
+4. Inside the single `ccmorph` daemon (`ccmorph serve` when supervised, or auto-spawned `ccmorph --internal daemon`), start an in-process `translator.Handler` and in-process `shim` (`adapter.StartInstance`) for the profile — zero child `translator`, zero `tether`, and zero temporary `config.json` on disk.
 5. Hand the profile's loopback port back over the owner-only Unix control socket (`run/daemon.sock`) on a streaming `/lease` connection.
 6. Rewrite `ANTHROPIC_BASE_URL` to that port, then launch Claude Code.
 
@@ -708,7 +708,7 @@ A launch is per session. A non-Claude client that outlives sessions — Hermes
 — needs a fixed address and a fixed credential instead, on the same adapter:
 
 ```
-ccmorph-core adapter <profile> --auto --model <id> --port <n> --inbound-token-file <path>
+ccmorph --internal adapter <profile> --auto --model <id> --port <n> --inbound-token-file <path>
 ```
 
 Loopback only, like every route the adapter serves. The port is served exactly
@@ -739,12 +739,12 @@ as the inbound key — nothing new is minted and no second credential is written
 to disk. This is the mechanism behind the boundary rule above; it is not an
 argument for one process per profile.
 
-Both daemon instances and standalone `ccmorph-core adapter` launches serve the
+Both daemon instances and standalone `ccmorph --internal adapter` launches serve the
 translator in-process. Mid-session model preparation updates its handler directly;
 there is no external translator override, temporary config, or `--ensure-config`
 subprocess. `--print-config` renders the same redacted diagnostic configuration
 without creating a file or starting a translator. The separate
-`ccmorph-core translator -bridge` entry point and its tether remain necessary to
+`ccmorph --internal translator -bridge` entry point and its tether remain necessary to
 supervise provider bridge children such as `cliproxyapi`.
 
 ### Supervision details that were each a bug once
@@ -785,8 +785,8 @@ supervise provider bridge children such as `cliproxyapi`.
   refuses the route outright rather than leave it unprotected, and a retirement
   preserves the record of a bridge that replaced the handle's own **[test]**. It
   signals the bridge only while the process table shows it running the handle's
-  config, and the holder only while the table shows the ccmorph-core executable
-  running `util route-hold` on the route's users file, so neither a PID the
+  config, and the holder only while the table shows the `ccmorph` executable
+  running `--internal util route-hold` on the route's users file, so neither a PID the
   system reused nor a program whose arguments carry the same words is ever
   stopped **[test]**.
 
@@ -828,7 +828,7 @@ rewrites run before request hooks (see `shim/server.go`).
 | `env.CCMORPH_MASK=1` | — (`CCMORPH_MASK` in the shim's environment) | On `POST /v1/messages` and `/count_tokens`, secrets, passwords and personal data (HKID, card, `+852`/`+86` phone, email) in system text, message text, tool input and tool results become `{{KIND_<12 base32>}}`, an HMAC of the value under the install key `$XDG_STATE_HOME/ccmorph/mask.key` (0600), so the same value is the same placeholder in every turn and across relaunches. Every value found is masked wherever it appears in the request. Replies have each placeholder put back in text and tool input, streamed (a delta ending in a possible placeholder start is joined to the next delta of its block) or not. Thinking is neither masked nor restored, so signatures stay valid. Values live in memory only. A body masking cannot read is refused with a 503 and nothing is sent. `env.CCMORPH_MASK_COMMANDS=<regexp>` adds password commands whose one-line output is masked whole, beside the built-in `op read`, `op item get --fields/--reveal`, `security find-*-password -w`, `bw get password` and `pass show`. Shim code: `shim/mask.go` **[test]**. |
 
 Gateway quirks live in `quirks/`, which imports `shim` (never the
-reverse); `ccmorph-core shim` passes `quirks.FromEnv()` to `shim.Main`. Each
+reverse); `ccmorph --internal shim` passes `quirks.FromEnv()` to `shim.Main`. Each
 rule is decided by the request's structure or the HTTP status, never by a gateway's
 error text. Always on: a `tool_reference` inside a `tool_result` whose `tool_name` the
 request does not declare in `tools` becomes a text block (declared references and every
@@ -871,7 +871,7 @@ keeps a blip from taking a single-provider route offline.
 
 ### Usage accounting (sidecar, export, and native hook)
 
-Gateway shims write one metadata-only JSONL row per response under `$XDG_STATE_HOME/ccmorph/usage` (default `~/.local/state/ccmorph/usage`), and native subscription/token/provider profiles record rows via the `ccmorph-core usage-row` hook without changing their network path. See [Usage sidecar, billing export, and native usage hook](architecture/usage-ledger.md) for the full schema, compaction lock protocol, receipt export, and hook contract.
+Gateway shims write one metadata-only JSONL row per response under `$XDG_STATE_HOME/ccmorph/usage` (default `~/.local/state/ccmorph/usage`), and native subscription/token/provider profiles record rows via the `ccmorph --internal usage-row` hook without changing their network path. See [Usage sidecar, billing export, and native usage hook](architecture/usage-ledger.md) for the full schema, compaction lock protocol, receipt export, and hook contract.
 
 ## 4. Dialects
 
@@ -892,7 +892,7 @@ thinking per model for ids in its own catalogue; forcing it made
 thinking is not supported" and look unusable when all three work **[wire]**.
 
 Rejecting a parameter is not grounds for dropping a model. The built-in
-translator (`ccmorph-core translator -config config.json`, `translator/`) reads
+translator (`ccmorph --internal translator -config config.json`, `translator/`) reads
 snake_case JSON (`host`, `port`, `api_key`, `upstream`, `openai_base`, optional
 `proxy_url`, `user_agent`, `request_retry`, and `models` entries with `name`,
 `dialect`, optional `max_tokens` and `nothink`):
@@ -1324,7 +1324,7 @@ ccmorph's. Unservable picks fail closed rather than falling back to session
 aliases.
 
 **The Remote Control edge is the same proxy in edge mode** (`agentproxy/edge*.go`,
-started as `ccmorph-core edge-proxy` by `ccmorph-rc`). One option set, not a second
+started as `ccmorph --internal edge-proxy` by `ccmorph-rc`). One option set, not a second
 proxy: the same CONNECT handler, CA and `Rewrite`, plus a decision made before any
 dial, from the files `ccmorph-rc` writes under `profiles/.rc-bridge/`. The word file
 `inference` and `sessions/<cse id>` (read by the UUIDv5 Claude Code sends in
@@ -1444,7 +1444,7 @@ compatibility.
 
 | Gap | Detail |
 |---|---|
-| ~~Entry points live outside the repo~~ | **Closed, then removed entirely.** There is now ONE tracked entry point: `bin/ccmorph`, a symlink to the compiled `libexec/ccmorph-core` Go binary (no shell library ships). No shell function, no startup-file block, no shadow of the native CLI, and no second command for the mid-session hop — that is `ccmorph hop`. The permission bypass that used to ride along outside review as a silent env-var opt-in is gone; `--dangerously-skip-permissions` only ever reaches a launch as an explicit flag the caller typed **[test]**. |
+| ~~Entry points live outside the repo~~ | **Closed, then removed entirely.** There is now ONE entry point: the compiled `bin/ccmorph` Go binary (built by `make build` from `cmd/ccmorph`; no shell library ships). No shell function, no startup-file block, no shadow of the native CLI, and no second command for the mid-session hop — that is `ccmorph hop`. The permission bypass that used to ride along outside review as a silent env-var opt-in is gone; `--dangerously-skip-permissions` only ever reaches a launch as an explicit flag the caller typed **[test]**. |
 | No launch preflight for a plain proxy | An adapter profile fails loudly (`adapter for 'gateway' did not become ready`). A plain `proxy` profile never checks its endpoint, so a down backend first appears as a mid-session API error. Low severity: the brew `:<translator-port>` plist carries `KeepAlive: true`, so launchd restarts it — the gap is the error message, not availability. |
 | Mid-session `408` | `stream disconnected before completion` appears intermittently on the gpt route. A fault-injection proxy exists; Claude Code's recovery behaviour is uncharacterised. |
 | Forced summarisation compact | Never observed. Context would not grow past 47k against the windows in use. |

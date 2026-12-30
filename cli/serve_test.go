@@ -18,7 +18,7 @@ import (
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
-// fakeDaemonExec returns a POSIX sh snippet that delegates `ccmorph-core daemon`
+// fakeDaemonExec returns a POSIX sh snippet that delegates `ccmorph --internal daemon`
 // invocations to tests/fake_daemon.py so shell-script test doubles exercise the
 // real production daemon.sock /lease protocol, and registers t.Cleanup to drain
 // and reap every spawned test daemon before t.TempDir() tears down.
@@ -49,7 +49,7 @@ func fakeDaemonExec(t *testing.T, stateDir string) string {
 			time.Sleep(10 * time.Millisecond)
 		}
 	})
-	return "if [ \"$1\" = daemon ]; then shift; printf '%s\\n' \"$$\" >> " + paths.ShellSingleQuote(pidFile) + "; exec python3 " + paths.ShellSingleQuote(script) + " \"$0\" " + paths.ShellSingleQuote("ver:"+Version) + " \"$@\"; fi\n"
+	return "if [ \"$1\" = --internal ] && [ \"$2\" = daemon ]; then shift 2; printf '%s\\n' \"$$\" >> " + paths.ShellSingleQuote(pidFile) + "; exec python3 " + paths.ShellSingleQuote(script) + " \"$0\" " + paths.ShellSingleQuote("ver:"+Version) + " \"$@\"; fi\n"
 }
 
 func readRecordedPIDs(path string) []int {

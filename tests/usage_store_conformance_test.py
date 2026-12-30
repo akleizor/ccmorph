@@ -113,7 +113,7 @@ def run(cmd, root, stdin=None):
 
 
 def quota(root):
-    done = run([str(CORE), "quota", "--json"], root, stdin="ledger\tgateway\t\t\n")
+    done = run([str(CORE), "--internal", "quota", "--json"], root, stdin="ledger\tgateway\t\t\n")
     payload = json.loads(done.stdout or "{}")
     entry = next(e for e in payload["profiles"] if e["profile"] == "ledger")
     return done, entry
@@ -126,7 +126,7 @@ def export(tmp_path, root):
 
 
 def compact(root):
-    return run([str(CORE), "usage-compact"], root)
+    return run([str(CORE), "--internal", "usage-compact"], root)
 
 
 def add_fifo_archive_index(usage):

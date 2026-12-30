@@ -34,7 +34,7 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	os.Setenv("GOMODCACHE", strings.TrimSpace(string(cache)))
-	home, err := os.MkdirTemp("", "ccmorph-core-home-")
+	home, err := os.MkdirTemp("", "ccmorph-home-")
 	if err != nil {
 		panic(err)
 	}
@@ -60,45 +60,43 @@ func isolateCoreEnvironment(t *testing.T) {
 func TestDispatchMain(t *testing.T) {
 	isolateCoreEnvironment(t)
 	for _, tc := range []struct {
-		name         string
-		argv         []string
-		code         int
-		stdout, errw string
+		name     string
+		argv     []string
+		wantArgs []string
+		code     int
+		errw     string
 	}{
-		{name: "public link", argv: []string{"/bin/ccmorph", "--version"}, code: 11},
-		{name: "rc link", argv: []string{"/bin/ccmorph-rc", "rc-arg"}, code: 12},
-		{name: "hosts link", argv: []string{"/bin/ccmorph-rc-hosts", "hosts-arg"}, code: 13},
-		{name: "subcommand", argv: []string{"core", "z", "z-arg"}, code: 14},
-		{name: "no verb", argv: []string{"core"}, code: 2, errw: "usage: ccmorph-core rc|rc-hosts|z ...\n"},
-		{name: "empty argv", code: 2, errw: "usage: ccmorph-core rc|rc-hosts|z ...\n"},
-		{name: "unknown", argv: []string{"core", "oops"}, code: 2, errw: "ccmorph-core: unknown command \"oops\"\n"},
-		{name: "version with extra arg", argv: []string{"core", "version", "extra"}, code: 2, errw: "ccmorph-core: unknown command \"version\"\n"},
-		{name: "--version", argv: []string{"core", "--version"}, stdout: "ccmorph " + cli.Version + "\n"},
-		{name: "-v", argv: []string{"core", "-v"}, stdout: "ccmorph " + cli.Version + "\n"},
-		{name: "-V", argv: []string{"core", "-V"}, stdout: "ccmorph " + cli.Version + "\n"},
-		{name: "version", argv: []string{"core", "version"}, stdout: "ccmorph " + cli.Version + "\n"},
+		{name: "public cli", argv: []string{"/bin/ccmorph", "--version"}, wantArgs: []string{"--version"}, code: 11},
+		{name: "public cli no args", argv: []string{"/bin/ccmorph"}, wantArgs: nil, code: 11},
+		{name: "empty argv", argv: nil, wantArgs: nil, code: 11},
+		{name: "alternate argv0 public cli", argv: []string{"ccmorph-test", "--version"}, wantArgs: []string{"--version"}, code: 11},
+		{name: "rc link", argv: []string{"/bin/ccmorph-rc", "rc-arg"}, wantArgs: []string{"rc-arg"}, code: 12},
+		{name: "hosts link", argv: []string{"/bin/ccmorph-rc-hosts", "hosts-arg"}, wantArgs: []string{"hosts-arg"}, code: 13},
+		{name: "internal subcommand", argv: []string{"/bin/ccmorph", "--internal", "z", "z-arg"}, wantArgs: []string{"z-arg"}, code: 14},
+		{name: "internal no verb", argv: []string{"/bin/ccmorph", "--internal"}, code: 2, errw: "usage: ccmorph --internal rc|rc-hosts|z ...\n"},
+		{name: "internal unknown", argv: []string{"/bin/ccmorph", "--internal", "oops"}, code: 2, errw: "ccmorph --internal: unknown command \"oops\"\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var out, errw bytes.Buffer
-			check := func(want string, code int) func([]string) int {
+			var errw bytes.Buffer
+			check := func(code int) func([]string) int {
 				return func(args []string) int {
-					if !slices.Equal(args, []string{want}) {
-						t.Errorf("handler args = %q, want [%q]", args, want)
+					if !slices.Equal(args, tc.wantArgs) {
+						t.Errorf("handler args = %q, want %q", args, tc.wantArgs)
 					}
 					return code
 				}
 			}
 			cmds := map[string]func([]string) int{
-				"rc": check("rc-arg", 12), "rc-hosts": check("hosts-arg", 13), "z": check("z-arg", 14),
+				"rc": check(12), "rc-hosts": check(13), "z": check(14),
 			}
 			entry := func(args []string, w io.Writer) int {
 				if w != &errw {
-					t.Error("public link did not pass the error writer to entry")
+					t.Error("public cli did not pass the error writer to entry")
 				}
-				return check("--version", 11)(args)
+				return check(11)(args)
 			}
-			if got := dispatchMain(tc.argv, &out, &errw, cmds, entry); got != tc.code || out.String() != tc.stdout || errw.String() != tc.errw {
-				t.Errorf("dispatchMain(%q) = (%d, %q, %q), want (%d, %q, %q)", tc.argv, got, &out, &errw, tc.code, tc.stdout, tc.errw)
+			if got := dispatchMain(tc.argv, &errw, cmds, entry); got != tc.code || errw.String() != tc.errw {
+				t.Errorf("dispatchMain(%q) = (%d, %q), want (%d, %q)", tc.argv, got, &errw, tc.code, tc.errw)
 			}
 		})
 	}
@@ -108,7 +106,7 @@ func TestDispatchMainRecoversNoHome(t *testing.T) {
 	var errw bytes.Buffer
 	noHome := fmt.Errorf("profile root: %w", paths.ErrNoHome)
 	entry := func([]string, io.Writer) int { panic(noHome) }
-	if got := dispatchMain([]string{"ccmorph"}, io.Discard, &errw, nil, entry); got != 1 || errw.String() != noHome.Error()+"\n" {
+	if got := dispatchMain([]string{"ccmorph"}, &errw, nil, entry); got != 1 || errw.String() != noHome.Error()+"\n" {
 		t.Errorf("dispatch after missing home = (%d, %q), want (1, %q)", got, &errw, noHome.Error()+"\n")
 	}
 }
@@ -122,7 +120,7 @@ func TestDispatchMainRepanicsUnexpectedValues(t *testing.T) {
 				}
 			}()
 			entry := func([]string, io.Writer) int { panic(value) }
-			dispatchMain([]string{"ccmorph"}, io.Discard, io.Discard, nil, entry)
+			dispatchMain([]string{"ccmorph"}, io.Discard, nil, entry)
 		})
 	}
 }
@@ -147,11 +145,11 @@ func TestBridgeIdentityAndLookup(t *testing.T) {
 func TestUtilVerbs(t *testing.T) {
 	isolateCoreEnvironment(t)
 	for _, tc := range []struct{ name, errw string }{
-		{"", "usage: ccmorph-core util <verb> ...\n"},
-		{"route-hold", "usage: ccmorph-core util route-hold <users-file> [--exit-on-stdin-eof [--subagent]]\n"},
+		{"", "usage: ccmorph --internal util <verb> ...\n"},
+		{"route-hold", "usage: ccmorph --internal util route-hold <users-file> [--exit-on-stdin-eof [--subagent]]\n"},
 		{"bridge-start", ""},
 		{"claude-session", ""},
-		{"rc-proc-started", "usage: ccmorph-core util rc-proc-started <pid>\n"},
+		{"rc-proc-started", "usage: ccmorph --internal util rc-proc-started <pid>\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var errw bytes.Buffer
@@ -251,7 +249,7 @@ func TestLegacyProfileVerbsAnswerUsage(t *testing.T) {
 			if got := utilMain(args, nil, &out, &errw); got != 2 {
 				t.Errorf("%v = %d, want 2", args, got)
 			}
-			if !strings.HasPrefix(errw.String(), "usage: ccmorph-core util") {
+			if !strings.HasPrefix(errw.String(), "usage: ccmorph --internal util") {
 				t.Errorf("%v answered stderr %q, want the usage line", args, errw.String())
 			}
 			if out.Len() != 0 {

@@ -42,7 +42,7 @@ func TestCoverageFlowsLaunchDriver(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	checkFlowCases(t, Main, []flowCase{{"missing launch helper", []string{"missing"}, 127, "", "libexec/ccmorph-core: no such file or directory"}})
+	checkFlowCases(t, Main, []flowCase{{"missing launch helper", []string{"missing"}, 127, "", "bin/ccmorph: no such file or directory"}})
 	t.Run("incomplete budget", func(t *testing.T) {
 		t.Setenv("CCMORPH_REMAINING_BUDGET_MICRO_USD", "100")
 		checkFlowCases(t, Main, []flowCase{{"refuse before launch", []string{"missing"}, 1, "", "CCMORPH_MAX_ATTEMPT_MICRO_USD"}})
@@ -97,7 +97,7 @@ func TestCoverageFlowsLocalCommands(t *testing.T) {
 	verbsExtraWrite(t, l.conf("key"), "type=apikey\napi_key=fixture\n")
 	verbsExtraWrite(t, l.conf("broken"), "type=apikey\nbase_url=invalid\n")
 	checkFlowCases(t, l.verbs().verb, []flowCase{
-		{"unknown private verb", []string{"_not_a_verb"}, 2, "", "usage: ccmorph-core cli <verb>"}, {"serve rejects unknown option", []string{"serve", "--not-an-option"}, 2, "", "flag provided but not defined: -not-an-option"},
+		{"unknown private verb", []string{"_not_a_verb"}, 2, "", "usage: ccmorph --internal cli <verb>"}, {"serve rejects unknown option", []string{"serve", "--not-an-option"}, 2, "", "flag provided but not defined: -not-an-option"},
 		{"addon directories", []string{"_plugin_dirs"}, 0, "\n", ""}, {"bad inspect", []string{"inspect", "missing"}, 1, "", "missing"},
 		{"unknown use", []string{"use", "missing"}, 1, "", "missing"},
 		{"bad profile subcommand", []string{"profile", "not-a-command"}, 2, "", ""},
