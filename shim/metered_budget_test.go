@@ -27,16 +27,22 @@ func TestMeteredGateway(t *testing.T) {
 			ts := newTicketServer(t, srv.URL, nil)
 			defer ts.cleanup()
 			seedOwnedPrices(t, ts.state, "any", map[string]price{"m": {Input: 1, Output: 2}})
+			// Full-hold admission (#2292): the 38-micro balance covers one
+			// 30-micro hold; the attempt settles to its 19-micro actual cost,
+			// and the 19 left cannot cover the next whole hold.
 			a := meter(38, 30)
 			ts.s.policy.Budget = a
 			ts.s.setClients()
-			for i, want := range []int{200, 200, 402} {
+			for i, tc := range []struct {
+				status int
+				left   int64
+			}{{200, 19}, {402, 19}} {
 				status, body := ts.post(pathMessages, ticketBody)
-				if status != want || a.left() != max(0, 38-int64(i+1)*19) {
+				if status != tc.status || a.left() != tc.left {
 					t.Fatalf("%d: %d %s, balance=%d", i, status, body, a.left())
 				}
 			}
-			if up.calls(pathMessages) != 2 {
+			if up.calls(pathMessages) != 1 {
 				t.Fatal("denial reached provider")
 			}
 		})
@@ -44,15 +50,25 @@ func TestMeteredGateway(t *testing.T) {
 }
 
 func TestMeteredZeroConcurrentAndOverage(t *testing.T) {
-	for _, balance := range []int64{0, 1, 5} {
-		t.Run(fmt.Sprint(balance), func(t *testing.T) {
+	// Full-hold admission (#2292): a balance below the whole hold never
+	// admits — no partial hold is ever taken — and of the racing sends only
+	// the ones the remaining balance can cover in full get through.
+	for _, tc := range []struct {
+		balance, wantHits, wantLeft int64
+	}{
+		{0, 0, 0},
+		{1, 0, 1},
+		{5, 0, 5},
+		{15, 1, 8}, // one full 10-hold taken, settled to its 7-micro cost
+	} {
+		t.Run(fmt.Sprint(tc.balance), func(t *testing.T) {
 			var hits atomic.Int32
 			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				hits.Add(1)
 				io.WriteString(w, `{"usage":{"cost":0.000007}}`)
 			}))
 			defer up.Close()
-			a := meter(balance, 10)
+			a := meter(tc.balance, 10)
 			ts := newTicketServer(t, up.URL, a)
 			defer ts.cleanup()
 			ts.s.policy.RetryTransport = true
@@ -69,8 +85,8 @@ func TestMeteredZeroConcurrentAndOverage(t *testing.T) {
 				})
 			}
 			wg.Wait()
-			if hits.Load() != int32(min(balance, 1)) || a.left() != 0 || len(ts.rowFiles()) != 0 || ts.s.policy.Breaker.wait() != nil {
-				t.Fatalf("hits=%d remaining=%d", hits.Load(), a.left())
+			if hits.Load() != int32(tc.wantHits) || a.left() != tc.wantLeft || len(ts.rowFiles()) != 0 || ts.s.policy.Breaker.wait() != nil {
+				t.Fatalf("hits=%d remaining=%d want %d/%d", hits.Load(), a.left(), tc.wantHits, tc.wantLeft)
 			}
 		})
 	}
@@ -89,6 +105,7 @@ func TestMeteredSettlement(t *testing.T) {
 		{"truncated", start, 200, true, 5},
 		{"aborted", start + "data: {\"type\":\"error\"}\n\n", 200, true, 5},
 		{"complete", start + "data: {\"type\":\"message_stop\"}\n\n", 200, true, 9},
+		{"keepalive", start + "data:\n\n" + "data: {\"type\":\"message_stop\"}\n\n", 200, true, 9},
 		{"free", `{"usage":{"cost":0}}`, 200, false, 10},
 		{"invalid", `{"usage":{"cost":-1}}`, 200, false, 5},
 		{"overage", `{"usage":{"cost":0.000011}}`, 200, false, 0},
@@ -137,7 +154,10 @@ func TestMeteredPaidForwarder(t *testing.T) {
 		io.WriteString(w, `{"model":"m","usage":{"prompt_tokens":2,"completion_tokens":1}}`)
 	}))
 	defer up.Close()
-	a := meter(8, 7)
+	// Full-hold admission (#2292): each 4-micro request must be admitted on
+	// the whole 7-micro hold; the third is denied while 4 micro — below the
+	// hold — is left, and no partial hold is ever taken.
+	a := meter(12, 7)
 	h, err := PaidForwarder(up.URL, ticketKey, nil, 0, a)
 	if err != nil {
 		t.Fatal(err)
@@ -147,7 +167,7 @@ func TestMeteredPaidForwarder(t *testing.T) {
 		req.Header.Set("x-api-key", ticketKey)
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, req)
-		if w.Code != []int{200, 200, 402}[i] || a.left() != []int64{4, 0, 0}[i] {
+		if w.Code != []int{200, 200, 402}[i] || a.left() != []int64{8, 4, 4}[i] {
 			t.Fatalf("%s: %d %s left=%d", path, w.Code, w.Body, a.left())
 		}
 	}
@@ -174,6 +194,218 @@ func TestMeteredOneShotExact(t *testing.T) {
 	}
 	if got, ok := (price{Input: 0.1, Output: 0.2}).micro(3, 0, 0, 0, 3); !ok || got != 1 {
 		t.Fatalf("fractional rates: %d %v", got, ok)
+	}
+}
+
+// pumpStream taps body as an SSE response on lease and then drains and closes
+// it, as a client of a forwarded stream does.
+func pumpStream(t *testing.T, lease *Lease, body string) {
+	t.Helper()
+	resp := &http.Response{
+		StatusCode:    200,
+		Header:        http.Header{"Content-Type": {"text/event-stream"}},
+		ContentLength: -1,
+		Body:          io.NopCloser(strings.NewReader(body)),
+	}
+	TapUsage(resp, lease, nil)
+	if _, err := io.ReadAll(resp.Body); err != nil {
+		t.Fatalf("read tapped stream: %v", err)
+	}
+	if err := resp.Body.Close(); err != nil {
+		t.Fatalf("close tapped stream: %v", err)
+	}
+}
+
+// TestMeteredKeepaliveTurnsNeverStrandHold (#2292): a streaming turn whose
+// terminal message_stop arrives after an empty-data keepalive frame must
+// settle to its real 1-micro cost like the identical stream without that
+// frame. Three such turns on a 10-micro budget at 5-micro hold keep being
+// admitted (10 -> 9 -> 8 -> 7) instead of a stranded hold exhausting the
+// balance into the false local 402 chain of #1589.
+func TestMeteredKeepaliveTurnsNeverStrandHold(t *testing.T) {
+	const start = `data: {"type":"message_start","message":{"model":"m","usage":{"cost":0.000001}}}` + "\n\n"
+	const stop = `data: {"type":"message_stop"}` + "\n\n"
+	a := meter(10, 5)
+	for turn := 1; turn <= 3; turn++ {
+		lease, ok := a.Acquire()
+		if !ok {
+			t.Fatalf("false local 402 denying turn %d: a stranded hold exhausted a 10 micro budget at real spend %d micro", turn, turn-1)
+		}
+		pumpStream(t, lease, start+"data:\n\n"+stop)
+		if left := a.left(); left != int64(10-turn) {
+			t.Fatalf("empty-data SSE keepalive stranded the metered hold: left=%d want %d (the stream ended at message_stop and must settle to its 1 micro cost)", left, 10-turn)
+		}
+	}
+}
+
+// TestMeteredTruncatedStreamPreservesHold (#2292, preservation guard): a
+// stream closed before its terminal event calls report(false) on Close, which
+// must never settle — the provider may still bill what arrived, so the full
+// hold stays deducted.
+func TestMeteredTruncatedStreamPreservesHold(t *testing.T) {
+	const start = `data: {"type":"message_start","message":{"model":"m","usage":{"cost":0.000001}}}` + "\n\n"
+	for _, tc := range []struct{ name, body string }{
+		{"ends_after_message_start", start},
+		{"cut_mid_frame", start + `data: {"type":"message_s`},
+		{"keepalive_then_cut", start + "data:\n\n" + `data: {"type":"message_s`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := meter(10, 5)
+			lease, ok := a.Acquire()
+			if !ok {
+				t.Fatal("acquire refused")
+			}
+			pumpStream(t, lease, tc.body)
+			if left := a.left(); left != 5 {
+				t.Fatalf("a truncated stream settled or lost its hold: left=%d want 5 (10 balance minus the whole 5 hold)", left)
+			}
+		})
+	}
+}
+
+// TestMeteredAcquireNeverTakesPartialHold (#2292): admission requires the full
+// headroom of max(reserve, observed peak settled cost) and deducts that whole
+// amount; a balance below it is denied outright, never admitted on a partial
+// hold.
+func TestMeteredAcquireNeverTakesPartialHold(t *testing.T) {
+	t.Run("below the whole hold denies", func(t *testing.T) {
+		// Live agents-harness#5480 shape: $0.056 left against a $0.25 hold
+		// before a request that cost $0.097.
+		small := meter(56_000, 250_000)
+		if lease, ok := small.Acquire(); ok {
+			t.Fatalf("Acquire admitted a partial hold of %d micro while remaining 56000 < hold 250000", lease.hold)
+		}
+		if left := small.left(); left != 56_000 {
+			t.Fatalf("a denial moved the balance: %d", left)
+		}
+	})
+	t.Run("the observed peak raises the required headroom", func(t *testing.T) {
+		a := meter(1_000_000, 250_000)
+		first, ok := a.Acquire()
+		if !ok {
+			t.Fatal("first acquire refused")
+		}
+		if first.hold != 250_000 {
+			t.Fatalf("first hold=%d want 250000 (the reserve)", first.hold)
+		}
+		// Live claude-sonnet-5-5 single-request cost, above the reserve.
+		first.settle(323_000, true)
+		second, ok := a.Acquire()
+		if !ok {
+			t.Fatal("second acquire refused at 677000 remaining with a 323000 observed peak")
+		}
+		if second.hold != 323_000 {
+			t.Fatalf("second hold=%d want the observed peak 323000, not the 250000 reserve", second.hold)
+		}
+	})
+	t.Run("exact fit admits, one micro short denies", func(t *testing.T) {
+		// Settle to exactly the peak: remaining == max(hold, peak) admits, and
+		// one micro less never admits a partial hold.
+		for _, tc := range []struct {
+			balance int64
+			admits  bool
+		}{{20, true}, {19, false}} {
+			a := meter(tc.balance, 5)
+			first, ok := a.Acquire()
+			if !ok {
+				t.Fatalf("balance %d: first acquire refused", tc.balance)
+			}
+			first.settle(10, true) // balance now tc.balance-10, peak 10
+			_, ok = a.Acquire()
+			if ok != tc.admits {
+				t.Fatalf("balance %d: acquire admitted=%v want %v at remaining %d against max(hold, peak) 10", tc.balance, ok, tc.admits, a.left())
+			}
+			if ok {
+				if left := a.left(); left != 0 {
+					t.Fatalf("the exact fit deducted %d, not the whole 10 headroom", 10-left)
+				}
+			} else if left := a.left(); left != 9 {
+				t.Fatalf("a denial moved the balance: %d", left)
+			}
+		}
+	})
+	t.Run("unknown or negative settled costs do not raise the peak", func(t *testing.T) {
+		a := meter(500, 100)
+		unknown, ok := a.Acquire()
+		if !ok {
+			t.Fatal("first acquire refused")
+		}
+		unknown.settle(450, false) // unknown cost: no peak, no balance move
+		if left := a.left(); left != 400 {
+			t.Fatalf("an unknown settle moved the balance: %d", left)
+		}
+		negative, ok := a.Acquire()
+		if !ok {
+			t.Fatal("second acquire refused at 400 remaining with a 100 hold")
+		}
+		negative.settle(-1, true)
+		third, ok := a.Acquire()
+		if !ok {
+			t.Fatal("a negative settle raised the required headroom above the hold")
+		}
+		if third.hold != 100 {
+			t.Fatalf("hold=%d want 100", third.hold)
+		}
+	})
+}
+
+// TestMeteredPeakHeadroomBoundsBilledSpend (#2292) replays the live
+// multi-request sequence through the real gateway: a $1.25 metered ticket
+// budget, the $0.25 default reserve, and streamed requests that each bill
+// $0.323 (live claude-sonnet-5-5 range per ccmorph#2285). Admission must stop
+// with a local 402 before billed spend crosses the budget; on main the fourth
+// request was admitted with only 281000 micro left — below its $0.323 cost —
+// and billed to 1292000.
+//
+// The budget is chosen so the denial proves *peak-aware* admission, not just
+// bounded spend: after three settles the balance is 281000 micro, which sits
+// in [reserve 250000, peak 323000). An admission rule that still used only
+// the fixed reserve — even one that refuses partial holds — would admit the
+// fourth request there and bill 1292000 micro past the $1.25 ticket; only a
+// threshold raised to the observed $0.323 peak produces the 402.
+func TestMeteredPeakHeadroomBoundsBilledSpend(t *testing.T) {
+	const budget, per, reserve = 1_250_000, 323_000, 250_000
+	const stream = `data: {"type":"message_start","message":{"model":"m","usage":{"cost":0.323}}}` + "\n\n" +
+		`data: {"type":"message_stop"}` + "\n\n"
+	var hits atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, stream)
+	}))
+	defer up.Close()
+	a := meter(budget, reserve)
+	ts := newTicketServer(t, up.URL, a)
+	defer ts.cleanup()
+	var billed int64
+	admits := 0
+	for attempt := 1; attempt <= 5; attempt++ {
+		status, body := ts.post(pathMessages, ticketBody)
+		switch status {
+		case 200:
+			billed += per
+			admits++
+			if billed > budget {
+				t.Fatalf("admission let billed spend reach %d micro of a %d micro ticket budget", billed, budget)
+			}
+		case http.StatusPaymentRequired:
+			// The denial must be the peak raising the threshold, not the
+			// balance falling under the fixed reserve: a balance in
+			// [reserve, peak) is one a reserve-only rule would still admit.
+			if left := a.left(); left < reserve || left >= per {
+				t.Fatalf("attempt %d: denial at balance %d micro is outside [%d, %d), so it does not prove the observed peak raised the admission threshold", attempt, left, reserve, per)
+			}
+			if billed+per <= budget {
+				t.Fatalf("attempt %d: 402 although billed %d plus one %d micro request still fits %d", attempt, billed, per, budget)
+			}
+		default:
+			t.Fatalf("status %d %s", status, body)
+		}
+	}
+	// 3 x 323000 = 969000 fits the budget; the fourth would bill 1292000,
+	// leaving 281000 micro — enough for the $0.25 reserve, not for the peak.
+	if admits != 3 || billed != 3*per || hits.Load() != 3 || a.left() != budget-3*per {
+		t.Fatalf("admits=%d billed=%d upstream hits=%d left=%d want 3/969000/3/281000 and a 402 for the rest", admits, billed, hits.Load(), a.left())
 	}
 }
 

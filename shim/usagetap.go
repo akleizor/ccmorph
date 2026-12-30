@@ -144,6 +144,12 @@ func (u *usageTapReader) scan(chunk []byte) {
 }
 
 func (u *usageTapReader) event(data []byte) {
+	// An empty data: frame is an SSE keepalive, not a malformed event: it
+	// carries no usage and must not invalidate the stream, whose terminal
+	// event then settles the metered lease to its real cost (#2292, #1589).
+	if len(data) == 0 {
+		return
+	}
 	if bytes.Equal(data, []byte("[DONE]")) {
 		u.report(true)
 		return
