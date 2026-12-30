@@ -114,32 +114,47 @@ check: gate
 # And once more under the env a live ccmorph session itself carries, so a test
 # that reads the session's ANTHROPIC_BASE_URL or https_proxy fails on the dev
 # machine that runs it from inside a session, not only on that machine (#973).
+# `make gate` runs gate-py and test-go at the same time, and each test-go pass
+# spawns a Go test/compile pool. scripts/ci/gate-budget is the single budget:
+# it splits host cores between pytest-xdist and Go when the two overlap, then
+# splits the Go share across the six variants so `variants x (workers - 1 + -p)`
+# never exceeds it. CCMORPH_GATE_CPUS overrides detection (dry runs and tests).
+GATE_BUDGET := scripts/ci/gate-budget
+GATE_CPUS ?= $(shell $(GATE_BUDGET) --cpus)
+GATE_PY_WORKERS ?= $(shell $(GATE_BUDGET) --mode gate --cpus-count $(GATE_CPUS) --get py)
+GATE_GO_BUDGET ?= $(shell $(GATE_BUDGET) --mode gate --cpus-count $(GATE_CPUS) --get go)
+# test-go standalone gets the whole host; gate passes its Go share as TEST_GO_BUDGET.
+TEST_GO_BUDGET ?= $(GATE_CPUS)
+GATE_GO_VARIANTS ?= $(shell $(GATE_BUDGET) --budget $(TEST_GO_BUDGET) --get variants)
+GATE_GO_WORKERS ?= $(shell $(GATE_BUDGET) --budget $(TEST_GO_BUDGET) --get workers)
+GATE_GO_P ?= $(shell $(GATE_BUDGET) --budget $(TEST_GO_BUDGET) --get p)
+
 # The six passes are independent processes with their own scratch dirs, so they run at once
 # (`make -j`): vet once, build once to warm the cache, then every pass in parallel. Each pass
 # buffers its output and prints it whole when it ends, so logs never interleave; a red pass
 # prints its own message and exits non-zero, and make reports the first failure.
 GOTEST_RUN = out=$$(mktemp); ( $(1) ) >"$$out" 2>&1; rc=$$?; cat "$$out"; rm -f "$$out"
 test-go: test-go-vet
-	@$(MAKE) --no-print-directory -j6 test-go-default test-go-umask test-go-proxy test-go-session test-go-tier test-go-legacyhome
+	@$(MAKE) --no-print-directory -j$(GATE_GO_VARIANTS) GATE_GO_WORKERS=$(GATE_GO_WORKERS) GATE_GO_P=$(GATE_GO_P) test-go-default test-go-umask test-go-proxy test-go-session test-go-tier test-go-legacyhome
 
 test-go-vet:
-	go vet ./...
-	go build ./...
+	go vet -p $(TEST_GO_BUDGET) ./...
+	go build -p $(TEST_GO_BUDGET) ./...
 
 test-go-default:
-	@$(call GOTEST_RUN,scripts/ci/test-go-variant); [ $$rc -eq 0 ] || exit $$rc
+	@$(call GOTEST_RUN,CCMORPH_GO_WORKERS=$(GATE_GO_WORKERS) CCMORPH_GO_P=$(GATE_GO_P) scripts/ci/test-go-variant); [ $$rc -eq 0 ] || exit $$rc
 
 test-go-umask:
-	@$(call GOTEST_RUN,umask 077 && scripts/ci/test-go-variant -count=1); [ $$rc -eq 0 ] || exit $$rc
+	@$(call GOTEST_RUN,umask 077 && CCMORPH_GO_WORKERS=$(GATE_GO_WORKERS) CCMORPH_GO_P=$(GATE_GO_P) scripts/ci/test-go-variant -count=1); [ $$rc -eq 0 ] || exit $$rc
 
 test-go-proxy:
-	@$(call GOTEST_RUN,NO_PROXY='*' no_proxy='*' scripts/ci/test-go-variant -count=1); [ $$rc -eq 0 ] || { echo "red under a hostile proxy env (NO_PROXY='*'): env is a tool too — a test that reads the operator's proxy env is the same failure as a test that sees the operator's bridge binary; fix it with t.Setenv in the test, not by scrubbing this line (#774, REVIEW.md)"; exit 1; }
+	@$(call GOTEST_RUN,NO_PROXY='*' no_proxy='*' CCMORPH_GO_WORKERS=$(GATE_GO_WORKERS) CCMORPH_GO_P=$(GATE_GO_P) scripts/ci/test-go-variant -count=1); [ $$rc -eq 0 ] || { echo "red under a hostile proxy env (NO_PROXY='*'): env is a tool too — a test that reads the operator's proxy env is the same failure as a test that sees the operator's bridge binary; fix it with t.Setenv in the test, not by scrubbing this line (#774, REVIEW.md)"; exit 1; }
 
 test-go-session:
-	@$(call GOTEST_RUN,ANTHROPIC_BASE_URL=http://127.0.0.1:1 https_proxy=http://127.0.0.1:1 scripts/ci/test-go-variant -count=1); [ $$rc -eq 0 ] || { echo "red under a hostile session env (ANTHROPIC_BASE_URL, https_proxy): env is a tool too — a test that reads the operator's session env is the same failure as a test that sees the operator's bridge binary; fix it with t.Setenv in the test, not by scrubbing this line (#973)"; exit 1; }
+	@$(call GOTEST_RUN,ANTHROPIC_BASE_URL=http://127.0.0.1:1 https_proxy=http://127.0.0.1:1 CCMORPH_GO_WORKERS=$(GATE_GO_WORKERS) CCMORPH_GO_P=$(GATE_GO_P) scripts/ci/test-go-variant -count=1); [ $$rc -eq 0 ] || { echo "red under a hostile session env (ANTHROPIC_BASE_URL, https_proxy): env is a tool too — a test that reads the operator's session env is the same failure as a test that sees the operator's bridge binary; fix it with t.Setenv in the test, not by scrubbing this line (#973)"; exit 1; }
 
 test-go-tier:
-	@$(call GOTEST_RUN,ANTHROPIC_DEFAULT_HAIKU_MODEL=claude-haiku-5-5 ANTHROPIC_DEFAULT_SONNET_MODEL=claude-sonnet-5-5 ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-5-5 scripts/ci/test-go-variant -count=1); [ $$rc -eq 0 ] || { echo "red under the tier env a live ccmorph session carries (ANTHROPIC_DEFAULT_HAIKU/SONNET/OPUS_MODEL): env is a tool too — the launcher exports these for every session, so every package's tests run on the machine that carries them; fix it by pinning with t.Setenv every tier env the subject reads and by paying a stub's first exec in the test, not by scrubbing this line (#1146, #1155, REVIEW.md)"; exit 1; }
+	@$(call GOTEST_RUN,ANTHROPIC_DEFAULT_HAIKU_MODEL=claude-haiku-5-5 ANTHROPIC_DEFAULT_SONNET_MODEL=claude-sonnet-5-5 ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-5-5 CCMORPH_GO_WORKERS=$(GATE_GO_WORKERS) CCMORPH_GO_P=$(GATE_GO_P) scripts/ci/test-go-variant -count=1); [ $$rc -eq 0 ] || { echo "red under the tier env a live ccmorph session carries (ANTHROPIC_DEFAULT_HAIKU/SONNET/OPUS_MODEL): env is a tool too — the launcher exports these for every session, so every package's tests run on the machine that carries them; fix it by pinning with t.Setenv every tier env the subject reads and by paying a stub's first exec in the test, not by scrubbing this line (#1146, #1155, REVIEW.md)"; exit 1; }
 
 # And once more with a hostile HOME: an outer HOME whose ~/.claude-profiles is
 # an existing link pointing elsewhere. The refusal there is production
@@ -155,13 +170,13 @@ test-go-tier:
 # on the operator's caches instead of resolving them again under the fake
 # home. secureDirs is the CLI's door, so the pass runs the cli suite.
 test-go-legacyhome:
-	@$(call GOTEST_RUN,bins="$$(mktemp -d)" && home="$$(mktemp -d)" && go test -c -ldflags="-s -w" ./cli -o "$$bins/cli.test" && mkdir "$$home/foreign" && ln -s foreign "$$home/.claude-profiles" && gomodcache="$$(go env GOMODCACHE)" && gocache="$$(go env GOCACHE)" && gopath="$$(go env GOPATH)" && goproxy="$$(go env GOPROXY)" && goflags="$$(go env GOFLAGS)" && goenv="$$(go env GOENV)" && CCMORPH_GO_PREBUILT_DIR="$$bins" HOME="$$home" GOMODCACHE="$$gomodcache" GOCACHE="$$gocache" GOPATH="$$gopath" GOPROXY="$$goproxy" GOFLAGS="$$goflags" GOENV="$$goenv" CCMORPH_GO_JOB_SHARD=cli scripts/ci/test-go-variant -count=1; rc=$$?; rm -rf "$$bins" "$$home"; exit $$rc); [ $$rc -eq 0 ] || { echo "red under a legacy ~/.claude-profiles link in the outer HOME (#2138): env is a tool too — a fixture that reads the operator's home is the same failure as a test that reads the operator's bridge binary; fix it with t.Setenv in the test, or let the CLI harness's private home answer, not by scrubbing this line"; exit 1; }
+	@$(call GOTEST_RUN,bins="$$(mktemp -d)" && home="$$(mktemp -d)" && go test -c -p $(GATE_GO_P) -ldflags="-s -w" ./cli -o "$$bins/cli.test" && mkdir "$$home/foreign" && ln -s foreign "$$home/.claude-profiles" && gomodcache="$$(go env GOMODCACHE)" && gocache="$$(go env GOCACHE)" && gopath="$$(go env GOPATH)" && goproxy="$$(go env GOPROXY)" && goflags="$$(go env GOFLAGS)" && goenv="$$(go env GOENV)" && CCMORPH_GO_PREBUILT_DIR="$$bins" HOME="$$home" GOMODCACHE="$$gomodcache" GOCACHE="$$gocache" GOPATH="$$gopath" GOPROXY="$$goproxy" GOFLAGS="$$goflags" GOENV="$$goenv" CCMORPH_GO_JOB_SHARD=cli CCMORPH_GO_WORKERS=$(GATE_GO_WORKERS) CCMORPH_GO_P=$(GATE_GO_P) scripts/ci/test-go-variant -count=1; rc=$$?; rm -rf "$$bins" "$$home"; exit $$rc); [ $$rc -eq 0 ] || { echo "red under a legacy ~/.claude-profiles link in the outer HOME (#2138): env is a tool too — a fixture that reads the operator's home is the same failure as a test that reads the operator's bridge binary; fix it with t.Setenv in the test, or let the CLI harness's private home answer, not by scrubbing this line"; exit 1; }
 
 # The Hive's gate on every landing, and what `make test` runs. Each suite works in
 # its own scratch homes and mostly waits on process spawns, so they overlap: 185 s
 # one after another, about a minute at once on a quiet host. Never chain them.
 gate: shim check-psgrace
-	@$(MAKE) -j7 boundaries deadcode gate-launch gate-install gate-configure gate-py test-go
+	@$(MAKE) -j7 GATE_PY_WORKERS=$(GATE_PY_WORKERS) TEST_GO_BUDGET=$(GATE_GO_BUDGET) boundaries deadcode gate-launch gate-install gate-configure gate-py test-go
 
 gate-launch:
 	@zsh tests/ccmorph_test.zsh
@@ -173,7 +188,7 @@ gate-configure:
 	@zsh tests/cli_configure_test.zsh
 
 gate-py:
-	@CCMORPH_LIB_DIR="$$PWD/lib" uv run python -m pytest tests/ -q
+	@CCMORPH_LIB_DIR="$$PWD/lib" CCMORPH_PYTEST_WORKERS=$(GATE_PY_WORKERS) uv run python -m pytest tests/ -q
 
 # The named python test files only, with gate-py's runner: test-guard runs a change's own tests through this.
 test-file:
