@@ -10,6 +10,11 @@
 - Document that bridge teardown kills surviving members of the driver's process group as soon as the driver is confirmed to have exited.
 - Document that `CCMORPH_PRELAUNCH` kills any surviving descendants in its process group when the script exits.
 
+## v0.6.79 — 2026-12-31
+
+- **Prevent self-linked session transcripts**: resolve symlinked parent directories in `carryTranscript` and `carrySessionSidecar` before symlinking so carrying a transcript across a symlinked `~/.claude` store never creates an `ELOOP` self-link (#2291).
+- **Actionable router denial hint**: include the `@ccmorph <profile>/<model>` line-1 pin hint when `PreToolUse` denies an explicit model or profile-only request on policy (`advisor only`, `tier ceiling`, `disabled`) (#2291).
+
 ## v0.6.78 — 2026-12-30
 
 - **Zero-key public context-window discovery & 400 effort auto-clamp**: fall back across `models.dev`, OpenRouter, HuggingFace, and ModelScope (including `:tag` suffix stripping) for context-window discovery, and automatically step down and cache unsupported reasoning/output effort levels on HTTP 400 — including OpenAI `error.param` and translated `max`→`high` responses (#2265, #2266).
