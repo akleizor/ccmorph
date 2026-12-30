@@ -140,7 +140,14 @@ func stubCore(t *testing.T, envVar string) (dir string, argv func() string, env 
 	// cp -p keeps the mode: the Go side then reads it back, so the check is the
 	// same on BSD and GNU userlands.
 	body += "if [ -n \"${8-}\" ]; then cp -p \"$8\" '" + filepath.Join(dir, "file.log") + "'; fi\n"
-	if err := os.WriteFile(coreBin(dir), []byte(body), 0o755); err != nil {
+	// Hold syscall.ForkLock across open+write+close so a concurrent t.Parallel()
+	// fork on Linux cannot inherit the write fd and trigger ETXTBSY when the
+	// stub is executed immediately (golang/go#22315); matches the repo pattern
+	// in cli/ops/adapter_start_test.go and cli/context_test.go.
+	syscall.ForkLock.Lock()
+	err := os.WriteFile(coreBin(dir), []byte(body), 0o755)
+	syscall.ForkLock.Unlock()
+	if err != nil {
 		t.Fatal(err)
 	}
 	envf := read("env.log")
