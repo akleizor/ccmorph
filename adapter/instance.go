@@ -409,7 +409,7 @@ func (inst *Instance) startInstanceShim(shimOpts shim.Options, senv map[string]s
 	alreadyClosed := inst.closed.Load()
 	inst.mu.Unlock()
 	if alreadyClosed {
-		stopProcesses(p)
+		p.shutdown()
 		return errors.New("adapter instance closed during startup")
 	}
 	return nil
@@ -509,9 +509,7 @@ func (inst *Instance) Close() {
 	paidStop := inst.translation.paidStop
 	inst.mu.Unlock()
 
-	if p != nil {
-		stopProcesses(p)
-	}
+	p.shutdown()
 	if trSrv != nil {
 		_ = netroute.Shutdown(trSrv, timeout)
 	}
@@ -560,7 +558,7 @@ func (run *adapterRun) serveInProcess(a *cliArgs, spec inProcessSpec) int {
 	}
 	var shimProc atomic.Pointer[proc]
 	shutdown := run.shutdown(func() {
-		stopProcesses(shimProc.Load())
+		shimProc.Load().shutdown()
 		inst.Close()
 	})
 	if run.signalContext().Err() != nil {

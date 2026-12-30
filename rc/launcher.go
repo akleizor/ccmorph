@@ -197,10 +197,7 @@ func (s *launcherSession) execHost(ctx context.Context, args LauncherArgs, accou
 		}
 		defer proxy.stop() // runs only if preparation or exec fails
 	}
-	env, err := s.env.SessionEnv(ctx, base, edge.RouteEnv.Value, args.RouteModels, overrides)
-	if err != nil {
-		return err
-	}
+	env := BuildSessionEnv(base, edge.RouteEnv.Value, args.RouteModels, overrides)
 	env["CLAUDE_CONFIG_DIR"] = accountDir
 	env["HTTPS_PROXY"] = "http://" + loopback(edge.Port.Value)
 	env["NO_PROXY"] = "localhost,127.0.0.1,::1"
@@ -343,10 +340,7 @@ func (s *launcherSession) ownEdge(ctx context.Context, args LauncherArgs, overri
 		return EdgeRecord{}, nil, err
 	}
 	base := envMap(s.env.baseEnvSlice())
-	proxyEnv, err := s.env.AdapterEnv(ctx, base)
-	if err != nil {
-		return EdgeRecord{}, nil, err
-	}
+	proxyEnv := BuildAdapterEnv(base)
 	upstream, direct, err := NewAdapterSession(s.rt).ProviderEndpoint(args.Route, routeEnv)
 	if err != nil {
 		return EdgeRecord{}, nil, err

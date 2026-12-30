@@ -2,158 +2,12 @@ package rc
 
 import (
 	"context"
-	"errors"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
-	"github.com/akleizor/ccmorph/cli"
-	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/modelid"
 )
-
-func TestEnvStripEnvCachesPerSessionAndFiltersTokens(t *testing.T) {
-	calls := 0
-	var gotArgv0 string
-	var gotArgs []string
-	var gotReadonly string
-
-	newSession := func() *EnvSession {
-		return &EnvSession{
-			CorePath: "/opt/ccmorph/libexec/ccmorph-core",
-			BaseEnv:  []string{"HOME=/tmp/h", "CCMORPH_DOCTOR_READONLY=0"},
-			Runner: func(_ context.Context, _ string, argv0 string, args []string, env []string) (CoreResult, error) {
-				calls++
-				gotArgv0 = argv0
-				gotArgs = slices.Clone(args)
-				for _, e := range env {
-					if k, v, ok := strings.Cut(e, "="); ok && k == "CCMORPH_DOCTOR_READONLY" {
-						gotReadonly = v
-					}
-				}
-				return CoreResult{
-					Stdout: "ANTHROPIC_API_KEY\nCLAUDE_CODE_OAUTH_TOKEN\nnot-an-ident\n123BAD\nANTHROPIC_BASE_URL\n",
-				}, nil
-			},
-		}
-	}
-
-	s1 := newSession()
-	keys1, err := s1.StripEnv(context.Background())
-	if err != nil {
-		t.Fatalf("StripEnv: %v", err)
-	}
-	if calls != 1 {
-		t.Fatalf("calls = %d, want 1", calls)
-	}
-	if gotArgv0 != "ccmorph" || !slices.Equal(gotArgs, []string{"_backend_env", ""}) {
-		t.Fatalf("runner got argv0=%q args=%v", gotArgv0, gotArgs)
-	}
-	if gotReadonly != "1" {
-		t.Fatalf("CCMORPH_DOCTOR_READONLY = %q, want 1", gotReadonly)
-	}
-	want := append([]string{"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_BASE_URL"}, profile.ProxyEnv()...)
-	if !slices.Equal(keys1, want) {
-		t.Fatalf("keys = %v, want %v", keys1, want)
-	}
-
-	// Second call on same session hits per-session cache; mutating returned slice does not corrupt cache.
-	keys1[0] = "MUTATED"
-	keys2, err := s1.StripEnv(context.Background())
-	if err != nil {
-		t.Fatalf("StripEnv cached: %v", err)
-	}
-	if calls != 1 {
-		t.Fatalf("cached StripEnv re-invoked runner: calls=%d", calls)
-	}
-	if !slices.Equal(keys2, want) {
-		t.Fatalf("cached keys corrupted: %v", keys2)
-	}
-
-	// A fresh EnvSession has no global cache and queries the runner independently.
-	s2 := newSession()
-	if _, err := s2.StripEnv(context.Background()); err != nil {
-		t.Fatalf("s2 StripEnv: %v", err)
-	}
-	if calls != 2 {
-		t.Fatalf("fresh session should not share cache: calls=%d", calls)
-	}
-}
-
-func TestStripEnvBackendCommandHelper(t *testing.T) {
-	for i, arg := range os.Args {
-		if arg == "--" {
-			home := os.Getenv("HOME")
-			code := cli.Entry(os.Args[i+1:], os.Stderr)
-			if got := os.Getenv("HOME"); got != home {
-				t.Fatalf("_backend_env changed HOME from %q to %q", home, got)
-			}
-			os.Exit(code)
-		}
-	}
-}
-
-func TestStripEnvUsesReadOnlyBackendListWithProxies(t *testing.T) {
-	home, install := t.TempDir(), t.TempDir()
-	state := filepath.Join(home, ".config", "ccmorph")
-	launcherWriteFile(t, filepath.Join(state, "local.sh"), "print \"PATH HOME ready\"\nexport HOME=/should-not-be-used\n", PrivateFileMode)
-	if err := os.Mkdir(filepath.Join(install, "libexec"), PrivateDirMode); err != nil {
-		t.Fatal(err)
-	}
-	s := &EnvSession{
-		CorePath: os.Args[0],
-		BaseEnv: []string{
-			"HOME=" + home,
-			"CCMORPH_STATE_DIR=" + state,
-			"CCMORPH_LIB_DIR=" + filepath.Join(install, "lib"),
-		},
-		Runner: func(ctx context.Context, corePath, argv0 string, args, env []string) (CoreResult, error) {
-			return defaultCoreRunner(ctx, corePath, argv0, append([]string{"-test.run=^TestStripEnvBackendCommandHelper$", "--"}, args...), env)
-		},
-	}
-	keys, err := s.StripEnv(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := append(profile.BackendEnv(), "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")
-	if !slices.Equal(keys, want) {
-		t.Fatalf("StripEnv = %v, want %v", keys, want)
-	}
-	env, err := s.SessionEnv(t.Context(), envMap(s.BaseEnv), nil, false, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := env["HOME"]; got != home {
-		t.Fatalf("session HOME = %q, want %q", got, home)
-	}
-}
-
-func TestEnvStripEnvErrors(t *testing.T) {
-	cases := []struct {
-		name string
-		res  CoreResult
-		err  error
-	}{
-		{"runner error", CoreResult{}, errors.New("boom")},
-		{"non-zero exit", CoreResult{Stdout: "ANTHROPIC_API_KEY\n", Stderr: "bad", ExitCode: 1}, nil},
-		{"empty valid names", CoreResult{Stdout: "invalid-name\n", ExitCode: 0}, nil},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			s := &EnvSession{
-				CorePath: "/core",
-				Runner: func(context.Context, string, string, []string, []string) (CoreResult, error) {
-					return tc.res, tc.err
-				},
-			}
-			if _, err := s.StripEnv(context.Background()); err == nil {
-				t.Fatalf("expected error for %s", tc.name)
-			}
-		})
-	}
-}
 
 func TestEnvProfileEnvAndResolveRoute(t *testing.T) {
 	var seenCmds []string
@@ -198,14 +52,6 @@ func TestEnvProfileEnvAndResolveRoute(t *testing.T) {
 }
 
 func TestEnvAdapterEnvKeepsProxyStripsCredentials(t *testing.T) {
-	rt := &Runtime{CorePath: "/opt/ccmorph/libexec/ccmorph-core"}
-	s := NewEnvSession(rt)
-	if s.CorePath != rt.CorePath {
-		t.Fatalf("NewEnvSession CorePath = %q, want %q", s.CorePath, rt.CorePath)
-	}
-	s.Runner = func(context.Context, string, string, []string, []string) (CoreResult, error) {
-		return CoreResult{Stdout: "ANTHROPIC_API_KEY\nCLAUDE_CODE_OAUTH_TOKEN\n"}, nil
-	}
 	base := map[string]string{
 		"HOME":                    "/tmp/h",
 		"ANTHROPIC_API_KEY":       "sk-secret",
@@ -213,10 +59,7 @@ func TestEnvAdapterEnvKeepsProxyStripsCredentials(t *testing.T) {
 		"HTTPS_PROXY":             "http://corp-proxy:3128",
 		"http_proxy":              "http://corp-proxy:3128",
 	}
-	got, err := s.AdapterEnv(context.Background(), base)
-	if err != nil {
-		t.Fatalf("AdapterEnv: %v", err)
-	}
+	got := BuildAdapterEnv(base)
 	if _, leaked := got["ANTHROPIC_API_KEY"]; leaked {
 		t.Fatalf("ANTHROPIC_API_KEY leaked")
 	}
@@ -232,12 +75,6 @@ func TestEnvAdapterEnvKeepsProxyStripsCredentials(t *testing.T) {
 }
 
 func TestEnvSessionEnvNativeVsProviderAndNestedRouteFlags(t *testing.T) {
-	s := &EnvSession{
-		CorePath: "/core",
-		Runner: func(context.Context, string, string, []string, []string) (CoreResult, error) {
-			return CoreResult{Stdout: "ANTHROPIC_API_KEY\nCLAUDE_CODE_OAUTH_TOKEN\nANTHROPIC_BASE_URL\n"}, nil
-		},
-	}
 	opusKey := modelid.TierEnvKey("opus")
 	haikuKey := modelid.TierEnvKey("haiku")
 	sonnetKey := modelid.TierEnvKey("sonnet")
@@ -255,14 +92,11 @@ func TestEnvSessionEnvNativeVsProviderAndNestedRouteFlags(t *testing.T) {
 			"CLAUDE_CODE_MODEL_CAPABILITIES": "-custom_cap",
 			opusKey:                          "route-opus",
 		}
-		env, err := s.SessionEnv(context.Background(), base, routeEnv, false, map[string]string{
+		env := BuildSessionEnv(base, routeEnv, false, map[string]string{
 			"haiku":   "explicit-haiku",
 			"unknown": "ignored",
 			"sonnet":  "",
 		})
-		if err != nil {
-			t.Fatalf("SessionEnv: %v", err)
-		}
 
 		for _, forbidden := range []string{"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "HTTPS_PROXY"} {
 			if _, ok := env[forbidden]; ok {
@@ -308,10 +142,7 @@ func TestEnvSessionEnvNativeVsProviderAndNestedRouteFlags(t *testing.T) {
 			haikuKey:                           "provider-haiku",
 			"CLAUDE_CODE_DISABLE_ADVISOR_TOOL": "0",
 		}
-		env, err := s.SessionEnv(context.Background(), base, routeEnv, true, map[string]string{"opus": "override-opus"})
-		if err != nil {
-			t.Fatalf("SessionEnv routeModels: %v", err)
-		}
+		env := BuildSessionEnv(base, routeEnv, true, map[string]string{"opus": "override-opus"})
 
 		if _, ok := env["CLAUDE_CODE_SUBAGENT_MODEL"]; ok {
 			t.Fatalf("stale caller MODEL_ENV key was not cleared under routeModels=true")

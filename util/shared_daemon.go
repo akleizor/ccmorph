@@ -183,9 +183,9 @@ func holdsRoute(pid int, users string) bool {
 	return ok && got == users
 }
 
-// routeHold takes the same shared lock as a session and acks it with "1".
+// RouteHold takes the same shared lock as a session and acks it with "1".
 // Routes hold until signaled; --exit-on-stdin-eof also exits when stdin closes.
-func routeHold(args []string, in io.Reader, out, errw io.Writer) int {
+func RouteHold(args []string, in io.Reader, out, errw io.Writer) int {
 	if len(args) == 0 || routeHoldRole(args[1:]) == holdNone {
 		fmt.Fprintln(errw, "usage: ccmorph-core util route-hold <users-file> ["+routeHoldExitStdin+" ["+routeHoldSubagent+"]]")
 		return 2

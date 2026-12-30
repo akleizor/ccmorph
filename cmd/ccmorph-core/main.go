@@ -28,16 +28,21 @@ import (
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
-// extraUtilVerbs returns the `util <verb>` handlers owned by layers above util
-// (bridge-start and the Remote Control edge verbs). Passing them explicitly to
-// util.MainWithVerbs keeps util generic and avoids global verb mutation.
-func extraUtilVerbs() map[string]util.Verb {
-	rcVerbs := agentproxy.RCVerbs()
-	extra := make(map[string]util.Verb, len(rcVerbs)+2)
-	extra["bridge-start"] = bridge.NewBridgeStartVerb(adapter.GatewayHooks())
-	extra["claude-session"] = ops.ClaudeSessionVerb
-	maps.Copy(extra, rcVerbs)
-	return extra
+var utilVerbs = map[string]util.Verb{
+	"route-hold":      util.RouteHold,
+	"bridge-start":    bridge.NewBridgeStartVerb(adapter.GatewayHooks()),
+	"claude-session":  ops.ClaudeSessionVerb,
+	"rc-proc-started": agentproxy.RCProcStarted,
+}
+
+func utilMain(args []string, in io.Reader, out, errw io.Writer) int {
+	if len(args) > 0 {
+		if verb := utilVerbs[args[0]]; verb != nil {
+			return verb(args[1:], in, out, errw)
+		}
+	}
+	fmt.Fprintln(errw, "usage: ccmorph-core util <verb> ...")
+	return 2
 }
 
 // commands is every first word the core answers to; the usage line is built
@@ -69,7 +74,7 @@ var commands = map[string]func(args []string) int{
 	// the `ccmorph` verbs that run in the core
 	"cli": func(a []string) int { return cli.Verb(a) },
 
-	"util": func(a []string) int { return util.MainWithVerbs(a, os.Stdin, os.Stdout, os.Stderr, extraUtilVerbs()) },
+	"util": func(a []string) int { return utilMain(a, os.Stdin, os.Stdout, os.Stderr) },
 	// the Stop hook: rows from the client's own transcript
 	"usage-row":     func(a []string) int { return shim.UsageRowMain(a, os.Stdin) },
 	"usage-compact": func(a []string) int { return shim.UsageCompactMain(a, os.Stdout, os.Stderr) },

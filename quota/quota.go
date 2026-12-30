@@ -107,11 +107,7 @@ func (obs spendReader) readEntries(ctx context.Context, stdin io.Reader) ([]Entr
 	lines := readQuotaInput(stdin)
 	// Each profile's read waits on its own endpoint or on the receipts, never on
 	// another's, so they run at once and the call takes as long as the slowest.
-	type indexedEntry struct {
-		i int
-		e Entry
-	}
-	results := make(chan indexedEntry, len(lines))
+	entries := make([]Entry, len(lines))
 	var wg sync.WaitGroup
 	for i, f := range lines {
 		wg.Add(1)
@@ -128,18 +124,12 @@ func (obs spendReader) readEntries(ctx context.Context, stdin io.Reader) ([]Entr
 					e.Balance, e.Error = balance(ctx, client, f[2], f[4], e.Error)
 				}
 			}
-			results <- indexedEntry{i, e}
+			entries[i] = e
 		}(i, f)
 	}
-	defer wg.Wait()
-	entries := make([]Entry, len(lines))
-	for range lines {
-		select {
-		case r := <-results:
-			entries[r.i] = r.e
-		case <-ctx.Done():
-			return nil, false
-		}
+	wg.Wait()
+	if len(entries) > 0 && ctx.Err() != nil {
+		return nil, false
 	}
 	// A spend entry that carries a reason and no spend is a store the run could
 	// not read whole (#545): the view says so, and the run fails rather than

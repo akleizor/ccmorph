@@ -150,13 +150,11 @@ def test_slim_19_retired_rc_helpers_removed():
     util = ROOT / "util"
     for name in ("rcrules.go", "rcrules_test.go"):
         assert not (util / name).exists(), f"util/{name} must be deleted"
-    main_src = (util / "main.go").read_text()
-    for verb in ("rc-conf", "rc-probe", "rc-bridge-refusal"):
-        assert f'"{verb}"' not in main_src, f"util/main.go still registers {verb}"
-    rcverbs = (ROOT / "agentproxy" / "rcverbs.go").read_text()
-    for verb in SLIM_19_RETIRED_RC_VERBS:
-        assert f'"{verb}"' not in rcverbs, f"agentproxy/rcverbs.go still registers {verb}"
-    assert '"rc-proc-started"' in rcverbs, "agentproxy/rcverbs.go must keep rc-proc-started"
+    main_src = (ROOT / "cmd" / "ccmorph-core" / "main.go").read_text()
+    for verb in (*SLIM_19_RETIRED_RC_VERBS, "rc-conf", "rc-probe", "rc-bridge-refusal"):
+        assert f'"{verb}"' not in main_src, f"ccmorph-core still registers {verb}"
+    assert re.search(r'"rc-proc-started":\s+agentproxy\.RCProcStarted,', main_src), \
+        "ccmorph-core must register rc-proc-started"
     assert "ScriptedPopen" not in (ROOT / "tests" / "support.py").read_text(), \
         "tests/support.py still defines ScriptedPopen"
     me = Path(__file__).resolve()

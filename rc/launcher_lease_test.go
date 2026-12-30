@@ -179,8 +179,6 @@ func TestNativeDirectEdgePassesDaemonCapabilityWithoutLeasing(t *testing.T) {
 		switch args[0] {
 		case "_route_env":
 			return CoreResult{Stdout: "ANTHROPIC_API_KEY=" + launcherEndpointKey + "\nANTHROPIC_BASE_URL=http://" + direct.Addr().String() + "\nANTHROPIC_DEFAULT_SONNET_MODEL=test-sonnet\n"}, nil
-		case "_backend_env":
-			return CoreResult{Stdout: "ANTHROPIC_API_KEY\nANTHROPIC_BASE_URL\n"}, nil
 		case "cli":
 			if len(args) == 4 && args[1] == "get" {
 				return CoreResult{Stdout: `{"tiers":{"sonnet":"test-sonnet"}}`}, nil
@@ -346,8 +344,6 @@ func setupGatewayCancelSession(t *testing.T) (*launcherSession, <-chan struct{})
 		switch args[0] {
 		case "_route_env":
 			return CoreResult{Stdout: "ANTHROPIC_API_KEY=" + launcherEndpointKey + "\nANTHROPIC_BASE_URL=https://gw.invalid\n"}, nil
-		case "_backend_env":
-			return CoreResult{Stdout: "ANTHROPIC_API_KEY\nANTHROPIC_BASE_URL\n"}, nil
 		}
 		return CoreResult{}, fmt.Errorf("unhandled core call: %q", args)
 	}

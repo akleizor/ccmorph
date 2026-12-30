@@ -377,8 +377,8 @@ func watchAdapterSignals() (context.Context, context.CancelFunc) {
 }
 
 // The shim launch ritual, spelled once for the two paths out of Main (#480):
-// the direct route and the translator route differ in what they probe and
-// what they watch, not in how a shim is launched, pronounced ready and kept.
+// the direct route and the translator route differ in what they probe,
+// not in how a shim is launched, pronounced ready and kept.
 // launchShim is the one owner of that order; the pieces below are its parts.
 
 // modelNames is the usable rows' wire ids: the models the shim's route offers.
@@ -471,17 +471,9 @@ func printContract(a *cliArgs, port int) {
 	fmt.Printf("PORT=%d\n", port)
 }
 
-// supervised is one process the launch keeps watching, by the name its exit
-// is reported as.
-type supervised struct {
-	p    *proc
-	name string
-}
-
-// supervise is the loop every shim launch ends in: supervise rather than
-// exec, so an orphan can notice its parent is gone — no trap fires when the
-// wrapper is SIGKILLed.
-func (run *adapterRun) supervise(a *cliArgs, shutdown func(int), watched ...supervised) {
+// supervise watches the shim and the launching parent: no trap fires when
+// the parent is SIGKILLed.
+func (run *adapterRun) supervise(a *cliArgs, p *proc, shutdown func(int)) {
 	ctx := run.signalContext()
 	ticker := time.NewTicker(parentPoll)
 	defer ticker.Stop()
@@ -490,33 +482,27 @@ func (run *adapterRun) supervise(a *cliArgs, shutdown func(int), watched ...supe
 			shutdown(0)
 			return
 		}
-		for _, w := range watched {
-			if w.p.exited() && !run.stopping.Load() {
-				if ctx.Err() != nil {
-					shutdown(0)
-					return
-				}
-				logf("%s exited %d", w.name, w.p.code())
-				shutdown(1)
+		if p.exited() && !run.stopping.Load() {
+			if ctx.Err() != nil {
+				shutdown(0)
+				return
 			}
+			logf("shim exited 1")
+			shutdown(1)
+			return
 		}
 		a.checkParent(shutdown)
 		select {
 		case <-ctx.Done():
 			shutdown(0)
 			return
+		case <-p.done:
 		case <-ticker.C:
 		}
 	}
 }
 
-// shimLaunch is the one ritual's inputs: a route's answer per field. The two
-// paths out of Main differ only here — its options, the model route its env
-// carries (and any entry only that route sets), the readiness wait for a
-// process that must answer first (the translator), the probe and failure
-// wording of the shim's own wait, the two log lines an operator reads, and the
-// extra processes the supervisor keeps. The order they run in belongs to
-// launchShim alone.
+// shimLaunch holds the route-specific inputs to launchShim.
 type shimLaunch struct {
 	opts       shim.Options
 	route      map[string]any
@@ -524,28 +510,18 @@ type shimLaunch struct {
 	key        string
 	shutdown   func(int)
 	shim       *atomic.Pointer[proc]
-	before     func()
 	probe      func() bool
 	fail       func(p *proc, exited bool)
 	interposed string
 	serving    string
-	watched    []supervised
 }
 
-// launchShim is the ritual both paths out of Main run (#480): callers arm
-// the signal context before allocating temp state or children; launchShim runs the
-// route's earlier wait (the translator's), releases the held port, starts the
-// shim with the environment this route builds, waits for it with the route's
-// probe and failure wording, prints the contract, logs the route's two lines,
-// and supervises the shim plus the route's other processes. It never returns:
-// supervise ends the loop only through a child's exit or the shutdown it calls.
+// launchShim releases the held port, starts the shim, waits for readiness,
+// prints the launch contract and supervises it until shutdown (#480).
 func (run *adapterRun) launchShim(a *cliArgs, l shimLaunch) {
 	ctx := run.signalContext()
 	if ctx.Err() != nil {
 		l.shutdown(0)
-	}
-	if l.before != nil {
-		l.before()
 	}
 	a.releasePort()
 	p, err := startShimFn(l.opts, shimEnv(l.route, l.extras, a.token, l.key))
@@ -558,7 +534,7 @@ func (run *adapterRun) launchShim(a *cliArgs, l shimLaunch) {
 	logf("%s", l.interposed)
 	printContract(a, l.opts.Port)
 	logf("%s", l.serving)
-	run.supervise(a, l.shutdown, append(append([]supervised{}, l.watched...), supervised{p, "shim"})...)
+	run.supervise(a, p, l.shutdown)
 }
 
 // frontDirectly serves an Anthropic-native gateway through the shim
@@ -581,15 +557,11 @@ func (run *adapterRun) frontDirectly(a *cliArgs, upstream, key, routeIdentity st
 		modelMap = map[string]any{}
 	}
 	var shimProc atomic.Pointer[proc]
-	shutdown := run.shutdown(func() { stopProcesses(shimProc.Load()) })
+	shutdown := run.shutdown(func() { shimProc.Load().shutdown() })
 	run.launchShim(a, shimLaunch{
 		opts: shim.Options{Port: port, Target: upstream, PreserveIDs: true, RetryTransport: true,
 			RandomDeviceID: randomDeviceID, Budget: a.budget},
-		route: map[string]any{
-			"profile": a.profile, "identity": routeIdentity, "upstream": upstream,
-			"models_url": ctxwindow.APIURL(upstream, "/v1/models"), "models": modelNames(usable),
-			"model_map": modelMap, "timeout": int(selectTimeout.Seconds()),
-			"key_sha256": hashHex(key)},
+		route:    newRouteMap(a.profile, routeIdentity, upstream, key, usable, modelMap, true, a.budget != nil),
 		extras:   extras,
 		key:      key,
 		shutdown: shutdown,

@@ -518,7 +518,7 @@ func TestRouteHoldRefusesContendedUsersLock(t *testing.T) {
 
 	done := make(chan int, 1)
 	go func() {
-		done <- util.MainWithVerbs([]string{"route-hold", users, "--exit-on-stdin-eof"}, strings.NewReader(""), io.Discard, io.Discard, nil)
+		done <- util.RouteHold([]string{users, "--exit-on-stdin-eof"}, strings.NewReader(""), io.Discard, io.Discard)
 	}()
 	select {
 	case code := <-done:
@@ -668,10 +668,10 @@ func TestRetireRouteNeverSignalsAPidNotRunningTheBridge(t *testing.T) {
 
 func TestMain(m *testing.M) {
 	if users := os.Getenv("CCMORPH_TEST_HOLD_USERS"); users != "" {
-		os.Exit(util.MainWithVerbs([]string{"route-hold", users}, nil, os.Stdout, io.Discard, nil))
+		os.Exit(util.RouteHold([]string{users}, nil, os.Stdout, io.Discard))
 	}
 	if len(os.Args) > 2 && os.Args[1] == "util" && os.Args[2] == "route-hold" {
-		os.Exit(util.MainWithVerbs(os.Args[2:], os.Stdin, os.Stdout, os.Stderr, nil))
+		os.Exit(util.RouteHold(os.Args[3:], os.Stdin, os.Stdout, os.Stderr))
 	}
 	// Re-executed race binaries need not sleep before exiting.
 	if gorace := os.Getenv("GORACE"); !strings.Contains(gorace, "atexit_sleep_ms") {

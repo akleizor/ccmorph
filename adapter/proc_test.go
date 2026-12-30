@@ -17,11 +17,16 @@ import (
 	pidstate "github.com/akleizor/ccmorph/util/proc"
 )
 
-func start(cmd *exec.Cmd) (*proc, error) {
+type testChild struct {
+	cmd  *exec.Cmd
+	done chan struct{}
+}
+
+func start(cmd *exec.Cmd) (*testChild, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	p := &proc{cmd: cmd, done: make(chan struct{})}
+	p := &testChild{cmd: cmd, done: make(chan struct{})}
 	go func() { cmd.Wait(); close(p.done) }()
 	return p, nil
 }
@@ -50,13 +55,13 @@ func TestTrackedChildAliveMatchesIdentity(t *testing.T) {
 }
 
 func TestTetherStopsOnlyTheRegisteredIdentity(t *testing.T) {
-	startChild := func(cmd *exec.Cmd) *proc {
+	startChild := func(cmd *exec.Cmd) *testChild {
 		t.Helper()
 		p, err := start(cmd)
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { p.kill(); <-p.done })
+		t.Cleanup(func() { _ = p.cmd.Process.Kill(); <-p.done })
 		return p
 	}
 	registered := startChild(exec.Command("/bin/sleep", "30"))
@@ -123,7 +128,7 @@ func TestStartShimCompactsClosedDaysGH513(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { stopProcesses(p) })
+	t.Cleanup(p.shutdown)
 
 	archive := filepath.Join(dir, day+".jsonl")
 	deadline := time.Now().Add(5 * time.Second)

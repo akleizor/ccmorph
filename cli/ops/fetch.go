@@ -2,7 +2,6 @@ package ops
 
 import (
 	"context"
-	"io"
 	"net/url"
 	"regexp"
 	"strings"
@@ -42,18 +41,22 @@ func listingHeaders(key string, extra ...string) [][2]string {
 	return out
 }
 
-func listingBody(base, key string, strip []string, connect, window time.Duration, extra ...string) (string, bool) {
+const (
+	listingConnect = 2 * time.Second
+	listingWhole   = 20 * time.Second
+)
+
+func listingBody(base, key string, window time.Duration, extra ...string) (string, bool) {
 	res := store.NativeReq{
 		URL:     listingURL(base),
 		Headers: listingHeaders(key, extra...),
-		Strip:   strip,
-		Connect: connect,
+		Connect: listingConnect,
 		Window:  window,
 	}.Do(context.Background())
-	if res.Err != nil || !res.Answered || res.Status < 200 || res.Status >= 300 {
+	if res.Err != nil || !res.Answered || res.Status < 200 || res.Status >= 300 || len(res.Body) == 0 {
 		return "", false
 	}
-	return string(res.Body), true
+	return undisguise(string(res.Body)), true
 }
 
 // LaunchListing is the per-launch /v1/models listing: GET <base>/v1/models?limit=1000
@@ -61,21 +64,13 @@ func listingBody(base, key string, strip []string, connect, window time.Duration
 // undisguised. ok is false on a non-2xx answer or nothing. The ambient HTTPS_PROXY
 // is honoured: it is how a bridge reaches a private endpoint.
 func LaunchListing(base, key string, maxSeconds int) (body string, ok bool) {
-	raw, ok := listingBody(base, key, nil, 2*time.Second, time.Duration(maxSeconds)*time.Second, wire.AnthropicVersionHeader)
-	if !ok || raw == "" {
-		return "", false
-	}
-	return undisguise(raw), true
+	return listingBody(base, key, time.Duration(maxSeconds)*time.Second, wire.AnthropicVersionHeader)
 }
 
-// modelsListing is the listing `ccmorph models` and model-known read: no
-// anthropic-version (proxies disguise non-Claude ids when they see it).
-func modelsListing(base, key string, _ io.Writer) (body string, ok bool) {
-	raw, ok := listingBody(base, key, nil, 2*time.Second, 20*time.Second)
-	if !ok || raw == "" {
-		return "", false
-	}
-	return undisguise(raw), true
+// modelsListing is the full listing that ccmorph models and model-known read:
+// no anthropic-version (proxies disguise non-Claude IDs when they see it).
+func modelsListing(base, key string) (body string, ok bool) {
+	return listingBody(base, key, listingWhole)
 }
 
 // ModelsAnswerWhy is modelsListing for a person: status is the HTTP status the
@@ -83,12 +78,8 @@ func modelsListing(base, key string, _ io.Writer) (body string, ok bool) {
 // nothing answered, is the cause in plain words, "" when WhyUnreachable cannot
 // name it (#260).
 func ModelsAnswerWhy(base, key string) (body string, status int, why string, ok bool) {
-	return modelsAnswer(base, key, true)
-}
-
-func modelsAnswer(base, key string, name bool) (body string, status int, why string, ok bool) {
 	start := time.Now()
-	res := store.NativeReq{URL: listingURL(base), Headers: keyedHeaders(key), Connect: 2 * time.Second, Window: 20 * time.Second}.
+	res := store.NativeReq{URL: listingURL(base), Headers: keyedHeaders(key), Connect: listingConnect, Window: listingWhole}.
 		Do(context.Background())
 	if res.Err == nil && res.Answered && res.Status >= 200 && res.Status < 400 && len(res.Body) > 0 {
 		return undisguise(string(res.Body)), 0, "", true
@@ -99,10 +90,7 @@ func modelsAnswer(base, key string, name bool) (body string, status int, why str
 	if res.Answered && res.Err == nil {
 		return "", 0, "", false
 	}
-	if name {
-		why = WhyUnreachable(base, res.Err, time.Since(start))
-	}
-	return "", 0, why, false
+	return "", 0, WhyUnreachable(base, res.Err, time.Since(start)), false
 }
 
 // ListingReply is the one listing request set's model check reads (gh728),
@@ -113,7 +101,7 @@ func modelsAnswer(base, key string, name bool) (body string, status int, why str
 // kept even when the transfer broke after the status line, so a body that did
 // not arrive never turns an answer into silence.
 func ListingReply(base, key string) (body string, status int, answered bool) {
-	res := store.NativeReq{URL: listingURL(base), Headers: keyedHeaders(key), Connect: 2 * time.Second, Window: 20 * time.Second}.
+	res := store.NativeReq{URL: listingURL(base), Headers: keyedHeaders(key), Connect: listingConnect, Window: listingWhole}.
 		Do(context.Background())
 	if !res.Answered {
 		return "", 0, false
@@ -164,7 +152,7 @@ const (
 // native route needs a claude-* id; a provider's catalogue lives in its bridge, so
 // only a claude-* id is a definite no there.
 func ModelServed(want, typ, base, modelMap, key string) Served {
-	p := probeServed(want, typ, base, modelMap, key, modelsListingFetch)
+	p := probeServed(want, typ, base, modelMap, key, modelsListing)
 	if p.decided {
 		return p.answer
 	}
@@ -204,23 +192,13 @@ func ServedByListing(listing, want, mapJSON string) Served {
 // listing reader's to judge.
 type listingFetch func(base, key string) (body string, ok bool)
 
-// modelsListingFetch is the full listing `ccmorph models` reads, with its 20 s
-// whole-transfer bound.
-func modelsListingFetch(base, key string) (string, bool) {
-	return modelsListing(base, key, io.Discard)
-}
-
 var boundedListingWhole = 5 * time.Second
 
 // boundedListingFetch asks the listing the models verb reads under the
 // never-failing probe's bounds: 2 s to connect, 5 s whole, so a route that
 // will not answer cannot hold a caller past them (#449).
 func boundedListingFetch(base, key string) (string, bool) {
-	raw, ok := listingBody(base, key, nil, 2*time.Second, boundedListingWhole)
-	if !ok || raw == "" {
-		return "", false
-	}
-	return undisguise(raw), true
+	return listingBody(base, key, boundedListingWhole)
 }
 
 // servedProbe is the shared prologue of the two served judgements: the
