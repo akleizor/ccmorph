@@ -32,6 +32,12 @@ type TicketAllowance struct {
 	remaining int64
 	max       int64
 	hold      int64
+	// peak is the largest cost a metered lease has settled to. A settled
+	// request is evidence of what one request really costs this session, so
+	// from then on admission requires at least that much headroom — a fixed
+	// reserve below the observed per-request cost would still let one
+	// request bill through the budget (#2292).
+	peak int64
 }
 
 // NewTicketAllowance is the guard for one launch, seeded from the caller's
@@ -112,19 +118,22 @@ type Lease struct {
 }
 
 // Acquire returns a lease only for a refundable hold. A static reservation
-// is final, even if the attempt never returns a response.
+// is final, even if the attempt never returns a response. A metered lease
+// must cover the whole headroom — the larger of the reserve and the largest
+// settled request cost — and never part of it: a partial hold leaves the
+// difference free for one request to bill through the budget (#2292).
 func (a *TicketAllowance) Acquire() (*Lease, bool) {
 	if a.hold == 0 {
 		return nil, a.reserve()
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.remaining <= 0 {
+	need := max(a.hold, a.peak)
+	if a.remaining < need {
 		return nil, false
 	}
-	hold := min(a.remaining, a.hold)
-	a.remaining -= hold
-	return &Lease{pool: a, hold: hold}, true
+	a.remaining -= need
+	return &Lease{pool: a, hold: need}, true
 }
 
 func (l *Lease) settle(cost int64, known bool) {
@@ -135,6 +144,7 @@ func (l *Lease) settle(cost int64, known bool) {
 		a := l.pool
 		a.mu.Lock()
 		defer a.mu.Unlock()
+		a.peak = max(a.peak, cost)
 		// Outstanding holds plus the free balance never exceed the initial balance.
 		a.remaining = max(0, a.remaining+l.hold-cost)
 	})
