@@ -217,7 +217,7 @@ func (ed settingEditor) getProfileSetting(name, key string, args []string) int {
 	if _, ok := l.profiles.readRaw(name); !ok {
 		return 1
 	}
-	out, rc := l.profiles.configStore("get", name, key)
+	out, rc := l.profiles.storeGet(name, key, os.Stderr)
 	if rc != 0 {
 		return rc
 	}
@@ -404,7 +404,7 @@ func (flow *configFlow) config(args []string) int {
 	if !ok {
 		return 1
 	}
-	snapshot, rc := flow.env.profiles.configStore("snapshot", name, "")
+	snapshot, rc := flow.env.profiles.storeSnapshot(name, os.Stderr)
 	if rc != 0 {
 		return 1
 	}
@@ -413,11 +413,11 @@ func (flow *configFlow) config(args []string) int {
 	if credential == "" {
 		credential = f["token"]
 	}
-	model, rc := flow.env.profiles.configStore("get", name, "model")
+	model, rc := flow.env.profiles.storeGet(name, "model", os.Stderr)
 	if rc != 0 {
 		return 1
 	}
-	effort, rc := flow.env.profiles.configStore("get", name, "effort")
+	effort, rc := flow.env.profiles.storeGet(name, "effort", os.Stderr)
 	if rc != 0 {
 		return 1
 	}

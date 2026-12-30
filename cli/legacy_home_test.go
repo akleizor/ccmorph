@@ -179,7 +179,7 @@ func legacyLinkChild(t *testing.T, home string, vouched bool, extraEnv ...string
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRetiredTopLevelVerbsPointToReplacements$", "-test.v")
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRetiredTopLevelVerbsAreUnknown$", "-test.v")
 	cmd.Env = append(os.Environ(), append([]string{"HOME=" + home}, extraEnv...)...)
 	if vouched {
 		vouchHome(t, cmd, home)
@@ -554,7 +554,7 @@ func TestTheHarnessHomeShieldsFixturesFromALegacyLinkOutside(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a fresh harness process over a legacy outer home failed (the harness home must shield the fixture): %v\n%s", err, out)
 	}
-	if !strings.Contains(out, "--- PASS: TestRetiredTopLevelVerbsPointToReplacements") {
+	if !strings.Contains(out, "--- PASS: TestRetiredTopLevelVerbsAreUnknown") {
 		t.Fatalf("the child never ran the fixture:\n%s", out)
 	}
 	if after := homeTree(t, home); !slices.Equal(before, after) {
@@ -589,7 +589,7 @@ func TestHarnessScratchStaysOutOfTheIncomingHomeWhenTmpdirPointsInside(t *testin
 			if err != nil {
 				t.Fatalf("a fresh harness process with TMPDIR inside its incoming home failed: %v\n%s", err, out)
 			}
-			if !strings.Contains(out, "--- PASS: TestRetiredTopLevelVerbsPointToReplacements") {
+			if !strings.Contains(out, "--- PASS: TestRetiredTopLevelVerbsAreUnknown") {
 				t.Fatalf("the child never ran the fixture:\n%s", out)
 			}
 			if after := homeTree(t, home); !slices.Equal(before, after) {
@@ -660,7 +660,7 @@ func TestAFreshRunPinsItsOwnHomeDespiteAnInheritedMarker(t *testing.T) {
 			if err != nil {
 				t.Fatalf("a fresh run with %s pinned no home of its own (it must not consult the incoming one): %v\n%s", in.name, err, out)
 			}
-			if !strings.Contains(out, "--- PASS: TestRetiredTopLevelVerbsPointToReplacements") {
+			if !strings.Contains(out, "--- PASS: TestRetiredTopLevelVerbsAreUnknown") {
 				t.Fatalf("the child never ran the fixture:\n%s", out)
 			}
 		})
@@ -675,7 +675,7 @@ func TestAFreshRunPinsItsOwnHomeDespiteAnInheritedMarker(t *testing.T) {
 		if err != nil {
 			t.Fatalf("a fresh run opened the marker under its incoming HOME (a FIFO read would block): %v\n%s", err, out)
 		}
-		if !strings.Contains(out, "--- PASS: TestRetiredTopLevelVerbsPointToReplacements") {
+		if !strings.Contains(out, "--- PASS: TestRetiredTopLevelVerbsAreUnknown") {
 			t.Fatalf("the child never ran the fixture:\n%s", out)
 		}
 	})

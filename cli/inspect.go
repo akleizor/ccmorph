@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/akleizor/ccmorph/cli/gatewayd"
@@ -85,7 +86,7 @@ func (p inspectPrinter) printDefaults(name string, f map[string]string) (string,
 	// seed into a profile whose conf has no model of its own (#478).
 	model := f["model"]
 	if model == "" {
-		merged, rc := l.profiles.configStore("get", name, "model")
+		merged, rc := l.profiles.storeGet(name, "model", os.Stderr)
 		if rc != 0 {
 			return "", false
 		}
@@ -105,7 +106,7 @@ func (p inspectPrinter) printDefaults(name string, f map[string]string) (string,
 		grid(10, "model", l.colors.dim+"— "+ui.UnsavedModelWords(ops.Maskable(typ, base))+l.colors.reset)
 	}
 
-	effort, rc := l.profiles.configStore("get", name, "effort")
+	effort, rc := l.profiles.storeGet(name, "effort", os.Stderr)
 	if rc != 0 {
 		return "", false
 	}
@@ -114,7 +115,7 @@ func (p inspectPrinter) printDefaults(name string, f map[string]string) (string,
 	} else {
 		grid(10, "effort", l.colors.dim+"— "+ui.UnsavedEffortWords+l.colors.reset)
 	}
-	if ms, rc := l.profiles.configStore("model-settings", name, ""); rc == 0 {
+	if ms, rc := l.profiles.storeModelSettings(name, os.Stderr); rc == 0 {
 		for _, r := range store.EffortRows(ms) {
 			fmt.Printf("  effort:%s %s  (profile override)\n", r.Model, r.Effort)
 		}

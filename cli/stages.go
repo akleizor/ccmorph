@@ -60,7 +60,13 @@ var stages = map[string]func(l *launchController, args []string) int{
 		case "pair": // the GH-433 reference: save, then project, as two steps
 			op = "prepare-launch"
 		}
-		saved, code := l.env.profiles.configStore(op, name, "")
+		var saved string
+		var code int
+		if op == "model-settings" {
+			saved, code = l.env.profiles.storeModelSettings(name, os.Stderr)
+		} else { // "prepare-launch" is a save; the store itself refuses any other op
+			saved, code = l.env.profiles.runStore(l.env.profiles.storeArgs(op, name, ""), os.Stderr)
+		}
 		if code != 0 {
 			return 10
 		}

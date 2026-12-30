@@ -13,7 +13,13 @@ import (
 	"testing"
 )
 
-// Public dispatch cases and retired replacements together define the reserved verbs.
+func realVerbs() []string {
+	verbs := slices.Collect(maps.Keys(commandArity))
+	slices.Sort(verbs)
+	return verbs
+}
+
+// The command registry defines the public dispatch and reserved vocabulary.
 func TestDispatchAnswersExactlyTheListedVerbs(t *testing.T) {
 	t.Parallel()
 	f, err := parser.ParseFile(token.NewFileSet(), "main.go", nil, 0)
@@ -44,30 +50,55 @@ func TestDispatchAnswersExactlyTheListedVerbs(t *testing.T) {
 		t.Fatal("found no dispatch cases")
 	}
 	for w := range cased {
-		if !slices.Contains(realVerbs, w) {
+		if !slices.Contains(realVerbs(), w) {
 			t.Errorf("dispatch has a public case for unlisted verb %q", w)
 		}
 	}
-	for _, w := range realVerbs {
+	handlers, err := parser.ParseFile(token.NewFileSet(), "verbs.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, decl := range handlers.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "verb" {
+			continue
+		}
+		ast.Inspect(fn, func(n ast.Node) bool {
+			if c, ok := n.(*ast.CaseClause); ok {
+				for _, expr := range c.List {
+					if lit, ok := expr.(*ast.BasicLit); ok {
+						w, _ := strconv.Unquote(lit.Value)
+						if !strings.HasPrefix(w, "_") {
+							cased[w] = true
+						}
+					}
+				}
+			}
+			return true
+		})
+	}
+	for _, w := range realVerbs() {
 		if !cased[w] {
-			t.Errorf("public verb %q has no dispatch case", w)
+			t.Errorf("public verb %q has no dispatch handler", w)
 		}
 	}
-	want := maps.Clone(cased)
+	for w := range cased {
+		if _, ok := commandArity[w]; !ok {
+			t.Errorf("dispatch has unlisted public handler %q", w)
+		}
+	}
+	want := map[string]bool{}
+	for _, w := range realVerbs() {
+		want[w] = true
+	}
 	for w := range sharedClaudeVerbs {
-		if !cased[w] {
-			t.Errorf("sharedClaudeVerbs lists %q, which has no public dispatch case", w)
+		if _, ok := commandArity[w]; !ok {
+			t.Errorf("sharedClaudeVerbs lists %q, which has no public dispatch handler", w)
 		}
 		delete(want, w)
 	}
-	for w := range retiredVerbs {
-		if cased[w] {
-			t.Errorf("retired verb %q also has a public dispatch case", w)
-		}
-		want[w] = true
-	}
-	if !maps.Equal(ownVerbs, want) {
-		t.Errorf("reserved verbs = %v, want %v", ownVerbs, want)
+	if !maps.Equal(ownVerbs(), want) {
+		t.Errorf("reserved verbs = %v, want %v", ownVerbs(), want)
 	}
 }
 
@@ -86,33 +117,12 @@ func dispatchOutput(t *testing.T, l *launcher, args ...string) (string, string, 
 	return out, string(errText), rc
 }
 
-func TestRetiredTopLevelVerbsPointToReplacements(t *testing.T) {
-	dir := t.TempDir()
-	l := &launcher{dir: dir, profileDirs: t.TempDir()}
-	cases := []struct {
-		args []string
-		want string
-	}{
-		{[]string{"start", "work"}, "Run: ccmorph run work"},
-		{[]string{"default", "work"}, "Run: ccmorph use work"},
-		{[]string{"show", "work"}, "Run: ccmorph inspect work"},
-		{[]string{"cred"}, "Run: ccmorph get <profile> api_key"},
-		{[]string{"cred", "work"}, "Run: ccmorph get work api_key"},
-		{[]string{"creds", "work"}, "Run: ccmorph get work api_key"},
-		{[]string{"secret", "work"}, "Run: ccmorph get work api_key"},
-		{[]string{"price", "claude-sonnet"}, "Run: ccmorph models price claude-sonnet"},
-		{[]string{"context", "work", "m", "200000"}, "Run: ccmorph models context work m 200000"},
-		{[]string{"probe", "work", "--check"}, "Run: ccmorph models probe work --check"},
-		{[]string{retiredVerb, "work"}, "Run: ccmorph models probe work"},
-		{[]string{"check", "work", "m"}, "Run: ccmorph doctor check work m"},
-	}
-	for _, tc := range cases {
-		_, errText, rc := dispatchOutput(t, l, tc.args...)
-		if rc != 1 {
-			t.Errorf("dispatch(%v): rc = %d, want 1 (stderr=%q)", tc.args, rc, errText)
-		}
-		if !strings.Contains(errText, tc.want) {
-			t.Errorf("dispatch(%v): stderr = %q, want %q", tc.args, errText, tc.want)
+func TestRetiredTopLevelVerbsAreUnknown(t *testing.T) {
+	l := &launcher{dir: t.TempDir(), profileDirs: t.TempDir()}
+	for _, word := range []string{"start", "default", "show", "cred", "creds", "secret", "key", "price", "context", "probe", "measure", "check"} {
+		_, errText, rc := dispatchOutput(t, l, word, "work")
+		if rc != 1 || !strings.Contains(errText, "unknown command '"+word+"'. Run: ccmorph --help") {
+			t.Errorf("dispatch(%q): rc=%d stderr=%q", word, rc, errText)
 		}
 	}
 }

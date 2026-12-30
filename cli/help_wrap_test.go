@@ -393,7 +393,7 @@ func TestHelpAllWrapsALongDescriptionUnderItsOwnColumn(t *testing.T) {
 // that line from the page, so get and set are checked as printed and not
 // through usageTopics' empty map fields. The whole label must stand as the row:
 // the label inside a longer label, a description or a footer is not a row, and
-// the vocabulary is driven from realVerbs — not from the rows that survived —
+// the vocabulary is driven from realVerbs() — not from the rows that survived —
 // so a command dropped from either overview fails here.
 func TestHelpOverviewCarriesTheSynopsisOfEveryCommand(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
@@ -403,7 +403,7 @@ func TestHelpOverviewCarriesTheSynopsisOfEveryCommand(t *testing.T) {
 	// short page fails this test rather than hiding in the all-page match.
 	everyday := map[string]bool{"run": true, "hop": true, "add": true, "list": true,
 		"quota": true, "use": true, "config": true, "inspect": true, "doctor": true}
-	for _, topic := range realVerbs {
+	for _, topic := range realVerbs() {
 		switch {
 		case topic == "help" || topic == "version":
 			continue // the footer's own lines cover these two
@@ -437,7 +437,7 @@ func TestHelpOverviewCarriesTheSynopsisOfEveryCommand(t *testing.T) {
 	// covers on help all, and exactly the everyday set on the short page.
 	wantAll := []string{}
 	wantShort := []string{}
-	for _, v := range realVerbs {
+	for _, v := range realVerbs() {
 		if v == "help" || v == "version" {
 			continue
 		}

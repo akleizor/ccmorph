@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"os"
 	"strings"
 
 	"github.com/akleizor/ccmorph/cli/ops"
@@ -62,6 +63,6 @@ func (w windowReader) launchWindow(name, model string, withModelWindows bool) ([
 }
 
 func (flow *profileStore) tierAlias(name, tier string) (string, bool) {
-	v, rc := flow.configStore("get", name, "env."+modelid.TierEnvKey(tier))
+	v, rc := flow.storeGet(name, "env."+modelid.TierEnvKey(tier), os.Stderr)
 	return v, rc == 0 && v != ""
 }

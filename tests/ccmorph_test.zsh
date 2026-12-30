@@ -640,7 +640,7 @@ test_models_does_not_send_anthropic_version() {
   write_apikey_conf gw 'api_key=sk_prod_test' 'base_url=https://gateway.invalid'
   source "$CCMORPH_SOURCE"
 
-  ccmorph _models gw >/dev/null || {
+  ccmorph models gw >/dev/null || {
     rm -rf "$test_home"
     return 1
   }
@@ -670,7 +670,7 @@ test_models_lists_only_chat_capable_from_the_gateway() {
   source "$CCMORPH_SOURCE"
 
   local actual rc=0
-  actual=$(ccmorph _models gw) || {
+  actual=$(ccmorph models gw) || {
     print -u2 -- 'ccmorph models must succeed against a reachable gateway'
     rm -rf "$test_home"
     return 1
@@ -716,7 +716,7 @@ test_models_second_column_shows_display_name_or_owner() {
   source "$CCMORPH_SOURCE"
 
   local actual
-  actual=$(ccmorph _models gw) || {
+  actual=$(ccmorph models gw) || {
     print -u2 -- 'ccmorph models must succeed against a reachable gateway'
     rm -rf "$test_home"
     return 1
@@ -754,7 +754,7 @@ test_models_discovery_uses_the_ambient_proxy() {
 
   local rc=0 actual
   actual=$(HTTPS_PROXY="$CCMORPH_TEST_STUB_URL" https_proxy="$CCMORPH_TEST_STUB_URL" \
-    ccmorph _models gw 2>&1) || {
+    ccmorph models gw 2>&1) || {
     print -u2 -- 'discovery must succeed through the ambient proxy'
     rc=1
   }
@@ -778,7 +778,7 @@ test_models_keeps_entries_that_declare_no_capabilities() {
   source "$CCMORPH_SOURCE"
 
   local actual rc=0
-  actual=$(ccmorph _models native) || {
+  actual=$(ccmorph models native) || {
     print -u2 -- 'an endpoint without a capabilities field must still list models'
     rm -rf "$test_home"
     return 1
@@ -798,7 +798,7 @@ test_models_defaults_to_anthropic_when_profile_has_no_base_url() {
   write_apikey_conf native 'api_key=sk-test-native'
   source "$CCMORPH_SOURCE"
 
-  ccmorph _models native >/dev/null || {
+  ccmorph models native >/dev/null || {
     rm -rf "$test_home"
     return 1
   }
@@ -821,7 +821,7 @@ test_models_rejects_a_profile_with_no_key() {
   source "$CCMORPH_SOURCE"
 
   local rc=0
-  if ccmorph _models subacct >/dev/null 2>&1; then
+  if ccmorph models subacct >/dev/null 2>&1; then
     print -u2 -- 'a subscription profile has no key to query a gateway with'
     rc=1
   fi
@@ -2845,50 +2845,6 @@ test_a_retired_verb_is_rejected_not_merely_undocumented() {
   return $rc
 }
 
-test_the_retired_window_verb_still_dispatches() {
-  # The rename kept the pre-2.4.0 verb as a dispatch alias, for scripts and muscle
-  # memory that already say it. A bulk rename then rewrote that alias into a second
-  # copy of the NEW verb, so the case arm listed one word twice, the comment promising
-  # back-compat was false, and the retired verb fell through to Claude Code. Nothing
-  # failed, because no test named it.
-  #
-  # This asserts BEHAVIOUR, not spelling. A first version of this test grepped the
-  # source for `probe|<retired>)` and would itself have broken the moment that arm was
-  # rewritten to assemble the word at runtime -- a test of how the code is written is
-  # not a test of what it does. The needle is still assembled from fragments so a
-  # future rename cannot rewrite it here either.
-  local test_home retired
-  retired="mea""sure"
-  test_home=$(mktemp -d)
-  setup_home "$test_home"
-  source "$CCMORPH_SOURCE"
-
-  local rc=0
-  # The verb must NOT be forwarded to Claude Code as a subcommand, and must not be
-  # read as an profile name. Both spellings must reach the same internal handler,
-  # which with no profile configured reports no routed profiles rather than "unknown
-  # command" (the fall-through) or "no profile" (read as a profile).
-  # `--help` reaches the same dispatch arm and returns without touching the network.
-  # An earlier draft used `--declared-only`, which resolves routes and hung the suite
-  # against a real gateway: a DISPATCH test must not depend on reachability.
-  local out_old out_probe
-  out_probe=$(ccmorph probe --help 2>&1)
-  out_old=$(ccmorph "$retired" --help 2>&1)
-
-  # Both retired spellings must stay reserved (never forwarded to Claude Code
-  # and never read as a profile name) and point directly to `ccmorph models probe`.
-  if [[ "$out_old" != *"Run: ccmorph models probe"* ]]; then
-    print -u2 -- "'${retired}' must point to 'ccmorph models probe': $out_old"
-    rc=1
-  fi
-  if [[ "$out_probe" != *"Run: ccmorph models probe"* ]]; then
-    print -u2 -- "'probe' must point to 'ccmorph models probe': $out_probe"
-    rc=1
-  fi
-  rm -rf "$test_home"
-  return $rc
-}
-
 test_only_the_current_vocabulary_is_taught() {
   local rc=0
 
@@ -2967,18 +2923,6 @@ test_only_the_current_vocabulary_is_taught() {
   # muscle memory). Guard it so it cannot drift back in beside `start`.
   if grep -qE '^\s*go\)' "${CCMORPH_LIBRARY[@]}"; then
     print -u2 -- 'the rejected `go` verb must not reappear alongside start'
-    rc=1
-  fi
-  # The retired window verb's one spelling lives in the core's dispatch
-  # (cli/main.go: retiredVerb). The zsh library once carried a variable for it,
-  # with a comment claiming a test pinned the alias through that variable; no
-  # line in the library ever read it, and the pin drove the core instead, so it
-  # was a second vocabulary kept alive by prose alone (#421). The name is
-  # assembled from fragments like the retired word above, so `git grep` for it
-  # finds nothing while this guard still catches it coming back.
-  local _dead_alias="_ccm_retired""_verb"
-  if grep -q "$_dead_alias" "${CCMORPH_LIBRARY[@]}"; then
-    print -u2 -- 'the zsh library must not define a variable for the retired window verb; the core owns that alias'
     rc=1
   fi
   return $rc
@@ -11883,8 +11827,8 @@ test_a_bare_invocation_prints_usage_and_launches_nothing() {
 
   local old_start
   old_start=$(ccmorph start gw 2>&1)
-  assert_contains "$old_start" 'ccmorph run gw' \
-    'the old start verb must name the run replacement' || rc=1
+  assert_contains "$old_start" "unknown command 'start'" \
+    'the old start verb must be an unknown command' || rc=1
 
   # `run` with no default configured must say so rather than launching blind.
   rm -f "$HOME/.config/ccmorph/active"
@@ -13510,7 +13454,6 @@ run_test test_a_missing_argument_prints_usage_under_nounset
 run_test test_claude_subcommands_reach_claude_through_the_launch_pipeline
 run_test test_a_retired_verb_is_rejected_not_merely_undocumented
 run_test test_only_the_current_vocabulary_is_taught
-run_test test_the_retired_window_verb_still_dispatches
 run_test test_menu_with_no_account_chains_from_the_account_chooser
 run_test test_menu_keeps_a_catalogue_value_spelled_at_keep
 run_test test_version_accepts_the_conventional_flags

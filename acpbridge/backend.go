@@ -56,7 +56,6 @@ type Backend struct {
 	ThoughtSignature string   // signature emitted on thinking blocks (default "<Name>-thought")
 	DefaultBinary    string   // default CLI executable name (default Name)
 	BinaryFlag       string   // CLI flag for overriding executable (default "bin")
-	LegacyKeyEnv     string   // optional legacy bridge key env var
 	SystemPromptEnv  []string // env vars checked for "append" system-prompt opt-in
 
 	// PrepareCommand returns the *exec.Cmd (path, args, env) for one ACP stdio

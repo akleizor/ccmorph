@@ -60,11 +60,11 @@ func gatewayStrip() []string {
 // own default. Empty when neither is saved (#356).
 func (flow *profileStore) savedEffort(name, model string) string {
 	if model != "" {
-		if v, rc := flow.configStore("get", name, "effort."+model); rc == 0 && v != "" {
+		if v, rc := flow.storeGet(name, "effort."+model, os.Stderr); rc == 0 && v != "" {
 			return v
 		}
 	}
-	v, _ := flow.configStore("get", name, "effort")
+	v, _ := flow.storeGet(name, "effort", os.Stderr)
 	return v
 }
 

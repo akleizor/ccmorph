@@ -86,7 +86,7 @@ func runSeparator(args []string) int {
 }
 
 func (l *claudeSyntax) isClaudeSubcommand(word string) bool {
-	if word == "" || ownVerbs[word] {
+	if word == "" || ownVerbs()[word] {
 		return false
 	}
 	return slices.Contains(claudeVerbs(l.claudeHelp()), word)
