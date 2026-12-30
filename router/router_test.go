@@ -874,7 +874,7 @@ func TestDispatchDeadlineSharesAcrossFallback(t *testing.T) {
 			return
 		}
 		if _, err := os.Stat(marker); err != nil {
-			first.Do(func() { time.Sleep(2 * time.Second) })
+			first.Do(func() { time.Sleep(600 * time.Millisecond) })
 			writeDeciderLabels(w, model)
 			return
 		}
@@ -888,13 +888,13 @@ func TestDispatchDeadlineSharesAcrossFallback(t *testing.T) {
 			case canceled <- struct{}{}:
 			default:
 			}
-		case <-time.After(12 * time.Second):
+		case <-time.After(3 * time.Second):
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}
 	}))
 	defer srv.Close()
 	e := worker(t, Config{
-		Timeout: 6.0,
+		Timeout: 1.5,
 		Decider: &judge{URL: srv.URL},
 		Labels:  map[string]Label{"alpha": {}, "beta": {}, "gamma": {}},
 	}, `if test "$2" = alpha; then
@@ -918,7 +918,7 @@ printf '%s\n' '{"type":"result","result":"done","usage":{"output_tokens":3}}'`)
 	case <-time.After(2 * time.Second):
 		t.Fatal("fallback decider request was not canceled at the original deadline")
 	}
-	if elapsed > 7500*time.Millisecond {
+	if elapsed > 1900*time.Millisecond {
 		t.Fatalf("fallback took %v; it did not share the original deadline", elapsed)
 	}
 	b, err := os.ReadFile(filepath.Join(e.home, "launches"))
