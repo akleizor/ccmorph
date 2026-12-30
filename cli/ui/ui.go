@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -524,35 +525,38 @@ func (t uiTheme) search(bin, title string, rows []row) (string, int) {
 	cmd.Stdin, cmd.Stderr = strings.NewReader(in.String()), os.Stderr
 	sigs, stop := proc.WatchTermSignals()
 	defer stop()
-	done := make(chan string, 1)
+	done := make(chan error, 1)
 	var out strings.Builder
 	cmd.Stdout = &out
 	if err := cmd.Start(); err != nil {
 		cancelled()
 		return "", 1
 	}
-	go func() {
-		if cmd.Wait() != nil {
-			done <- ""
-		} else {
-			done <- out.String()
-		}
-	}()
+	go func() { done <- cmd.Wait() }()
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
 	for {
 		rc := InputEnded
 		select {
-		case answer := <-done:
-			for _, r := range rows {
-				if r.id == RowID(strings.SplitN(answer, "\n", 2)[0]) {
-					t.receipt(title, r.label)
-					return r.id, 0
+		case err := <-done:
+			if err == nil {
+				answer := out.String()
+				for _, r := range rows {
+					if r.id == RowID(strings.SplitN(answer, "\n", 2)[0]) {
+						t.receipt(title, r.label)
+						return r.id, 0
+					}
 				}
 			}
 			cancelled()
+			var ee *exec.ExitError
 			if ttyGone(os.Stdin) || len(sigs) > 0 {
 				return "", InputEnded
+			}
+			if errors.As(err, &ee) {
+				if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() && ws.Signal() == syscall.SIGHUP {
+					return "", InputEnded
+				}
 			}
 			return "", 1
 		case s := <-sigs:
