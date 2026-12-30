@@ -41,6 +41,11 @@ type Options struct {
 	// base URL, path included, when it is not first party. nil for an
 	// account session.
 	Origin *url.URL
+	// OriginRecordsUsage reports that the session's own Origin endpoint
+	// already persists its own schema-1 usage receipts (a local gateway shim
+	// with UsageSidecar). When false and Profile is set, Proxy writes wire
+	// receipts for unrouted inference turns served directly by Origin.
+	OriginRecordsUsage bool
 	// OriginFunc resolves the session's current origin URL when its gateway
 	// listener can move across daemon restarts. When stale is nil it returns
 	// the current origin (re-acquiring only if the held lease is already dead);
@@ -114,11 +119,14 @@ type decision struct {
 	// that answered was dialled for ("" when none can be read).
 	edge   *edgeState
 	dialed string
-	// Budget enforcement for this inference call: the profile billed by this
-	// request and whether response usage should be accumulated into pending
-	// spend until disk receipts catch up.
+	// Budget enforcement and wire usage accounting for this inference call:
+	// the profile billed by this request, whether response usage should be
+	// accumulated into pending spend until disk receipts catch up, and the
+	// request metadata carried onto wire receipts when no downstream shim
+	// records the response.
 	billedProfile string
 	trackBudget   bool
+	receipt       decisionReceipt
 }
 
 // dialedConn is a connection that remembers the address it was dialled for:
@@ -249,7 +257,7 @@ func (p *Proxy) reverseProxy() *httputil.ReverseProxy {
 
 func (p *Proxy) modifyResponse(r *http.Response) error {
 	d := r.Request.Context().Value(ctxKey{}).(*decision)
-	p.budget.tapUsage(r, d.lease, d.trackBudget, d.billedProfile)
+	p.budget.tapUsage(r, d.lease, d.trackBudget, d.billedProfile, p.wireReceipt(d))
 	if isFallbackStatus(r.StatusCode) && !shim.RetryForbidden(r.Header) {
 		peekBalanceExhausted(r)
 	}
@@ -480,6 +488,7 @@ func (p *Proxy) decideEdgeRequest(w http.ResponseWriter, r *http.Request, d *dec
 	}
 	if d.edge != nil && d.edge.inference {
 		d.billedProfile = billingProfile(d.edge.via, p.opts.Profile)
+		d.receipt.tags = headerReceiptTags(r.Header)
 	}
 	return true
 }
@@ -585,6 +594,8 @@ func closeWrite(conn io.Closer) error {
 }
 
 func (p *Proxy) routeInference(w http.ResponseWriter, r *http.Request, u *url.URL, d *decision) bool {
+	d.receipt.inference = true
+	d.receipt.tags = sessionReceiptTags(r.Header)
 	if agent := r.Header.Get(AgentHeader); agent != "" && p.opts.Ticket == nil && !p.opts.DisableRouting {
 		pick, ok, err := resolveAgentPick(p.Dir, r.Header.Get(SessionHeader), agent, r.Method == http.MethodPost, func() ([]byte, error) { return d.read(r) })
 		if err != nil {
@@ -1076,6 +1087,7 @@ func (p *Proxy) route(r *http.Request, d *decision, agent string, pick Pick) err
 	if !bytes.Equal(out, d.plain) {
 		d.body = encodeBody(out, d.coding)
 	}
+	d.receipt.requestedModel = bodyModel(out)
 	outURL := join(t.Base, &url.URL{Path: strings.TrimPrefix(d.url.Path, originPath(d.origin)), RawQuery: d.url.RawQuery})
 	d.url, d.target, d.pick = outURL, &t, pick
 	p.opts.Logf("agent proxy: route %s %s via %s", r.Method, outURL.Path, pick.Word)

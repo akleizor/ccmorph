@@ -30,6 +30,10 @@ type Target struct {
 	// finishes streaming its response so an evicted shared adapter or bridge
 	// handle is not killed under in-flight requests.
 	Release func()
+	// RecordsUsage reports that this target already persists its own schema-1
+	// usage receipt (a local gateway shim with UsageSidecar), so agentproxy
+	// must not write a duplicate receipt for responses served by this target.
+	RecordsUsage bool
 }
 
 // FirstParty is whether the target is Anthropic's own API, which takes the

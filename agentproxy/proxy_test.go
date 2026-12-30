@@ -45,6 +45,9 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	os.Setenv("HOME", home)
+	os.Setenv("XDG_STATE_HOME", filepath.Join(home, "state"))
+	os.Unsetenv("CCMORPH_HOME")
+	os.Unsetenv("CCMORPH_STATE_DIR")
 	rc := m.Run()
 	os.RemoveAll(home)
 	os.Exit(rc)

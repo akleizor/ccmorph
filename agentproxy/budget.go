@@ -227,16 +227,17 @@ func readConfBudget(confDir, name string) (float64, bool, error) {
 	return cap, cap > 0, nil
 }
 
-// tapUsage sends the wire observer's estimates to the monthly gate and settles
-// a per-attempt lease independently when one was acquired.
-func (g *BudgetGate) tapUsage(r *http.Response, lease *shim.Lease, track bool, profile string) {
+// tapUsage sends the wire observer's estimates to the monthly gate, persists a
+// schema-1 receipt when receipt names a profile, and settles a per-attempt
+// lease independently when one was acquired.
+func (g *BudgetGate) tapUsage(r *http.Response, lease *shim.Lease, track bool, profile string, receipt *shim.TapReceipt) {
 	var pending func(string, int64, int64, int64, int64)
 	if track && g != nil && profile != "" {
 		pending = func(model string, in, cacheRead, cacheWrite, out int64) {
 			g.AddPending(profile, model, in, cacheRead, cacheWrite, out)
 		}
 	}
-	shim.TapUsage(r, lease, pending)
+	shim.TapUsageReceipt(r, lease, pending, receipt)
 }
 
 // budgetErrorResponse refuses inference when the cap is reached or cannot be

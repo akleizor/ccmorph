@@ -424,7 +424,7 @@ func (e *Edge) applyRoute(method string, d *decision, p *ordjson.Obj, asked stri
 		e.logf("account   %s %s%s", method, u.Path, pin.via)
 	} else {
 		d.url = join(base, u)
-		d.target = &Target{Base: base, Key: pin.key}
+		d.target = &Target{Base: base, Key: pin.key, RecordsUsage: netroute.Loopback(base)}
 		note := ""
 		if pin.target != "route" {
 			note = " via " + pin.target
