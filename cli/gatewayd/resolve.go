@@ -272,6 +272,7 @@ func (d *Server) resolveGatewayPick(ctx context.Context, t agentproxy.Target, pi
 		return agentproxy.Target{}, nil, err
 	}
 	t.Base = &url.URL{Scheme: "http", Host: "127.0.0.1:" + port}
+	t.RecordsUsage = true
 	if _, err := t.Spec().AdapterModel(pick); err != nil {
 		d.ReleaseLease(leaseID)
 		return agentproxy.Target{}, nil, err

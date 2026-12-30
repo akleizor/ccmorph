@@ -104,7 +104,12 @@ func (flow *proxySession) agentProxyEnv(name string, env []string, routerEnabled
 		}
 		return os.Getenv(k)
 	}
-	o := agentproxy.Options{Profile: name, ConfDir: flow.env.dir, DisableRouting: metered || !routerEnabled}
+	o := agentproxy.Options{
+		Profile:            name,
+		ConfDir:            flow.env.dir,
+		DisableRouting:     metered || !routerEnabled,
+		OriginRecordsUsage: flow.routes.originRecordsUsage(name),
+	}
 	if nativeTicket {
 		o.Ticket = shim.NewLaunchAllowance(flow.routes.adapter.ticket)
 	}
@@ -291,6 +296,18 @@ func (flow *adapterSession) hasDaemonSessionLease(name string, supervisedOnly bo
 	return !supervisedOnly || flow.adapter.lease.Supervised
 }
 
+func (flow *adapterSession) originRecordsUsage(name string) bool {
+	flow.mu.Lock()
+	defer flow.mu.Unlock()
+	if flow.adapter.profile != name {
+		return false
+	}
+	if flow.adapter.guardedStop != nil {
+		return true
+	}
+	return flow.adapter.lease != nil && !flow.adapter.lease.Native && flow.adapter.port != ""
+}
+
 // originRefresher keeps a daemon-backed gateway session's origin URL pointing
 // at the live daemon's current port across ccmorph-serve restarts and upgrades.
 // On the fast path (lease alive and no stale dial), it returns the current URL
@@ -470,6 +487,7 @@ func resolveSessionGateway(ctx context.Context, cfg gatewayd.TargetCacheConfig, 
 		return agentproxy.Target{}, nil, fmt.Errorf("adapter for %s named no port", pick.Word)
 	}
 	t.Base = &url.URL{Scheme: "http", Host: "127.0.0.1:" + lease.Port}
+	t.RecordsUsage = true
 	t.Release = lease.Close
 	return t, lease.Dead, nil
 }

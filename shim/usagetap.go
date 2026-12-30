@@ -10,12 +10,21 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // TapUsage shares one bounded wire observer between the monthly gate and the
 // per-attempt lease. Neither needs a receipt, a response id or a Stop hook.
 func TapUsage(r *http.Response, lease *Lease, pending func(string, int64, int64, int64, int64)) {
-	if r.Body == nil || (lease == nil && pending == nil) {
+	TapUsageReceipt(r, lease, pending, nil)
+}
+
+// TapUsageReceipt attaches the bounded wire observer and, when receipt names a
+// profile, writes a schema-1 usage receipt for responses that do not pass
+// through a downstream gateway shim.
+func TapUsageReceipt(r *http.Response, lease *Lease, pending func(string, int64, int64, int64, int64), receipt *TapReceipt) {
+	hasReceipt := receipt != nil && receipt.Profile != ""
+	if r.Body == nil || (lease == nil && pending == nil && !hasReceipt) {
 		return
 	}
 	success := r.StatusCode >= 200 && r.StatusCode < 300
@@ -25,21 +34,28 @@ func TapUsage(r *http.Response, lease *Lease, pending func(string, int64, int64,
 	if !success && (!refused || lease == nil) {
 		return
 	}
-	r.Body = &usageTapReader{ReadCloser: r.Body, lease: lease, pending: pending, sse: sse, refused: refused, gz: strings.EqualFold(r.Header.Get("Content-Encoding"), "gzip"), left: r.ContentLength}
+	r.Body = &usageTapReader{ReadCloser: r.Body, lease: lease, pending: pending, receipt: receipt, sse: sse, refused: refused, gz: strings.EqualFold(r.Header.Get("Content-Encoding"), "gzip"), left: r.ContentLength}
 }
 
 const maxJSONCapture = 4 << 20
+
+type wireObserved struct {
+	responseID string
+	startedAt  string
+	model      string
+	usage      wireUsage
+}
 
 type usageTapReader struct {
 	io.ReadCloser
 	lease                           *Lease
 	pending                         func(string, int64, int64, int64, int64)
+	receipt                         *TapReceipt
 	sse, gz, refused, invalid, done bool
 	left                            int64
 	buf                             []byte
 	once                            sync.Once
-	model                           string
-	usage                           wireUsage
+	seen                            wireObserved
 }
 
 type wireUsage struct {
@@ -48,6 +64,7 @@ type wireUsage struct {
 	Read     int64  `json:"cache_read_input_tokens"`
 	Write    int64  `json:"cache_creation_input_tokens"`
 	Creation struct {
+		Five int64 `json:"ephemeral_5m_input_tokens"`
 		Hour int64 `json:"ephemeral_1h_input_tokens"`
 	} `json:"cache_creation"`
 	Prompt        *int64 `json:"prompt_tokens"`
@@ -62,6 +79,7 @@ type wireUsage struct {
 }
 
 type wireMessage struct {
+	ID    string          `json:"id"`
 	Model string          `json:"model"`
 	Usage json.RawMessage `json:"usage"`
 	Cost  json.RawMessage `json:"cost"`
@@ -155,17 +173,21 @@ func (u *usageTapReader) event(data []byte) {
 }
 
 func (u *usageTapReader) observe(m wireMessage) {
+	if m.ID != "" && u.seen.responseID == "" {
+		u.seen.responseID = m.ID
+		u.seen.startedAt = utcStamp(time.Now().UTC())
+	}
 	if m.Model != "" {
-		u.model = m.Model
+		u.seen.model = m.Model
 	}
 	// Decoding into the existing value merges cumulative stream updates.
 	if len(m.Usage) > 0 && string(m.Usage) != "null" {
-		if json.Unmarshal(m.Usage, &u.usage) != nil {
+		if json.Unmarshal(m.Usage, &u.seen.usage) != nil {
 			u.invalid = true
 		}
 	}
 	if len(m.Cost) > 0 {
-		u.usage.Cost = m.Cost
+		u.seen.usage.Cost = m.Cost
 	}
 }
 
@@ -222,45 +244,51 @@ func (u *usageTapReader) settleUsage(w wireUsage, in, out int64, badCached bool)
 		u.lease.settle(explicitMicro(w.Cost))
 		return
 	}
-	if w.Input == nil || w.Output == nil || u.model == "" || badCached {
+	if w.Input == nil || w.Output == nil || u.seen.model == "" || badCached {
 		return
 	}
 	// A background refresh can populate the cache between turns.
-	p, ok := CachedOwnedPriceBook("").lookup(u.model)
+	p, ok := CachedOwnedPriceBook("").lookup(u.seen.model)
 	if !ok {
 		return
 	}
 	u.lease.settle(p.micro(in, w.Read, w.Write, w.Creation.Hour, out))
 }
 
+func normalizeWireUsage(w wireUsage) (wireUsage, int64, int64, bool) {
+	if w.Prompt != nil {
+		w.Input = w.Prompt
+		w.Output = w.Completion
+	}
+	var in, out int64
+	if w.Input != nil {
+		in = *w.Input
+	}
+	if w.Output != nil {
+		out = *w.Output
+	}
+	cached := max(w.InputDetails.Cached, w.PromptDetails.Cached)
+	badCached := cached < 0 || cached > in || (cached > 0 && w.Read != 0)
+	if !badCached && cached > 0 {
+		in -= cached
+		w.Read = cached
+	}
+	return w, in, out, badCached
+}
+
 func (u *usageTapReader) report(complete bool) {
 	u.once.Do(func() {
 		u.done = true
-		w := u.usage
-		if w.Prompt != nil {
-			w.Input = w.Prompt
-			w.Output = w.Completion
+		w, in, out, badCached := normalizeWireUsage(u.seen.usage)
+		if u.pending != nil && !u.refused && u.seen.model != "" {
+			u.pending(u.seen.model, in, w.Read, w.Write, out)
 		}
-		var in, out int64
-		if w.Input != nil {
-			in = *w.Input
+		if !u.refused && !u.invalid {
+			writeWireReceipt(u.receipt, u.seen.responseID, u.seen.model, u.seen.startedAt, w, in, out, badCached, complete)
 		}
-		if w.Output != nil {
-			out = *w.Output
+		if u.lease != nil && complete && !u.invalid {
+			u.settleUsage(w, in, out, badCached)
 		}
-		cached := max(w.InputDetails.Cached, w.PromptDetails.Cached)
-		badCached := cached < 0 || cached > in || (cached > 0 && w.Read != 0)
-		if !badCached && cached > 0 {
-			in -= cached
-			w.Read = cached
-		}
-		if u.pending != nil && !u.refused && u.model != "" {
-			u.pending(u.model, in, w.Read, w.Write, out)
-		}
-		if u.lease == nil || !complete || u.invalid {
-			return
-		}
-		u.settleUsage(w, in, out, badCached)
 	})
 }
 

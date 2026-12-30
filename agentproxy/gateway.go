@@ -61,11 +61,14 @@ type Gateway struct {
 type gatewayCtxKey struct{}
 
 type gatewayDecision struct {
-	url         *url.URL
-	target      Target
-	body        []byte
-	profile     string
-	trackBudget bool
+	url            *url.URL
+	target         Target
+	body           []byte
+	profile        string
+	trackBudget    bool
+	inference      bool
+	requestedModel string
+	tags           receiptTags
 }
 
 // StartGateway binds o.Listen and starts serving /healthz and /p/<profile>/...
@@ -116,7 +119,7 @@ func StartGateway(o GatewayOptions) (*Gateway, error) {
 		},
 		ModifyResponse: func(r *http.Response) error {
 			d := r.Request.Context().Value(gatewayCtxKey{}).(*gatewayDecision)
-			g.budget.tapUsage(r, nil, d.trackBudget, d.profile)
+			g.budget.tapUsage(r, nil, d.trackBudget, d.profile, gatewayReceipt(d))
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
@@ -231,12 +234,19 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	outBody := body.rewrite(target)
 
 	outURL := join(target.Base, &url.URL{Path: restPath, RawPath: restRawPath, RawQuery: r.URL.RawQuery})
+	reqModel := bodyModel(outBody)
+	if reqModel == "" {
+		reqModel = body.askedModel
+	}
 	d := &gatewayDecision{
-		url:         outURL,
-		target:      target,
-		body:        outBody,
-		profile:     prof,
-		trackBudget: trackBudget,
+		url:            outURL,
+		target:         target,
+		body:           outBody,
+		profile:        prof,
+		trackBudget:    trackBudget,
+		inference:      inference,
+		requestedModel: reqModel,
+		tags:           headerReceiptTags(r.Header),
 	}
 	serveTrackedUpgrade(g.rp, &g.upgrades, w, r.WithContext(context.WithValue(r.Context(), gatewayCtxKey{}, d)))
 }
