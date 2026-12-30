@@ -2953,11 +2953,8 @@ func TestEnvVerbKeepsTheRemovedKeyNoticesOffItsAnswer(t *testing.T) {
 	}
 }
 
-// A default is rescued to its case twin only when the spelling is itself a
-// profile name: case folding maps the Kelvin sign (U+212A) onto k, but a word
-// that can never be a name is refused as written, never read as the profile
-// whose letters it folds to.
-func TestReadActiveRescuesOnlyAValidSpelling(t *testing.T) {
+// An invalid stored default must be refused as written.
+func TestReadActiveRefusesAnInvalidSpelling(t *testing.T) {
 	state := t.TempDir()
 	if err := os.WriteFile(filepath.Join(state, "k.conf"), nil, 0o600); err != nil {
 		t.Fatal(err)

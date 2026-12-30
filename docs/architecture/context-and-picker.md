@@ -71,13 +71,12 @@ Hence the rule that makes the invariant maintainable rather than a coincidence:
 `min(usable − usable×reserve, usable×pct/100, usable − 13000)` **[src]** — a ceiling,
 never a floor, so the 90 it carried could only ever compact *sooner*.
 
-ccmorph ships **no display machinery** for any of this. A v1.7.x statusline
-(display-only — it repainted a number the engine never used) was removed; a
-leftover `statusLine` entry it wired into a profile is cleaned up by
-`UnwireStatusline` at provisioning, and a statusLine the user set
-themselves is never touched. What the engine budgets, its own surfaces
-(`/context`, `/autocompact`, the built-in indicator, any statusLine the user
-runs) display natively.
+ccmorph ships **no display machinery** for any of this. The v1.7.x statusline
+(display-only — it repainted a number the engine never used) and its one-time
+migration cleanup have been removed; a statusLine the user sets themselves is
+never touched. What the engine budgets, its own surfaces (`/context`,
+`/autocompact`, the built-in indicator, any statusLine the user runs) display
+natively.
 
 Why the settings key and not the env var: the binary consults
 `CLAUDE_CODE_AUTO_COMPACT_WINDOW` BEFORE the settings layer on every
@@ -449,13 +448,12 @@ and fixed in v1.15.3:
   present invalid manifest stops an unoverridden launch. The general trap: proving "the user
   did not set this" has to happen *before* the write, because merge order will not do it
   for you.
-- **Ownership is proven by exact path, never by a suffix.** `UnwireStatusline`
-  matched `command.endswith("/ccmorph/statusline")` — a strictly broader class than
-  ccmorph ever wrote, so a personal bar at `~/bin/ccmorph/statusline` was deleted
-  while the function's own comment promised the opposite. The v1.7 wire function it
-  cleans up after wrote an exact path *and* refused to replace an existing command, so
-  an exact match cannot miss anything ccmorph installed; both the state-dir and
-  lib-dir spellings are checked, since a pre-1.8 profile may hold either **[test]**.
+- **Ownership is proven by exact path, never by a suffix.** The retired pre-1.8
+  statusline cleanup originally matched `command.endswith("/ccmorph/statusline")`
+  — a strictly broader class than ccmorph ever wrote, so a personal bar at
+  `~/bin/ccmorph/statusline` was deleted while the function's own comment
+  promised the opposite. Ownership checks must match exact owned paths rather
+  than path suffixes.
 
 One finding was deliberately **not** fixed, recorded so it is not rediscovered as new:
 in `cli/ops/picker.go`, `projectPicker` replaces `availableModels` on a fresh

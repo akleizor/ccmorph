@@ -9,16 +9,16 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-CORE_FILES = sorted([ROOT / "install.sh", *ROOT.glob("tests/harness/*.sh"), *ROOT.glob("tests/harness/*.zsh")])
+CORE_FILES = sorted([*ROOT.glob("tests/harness/*.sh"), *ROOT.glob("tests/harness/*.zsh")])
 PYTHON_HELPERS = re.compile(r"LIBEXEC_DIR/(model-window|settings-compose|ccmorph-adapter|refresh-model-registry)\b")
 
 
 def test_the_core_files_exist():
     # The command is ccmorph-core itself (bin/ccmorph links to it); the shell
-    # files left are the installer and the zsh test harness.
+    # files left are the zsh test harness.
     assert os.readlink(ROOT / "bin/ccmorph") == "../libexec/ccmorph-core"
     assert {f.relative_to(ROOT).as_posix() for f in CORE_FILES} >= {
-        "install.sh", "tests/harness/ccmorph.sh", "tests/harness/ccmorph-launch.zsh"}
+        "tests/harness/ccmorph.sh", "tests/harness/ccmorph-launch.zsh"}
 
 
 def test_no_core_file_mentions_python3():

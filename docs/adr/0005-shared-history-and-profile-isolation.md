@@ -26,11 +26,10 @@ explicitly:
    simultaneous launches on different profiles never modify or leak into each
    other's login, credentials, or settings.
 2. **Intentionally shared (under `~/.claude`):** conversation transcripts
-   (`projects/`), `paste-cache`, and `history.jsonl`. Pre-existing per-profile
-   history merges into `~/.claude` only when a profile is idle (never swapping
-   `projects/` under a live session), using copy-and-verify (`fsync` + hash +
-   `link(2)`) and locked append-only deduplication for `history.jsonl` so
-   concurrent launches never lose or corrupt records.
+   (`projects/`), `paste-cache`, and `history.jsonl` are symlinked into
+   `~/.claude` when absent so every profile sees shared session history; a
+   profile-local real directory or file is left untouched as an explicit
+   override.
 3. **Private opt-in:** profiles with `private=1` remain isolated in a throwaway
    view deleted on exit and never share or hop conversations.
 

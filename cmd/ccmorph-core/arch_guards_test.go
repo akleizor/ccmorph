@@ -664,7 +664,7 @@ var internalStateWrites = map[string]string{
 	"quota.tallyMemo": "spendReader.monthTallies rememberMonth", "shim.priceMemo": "*priceBook.readCacheDoc", "shim.dirNames": "refreshNames",
 	"util/bridge.currentCoreFP": "currentCoreFingerprint", "util/bridge.antigravityRewriteREs": "compiledAntigravityRewrites",
 	"adapter.tetherIn": "watchChild", "cli/store.liveFDs": "holdLive ReleaseLive", "cli/store.liveEx": "liveExclusiveLock setupUpgradeLive ReleaseLive",
-	"agentproxy.agentLocks": "lockAgent", "cli/install.installStagingSeq": "installStagingPath", "shim.idCounter": "uniqueID", "shim.progress": "flushTranscriptResponses",
+	"agentproxy.agentLocks": "lockAgent", "shim.idCounter": "uniqueID", "shim.progress": "flushTranscriptResponses",
 }
 
 func internalStateWrite(fn *types.Func, v *types.Var) bool {
@@ -859,7 +859,7 @@ func TestRootEnvVarsOwnedByPaths(t *testing.T) {
 		switch x := parent.(type) {
 		case *ast.CallExpr:
 			fn := guardMember(guardIdent(x.Fun), p.info, "os")
-			return !(len(x.Args) > 0 && x.Args[0] == e && (fn == "Setenv" || fn == "Unsetenv")) && !(assignment && file == "cli/install/install.go" && guardMember(guardIdent(x.Fun), p.info, "strings") == "HasPrefix")
+			return !(len(x.Args) > 0 && x.Args[0] == e && (fn == "Setenv" || fn == "Unsetenv"))
 		case *ast.BinaryExpr:
 			return !(assignment && x.Op == token.ADD && x.X == e) && !(x.Op == token.EQL && (file == "util/localsh.go" || file == "cli/sessions.go"))
 		}

@@ -66,9 +66,6 @@ func TestCcmorphHomeRedirectsAllThreeRoots(t *testing.T) {
 	if got, want := ClaudeHome(), filepath.Join(base, "claude"); got != want {
 		t.Errorf("ClaudeHome = %q, want %q", got, want)
 	}
-	if got, want := ProfileRootSpelling(), base+"/config"; got != want {
-		t.Errorf("ProfileRootSpelling = %q, want %q", got, want)
-	}
 	if got, want := StateDirSpelling(), base+"/state"; got != want {
 		t.Errorf("StateDirSpelling = %q, want %q", got, want)
 	}
@@ -346,8 +343,8 @@ func TestAnchorRootEnv(t *testing.T) {
 	if got := os.Getenv("CCMORPH_STATE_DIR"); got != realCfg {
 		t.Fatalf("relative symlink/.. CCMORPH_STATE_DIR = %q, want %q", got, realCfg)
 	}
-	if got, want := ProfileRoot(), realCfg; got != want || ProfileRootSpelling() != want {
-		t.Fatalf("ProfileRoot=%q Spelling=%q, want both %q", got, ProfileRootSpelling(), want)
+	if got, want := ProfileRoot(), realCfg; got != want {
+		t.Fatalf("ProfileRoot=%q, want %q", got, want)
 	}
 	// Absolute symlink/.. keeps its env spelling for uninstall reports while
 	// ProfileRoot and StateDir resolve `symlink/..` physically and leave a
@@ -367,9 +364,6 @@ func TestAnchorRootEnv(t *testing.T) {
 	// and *Spelling readers so uninstall and runtime never split.
 	t.Setenv("CCMORPH_STATE_DIR", "  "+realCfg+"  ")
 	t.Setenv("XDG_STATE_HOME", "  "+realCfg+"  ")
-	if got := ProfileRootSpelling(); got != realCfg {
-		t.Fatalf("padded ProfileRootSpelling = %q, want %q", got, realCfg)
-	}
 	if got := StateDirSpelling(); got != realCfg+"/ccmorph" {
 		t.Fatalf("padded StateDirSpelling = %q, want %q", got, realCfg+"/ccmorph")
 	}
@@ -439,9 +433,6 @@ func TestHomePathsAndSpellings(t *testing.T) {
 	if got, want := InstallerSpelling("lib"), home+"/.config/ccmorph/lib"; got != want {
 		t.Errorf("InstallerSpelling default = %q, want %q", got, want)
 	}
-	if got, want := ProfileRootSpelling(), home+"/.config/ccmorph"; got != want {
-		t.Errorf("ProfileRootSpelling default = %q, want %q", got, want)
-	}
 	if got, want := StateDirSpelling(), home+"/.local/state/ccmorph"; got != want {
 		t.Errorf("StateDirSpelling default = %q, want %q", got, want)
 	}
@@ -454,9 +445,6 @@ func TestHomePathsAndSpellings(t *testing.T) {
 	if got := InstallerSpelling("lib"); got != "/xdg/cfg/ccmorph/lib" {
 		t.Errorf("InstallerSpelling XDG = %q", got)
 	}
-	if got := ProfileRootSpelling(); got != "/xdg/cfg/ccmorph" {
-		t.Errorf("ProfileRootSpelling XDG = %q", got)
-	}
 	if got := StateDirSpelling(); got != "/xdg/state/ccmorph" {
 		t.Errorf("StateDirSpelling XDG = %q", got)
 	}
@@ -464,9 +452,6 @@ func TestHomePathsAndSpellings(t *testing.T) {
 	t.Setenv("CCMORPH_STATE_DIR", "/override/profiles/")
 	if got := ProfileRoot(); got != "/override/profiles" {
 		t.Errorf("ProfileRoot() override = %q", got)
-	}
-	if got := ProfileRootSpelling(); got != "/override/profiles/" {
-		t.Errorf("ProfileRootSpelling override = %q", got)
 	}
 
 	t.Setenv("HOME", "")

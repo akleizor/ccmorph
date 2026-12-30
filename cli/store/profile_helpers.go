@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"slices"
 	"sort"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
@@ -105,23 +104,4 @@ func ValidateSettingsFile(path string) error {
 		return fmt.Errorf("invalid JSON or not an object (%s); fix that file", path)
 	}
 	return nil
-}
-
-// UnwireStatusline drops the statusLine of the settings file at path when its
-// command is one ccmorph itself once wired (one of owned).
-func UnwireStatusline(path string, owned ...string) error {
-	v, err := ordjson.ReadFile(path)
-	if err != nil {
-		return nil
-	}
-	doc := ordjson.AsObj(v)
-	if doc == nil {
-		return nil
-	}
-	cmd, _ := ordjson.GetKey(ordjson.AsObj(ordjson.GetKey(doc, "statusLine")), "command").(string)
-	if cmd == "" || !slices.Contains(owned, cmd) {
-		return nil
-	}
-	doc.Delete("statusLine")
-	return paths.AtomicWrite(paths.WriteIn{Path: path, Temp: ".sl.*", Data: []byte(string(ordjson.Marshal(doc, true)) + "\n"), Mode: 0o600})
 }

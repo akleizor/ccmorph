@@ -765,9 +765,8 @@ func TestDoctorLeavesTheActiveFilesModeAlone(t *testing.T) {
 	}
 }
 
-// An invalid default is refused as written by doctor's own badName: the case
-// twin rescue never reads the Kelvin sign (U+212A) as the profile k.
-func TestDoctorRefusesAnInvalidDefaultBeforeAnyCaseRescue(t *testing.T) {
+// An invalid default is refused as written.
+func TestDoctorRefusesAnInvalidDefault(t *testing.T) {
 	state := t.TempDir()
 	if err := os.WriteFile(filepath.Join(state, "k.conf"), nil, 0o600); err != nil {
 		t.Fatal(err)

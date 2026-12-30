@@ -211,8 +211,7 @@ suite now fails if the document names a `scripts/` path the repo does not ship.
 
 **The export.** `ccmorph-core usage-export` (`quota/export.go`) turns the receipts into a ccusage config dir, so the
 ledger is ccusage and not a report tool of our own. It lives in `share/`, the one tree
-every delivery path copies, so a Homebrew or one-liner install has it too, not only a
-checkout (#261); `share/usage-export` is a short sh script that finds `libexec/ccmorph-core` beside it and execs the verb, and a checkout's `scripts/usage-export` only forwards to it. Run it as `share/usage-export --output ROOT [--since YYYYMMDD]`;
+both Homebrew and source checkouts ship (#261); `share/usage-export` is a short sh script that finds `libexec/ccmorph-core` beside it and execs the verb, and a checkout's `scripts/usage-export` only forwards to it. Run it as `share/usage-export --output ROOT [--since YYYYMMDD]`;
 `--source` defaults to the state root's `usage/`, every `*.json` in it is parsed — the day
 folders at or after the range's first day beside the flat rows, every folder when no range
 is given — and it writes one project per profile, named with the profile alone so a

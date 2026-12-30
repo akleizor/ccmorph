@@ -202,24 +202,13 @@ def test_a_wrong_case_name_is_refused_with_the_real_spelling_gh_259(box, verb):
     assert box.log() == ''
 
 
-def test_a_default_saved_with_the_wrong_case_still_marks_the_real_profile_gh_259(box):
-    # A ccmorph before this fix wrote the typed spelling into `active`; reading
-    # it as the profile that is really there restores the person's default.
+def test_a_default_requires_the_exact_profile_spelling(box):
     seed(box)
-    box.run('use', 'tok')
     (box.state / 'active').write_text('TOK\n')
-    assert box.run('use').stdout.strip() == 'tok'
-    out = box.run('list').stdout
-    tok = next(line for line in out.splitlines() if line.strip().endswith('(Claude token)'))
-    assert tok.lstrip().startswith('*'), out
-    # doctor with no name reads the same default, not the spelling TOK. The
-    # box is offline, so the token goes unchecked and the verdict says may not
-    # start — which since GH-970 is also the exit status; the name the report
-    # resolved stays the assertion this fixture exists for.
     doctor = box.run('doctor')
     assert doctor.returncode != 0, doctor.stdout
-    assert doctor.stdout.splitlines()[-1].startswith('WARN may not start'), doctor.stdout
-    assert 'profile: tok (Claude token)' in doctor.stdout, doctor.stdout
+    assert "no profile 'TOK'" in doctor.stdout, doctor.stdout
+    assert "'tok'" in doctor.stdout, doctor.stdout
 
 
 def test_doctor_refuses_a_wrong_case_name_with_the_real_spelling_gh_259(box):
@@ -258,7 +247,7 @@ def test_an_invalid_default_is_refused_as_written_never_rescued_to_a_case_twin(b
 # refusal whose cause is named.
 @pytest.mark.parametrize('content,extra,verdict,cause', [
     pytest.param('solo\n', {}, 'live', '', id='live-solo'),
-    pytest.param('SOLO\n', {}, 'live', '', id='legacy-wrong-case'),
+    pytest.param('SOLO\n', {}, 'invalid', "no profile 'SOLO'. Did you mean 'solo'?", id='wrong-case'),
     pytest.param(None, {}, 'absent', '', id='missing'),
     pytest.param('ghost\n', {}, 'invalid', "no profile 'ghost'. Profiles: solo", id='stale-ghost'),
     pytest.param('', {}, 'invalid', "invalid active profile ''", id='zero-byte'),
@@ -1589,10 +1578,6 @@ def test_a_bad_name_gets_the_one_reply_from_every_command_gh_373(box, argv, name
     before = state_files(box.state)
     result = box.run(*[a.format(n=name) for a in argv])
     assert result.returncode == 1, (result.stdout, result.stderr)
-    # rm takes the pre-#373 range, so its length refusal names rm's own bound,
-    # not MaxNameLen's (#551); every other verb still says 200.
-    if argv[0] == 'rm':
-        reply = reply.replace('at most 200', 'at most 250')
     # The reply names the words that could be the typo, as the no-profile reply
     # does (#228), so a bad name still cannot hide the profiles that exist.
     assert result.stderr == 'ccmorph: ' + reply + '. Profiles: gw tok work\n', result.stderr

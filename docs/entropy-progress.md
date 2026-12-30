@@ -10,6 +10,8 @@ in [docs/adr/README.md](adr/README.md).
   The `commands` map in `cmd/ccmorph-core/main.go` holds the core subcommand
   handlers. The entry point wires runtime dependencies explicitly at startup
   (zero package `init()` registrations).
+- **Distribution:** Homebrew owns installation, upgrade and removal. `make shim`
+  builds the source checkout; the CLI only prints package instructions.
 - **Package graph:** acyclic, tier-checked by `.go-arch-lint.yml`
   (`make boundaries`), with `TestArchLintGrantsAreMinimal` failing on any
   unused dependency grant. See [ADR 0001](adr/0001-leaf-packages-own-shared-rules.md).

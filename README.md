@@ -39,23 +39,13 @@ ccmorph run  ------+--> personal   API key             -->  Anthropic API
 
 ## Requirements
 
-- The `claude` CLI. `ccmorph` itself is one Go binary, and `install.sh` is plain
-  POSIX sh: no zsh is needed to install or run ccmorph (zsh is only what
-  completes the command, see below). The installer names the command to install
-  a missing `claude` for your package manager, and stops. No Python is needed,
-  including for the optional Remote Control add-on.
-- A release ships `ccmorph-core` prebuilt for macOS and Linux (arm64, amd64).
-  Installing from a clone needs Go to build it (`make shim`).
-- Optional: `cliproxyapi` for `provider` profiles
-  (browser sign-in to Antigravity, Codex, Devin, Kimi For Coding (global), Kimi
-  For Coding (China), Meta and xAI), `fzf` for searchable pickers. Non-Anthropic
-  `apikey` gateways use the built-in translator and
-  need no external binary. The installer offers fzf through your package manager
-  and cliproxyapi through Homebrew, and installs only on confirm.
-- To install: `brew` for Homebrew, `git` and `make` for a clone, or `curl`
-  and `sh` for the one-liner. Reading the usage export needs `ccusage`, which
-  no install route provides: get it from [ccusage](https://github.com/ccusage/ccusage).
-- macOS or Linux. On Windows, use WSL.
+- The `claude` CLI. ccmorph runs on macOS and Linux (including WSL) and needs
+  neither Python nor zsh at runtime.
+- Homebrew, or Git, Make and Go for a source build.
+- Optional: `cliproxyapi` for `provider` profile sign-ins (Antigravity, Codex,
+  Devin, Kimi For Coding (global), Kimi For Coding (China), Meta and xAI),
+  `fzf` for searchable pickers, and [ccusage](https://github.com/ccusage/ccusage) to read usage exports.
+  Non-Anthropic `apikey` gateways use the built-in translator.
 
 ## Install
 
@@ -70,43 +60,22 @@ Type the full `akleizor/tap/ccmorph` name: Homebrew trusts a third-party tap's
 formula only when it is named that way. Prebuilt bottles cover Apple silicon on
 the newest macOS and Linux x86_64; anywhere else Homebrew builds from source and
 installs Go for the build. Update with `brew upgrade ccmorph` and remove with
-`brew uninstall ccmorph`: `ccmorph update` and `ccmorph uninstall` refuse a
-Homebrew install and print those commands.
+`brew uninstall ccmorph`. `ccmorph update` and `ccmorph uninstall` print
+instructions without changing files.
 
-From a clone:
-
-```sh
-git clone https://github.com/akleizor/ccmorph && cd ccmorph && make shim && ./install.sh
-```
-
-Or the one-liner:
+From source:
 
 ```sh
-sh -c "$(curl -fsSL https://github.com/akleizor/ccmorph/releases/latest/download/install.sh)"
-ccmorph doctor
+git clone https://github.com/akleizor/ccmorph
+cd ccmorph
+make shim
+./bin/ccmorph doctor
 ```
 
-The one-liner installs the latest release: it downloads that release's
-`ccmorph.tar.gz` and runs its installer. `CCMORPH_REF` (a branch or tag) selects
-the GitHub archive of that ref instead — `CCMORPH_REF=main` for the bleeding edge
-— but a ref archive contains no ccmorph-core binary, so the installer refuses the
-download before anything changes: nothing was changed. For unreleased code, clone
-and build (`make shim`). `CCMORPH_INSTALL_URL` replaces the whole tarball URL.
-`curl -fsSL ... | sh` also works, but it has no terminal to ask on, so it declines
-the optional installs and prints the commands instead.
-
-The installer (clone or one-liner) copies the runtime (`lib/`, `libexec/`, `share/`) into `~/.config/ccmorph` and the `ccmorph`
-command into `~/.local/bin`. It never edits shell startup files; if
-`~/.local/bin` is not on your `PATH`, it prints the line to add, for your shell.
-
-For a clone or one-liner install, update with `ccmorph update` (the latest release; a branch or tag
-may be named — `ccmorph update <branch-or-tag>` — but its archive contains no
-ccmorph-core binary, so the update is refused before anything changes: nothing was
-changed), or run the same install again; profiles, credentials, and `local.sh`
-are preserved. A git clone is updated with git, rebuilt with `make shim` and
-reinstalled from the clone — that is also the way to unreleased code.
-`ccmorph uninstall` removes the command and
-leaves your profiles alone; it lists what it left and the commands that remove it.
+Add the checkout's `bin` directory to `PATH` to use `ccmorph` by name. To update,
+run `git pull` and `make shim` from the checkout root. To stop using the checkout,
+remove its `bin` directory from `PATH` if you added it. Homebrew removal and the
+source workflow leave profiles, credentials and shared Claude Code history in place.
 
 ## Quick start
 
@@ -174,7 +143,7 @@ profile's live plan usage and spend, the export turns the whole receipt
 history into a ccusage report under the `--output` directory:
 
 ```sh
-~/.config/ccmorph/share/usage-export --output ~/.cache/ccmorph-usage
+"$(brew --prefix ccmorph)/libexec/share/usage-export" --output ~/.cache/ccmorph-usage
 ```
 
 No ccmorph install provides [ccusage](https://github.com/ccusage/ccusage); see
@@ -184,11 +153,8 @@ No ccmorph install provides [ccusage](https://github.com/ccusage/ccusage); see
 the exporter's `--help` prints that command in full.
 Each profile is one ccusage project. A billed cost is used as is and a
 shim-computed one is marked `costSource: estimate`; a turn with neither is
-priced by ccusage at the provider's list price. A Homebrew install keeps the
-runtime in the formula's prefix, so run the exporter from there instead:
-`"$(brew --prefix ccmorph)/libexec/share/usage-export" --output ~/.cache/ccmorph-usage`.
-From a clone, `./share/usage-export --output ~/.cache/ccmorph-usage` runs as is, and
-`./scripts/usage-export` still reaches it.
+priced by ccusage at the provider's list price. From a source checkout, use
+`./share/usage-export --output ~/.cache/ccmorph-usage` instead.
 
 Every profile writes these receipts: API key, provider, and also Claude account
 and Claude token. No launch changes how a session reaches its backend: a Claude
@@ -210,8 +176,7 @@ receipts.
 
 A profile is one file, `~/.config/ccmorph/<name>.conf`, of `key=value` lines;
 `profile.conf.example` is the template and lists every allowed key, including
-ones no picker offers, such as `model_map` and `env.CCMORPH_MASK`. A clone or
-one-liner install keeps it at `~/.config/ccmorph/profile.conf.example`; a
+ones no picker offers, such as `model_map` and `env.CCMORPH_MASK`. A source checkout keeps it at `share/profile.conf.example`; a
 Homebrew install keeps it in the formula's prefix, at
 `"$(brew --prefix ccmorph)/libexec/share/profile.conf.example"`. On any install,
 `ccmorph help config` prints the path of the template it holds. Runtime state

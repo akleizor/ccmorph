@@ -188,7 +188,7 @@ func validateStoreSave(a StoreArgs, s *storeState) error {
 		}
 	}
 	switch a.Op {
-	case "set", "configure", "seed-model-defaults", "prepare-launch", "migrate-native":
+	case "set", "configure", "seed-model-defaults", "prepare-launch":
 	default:
 		return fmt.Errorf("unsupported configuration operation")
 	}

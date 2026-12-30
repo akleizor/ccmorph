@@ -330,7 +330,7 @@ func TestDispatchExtraRunArgsAndSecureDirs(t *testing.T) {
 	}
 }
 
-func TestMainEnvSubcommandsRoutesAndInstaller(t *testing.T) {
+func TestMainEnvSubcommandsAndRoutes(t *testing.T) {
 	l := verbsExtraLauncher(t)
 	verbsExtraWrite(t, l.conf("work"), "type=sub\nemail=fixture\x40example.test\n")
 	for _, tc := range []struct {
@@ -356,34 +356,30 @@ func TestMainEnvSubcommandsRoutesAndInstaller(t *testing.T) {
 			t.Fatalf("%q leaked route handle: %q", args, out)
 		}
 	}
+
+}
+
+func TestPackageInstructions(t *testing.T) {
 	for _, tc := range []struct {
-		name, setup string
-		args        []string
-		code        int
-		out, stderr string
+		name, verb, want string
+		checkout         bool
 	}{
-		{"bad-ref", "", []string{"update", "bad..ref"}, 2, "", "invalid ref"}, {"checkout", "checkout", []string{"update"}, 1, "", "is a git checkout"},
-		{"brew", "brew", []string{"uninstall"}, 1, "", "brew uninstall ccmorph"}, {"missing", "", []string{"update"}, 1, "", "no installer at"},
-		{"ref", "script", []string{"update", "topic/test"}, 0, "--remote|topic/test\n", ""}, {"no-ref", "script", []string{"update"}, 0, "--remote|unset\n", ""},
-		{"uninstall", "script", []string{"uninstall"}, 7, "--uninstall|inherited\n", ""},
+		{"brew update", "update", "brew upgrade ccmorph", false},
+		{"brew uninstall", "uninstall", "brew uninstall ccmorph", false},
+		{"source update", "update", "git -C %s pull && make -C %s shim", true},
+		{"source uninstall", "uninstall", "Remove %s/bin from PATH", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			il := verbsExtraLauncher(t)
-			t.Setenv("CCMORPH_REF", "inherited")
-			t.Setenv("PATH", "/bin")
-			switch tc.setup {
-			case "checkout":
-				verbsExtraWrite(t, filepath.Join(il.dir, ".git"), "fixture")
-			case "brew":
-				il.libDir = filepath.Join(il.dir, "Cellar", "ccmorph", "test", "lib")
-			case "script":
-				verbsExtraWrite(t, filepath.Join(il.dir, "install.sh"), "printf '%s|%s\\n' \"$1\" \"${CCMORPH_REF-unset}\"\ncase $1 in\n--uninstall) exit 7;;\nesac\n")
+			l := verbsExtraLauncher(t)
+			want := tc.want
+			if tc.checkout {
+				verbsExtraWrite(t, filepath.Join(l.dir, ".git"), "gitdir: fixture")
+				want = strings.ReplaceAll(want, "%s", l.dir)
 			}
-			out, stderr, code := capturePrepareOutput(t, func() int { return il.dispatch(tc.args) })
-			if code != tc.code || out != tc.out || (tc.stderr == "" && stderr != "") {
-				t.Fatalf("exit=%d want=%d out=%q err=%q", code, tc.code, out, stderr)
+			out, stderr, code := capturePrepareOutput(t, func() int { return l.dispatch([]string{tc.verb}) })
+			if code != 1 || out != "" || !strings.Contains(stderr, want) {
+				t.Fatalf("exit=%d out=%q err=%q; want exit 1 and %q on stderr", code, out, stderr, want)
 			}
-			verbsExtraContains(t, stderr, tc.stderr)
 		})
 	}
 }

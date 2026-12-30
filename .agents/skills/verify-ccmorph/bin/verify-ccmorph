@@ -11,7 +11,7 @@ ISOLATION. Every feature runs in its own `mktemp -d` home with `HOME`, `ZDOTDIR`
 stub `claude` answers instead of the real one, and the proxy env pointed at a dead
 port so nothing reaches the network. The operator's own `~/.config/ccmorph`,
 profiles, credentials and settings are never read and never written. Nothing is
-installed; `install.sh` is never run (CONTRIBUTING: never against a real home).
+installed.
 
 The routing table is features.json; the CLI (FEATURE, all, --changed, --list, --route),
 the evidence dir and the exit codes are verify_core.py's. Each disposable home is

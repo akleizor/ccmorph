@@ -285,12 +285,6 @@ func (g profileGuard) badNameMsg(name string) string {
 	return g.nameRefusal(profile.BadNameMsg(name))
 }
 
-// rmBadNameMsg is badNameMsg in rm's voice: rm takes the legacy range, so the
-// length reason names the bound rm applies (#551).
-func (g profileGuard) rmBadNameMsg(name string) string {
-	return g.nameRefusal(profile.RemovableBadNameMsg(name))
-}
-
 // nameRefusal appends the profiles that do exist, when any, so a refusal's one
 // line spots a typo the way the no-profile reply does. A name the validator
 // refuses is not among them: a message that will not touch a name must not
@@ -312,22 +306,11 @@ func (g profileGuard) nameRefusal(msg string) string {
 // (#373). A name left out is a usage fault, not a bad word.
 func (flow *runtimeEnv) badName(verb, name string) int {
 	g := profileGuard{env: flow}
-	return g.refuseName(verb, name, g.badNameMsg)
-}
-
-// rmBadName is badName for the one verb whose name rule is wider than
-// ValidName's: the refusal names rm's own bound (#551).
-func (g profileGuard) rmBadName(verb, name string) int {
-	return g.refuseName(verb, name, g.rmBadNameMsg)
-}
-
-// refuseName prints a name refusal and is the exit it gives.
-func (g profileGuard) refuseName(verb, name string, msg func(string) string) int {
 	if name == "" {
 		g.env.err("usage: " + usageLine(verb))
 		return 1
 	}
-	g.env.err(msg(name))
+	g.env.err(g.badNameMsg(name))
 	return 1
 }
 

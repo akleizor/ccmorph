@@ -58,33 +58,6 @@ func isolateCoreEnvironment(t *testing.T) {
 	}
 }
 
-func TestInstallCommandRegistered(t *testing.T) {
-	isolateCoreEnvironment(t)
-	run := commands["install"]
-	if run == nil {
-		t.Fatal("commands map does not register install")
-	}
-	listed := strings.Split(strings.TrimSuffix(strings.TrimPrefix(usage(commands), "usage: ccmorph-core "), " ..."), "|")
-	if !slices.Contains(listed, "install") {
-		t.Fatalf("usage does not list install: %q", listed)
-	}
-	stderr, err := os.Create(filepath.Join(t.TempDir(), "stderr"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer stderr.Close()
-	previous := os.Stderr
-	defer func() { os.Stderr = previous }()
-	os.Stderr = stderr
-	if got := run([]string{"--bogus"}); got != 2 {
-		t.Errorf("install --bogus exited %d, want 2", got)
-	}
-	got, err := os.ReadFile(stderr.Name())
-	if want := "ccmorph install: unknown argument \"--bogus\"\n"; err != nil || string(got) != want {
-		t.Errorf("install stderr = %q, %v; want %q", got, err, want)
-	}
-}
-
 func TestDispatchMain(t *testing.T) {
 	isolateCoreEnvironment(t)
 	for _, tc := range []struct {

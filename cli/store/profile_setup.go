@@ -5,17 +5,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 
 	"github.com/akleizor/ccmorph/profile"
-	"github.com/akleizor/ccmorph/settingscompose"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // ProfileOK reports whether the profile is fully provisioned (auth files, its
-// history shared, the shared layer linked), so a launch needs no lock and no write.
+// shared links or local overrides in place), so a launch needs no lock and no write.
 func ProfileOK(profiles, name string) bool {
 	if !profile.ValidName(name) {
 		return false
@@ -27,19 +25,15 @@ func ProfileOK(profiles, name string) bool {
 	}
 	for _, item := range sharedDirs {
 		link, src := dir+"/"+item, canonical+"/"+item
-		if !paths.IsDir(src) || !linkResolvesTo(link, src) {
+		if !realSharedOverride(link) && (!paths.IsDir(src) || !linkResolvesTo(link, src)) {
 			return false
 		}
 	}
 	if !sharedFileLinksOK(dir, canonical) {
 		return false
 	}
-	// Prompt history shares like the dirs, but a real profile-local file is
-	// content to merge, not a deliberate override, so only a link at the
-	// shared file passes (#177, #185: a missing shared file is not provisioned
-	// either — setup creates it, and skipping the check left the history
-	// per-profile forever on a home claude only ever runs through ccmorph).
-	if h := canonical + "/history.jsonl"; !paths.IsFile(h) || !linkResolvesTo(dir+"/history.jsonl", h) {
+	history := dir + "/history.jsonl"
+	if !paths.IsRegular(history) && (!paths.IsFile(canonical+"/history.jsonl") || !linkResolvesTo(history, canonical+"/history.jsonl")) {
 		return false
 	}
 	return true
@@ -65,9 +59,7 @@ func sharedFileLinksOK(dir, canonical string) bool {
 // SetupProfile provisions a profile idempotently. Notes go to log, refusals to
 // errf (a refusal can follow the line that explains it); false when it failed.
 // The shared-store phase runs under the profile's setup lock with the busy
-// check inside it (#177): a live session's dirs are never swapped under it, and
-// a merge that cannot be completed leaves the profile on its own copy —
-// logged, never a failed launch.
+// check inside it: shared history links are never changed under a live session.
 func SetupProfile(profiles, name, kind string, log, errf func(string)) bool {
 	return setupProfile(profiles, name, kind, false, log, errf)
 }
@@ -147,31 +139,18 @@ func setupProfile(profiles, name, kind string, withoutLive bool, log, errf func(
 		}
 	}
 	for _, item := range append(append([]string{}, sharedDirs...), sharedFiles...) {
-		if !setupSharedItem(canonical+"/"+item, dir+"/"+item, item, name, unreachable[item], busy, log, errf, fail) {
+		if !setupSharedItem(canonical+"/"+item, dir+"/"+item, item, name, unreachable[item], busy, log, fail) {
 			return false
 		}
 	}
-	if !busy {
-		// #185: recover transcripts parked by older launches or failed merges.
-		if !unreachable["projects"] {
-			mergeParks(dir, canonical+"/projects", log)
-		}
-		if !setupPromptHistory(canonical+"/history.jsonl", dir+"/history.jsonl", name, log, errf, fail) {
-			return false
-		}
-	}
-
-	generated := filepath.Join(dir, settingscompose.GeneratedFile)
-	if paths.IsSymlink(generated) {
-		if os.Remove(generated) != nil {
-			return fail("could not remove legacy settings link for '" + name + "'")
-		}
+	if !busy && !setupPromptHistory(canonical+"/history.jsonl", dir+"/history.jsonl", name, fail) {
+		return false
 	}
 	return true
 }
 
 func setupUpgradeLive(profiles, name string, live *os.File, serialized bool, log func(string)) func() {
-	// #185: the merge runs only while this launch is the sole holder of the
+	// #185: history links are changed only while this launch is the sole holder of the
 	// profile's live lock. Another launch may have registered after the pid
 	// sample below, or not yet at all; the lock covers its whole session.
 	if !serialized || live == nil {
@@ -182,7 +161,7 @@ func setupUpgradeLive(profiles, name string, live *os.File, serialized bool, log
 		liveMu.Lock()
 		liveEx[lock]++
 		liveMu.Unlock()
-		// The exclusive hold covers the whole setup, history merge included.
+		// The exclusive hold covers the whole setup, history link updates included.
 		// A whole-file writer's nested hold counts itself in liveEx and
 		// leaves the descriptor exclusive; only the outermost release goes
 		// back to the shared lock a live session holds (#938).
@@ -217,7 +196,7 @@ func setupHistoryBusy(dir, name string, serialized bool, lockErr error, exclusiv
 	// through, and its transcript appends reopen by pathname: swapping
 	// projects/ or history.jsonl under it quarantines or loses writes. Busy
 	// means the launch goes ahead on the profile's own history, unchanged —
-	// never a failure, never a half-migrated dir (#177).
+	// never a failed launch.
 	busy := !serialized || !exclusive || len(pids) > 0
 	if serialized && !exclusive {
 		if liveErr != nil && !errors.Is(liveErr, paths.ErrLiveHeld) {
@@ -235,7 +214,7 @@ func setupHistoryBusy(dir, name string, serialized bool, lockErr error, exclusiv
 	return busy
 }
 
-// ValidateSharedLinks checks the links setup would refuse, without moving history.
+// ValidateSharedLinks checks the links setup would refuse, without changing history.
 func ValidateSharedLinks(dir string) error {
 	canonical := paths.ClaudeHome()
 	if paths.IsSymlink(canonical) {
@@ -277,7 +256,7 @@ func sharedLinkRefusal(src, link, item string) error {
 	return nil
 }
 
-func setupSharedItem(src, link, item, name string, unreachable, busy bool, log, errf func(string), fail func(string) bool) bool {
+func setupSharedItem(src, link, item, name string, unreachable, busy bool, log func(string), fail func(string) bool) bool {
 	if unreachable {
 		// Keep a real profile-local directory when the store is unreachable (#185).
 		if paths.IsSymlink(link) && linkTargetIs(link, src) {
@@ -299,65 +278,12 @@ func setupSharedItem(src, link, item, name string, unreachable, busy bool, log, 
 	if !paths.Lexists(src) {
 		return true
 	}
-	switch {
-	case paths.IsSymlink(link):
-		if resolved(link) == resolved(src) {
-			return true
-		}
-		// #177: the profile's history lives on the user's own store,
-		// another disk. Its content merges into the shared store; the disk
-		// keeps every file and only the profile's link is re-pointed.
-		if busy {
-			return true
-		}
-		return migrateSetupShare(src, link, item, name, log, fail)
-	case paths.Lexists(link):
-		if !paths.IsDir(link) {
-			// A real profile-local file is a deliberate override.
-			log("OVERRIDE profile-local '" + item + "' kept for profile=" + name)
-			return true
-		}
-		if busy && mergeable[item] {
-			return true
-		}
-		// Finder metadata must not prevent repair of an otherwise empty directory.
-		_ = os.Remove(link + "/.DS_Store")
-		_ = os.Remove(link + "/.localized")
-		nested := link + "/" + item
-		if ents, _ := os.ReadDir(link); len(ents) == 1 && paths.IsSymlink(nested) && resolved(nested) == resolved(src) {
-			if os.Remove(nested) != nil {
-				return fail("could not remove legacy nested '" + item + "' link for '" + name + "'")
-			}
-		}
-		if os.Remove(link) == nil {
-			if !ensureSymlink(src, link) {
-				return fail("could not link '" + item + "' for '" + name + "'")
-			}
-			return true
-		}
-		if !mergeable[item] {
-			errf("shared '" + item + "' collision at '" + link + "'; nothing moved — reconcile through its owning tool")
-			return fail("could not migrate profile-local '" + item + "' for '" + name + "'")
-		}
-		return migrateSetupShare(src, link, item, name, log, fail)
-	default:
-		if busy && historyShares[item] {
-			return true
-		}
-		if !ensureSymlink(src, link) {
-			return fail("could not link '" + item + "' for '" + name + "'")
-		}
-	}
-	return true
-}
-
-func migrateSetupShare(src, link, item, name string, log func(string), fail func(string) bool) bool {
-	if !migrateProjects(link, src, log) {
-		log("kept profile-local '" + item + "' for profile=" + name + ": the merge into the shared store did not complete; what it left behind stayed put")
+	if realSharedOverride(link) {
+		log("OVERRIDE profile-local '" + item + "' kept for profile=" + name)
 		return true
 	}
-	if os.Symlink(src, link) != nil {
-		return fail("could not migrate profile-local '" + item + "' for '" + name + "'")
+	if !paths.Lexists(link) && !(busy && historyShares[item]) && !ensureSymlink(src, link) {
+		return fail("could not link '" + item + "' for '" + name + "'")
 	}
 	return true
 }
@@ -376,75 +302,31 @@ func promptHistoryCollision(path string) error {
 	return nil
 }
 
-func setupPromptHistory(hSrc, hLink, name string, log, errf func(string), fail func(string) bool) bool {
-	if err := promptHistoryCollision(hLink); err != nil {
-		errf(err.Error())
-		return fail("could not share history for '" + name + "'")
+func setupPromptHistory(src, link, name string, fail func(string) bool) bool {
+	if err := promptHistoryCollision(link); err != nil {
+		return fail(err.Error())
 	}
-	// Prompt history: the profile's records merge into the shared file,
-	// chronologically, and the profile links at it (#177). Never while a
-	// session lives — the file it appends to must not change under it.
-	if !paths.Lexists(hSrc) {
-		// #185: nothing creates the shared file on a home claude only ever runs
-		// through ccmorph, and the link below is only made when it exists.
-		if f, err := os.OpenFile(hSrc, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600); err == nil {
-			f.Close()
-		}
-	}
-	if paths.IsFile(hSrc) || paths.Lexists(hLink) {
-		switch {
-		case paths.IsSymlink(hLink) && resolved(hLink) == resolved(hSrc):
-		case !paths.Lexists(hLink):
-			if os.Symlink(hSrc, hLink) != nil {
-				return fail("could not share history for '" + name + "'")
-			}
-		case paths.SameFile(hLink, hSrc):
-			return repairSharedPromptHistory(hSrc, hLink, name, log, fail)
-		default:
-			if !mergeHistory(hLink, hSrc) {
-				log("kept profile-local 'history.jsonl' for profile=" + name + ": the merge into the shared history did not complete; what it left behind stayed put")
-				break
-			}
-			if os.Symlink(hSrc, hLink) != nil {
-				return fail("could not share history for '" + name + "'")
-			}
-		}
-	}
-	return true
-}
-
-func repairSharedPromptHistory(hSrc, hLink, name string, log func(string), fail func(string) bool) bool {
-	// #185: the shared store links at this profile's own real file.
-	// Merging it would delete the link's target and leave a loop, so
-	// the store path becomes the real file (copied, so another disk is
-	// fine) and the profile links at it. #205: the copy is verified at
-	// a temp beside the store and renamed over the store's link, so the
-	// shared path always names a file; a failed copy leaves both where
-	// they were — logged, never a failed launch.
-	tmp := hSrc + ".ccm-repair." + strconv.Itoa(os.Getpid())
-	_ = os.Remove(tmp)
-	if copyVerified(hLink, tmp) != nil || os.Rename(tmp, hSrc) != nil {
-		_ = os.Remove(tmp)
-		log("kept profile-local 'history.jsonl' for profile=" + name + ": the shared history links at it and the copy into its place did not complete; nothing moved")
+	exists := paths.Lexists(link)
+	if exists && !linkResolvesTo(link, src) {
 		return true
 	}
-	if os.Remove(hLink) != nil {
-		log("kept profile-local 'history.jsonl' for profile=" + name + ": the shared history links at it and its link could not be removed; nothing moved")
-		return true
+	// Claude may only ever run through ccmorph, so create the shared file if absent.
+	if f, err := os.OpenFile(src, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600); err == nil {
+		f.Close()
 	}
-	if os.Symlink(hSrc, hLink) != nil {
+	if !exists && paths.IsFile(src) && !ensureSymlink(src, link) {
 		return fail("could not share history for '" + name + "'")
 	}
 	return true
 }
 
 // setupSerialize takes the profile's setup lock — the same flock rm, set and
-// config hold through model-window — so two launches cannot both merge into
-// the shared store, and returns its release with whether it was taken. A verb
+// config hold through model-window — so two launches cannot both prepare
+// shared links, and returns its release with whether it was taken. A verb
 // already running under that lock names the profile's conf in
 // CCMORPH_PROFILE_LOCK_HELD and passes straight through. The lock is taken
 // without waiting: a holder prompting its user must never hang a launch, so
-// contention defers the merge to the next launch instead (#177).
+// contention defers shared history setup to the next launch instead (#177).
 func setupSerialize(profiles, name string) (func(), bool, error) {
 	conf := filepath.Join(filepath.Dir(profiles), name+".conf")
 	for _, held := range strings.Split(os.Getenv("CCMORPH_PROFILE_LOCK_HELD"), ":") {

@@ -33,7 +33,7 @@ override MAIN_COMMIT := $(call exact_commit,$(MAIN_REF))
 DIST := dist
 TARBALL := $(DIST)/ccmorph-$(TAG).tar.gz
 
-.PHONY: help shim test-harness test test-go test-go-vet test-go-race test-go-default test-go-umask test-go-proxy test-go-session test-go-tier test-go-legacyhome test-file verify gate check gate-launch gate-install gate-configure gate-py check-psgrace check-coverage boundaries deadcode check-version tag-on-main dist release clean
+.PHONY: help shim test-harness test test-go test-go-vet test-go-race test-go-default test-go-umask test-go-proxy test-go-session test-go-tier test-go-legacyhome test-file verify gate check gate-launch gate-configure gate-py check-psgrace check-coverage boundaries deadcode check-version tag-on-main dist release clean
 
 help:
 	@echo "ccmorph $(VERSION)"
@@ -45,7 +45,7 @@ help:
 	@echo "  make check-version  version, changelog and tag must agree"
 	@echo "  make release        verify, then build $(TARBALL) + the stable ccmorph.tar.gz"
 
-# The compiled helpers. Tests and a checkout's install.sh use these binaries.
+# The compiled helpers used by the source launcher and tests.
 # macOS keys privacy grants to an ad-hoc binary's hash, so each build asks again;
 # a real identity (CCMORPH_CODESIGN_IDENTITY) keeps them.
 # The core is built and signed in a private directory inside libexec/, then
@@ -199,13 +199,10 @@ test-go-legacyhome:
 # minute at once on a quiet host. Never chain the suites.
 gate: shim check-psgrace
 	@$(MAKE) --no-print-directory -j1 GATE_GO_BUDGET=$(GATE_GO_BUDGET) boundaries deadcode check-coverage
-	@$(MAKE) -j7 GATE_PY_WORKERS=$(GATE_PY_WORKERS) TEST_GO_BUDGET=$(GATE_GO_BUDGET) gate-launch gate-install gate-configure gate-py test-go
+	@$(MAKE) -j6 GATE_PY_WORKERS=$(GATE_PY_WORKERS) TEST_GO_BUDGET=$(GATE_GO_BUDGET) gate-launch gate-configure gate-py test-go
 
 gate-launch: test-harness
 	@zsh tests/ccmorph_test.zsh
-
-gate-install:
-	@zsh tests/install_test.zsh
 
 gate-configure: test-harness
 	@zsh tests/cli_configure_test.zsh
@@ -256,7 +253,7 @@ check-coverage:
 	@python3 scripts/ci/check-coverage --floor 80
 
 # Three places state the version and nothing checked they agree: the assignment
-# the installer greps, the changelog a reader trusts, and the tag a package
+# the binary reports, the changelog a reader trusts, and the tag a package
 # manager resolves. A release that disagrees with itself is how v1.5.1 came to
 # have a changelog entry and no tag, invisible to anything resolving by tag.
 # "Newest entry" is a fact about content, not about line numbers: the live
@@ -307,10 +304,7 @@ check-version:
 
 # Built from the TAG, never from the working tree — see the note at the top.
 # TWO tarballs, one archive: the tag-named file, and a byte-identical copy under
-# the stable name ccmorph.tar.gz. The one-liner installs
-# releases/latest/download/ccmorph.tar.gz by default, so a release that attaches
-# only the tag-named file leaves the default install downloading a 404; attach
-# install.sh to the release too, since the one-liner fetches it from there.
+# the stable name ccmorph.tar.gz.
 # Split out of `release` because its own `test` prerequisite would recurse into
 # the suite that tests this step.
 # The tarball also carries one ccmorph-core per platform, built from the same
@@ -335,13 +329,6 @@ tag-on-main:
 dist: tag-on-main
 	@rm -rf $(DIST)/stage && mkdir -p $(STAGE)
 	git archive --format=tar "$(TAG_COMMIT)" | tar -x -C $(STAGE)
-	# An installer from a release before 0.5.46 checks for lib/ccmorph.sh in the
-	# download before it hands off, and 0.5.45's tree no longer has lib/. Without
-	# this marker, `ccmorph update` on such an install refuses the release with
-	# "not a ccmorph source tree". Nothing installs it: the downloaded installer
-	# places only bin/, libexec/ and share/. Drop it once no supported install
-	# predates 0.5.45.
-	@mkdir -p $(STAGE)/lib && printf '%s\n' 'ccmorph: this file only tells an older installer that this is a ccmorph tree; nothing installs it.' > $(STAGE)/lib/ccmorph.sh
 	@pids=""; fail=0; for p in $(PLATFORMS); do \
 	  os=$${p%/*}; arch=$${p#*/}; \
 	  (cd $(STAGE) && for bin in ccmorph-core ccmorph-driver-agy; do \
@@ -359,7 +346,7 @@ dist: tag-on-main
 	@cd $(DIST) && shasum -a 256 ccmorph-$(TAG).tar.gz > ccmorph-$(TAG).tar.gz.sha256
 	@echo
 	@echo "$(TARBALL)"
-	@echo "$(DIST)/ccmorph.tar.gz  <- the one-liner's default download"
+	@echo "$(DIST)/ccmorph.tar.gz"
 	@cat $(TARBALL).sha256
 	@echo
 	@echo "Verify the archive carries no untracked state:"

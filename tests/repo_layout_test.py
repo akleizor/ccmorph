@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 LAUNCH_SURFACE = {
     "AGENTS.md", "CHANGELOG.md", "INTENT.md", "LICENSE", "Makefile", "README.md",
     "REVIEW.md",
-    "install.sh", "pytest.ini", "pyproject.toml", "go.mod", "go.sum",
+    "pytest.ini", "pyproject.toml", "go.mod", "go.sum",
     "acpbridge", "adapter", "agyadapter", "addons", "ordjson", "profile", "cli", "ctxwindow", "settingscompose", "assets", "bin", "cmd", "docs", "libexec", "scripts",
     "agentproxy", "netroute", "quirks", "quota", "rc", "router", "shim", "share", "tests", "translator", "util",
 }

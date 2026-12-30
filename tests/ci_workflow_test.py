@@ -47,7 +47,7 @@ def job_timeouts(text):
 
 def test_every_job_ends_inside_merge_gates_30_minutes():
     jobs = job_timeouts(CI.read_text())
-    assert {"test", "python-floor", "install-check"} <= jobs.keys()
+    assert {"test", "python-floor"} <= jobs.keys()
     late = {j: t for j, t in jobs.items() if t is None or t > 30}
     assert not late, f"set timeout-minutes <= 30 on {late}: a hung step otherwise holds CI for GitHub's 6 h default"
 
@@ -132,22 +132,22 @@ SCOPE_GIT = """git() {
 
 @pytest.mark.parametrize(("paths", "enabled"), [
     (".go-arch-lint.yml", {"go", "shell", "python"}),
-    pytest.param("docs/guide.md", {"go", "shell", "python", "install"}, id="audit-16-installer-guide"),
+    pytest.param("docs/guide.md", {"go", "shell", "python"}, id="guide"),
     ("docs/ARCHITECTURE.md", {"go", "shell", "python"}),
-    ("libexec/ccmorph-core", {"go", "shell", "python", "install"}),
-    ("lib/ccmorph.sh", {"go", "shell", "python", "install"}),
+    ("libexec/ccmorph-core", {"go", "shell", "python"}),
+    ("lib/ccmorph.sh", {"go", "shell", "python"}),
     ("tests/harness/new-helper.zsh", {"go", "shell", "python"}),
-    (".github/ci.toml", {"go", "shell", "python", "install"}),
+    (".github/ci.toml", {"go", "shell", "python"}),
     *(
-        pytest.param(f"scripts/ci/{script}", {"go", "shell", "python", "install"},
+        pytest.param(f"scripts/ci/{script}", {"go", "shell", "python"},
                      id=f"audit-14-{script}")
-        for script in ("check-coverage", "test-go-variant", "install-check")
+        for script in ("check-coverage", "test-go-variant")
     ),
-    ("new/unclassified.asset", {"go", "shell", "python", "install"}),
-    ("docs/ARCHITECTURE.md\nnew/unclassified.asset", {"go", "shell", "python", "install"}),
+    ("new/unclassified.asset", {"go", "shell", "python"}),
+    ("docs/ARCHITECTURE.md\nnew/unclassified.asset", {"go", "shell", "python"}),
     ("docs/ARCHITECTURE.md\ntests/smoke.zsh", {"go", "shell", "python"}),
-    (".go-arch-lint.yml\nlib/ccmorph.sh", {"go", "shell", "python", "install"}),
-    ("", {"go", "shell", "python", "install"}),
+    (".go-arch-lint.yml\nlib/ccmorph.sh", {"go", "shell", "python"}),
+    ("", {"go", "shell", "python"}),
 ])
 def test_plan_scope_selects_suites(tmp_path, paths, enabled):
     output = tmp_path / "outputs"
@@ -158,7 +158,7 @@ def test_plan_scope_selects_suites(tmp_path, paths, enabled):
     )
     assert dict(line.split("=", 1) for line in output.read_text().splitlines()) == {
         f"run_{suite}": str(suite in enabled).lower()
-        for suite in ("go", "shell", "python", "install")
+        for suite in ("go", "shell", "python")
     }
 
 
@@ -186,8 +186,6 @@ def suite_references(tracked):
             suites = ("go",)
         elif source.parent == PurePosixPath("tests") and source.suffix == ".py":
             suites = ("python",)
-        elif name in {"tests/install_test.zsh", "scripts/ci/install-check"}:
-            suites = ("install", "shell")  # CI runs the zsh installer under run_shell.
         elif name.startswith("tests/harness/") or (
                 source.parent == PurePosixPath("tests") and source.suffix in {".sh", ".zsh"}):
             suites = ("shell",)
@@ -229,7 +227,7 @@ def test_plan_scope_covers_suite_references(tmp_path):
     tracked = set(listed.stdout.rstrip("\0").split("\0"))
     references = suite_references(tracked)
     assert {suite for readers in references.values() for suite in readers} == {
-        "go", "python", "shell", "install",
+        "go", "python", "shell",
     }
     # Use one Bash process for the inventory, but feed each path separately so
     # one path cannot mask a missing route for another path.
@@ -302,20 +300,15 @@ def test_macos_ci_runs_on_single_vm():
     assert "test-macos" in "\n".join(jobs["ci-gate"])
 
 
-ZSH_STEP = "zsh suites (launch and install)"
+ZSH_STEP = "zsh suites (launch and configure)"
 SYNTAX_FIRST = [
     "syntax tests/harness/ccmorph.sh",
     "syntax tests/harness/ccmorph-launch.zsh",
     "syntax tests/ccmorph_test.zsh",
-    "syntax tests/install_test.zsh",
+    "syntax tests/cli_configure_test.zsh",
 ]
 
-# stand-in for zsh: records every call in one ordered log, and when the scenario
-# sets FAKE_ZSH_REQUIRE_SERIAL (the all-green run) fails install with a named cause
-# if it starts before the launch group finished — overlapping the two groups puts
-# 16 sharded workers on the 3-vCPU macOS VM, where the PTY/terminal timing suites
-# lose their bounds; failure scenarios leave install free to run so a masked
-# earlier failure stays visible. Fails the suites the scenario names.
+# Stand-in for zsh: record invocation order and inject a named suite failure.
 FAKE_ZSH = r"""#!/usr/bin/env bash
 set -eu
 log="$FAKE_ZSH_LOG"
@@ -327,7 +320,7 @@ if [ "$1" = "-n" ]; then
   fi
   exit 0
 fi
-printf 'start %s jobs=%s install_jobs=%s\n' "$1" "${CCMORPH_TEST_JOBS-}" "${CCMORPH_INSTALL_JOBS-}" >> "$log"
+printf 'start %s jobs=%s\n' "$1" "${CCMORPH_TEST_JOBS-}" >> "$log"
 case "$1" in
   *ccmorph_test.zsh)
     echo 'launch-suite: ran'
@@ -336,16 +329,6 @@ case "$1" in
   *cli_configure_test.zsh)
     echo 'configure-suite: ran'
     case ",${FAKE_ZSH_FAIL-}," in *,configure,*) echo 'configure-suite: boom' >&2; exit 9;; esac
-    ;;
-  *install_test.zsh)
-    if [ -n "${FAKE_ZSH_REQUIRE_SERIAL:-}" ]; then
-      grep -qx 'end tests/cli_configure_test.zsh' "$log" 2>/dev/null || {
-        echo 'concurrent: install started before the launch group finished' >&2
-        exit 8
-      }
-    fi
-    echo 'install-suite: ran'
-    case ",${FAKE_ZSH_FAIL-}," in *,install,*) echo 'install-suite: boom' >&2; exit 9;; esac
     ;;
   *) echo "fake zsh: unexpected invocation: $*" >&2; exit 64;;
 esac
@@ -376,7 +359,7 @@ def zsh_suites_step_body():
     return "\n".join(body) + "\n"
 
 
-def run_zsh_suites_step(tmp_path, *, fail="", syntax_fail=False, require_serial=False):
+def run_zsh_suites_step(tmp_path, *, fail="", syntax_fail=False):
     """Run the extracted step under GitHub's `bash -e` default shell with a fake zsh."""
     root = Path(tmp_path)
     (root / "bin").mkdir()
@@ -384,7 +367,7 @@ def run_zsh_suites_step(tmp_path, *, fail="", syntax_fail=False, require_serial=
     fake.write_text(FAKE_ZSH)
     fake.chmod(0o755)
     for rel in ("tests/harness/ccmorph.sh", "tests/harness/ccmorph-launch.zsh",
-                "tests/ccmorph_test.zsh", "tests/cli_configure_test.zsh", "tests/install_test.zsh"):
+                "tests/ccmorph_test.zsh", "tests/cli_configure_test.zsh"):
         suite = root / rel
         suite.parent.mkdir(parents=True, exist_ok=True)
         suite.write_text("#!/bin/zsh\n")
@@ -400,12 +383,9 @@ def run_zsh_suites_step(tmp_path, *, fail="", syntax_fail=False, require_serial=
         FAKE_ZSH_LOG=str(scratch / "calls.log"),
         FAKE_ZSH_FAIL=fail,
     )
-    for var in ("CCMORPH_TEST_JOBS", "CCMORPH_INSTALL_JOBS"):
-        env.pop(var, None)
+    env.pop("CCMORPH_TEST_JOBS", None)
     if syntax_fail:
         env["FAKE_ZSH_SYNTAX_FAIL"] = "1"
-    if require_serial:
-        env["FAKE_ZSH_REQUIRE_SERIAL"] = "1"
     try:
         proc = subprocess.run(["bash", "-e", str(script)], cwd=root, env=env,
                               capture_output=True, text=True, timeout=HANG_TIMEOUT)
@@ -429,19 +409,17 @@ def test_zsh_suites_step_runs_the_suites_sequentially(tmp_path):
             f"step backgrounds a job, running the two groups concurrently again:\n{line}"
         assert "$!" not in line and not re.search(r"\bwait\b", line), \
             f"step tracks a background pid, so the groups overlap:\n{line}"
-    proc, calls = run_zsh_suites_step(tmp_path, require_serial=True)
+    proc, calls = run_zsh_suites_step(tmp_path)
     out = proc.stdout + proc.stderr
     assert proc.returncode == 0, f"step failed: rc={proc.returncode}\n{out}\ncalls:\n{calls}"
     assert calls.splitlines() == [
         *SYNTAX_FIRST,
-        "start tests/ccmorph_test.zsh jobs=8 install_jobs=",
+        "start tests/ccmorph_test.zsh jobs=8",
         "end tests/ccmorph_test.zsh",
-        "start tests/cli_configure_test.zsh jobs= install_jobs=",
+        "start tests/cli_configure_test.zsh jobs=",
         "end tests/cli_configure_test.zsh",
-        "start tests/install_test.zsh jobs= install_jobs=8",
-        "end tests/install_test.zsh",
-    ], f"the step must run syntax checks, then the launch group, then install — one at a time:\n{calls}"
-    for line in ("launch-suite: ran", "configure-suite: ran", "install-suite: ran"):
+    ], f"the step must run syntax checks, then launch and configure — one at a time:\n{calls}"
+    for line in ("launch-suite: ran", "configure-suite: ran"):
         assert line in out, f"{line!r} missing from step output — a suite never ran:\n{out}"
 
 
@@ -462,9 +440,8 @@ def test_zsh_suites_step_comment_requires_a_successful_combined_run():
 
 
 @pytest.mark.parametrize(("fail", "must_not_run"), [
-    ("launch", ("configure-suite: ran", "install-suite: ran")),
-    ("configure", ("install-suite: ran",)),
-    ("install", ()),
+    ("launch", ("configure-suite: ran",)),
+    ("configure", ()),
 ])
 def test_zsh_suites_step_fails_when_a_suite_fails(tmp_path, fail, must_not_run):
     proc, calls = run_zsh_suites_step(tmp_path, fail=fail)

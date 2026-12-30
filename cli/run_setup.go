@@ -224,10 +224,10 @@ func (flow *sessionState) setupDir(name, typ string, policy livePolicy) bool {
 func (s profileSetup) setupProfileDir(name, typ string, policy livePolicy) bool {
 	env := s.env
 	// #185: the live lock covers the session from here until claude exits, so
-	// a concurrent setup never merges shared history under this launch. #205: a
+	// a concurrent setup never changes history links under this launch. #205: a
 	// launch that cannot take it must not start claude through the window the
 	// lock covers. #217: a verb that starts no session takes it best effort
-	// instead — the merge defers to the next launch, as it did before.
+	// instead; shared history setup waits for the next launch.
 	held, why := s.takeLive(name, policy)
 	if !held {
 		return false
@@ -246,32 +246,20 @@ func (s profileSetup) setupProfileDir(name, typ string, policy livePolicy) bool 
 	if !setup(env.profileDirs, name, typ, env.log, env.err) {
 		return false
 	}
-	// The merge releases the lock it could not take back when its upgrade
+	// Setup releases the lock it could not take back when its upgrade
 	// failed (#205); the session must still be covered before claude starts.
 	// No session follows the other policies, so there is nothing to re-cover —
 	// and no second note either (#217).
 	if policy == liveRefuse && !s.holdLive(name, policy) {
 		return false
 	}
-	if file := env.profileLayer(name); paths.IsFile(file) {
-		if paths.IsRegular(file) {
-			// The unwire rewrites the layer whole, so it holds the profile's
-			// live lock exclusively across its read and rename; a live session
-			// of the profile leaves the old status line in place (#939).
-			if ok, why := store.LiveExclusive(env.profileDirs, name, func() {
-				store.UnwireStatusline(file, filepath.Join(env.dir, "statusline"), filepath.Join(env.libDir, "statusline"))
-			}); !ok {
-				env.log("settings status line for '" + name + "' left in place: " + why.Error())
-			}
-		}
-	}
 	return true
 }
 
 // holdLive takes the profile's live lock shared and keeps it for this process's
 // session, applying policy when it cannot be taken or made. A launch refuses to
-// start: claude would run through the window where another launch's merge may
-// swap shared history under it, and the nil HoldLive returns for a stuck holder
+// start: another launch may change shared history links, and the nil HoldLive
+// returns for a stuck holder
 // used to be discarded (#205) — and a lock file that could not be made is named
 // as what it is, where every failure used to be told a holder (#217). `use`
 // proceeds silently; `add` proceeds and names the real cause, so the profile it

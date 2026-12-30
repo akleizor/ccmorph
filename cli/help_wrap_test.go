@@ -240,8 +240,7 @@ func TestHelpNamesTheConfFileAtTheResolvedStateRoot(t *testing.T) {
 // GH-392: the README called profile.conf.example the template that lists every
 // allowed key, but no help page named it, and a Homebrew install keeps it in
 // its prefix, far from the profiles. help config names the file this install
-// holds: at the code root on a clone or one-line install, in share/ on Homebrew
-// and in a checkout; with neither, it says the file is missing.
+// holds: at the code root in a checkout or in share/ under Homebrew; with neither, it says the file is missing.
 func TestHelpConfigNamesTheProfileTemplateThisInstallHolds(t *testing.T) {
 	t.Setenv("HOME", t.TempDir()) // the roots below are not under it: absolute spellings
 	for _, rel := range []string{"profile.conf.example", filepath.Join("share", "profile.conf.example")} {

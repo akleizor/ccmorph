@@ -12,7 +12,6 @@ import (
 
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
-	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
 )
@@ -86,34 +85,9 @@ func deleteKeychainItem(ref, path string) {
 	_ = proc.Run(ctx, "security", args...)
 }
 
-// KeychainRename moves a renamed profile's items and rewrites its conf references.
-// The conf is already at <renamed>.conf.
-func KeychainRename(state, old, renamed string) error {
-	if runtime.GOOS != "darwin" {
-		return nil
-	}
-	conf := filepath.Join(state, renamed+".conf")
-	// New references travel with the conf unchanged. Convert only legacy
-	// name-based references, as those were tied to the previous profile name.
-	return keychainMove(conf, renamed, "", old)
-}
-
-// KeychainMigrate moves every plain api_key and token under state into the login
-// keychain, macOS only. A profile whose secret cannot be stored keeps its plain
-// value: nothing is lost.
-func KeychainMigrate(state string) error {
-	if runtime.GOOS != "darwin" {
-		return nil
-	}
-	return keychainWalk(state)
-}
-
 // KeychainMigrateProfile stores one newly written profile's plain api_key and
 // token in the login keychain and rewrites that conf to the reference, if the
-// machine has a login keychain. It is add's own step for a profile the
-// state-wide migration cannot have seen: secureDirs migrates before add writes,
-// so without this the new key would stay plain until the next launch. Only
-// <name>.conf — a valid name, a regular non-symlinked file — is touched, so one
+// machine has a login keychain. Only <name>.conf — a valid name, a regular non-symlinked file — is touched, so one
 // add never rewrites a sibling. A key that cannot be stored keeps its plain
 // value: the conf stays 0600 and nothing is lost. The OS gate is the caller's
 // (add asks on darwin); this preflight is what answers whether a keychain is
@@ -136,45 +110,14 @@ func KeychainMigrateProfile(conf, name string) error {
 	if err != nil {
 		return nil // no usable login keychain; keep the mode-0600 conf
 	}
-	return keychainMove(conf, name, path, "")
-}
-
-// keychainWalk migrates every valid, non-symlinked conf under state. Split from
-// KeychainMigrate so the walk itself (GH-848: the root must reach the glob
-// quoted) is testable where no security(1) binary answers; the fake on PATH
-// stands in for it there.
-func keychainWalk(state string) error {
-	path, err := profile.LoginKeychainPath()
-	if err != nil {
-		return nil // no usable login keychain; keep the mode-0600 confs
-	}
-	var errs []error
-	for _, conf := range util.ValidConfs(state) {
-		name := strings.TrimSuffix(filepath.Base(conf), ".conf")
-		text, before, err := ctxwindow.ReadConf(conf)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("ccmorph: skipping keychain migration for '%s': %w; %s", name, err, profile.Repair(err, name)))
-			continue
-		}
-		if err := keychainMoveFields(conf, name, path, "", text, before); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
-}
-
-// keychainMove is the best-effort single-profile path for add and rename.
-func keychainMove(conf, name, path, old string) error {
 	text, before, err := ctxwindow.ReadConf(conf)
 	if err != nil {
-		return nil // a refused read does not establish a legacy item to move
+		return nil // leave a refused conf unchanged
 	}
-	return keychainMoveFields(conf, name, path, old, text, before)
+	return keychainMoveFields(conf, name, path, text, before)
 }
 
-// keychainMoveFields stores plain credentials or converts legacy references
-// from old on rename. New items use fresh, create-only accounts.
-func keychainMoveFields(conf, name, path, old, text string, before map[string]string) error {
+func keychainMoveFields(conf, name, path, text string, before map[string]string) error {
 	// Derive the written route from the parsed fields and the refs below,
 	// without depending on another read after the write (GH-1163).
 	after := make(map[string]string, len(before))
@@ -182,7 +125,7 @@ func keychainMoveFields(conf, name, path, old, text string, before map[string]st
 		after[k] = v
 	}
 	lines := strings.Split(text, "\n")
-	var created, replaced []string
+	var created []string
 	committed := false
 	defer func() {
 		if !committed {
@@ -192,20 +135,12 @@ func keychainMoveFields(conf, name, path, old, text string, before map[string]st
 		}
 	}()
 	for i, line := range lines {
-		key, material, err := keychainMoveValue(name, old, line)
+		key, material, err := keychainMoveValue(name, line)
 		if err != nil {
 			return err
 		}
 		if key == "" {
 			continue
-		}
-		if old != "" {
-			replaced = append(replaced, keychainRef(old, key))
-		}
-		if path == "" {
-			if path, err = profile.LoginKeychainPath(); err != nil {
-				return err
-			}
 		}
 		ref := profile.KeychainPrefix + profile.LoginKeychainAccountPrefix + rand.Text() + "." + name + "." + key
 		if err := keychainPut(ref, material, path); err != nil {
@@ -229,33 +164,17 @@ func keychainMoveFields(conf, name, path, old, text string, before map[string]st
 	// The key is part of the route fingerprint; the same key under a new
 	// spelling must not orphan the profile's discovered windows.
 	ctxwindow.Restamp(conf, ctxwindow.RouteFingerprint(before), ctxwindow.RouteFingerprint(after))
-	for _, ref := range replaced {
-		deleteKeychainItem(ref, "")
-	}
 	return nil
 }
 
-// keychainMoveValue identifies a credential to move and resolves an existing reference.
-func keychainMoveValue(name, old, line string) (string, string, error) {
+// keychainMoveValue selects a nonempty, plain credential.
+func keychainMoveValue(name, line string) (string, string, error) {
 	key, value, err := profile.ParseConfLine(name, line)
 	if err != nil {
 		return "", "", err
 	}
-	if (key != "api_key" && key != "token") || value == "" {
+	if (key != "api_key" && key != "token") || value == "" || profile.IsKeychainRef(value) {
 		return "", "", nil
 	}
-	if old == "" {
-		if profile.IsKeychainRef(value) {
-			return "", "", nil
-		}
-		return key, value, nil
-	}
-	if value != keychainRef(old, key) {
-		return "", "", nil
-	}
-	material, err := profile.KeychainGet(value)
-	if err != nil {
-		return "", "", fmt.Errorf("ccmorph: %s: %s is missing from the keychain", name, value)
-	}
-	return key, material, nil
+	return key, value, nil
 }

@@ -9,27 +9,6 @@ import (
 	"testing"
 )
 
-func TestUnwireStatuslineKeepsOthers(t *testing.T) {
-	t.Parallel()
-	path := filepath.Join(t.TempDir(), "s.json")
-	for _, tc := range []struct {
-		cmd  string
-		drop bool
-	}{
-		{"/state/statusline", true},
-		{"/lib/statusline", true},
-		{"/theirs", false},
-		{"/Users/me/bin/ccmorph/statusline", false},
-	} {
-		mustWrite(t, path, `{"statusLine":{"command":"`+tc.cmd+`"},"x":1}`)
-		UnwireStatusline(path, "/state/statusline", "/lib/statusline")
-		b, _ := os.ReadFile(path)
-		if (tc.drop && string(b) != "{\n  \"x\": 1\n}\n") || (!tc.drop && !strings.Contains(string(b), tc.cmd)) {
-			t.Fatalf("%s (drop=%t): %q", tc.cmd, tc.drop, b)
-		}
-	}
-}
-
 func TestConfigStoreReplaceFailureLeavesBothFilesUnchanged(t *testing.T) {
 	const wantConf, wantSettings = "type=apikey\napi_key=k\nbase_url=https://old.invalid\n", `{"env":{"ANTHROPIC_MODEL":"old"},"other":true}`
 	for _, tc := range []struct {

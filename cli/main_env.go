@@ -4,15 +4,13 @@ package cli
 // run as a Claude Code option (runFlag) and where run's own `--` sits
 // (runSeparator), the Claude subcommand scan the launcher answers for the
 // shell, `_env` and `_route_env` with the handle `_route_stop` retires, the
-// install.sh handoff for update and uninstall, and exitCode.
+// package instructions for update and uninstall.
 
 import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 
@@ -23,7 +21,6 @@ import (
 	"github.com/akleizor/ccmorph/util/budget"
 	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
-	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // documentedShorts are Claude Code's short options, for the runs where its help
@@ -270,55 +267,19 @@ func (l *launchController) routeStop(args []string) int {
 	return 0
 }
 
-// runInstaller hands `update [ref]` and `uninstall` to the install.sh beside lib/.
-func (l *launchController) runInstaller(verb string, rest []string) int {
+// packageInstructions leaves installation changes to Homebrew or the source checkout.
+func (l *launchController) packageInstructions(verb string) int {
 	root := filepath.Dir(l.env.libDir)
-	installer := filepath.Join(root, "install.sh")
-	if verb == "update" {
-		if len(rest) == 1 {
-			ref := rest[0]
-			if !refName.MatchString(ref) || strings.Contains(ref, "..") {
-				l.env.err("invalid ref '" + ref + "' — use a branch or tag name such as main")
-				return 2
-			}
+	if paths.Lexists(filepath.Join(root, ".git")) {
+		if verb == "update" {
+			l.env.err("Update this source checkout: git -C " + paths.ShellQuote(root) + " pull && make -C " + paths.ShellQuote(root) + " shim")
+		} else {
+			l.env.err("Remove " + paths.ShellQuote(filepath.Join(root, "bin")) + " from PATH to stop using this source checkout")
 		}
-		if paths.Lexists(filepath.Join(root, ".git")) {
-			l.env.err(root + " is a git checkout; update it with git (git -C " + paths.ShellQuote(root) + " pull), not with ccmorph update")
-			return 1
-		}
-	}
-	if strings.Contains(paths.Resolve(root), "/Cellar/ccmorph/") {
-		brew := map[string]string{"update": "upgrade", "uninstall": "uninstall"}[verb]
-		l.env.err("ccmorph was installed with Homebrew; run: brew " + brew + " ccmorph")
-		return 1
-	}
-	if !paths.IsFile(installer) {
-		l.env.err("no installer at " + installer + ", so ccmorph cannot " + verb + " itself. Run the one-line install once:")
-		fmt.Fprintln(os.Stderr, `  sh -c "$(curl -fsSL https://github.com/akleizor/ccmorph/releases/latest/download/install.sh)"`)
-		return 1
-	}
-	flag := "--uninstall"
-	env := os.Environ()
-	if verb == "update" {
-		flag = "--remote"
-		env = wire.EnvDrop(env, "CCMORPH_REF")
-		if len(rest) == 1 {
-			env = append(env, "CCMORPH_REF="+rest[0])
-		}
-	}
-	cmd := exec.Command("sh", installer, flag)
-	cmd.Env, cmd.Stdin, cmd.Stdout, cmd.Stderr = env, os.Stdin, os.Stdout, os.Stderr
-	return exitCode(cmd.Run())
-}
-
-var refName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]*$`)
-
-func exitCode(err error) int {
-	if err == nil {
-		return 0
-	}
-	if e, ok := err.(*exec.ExitError); ok {
-		return e.ExitCode()
+	} else if verb == "update" {
+		l.env.err("Run: brew upgrade ccmorph")
+	} else {
+		l.env.err("Run: brew uninstall ccmorph")
 	}
 	return 1
 }

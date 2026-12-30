@@ -15,7 +15,6 @@ use `cliproxyapi`; they run the built-in `ccmorph-core translator`
 `cliproxyapi`; do not carry them forward unchecked.
 
 The repo suite: `tests/ccmorph_test.zsh`,
-`tests/install_test.zsh` (installer against a throwaway `$HOME`),
 `tests/cli_configure_test.zsh`, the black-box Python suites in `tests/`,
 and the Go unit and AST-guard tests in each package. `make test` and `make gate`
 run the full suite in parallel, using disjoint scratch homes. The suites mostly
@@ -56,11 +55,12 @@ not transfer ownership of those tools.
   profiles. See [ADR 0005](adr/0005-shared-history-and-profile-isolation.md)
   and `INTENT.md` promise 3.
 - A convenience feature must fit this boundary in every delivery path: source
-  installer, launcher, recovery, tests, and documentation.
+  build, launcher, recovery, tests, and documentation.
   Shorter typing never justifies taking over a neighboring tool.
 
 This project-wide decision supersedes the temporary managed `claude` wrapper.
-Installer preservation tests and the public command manifest enforce the boundary.
+Homebrew owns package installation and removal. Source builds stay in the checkout.
+The public command manifest and CLI tests enforce the launcher boundary.
 
 
 ### Guarded ticket launches
@@ -144,7 +144,7 @@ The install is recognized by its `libexec/`: the command finds it beside itself.
 No Python runs in the core or the usage export; the Remote Control launcher and supervisor are the compiled `ccmorph-core` (`rc`, `rc-hosts`). `share/` holds data (
 `model-catalogue.json`, `window-sources.json`) and `usage-export`, a POSIX sh script that execs `ccmorph-core usage-export`.
 `CCMORPH_LIB_DIR` still names the `lib/` beside it: the anchor every caller and
-older release spells, kept empty by the installer.
+older releases use.
 
 | Part | Purpose |
 |---|---|
@@ -152,9 +152,8 @@ older release spells, kept empty by the installer.
 | `cli/version.go` | The version (`cli.Version`), the one place it is written. |
 | `cli/` | The command: dispatch, help, every verb, doctor, profile-aware menus (`menus.go`) and the launch (profile and model resolution, bridge and adapter, settings projection, the claude child, the relay loop). |
 | `cli/gatewayd/` | Single gateway daemon lifecycle (`ccmorph serve` / auto-daemon), Unix-socket `/lease` & `/drain` control plane, and `/p/<profile>/...` reverse proxy. |
-| `cli/store/` | Profile and config store persistence, symlinked shared-harness setup and migration, live locks, history merge, keychain and key approval, and native HTTP client (`nativehttp.go`). |
+| `cli/store/` | Profile and config store persistence, symlinked shared-harness setup, live locks, keychain and key approval, and native HTTP client (`nativehttp.go`). |
 | `cli/ui/` | Terminal menus, input, display layout, and TTY handling (the Go standard library plus leaf packages such as `util/proc`). |
-| `cli/install/` | Installer and uninstaller: artifact placement, dependency checks, and preservation of user state. |
 | `cli/ops/` | CLI launch and verb helpers: adapter process start, model listing and interactive picker, doctor diagnostics, session transcript and hop helpers. |
 | `profile/` | Reading and validating a profile's conf, and the environment-name lists (`envkeys.go`). |
 | `util/` | Shared runtime helpers imported across layers: `util` subcommand dispatch, bounded `ps` reader (`psOutput`), transcript/stale-GC utilities, and sign-in file manifest. |
@@ -190,8 +189,7 @@ One row per component: the May import column lists exactly the components the `.
 | ops | `cli/ops` | `leaf`, `netroute`, `domain`, `util`, `store` |
 | gatewayd | `cli/gatewayd` | `leaf`, `netroute`, `domain`, `util`, `bridge`, `daemonclient`, `quota`, `agentproxy`, `adapter` |
 | ui | `cli/ui` | `leaf` |
-| install | `cli/install` | `leaf`, `domain`, `util`, `store`, `ops`, `adapter` |
-| cli | `cli` | `leaf`, `netroute`, `domain`, `util`, `bridge`, `daemonclient`, `shim`, `quota`, `agentproxy`, `router`, `adapter`, `gatewayd`, `store`, `ops`, `ui`, `install` |
+| cli | `cli` | `leaf`, `netroute`, `domain`, `util`, `bridge`, `daemonclient`, `shim`, `quota`, `agentproxy`, `router`, `adapter`, `gatewayd`, `store`, `ops`, `ui` |
 | cmd | `cmd/ccmorph-core` | `leaf`, `domain`, `util`, `bridge`, `shim`, `quota`, `agentproxy`, `quirks`, `adapter`, `translator`, `gatewayd`, `ops`, `cli`, `rc` |
 | external bridge base | `acpbridge` | `leaf`, `domain`, `bridge` |
 | external adapter | `agyadapter` | `leaf`, `agymodel`, `bridge`, `acpbridge` |
@@ -361,12 +359,12 @@ MCP credentials (through capsules), settings, history, and tooling are **global 
 | Profile configuration and model credential injection | per profile | `~/.config/ccmorph/<name>.conf` + `~/.config/ccmorph/profiles/<name>/` |
 | claude.ai sign-in and native secure storage | per profile | no launch sets `CLAUDE_SECURESTORAGE_CONFIG_DIR` except a private launch, which sets it to the real profile dir so the key is unchanged; otherwise Claude Code keys the keychain entry by the profile's `CLAUDE_CONFIG_DIR`; an interactive login stays in its profile and no other profile can see it. |
 | MCP credentials | global | owned by MCP capsules (`~/.agents/mcp/<name>/state/`); every profile reaches the same local service, so one grant serves every profile and every agent. A remote OAuth MCP joins as a capsule, never through Claude Code's per-profile store. |
-| Session history | global, merged per profile | every profile links `projects/`, `paste-cache` and `history.jsonl` into `~/.claude`, so `/resume`, the prompt history and pasted text see every profile's sessions (#177). A profile's pre-existing history merges into the store first, by copy-and-verify — destination-local temp file, fsync, size and hash read back, a `link(2)` publish that never overwrites — so a store on another filesystem, reached through a link, takes every file; the originals go only where nothing touched them since the walk, and only the dirs left empty are removed — a file that arrives mid-merge, or a line appended to a copied file, keeps the profile on its own dir for the next launch. Prompt history shares by appending, under one machine-wide lock beside the shared file, the records the shared file lacks (deduplicated, in their own timestamp order): the file's inode never changes, so concurrent merges and concurrent claude appends lose nothing. A same-name entry the store already holds wins unless it is a carried link giving way or a byte-identical duplicate; a divergent one is kept side by side in `projects.premigration.<pid>.<n>` and reported. A profile with a live session (`sessions/<pid>.json`, checked under the profile's setup lock) is left unchanged at launch — no swap, no failure — and merges at the next idle launch, because Claude Code's sandbox quarantines a replaced `projects/` and its transcript appends reopen by pathname. A merge that cannot complete leaves the profile on its own copy, logged, and the launch still succeeds. A profile whose `projects` links at the user's own store on another disk merges the same way, its disk left intact. A hop, or `--resume <id>` naming a session from anywhere, links that one transcript and its sidecar dir into the target (`carrySessionFor` (`cli/run_session.go`)); Claude Code appends through the link, so the history stays one file. |
+| Session history | global, linked per profile | every profile links `projects/`, `paste-cache` and `history.jsonl` into `~/.claude` when absent, so `/resume`, the prompt history and pasted text see every profile's sessions (#177). A profile-local real directory or file is left untouched as an explicit override. A hop, or `--resume <id>` naming a session from anywhere, links that one transcript and its sidecar dir into the target (`carrySessionFor` (`cli/run_session.go`)); Claude Code appends through the link, so the history stays one file. |
 | Adapter probe cache | **per endpoint**, shared across profiles | `.adapter-cache/<sha256(base_url)[:16]>.json`, beside the profile dirs — keyed by endpoint so a second profile on an already-classified gateway starts instantly; the stored `endpoint` is re-checked on read, so a moved URL or hash collision re-probes instead of mis-serving |
 | Adapter runtime config and auth | per standalone or guarded adapter | mode-0700 directory under `${TMPDIR:-/tmp}`; removed when the adapter exits. The gateway daemon keeps its adapter config in memory and writes no temporary config directory. |
 | Gateway adapter daemon (socket, lock, log) | single daemon per state dir — shared by every gateway profile, session, and model | The socket (mode `0600`) is `<state>/run/daemon.sock`. If the direct path is too long for Unix `sun_path`, the socket is `/tmp/ccmd-<uid>-<sha256(real_state_dir)[:16]>.sock`, independent of `TMPDIR` so all callers for the same state dir reach the same daemon. The lock and log stay at `<state>/run/daemon.start.lock` and `<state>/run/daemon.log`. Sessions hold streaming HTTP `POST /lease` connections over the Unix socket instead of per-adapter lock/users files (see [ADR-0002](adr/0002-single-daemon-leases-and-handover.md)). |
 | `settings.json` | **generated** per profile | canonical `~/.claude/settings.json` + the profile's `settings.profile.json` layer + saved model defaults, written by `settings-compose` at launch; edits made to it are folded back into the layer — see [Launch contract](#launch-contract-arguments-pass-through) |
-| Shared harness layer — `skills`, `plugins`, `commands`, `hooks`, `output-styles`, `rules`, `agents`, `session-env`, `file-history`, `CLAUDE.md`, `keybindings.json`, `settings.local.json`, `.i-have-adhd-always` | global | one manifest (`sharedDirs` and `sharedFiles = []string` in `cli/store/profile_links.go`), symlinked into `~/.claude`. Dirs are created-and-linked even while empty, so content installed later reaches every profile; a file appearing in `~/.claude` after a profile existed is linked by the next launch's setup pass. A profile-local REAL dir is merged into the shared store and linked only for the mergeable stores — `rules`, `agents`, `session-env`, `file-history`, `paste-cache` — never overwriting an existing entry (a divergent same-name file is parked beside the profile dir and reported, and the originals go only after every file verified). Links move as links, not followed (a symlinked dir is one link): an absolute link as is, a relative one rewritten to an absolute path — into the shared store when its target is inside the migrated tree, else to the target's physical path — and its original is removed only once the new link exists; one that resolves nowhere, or cannot be created in the store, is parked with the divergent keeps in `<name>.premigration.<pid>.<n>` and reported, to be reconciled through its owning tool instead. A profile-local real file is a deliberate override, respected. Claude may persist the profile spelling used during installation in its plugin indexes; `NormalizePluginIndexIn` maps only those stale `installLocation`/`installPath` prefixes back to an existing canonical `<claude-home>/plugins` target. It never changes source URLs, package metadata, or missing targets. |
+| Shared harness layer — `skills`, `plugins`, `commands`, `hooks`, `output-styles`, `rules`, `agents`, `session-env`, `file-history`, `CLAUDE.md`, `keybindings.json`, `settings.local.json`, `.i-have-adhd-always` | global | one manifest (`sharedDirs` and `sharedFiles = []string` in `cli/store/profile_links.go`), symlinked into `~/.claude` when absent. Dirs are created-and-linked even while empty, so content installed later reaches every profile; a file appearing in `~/.claude` after a profile existed is linked by the next launch's setup pass. A profile-local real directory or file is respected as a deliberate override and left untouched. Claude may persist the profile spelling used during installation in its plugin indexes; `NormalizePluginIndexIn` maps only those stale `installLocation`/`installPath` prefixes back to an existing canonical `<claude-home>/plugins` target. It never changes source URLs, package metadata, or missing targets. |
 | Translator instance | in-process in each daemon-hosted adapter | each profile and conf stamp shares one adapter and, when translation is needed, its in-process translator across all sessions and models. Native endpoints use no translator. On the daemon path, only provider bridges spawn an external translator or driver child. Outside the daemon, standalone and guarded adapters can launch an external translator child (`adapter/adapter.go`). |
 | MCP servers | per profile | each profile keeps the `mcpServers` it was seeded with at provision (or added via `claude mcp add`); nothing projects an external set onto it at launch. |
 
