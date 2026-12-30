@@ -101,3 +101,52 @@ def test_check_coverage_shards_cli_and_merges_covdata(monkeypatch, capsys):
     assert mod.main([]) == 0
     assert len(seen_covdirs) == 2
     assert "all 2 Go packages >= 80.0%" in capsys.readouterr().out
+
+
+def test_check_coverage_shards_nested_packages_and_sets_gocoverdir(monkeypatch, capsys):
+    mod = _load()
+    store = "github.com/akleizor/ccmorph/cli/store"
+    rc = "github.com/akleizor/ccmorph/rc"
+    shim = "github.com/akleizor/ccmorph/shim"
+    compiled_outs = []
+    shard_envs = []
+    merged_pkgs = []
+
+    def fake_run(argv, **kwargs):
+        if argv == ["go", "list", "./..."]:
+            return CompletedProcess(argv, 0, f"{store}\n{rc}\n{shim}\n")
+        if argv[:4] == ["go", "test", "-c", "-cover"]:
+            compiled_outs.append((argv[4], Path(argv[6]).name))
+            return CompletedProcess(argv, 0, "")
+        if len(argv) >= 2 and argv[1] == "-test.list":
+            return CompletedProcess(argv, 0, "\n".join(f"TestCase{i}" for i in range(10)) + "\n")
+        if any(a.startswith("-test.gocoverdir=") for a in argv):
+            covdir = next(a.split("=", 1)[1] for a in argv if a.startswith("-test.gocoverdir="))
+            env = kwargs.get("env") or {}
+            shard_envs.append((Path(argv[0]).name, covdir, env.get("GOCOVERDIR")))
+            return CompletedProcess(argv, 0, "PASS\n")
+        if argv[:3] == ["go", "tool", "covdata"]:
+            cov_arg = argv[4]
+            if "cov-cli__store-" in cov_arg:
+                merged_pkgs.append(store)
+                return CompletedProcess(argv, 0, f"\t{store}\t\tcoverage: 84.0% of statements\n")
+            merged_pkgs.append(rc)
+            return CompletedProcess(argv, 0, f"\t{rc}\t\tcoverage: 82.5% of statements\n")
+        if argv[:4] == ["go", "test", "-p", "8"]:
+            assert store not in argv and rc not in argv
+            return CompletedProcess(argv, 0, f"ok\t{shim}\t0.10s\tcoverage: 86.0% of statements\n")
+        raise AssertionError(f"unexpected command: {argv}")
+
+    monkeypatch.setenv("CCMORPH_COVERAGE_SHARDS", "8")
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    assert mod.main([]) == 0
+    assert ("./cli/store", "cli__store.test") in compiled_outs
+    assert ("./rc", "rc.test") in compiled_outs
+    store_runs = [s for s in shard_envs if s[0] == "cli__store.test"]
+    rc_runs = [s for s in shard_envs if s[0] == "rc.test"]
+    assert len(store_runs) == mod.PKG_SHARD_CAP["cli/store"]
+    assert len(rc_runs) == mod.PKG_SHARD_CAP["rc"]
+    assert all(gocov == covdir for _, covdir, gocov in shard_envs)
+    assert set(merged_pkgs) == {store, rc}
+    assert "all 3 Go packages >= 80.0%" in capsys.readouterr().out
+
