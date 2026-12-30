@@ -64,7 +64,10 @@ def read_core_version(real_core: str) -> str:
         return ""
     try:
         out = subprocess.check_output([real_core, "--version"], text=True, stderr=subprocess.DEVNULL).strip()
-        return out.removeprefix("ccmorph ").strip()
+        # 3.8 floor: str.removeprefix is 3.9+ (GH-2300); the bare call raised
+        # AttributeError, and the except below turned it into a silent "".
+        prefix = "ccmorph "
+        return (out[len(prefix):] if out.startswith(prefix) else out).strip()
     except Exception:
         return ""
 

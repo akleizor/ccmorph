@@ -267,6 +267,34 @@ def test_workflow_does_not_suppress_pytest_failures():
     ] == ["python3 -m pip install -q -r scripts/ci/requirements-test.txt"]
 
 
+def test_pr_python_job_smokes_the_actual_38_floor_before_landing():
+    # GH-2300: the python-floor job runs only after landing, so the PR python
+    # job must smoke the actual 3.8 floor itself, cheaply (one shard): a
+    # Python 3.9+ test-floor break must be caught before it can burn main, and
+    # the supported floor must stay 3.8.
+    text = CI.read_text()
+    jobs = jobs_by_name(text)
+    py = "\n".join(jobs["test-python-linux"])
+    assert re.search(r'python-version: "3\.8"', py), (
+        "the PR python job must set up the actual 3.8 floor: python-floor runs only after "
+        "landing, so without this a 3.9+ test-floor break lands and burns main (GH-2300)")
+    smoke = ROOT / "scripts/ci/py38-floor-smoke"
+    assert smoke.exists(), f"{smoke.relative_to(ROOT)} must exist: the PR floor smoke runs it"
+    assert os.access(smoke, os.X_OK), "scripts/ci/py38-floor-smoke must stay executable"
+    assert "scripts/ci/py38-floor-smoke" in py, "the PR python job must run the floor smoke"
+    assert py.count("matrix.shard == 1") >= 3, \
+        "floor smoke steps must be gated to one shard, else every PR pays for them twice"
+    suite = py.index("python suite, shard")
+    assert py.index('python-version: "3.8"') > suite, \
+        "the floor smoke must come after the 3.13 suite step: setup-python would otherwise " \
+        "move `python` to 3.8 out from under the py313 venv build and the shard deal"
+    floor = "\n".join(jobs["python-floor"])
+    assert 'github.event_name != \'pull_request\'' in floor, \
+        "the full floor job stays post-landing; the PR smoke is the cheap pre-landing guard, not a replacement"
+    assert re.search(r'python: \["3\.8", "3\.12"\]', floor), \
+        "the supported floor stays Python 3.8 — raising it is not how a floor break gets fixed (GH-2300)"
+
+
 def test_apt_gives_up_on_a_dead_mirror():
     apt_updates = [line for line in CI.read_text().splitlines()
                    if re.search(r"\bapt-get\b.*\bupdate\b", line)]

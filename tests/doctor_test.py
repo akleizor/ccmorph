@@ -1225,10 +1225,12 @@ def rc_state(hosts=RC_HOSTS, tiers=None, route="demo", supervisor=None):
             overrides = {}
             for raw in hosts.splitlines():
                 line = raw.partition("#")[0].strip()
+                # 3.8 floor: str.removeprefix is 3.9+ (GH-2300); the startswith
+                # guards above make the slice exact-equal to the prefix strip.
                 if line.startswith("route="):
-                    default_route = line.removeprefix("route=").strip()
+                    default_route = line[len("route="):].strip()
                 elif line.startswith("tier."):
-                    alias, _, model = line.removeprefix("tier.").partition("=")
+                    alias, _, model = line[len("tier."):].partition("=")
                     if alias.strip() in {"fable", "opus", "sonnet", "haiku"} and model.strip():
                         overrides[alias.strip()] = model.strip()
                 elif line and not line.startswith(("permission=", "inference=")):

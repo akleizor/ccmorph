@@ -1,4 +1,5 @@
 """Guard live Markdown paths, tests and Go symbols; exempt history and code fences."""
+from __future__ import annotations  # 3.8 floor: evaluated Iterator[Path] needs 3.9+ (GH-2300)
 import json
 import os
 import re
