@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Cut and push a release for feat:/fix: commits merged to main.
+
+Reads the version from cli/version.go, finds feat:/fix: commit subjects since
+the newest v* tag, advances cli/version.go by one patch version (or keeps the
+current version when that version has never been tagged), inserts a matching
+newest CHANGELOG.md heading, commits as `chore(release): vX.Y.Z [skip release]`,
+tags the commit, and pushes main and the tag atomically.
+
+Loop guard: a HEAD whose message starts with `chore(release):` or carries
+`[skip release]` is a release commit and is left alone. A HEAD whose version
+tag already points at it is also left alone, so reruns are idempotent.
+
+Writes `tag=vX.Y.Z` to $GITHUB_OUTPUT when a release was cut.
+"""
+import datetime
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+VERSION_FILE = Path("cli/version.go")
+CHANGELOG = Path("CHANGELOG.md")
+VERSION_RE = re.compile(r'^(const Version = ")([^"]+)(")[ \t]*$', re.M)
+SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
+VERSION_TAG_RE = re.compile(r"^v\d+\.\d+\.\d+$")
+TRIGGER_RE = re.compile(r"^(?:feat|fix)(?:\([^)]*\))?!?:")
+RELEASE_PREFIX = "chore(release):"
+SKIP_MARKER = "[skip release]"
+IDENTITY = (
+    "-c", "user.name=github-actions[bot]",
+    "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+)
+
+
+def git(*args, **kwargs):
+    capture = kwargs.pop("capture", False)
+    check = kwargs.pop("check", True)
+    return subprocess.run(
+        ["git"] + list(args), check=check,
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.PIPE if capture else None,
+        universal_newlines=True,
+    )
+
+
+def fail(message):
+    print("cut-release: %s" % message, file=sys.stderr)
+    return 1
+
+
+def commit_of(ref):
+    proc = git("rev-parse", "-q", "--verify", ref + "^{commit}", capture=True, check=False)
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def tag_commit(tag):
+    return commit_of("refs/tags/%s" % tag)
+
+
+def version_tags():
+    out = git("for-each-ref", "--sort=-v:refname", "--format=%(refname:short)",
+              "refs/tags/v*", capture=True).stdout
+    return [line.strip() for line in out.splitlines() if VERSION_TAG_RE.match(line.strip())]
+
+
+def bump_patch(version):
+    major, minor, patch = version.split(".")
+    return "%s.%s.%d" % (major, minor, int(patch) + 1)
+
+
+def changed_subjects(base):
+    rev = "%s..HEAD" % base if base else "HEAD"
+    out = git("log", "--reverse", "--format=%s", rev, capture=True).stdout
+    return [line.strip() for line in out.splitlines() if line.strip()]
+
+
+def release_date():
+    return os.environ.get("RELEASE_DATE") or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+
+
+def with_changelog_section(text, tag, heading, subjects):
+    lines = text.splitlines()
+    if any(re.match(r"^## %s(?:\s|$)" % re.escape(tag), line) for line in lines):
+        return text
+    headings = [i for i, line in enumerate(lines) if line.startswith("## ")]
+    if headings and lines[headings[0]].strip() == "## Unreleased":
+        insert_at = headings[1] if len(headings) > 1 else len(lines)
+    else:
+        insert_at = headings[0] if headings else len(lines)
+    before = lines[:insert_at]
+    while before and not before[-1].strip():
+        before.pop()
+    after = lines[insert_at:]
+    section = [heading, ""]
+    if subjects:
+        section.extend("- %s" % subject for subject in subjects)
+        section.append("")
+    if before:
+        section.insert(0, "")
+    result = "\n".join(before + section + after)
+    if not result.endswith("\n"):
+        result += "\n"
+    return result
+
+
+def main():
+    message = git("log", "-1", "--format=%B", capture=True).stdout
+    subject = message.splitlines()[0].strip() if message.strip() else ""
+    if subject.startswith(RELEASE_PREFIX) or SKIP_MARKER in message:
+        print("cut-release: release commit (%s); skipping loop" % subject)
+        return 0
+
+    if not VERSION_FILE.is_file():
+        return fail("%s is missing" % VERSION_FILE)
+    version_text = VERSION_FILE.read_text(encoding="utf-8")
+    match = VERSION_RE.search(version_text)
+    if not match or not SEMVER_RE.match(match.group(2)):
+        return fail('cli/version.go carries no const Version = "X.Y.Z"')
+    current = match.group(2)
+
+    head = git("rev-parse", "HEAD", capture=True).stdout.strip()
+    current_tag = "v" + current
+    if tag_commit(current_tag) == head:
+        print("cut-release: HEAD is already tagged %s; nothing to do" % current_tag)
+        return 0
+
+    tags = version_tags()
+    latest = tags[0] if tags else None
+    subjects = changed_subjects(latest)
+    triggers = [subject for subject in subjects if TRIGGER_RE.match(subject)]
+    if not triggers:
+        print("cut-release: no feat:/fix: commits since %s; nothing to do" % (latest or "the first tag"))
+        return 0
+
+    if tag_commit(current_tag) is not None:
+        target = bump_patch(current)
+    else:
+        target = current
+    while tag_commit("v" + target) is not None:
+        target = bump_patch(target)
+
+    tag = "v" + target
+    new_version_text = VERSION_RE.sub(
+        lambda m: m.group(1) + target + m.group(3), version_text, count=1)
+    if new_version_text != version_text:
+        VERSION_FILE.write_text(new_version_text, encoding="utf-8")
+
+    if not CHANGELOG.is_file():
+        return fail("%s is missing" % CHANGELOG)
+    changelog_text = CHANGELOG.read_text(encoding="utf-8")
+    heading = "## %s \u2014 %s" % (tag, release_date())
+    new_changelog = with_changelog_section(changelog_text, tag, heading, triggers)
+    if new_changelog != changelog_text:
+        CHANGELOG.write_text(new_changelog, encoding="utf-8")
+
+    git("add", "--", str(VERSION_FILE), str(CHANGELOG))
+    if git("diff", "--cached", "--quiet", check=False).returncode != 0:
+        commit_message = "%s %s %s" % (RELEASE_PREFIX, tag, SKIP_MARKER)
+        git(*(IDENTITY + ("commit", "-m", commit_message, "--",
+                          str(VERSION_FILE), str(CHANGELOG))))
+    else:
+        print("cut-release: no file changes; tagging existing HEAD")
+
+    if tag_commit(tag) is None:
+        git(*(IDENTITY + ("tag", "-a", tag, "-m", "ccmorph %s" % tag)))
+    elif tag_commit(tag) != git("rev-parse", "HEAD", capture=True).stdout.strip():
+        return fail("tag %s exists on another commit" % tag)
+
+    git("push", "--atomic", "origin", "HEAD:refs/heads/main", "refs/tags/%s" % tag)
+    released_commit = git("rev-parse", "HEAD", capture=True).stdout.strip()
+    output = os.environ.get("GITHUB_OUTPUT")
+    if output:
+        with open(output, "a", encoding="utf-8") as handle:
+            handle.write("tag=%s\n" % tag)
+    print("cut-release: pushed %s at %s" % (tag, released_commit))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

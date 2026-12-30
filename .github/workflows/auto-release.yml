@@ -1,0 +1,44 @@
+# Cut a release from merged feat:/fix: commits on main: bump cli/version.go,
+# record the CHANGELOG heading, commit and tag vX.Y.Z, push both atomically,
+# then dispatch release.yml to build and publish the release.
+name: auto-release
+
+on:
+  push:
+    branches: [main]
+
+# The cut job receives only the write permissions it needs.
+permissions: {}
+
+# One cut at a time; never cancel a running cut halfway through its push.
+concurrency:
+  group: auto-release-main
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash -euo pipefail {0}
+
+jobs:
+  cut-release:
+    # Loop prevention: the release commit this job pushes must not cut again.
+    if: ${{ !startsWith(github.event.head_commit.message, 'chore(release):') && !contains(github.event.head_commit.message, '[skip release]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: Cut release commit and tag
+        id: cut
+        run: scripts/ci/cut-release
+      - name: Dispatch release publish
+        if: steps.cut.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.cut.outputs.tag }}
+        run: |
+          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" -f "tag=$TAG"
