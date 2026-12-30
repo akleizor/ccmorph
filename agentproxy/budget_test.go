@@ -355,7 +355,10 @@ data: {"type":"message_stop"}
 		t.Fatal(err)
 	}
 	defer p.Close()
-	for _, want := range []int{200, 200, 402} {
+	// The metered pool admits whole holds only: the first settled request
+	// leaves five micro-USD, below the hold of ten, so the guard denies the
+	// next two locally and the provider sees exactly one attempt.
+	for _, want := range []int{200, 402, 402} {
 		resp, err := http.Post(fmt.Sprintf("http://127.0.0.1:%d/v1/messages", p.Port()), "application/json", strings.NewReader("{}"))
 		if err != nil {
 			t.Fatal(err)
@@ -366,7 +369,7 @@ data: {"type":"message_stop"}
 			t.Fatalf("status=%d body=%s err=%v", resp.StatusCode, data, err)
 		}
 	}
-	if _, spent, _, err := gate.Check("p"); err != nil || spent != 0.00001 || hits.Load() != 2 {
+	if _, spent, _, err := gate.Check("p"); err != nil || spent != 0.000005 || hits.Load() != 1 {
 		t.Fatalf("spent=%v hits=%d err=%v", spent, hits.Load(), err)
 	}
 }

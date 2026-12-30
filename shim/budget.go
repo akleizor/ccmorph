@@ -32,6 +32,12 @@ type TicketAllowance struct {
 	remaining int64
 	max       int64
 	hold      int64
+	// highest is the largest cost a metered lease has actually settled. It
+	// raises the admission floor once observed: a response that bills above
+	// the declared reserve proves the reserve smaller than what this
+	// ticket's requests really cost, so admitting below it would bill past
+	// the cap exactly the way a partial hold does.
+	highest int64
 }
 
 // NewTicketAllowance is the guard for one launch, seeded from the caller's
@@ -113,18 +119,23 @@ type Lease struct {
 
 // Acquire returns a lease only for a refundable hold. A static reservation
 // is final, even if the attempt never returns a response.
+//
+// A metered hold is taken whole or not at all: the free balance must cover
+// the declared reserve and any settled cost above it before a single byte
+// goes out. An admission that could only cover part of a hold would bill
+// the difference against money the ticket no longer has, so the bound is
+// kept by refusing early rather than by discounting the attempt.
 func (a *TicketAllowance) Acquire() (*Lease, bool) {
 	if a.hold == 0 {
 		return nil, a.reserve()
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.remaining <= 0 {
+	if a.remaining < max(a.hold, a.highest) {
 		return nil, false
 	}
-	hold := min(a.remaining, a.hold)
-	a.remaining -= hold
-	return &Lease{pool: a, hold: hold}, true
+	a.remaining -= a.hold
+	return &Lease{pool: a, hold: a.hold}, true
 }
 
 func (l *Lease) settle(cost int64, known bool) {
@@ -135,6 +146,7 @@ func (l *Lease) settle(cost int64, known bool) {
 		a := l.pool
 		a.mu.Lock()
 		defer a.mu.Unlock()
+		a.highest = max(a.highest, cost)
 		// Outstanding holds plus the free balance never exceed the initial balance.
 		a.remaining = max(0, a.remaining+l.hold-cost)
 	})

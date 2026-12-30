@@ -30,13 +30,16 @@ func TestMeteredGateway(t *testing.T) {
 			a := meter(38, 30)
 			ts.s.policy.Budget = a
 			ts.s.setClients()
-			for i, want := range []int{200, 200, 402} {
+			// The settled first attempt leaves a balance that cannot cover a
+			// second full hold: the guard denies locally instead of forwarding
+			// the partial hold and billing past the allowance.
+			for _, want := range []int{200, 402, 402} {
 				status, body := ts.post(pathMessages, ticketBody)
-				if status != want || a.left() != max(0, 38-int64(i+1)*19) {
-					t.Fatalf("%d: %d %s, balance=%d", i, status, body, a.left())
+				if status != want || a.left() != 19 {
+					t.Fatalf("%d: %d %s, balance=%d", want, status, body, a.left())
 				}
 			}
-			if up.calls(pathMessages) != 2 {
+			if up.calls(pathMessages) != 1 {
 				t.Fatal("denial reached provider")
 			}
 		})
@@ -69,7 +72,10 @@ func TestMeteredZeroConcurrentAndOverage(t *testing.T) {
 				})
 			}
 			wg.Wait()
-			if hits.Load() != int32(min(balance, 1)) || a.left() != 0 || len(ts.rowFiles()) != 0 || ts.s.policy.Breaker.wait() != nil {
+			// Every balance here is below the hold: a metered pool admits
+			// whole holds only, so all twenty-four requests are denied
+			// locally and the balance stays exactly as seeded.
+			if hits.Load() != 0 || a.left() != balance || len(ts.rowFiles()) != 0 || ts.s.policy.Breaker.wait() != nil {
 				t.Fatalf("hits=%d remaining=%d", hits.Load(), a.left())
 			}
 		})
@@ -147,11 +153,13 @@ func TestMeteredPaidForwarder(t *testing.T) {
 		req.Header.Set("x-api-key", ticketKey)
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, req)
-		if w.Code != []int{200, 200, 402}[i] || a.left() != []int64{4, 0, 0}[i] {
+		// The settled first request leaves four micro-USD below the hold
+		// of seven: the next two are refused locally, never upstream.
+		if w.Code != []int{200, 402, 402}[i] || a.left() != []int64{4, 4, 4}[i] {
 			t.Fatalf("%s: %d %s left=%d", path, w.Code, w.Body, a.left())
 		}
 	}
-	if hits.Load() != 2 {
+	if hits.Load() != 1 {
 		t.Fatal(hits.Load())
 	}
 }
@@ -232,4 +240,181 @@ func TestTapUsagePendingNormalizesCachedDetailsTokens(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The metered cap is a fact about the guard, not about the receipt stream:
+// these cases drive a whole sequence of streaming requests through the real
+// relay and prove the US$5 lifetime bound with observed upstream hits, and
+// that an empty-data keepalive can no longer strand the lease it crosses.
+
+const capStart = `data: {"type":"message_start","message":{"id":"msg_cap","model":"m","usage":{"cost":0.3}}}`
+
+func TestMeteredCapHardBoundOverStreamingSequence(t *testing.T) {
+	var hits atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, capStart+"\n\ndata: {\"type\":\"message_stop\"}\n\n")
+	}))
+	defer up.Close()
+	const cap, hold, cost = int64(5_000_000), int64(250_000), int64(300_000)
+	a := meter(cap, hold)
+	ts := newTicketServer(t, up.URL, a)
+	defer ts.cleanup()
+	var admitted int
+	for range 18 { // 18 x $0.30 of would-be billing: over the cap, so the guard must cut the tail off.
+		status, body := ts.post(pathMessages, ticketBody)
+		switch status {
+		case 200:
+			admitted++
+		case 402:
+			if !strings.Contains(body, "billing_error") {
+				t.Fatalf("cap denial is not the guard's answer: %s", body)
+			}
+		default:
+			t.Fatalf("status %d body %s", status, body)
+		}
+	}
+	if int64(admitted) != int64(hits.Load()) {
+		t.Fatalf("%d local denials still reached the provider", int64(admitted)-int64(hits.Load()))
+	}
+	if billed := int64(hits.Load()) * cost; billed > cap+hold {
+		t.Fatalf("sequence billed %d micro-USD, over the %d cap plus one %d max hold", billed, cap, hold)
+	}
+	if admitted != 16 || a.left() != 200_000 {
+		t.Fatalf("admitted %d with %d left: admission must stop while remaining cannot cover the hold", admitted, a.left())
+	}
+}
+
+func TestMeteredHighWaterRaisesAdmission(t *testing.T) {
+	var hits atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		io.WriteString(w, `{"usage":{"cost":0.000006}}`)
+	}))
+	defer up.Close()
+	a := meter(10, 3)
+	ts := newTicketServer(t, up.URL, a)
+	defer ts.cleanup()
+	if status, body := ts.post(pathMessages, ticketBody); status != 200 {
+		t.Fatalf("first send: %d %s", status, body)
+	}
+	if a.left() != 4 {
+		t.Fatalf("left %d after settling a cost of 6 above the hold of 3", a.left())
+	}
+	if status, _ := ts.post(pathMessages, ticketBody); status != 402 {
+		t.Fatalf("second send admitted with remaining below the settled high-water: %d", status)
+	}
+	if hits.Load() != 1 || a.left() != 4 {
+		t.Fatalf("hits=%d left=%d", hits.Load(), a.left())
+	}
+}
+
+func TestMeteredEmptyKeepaliveSettlesLease(t *testing.T) {
+	var hits atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data:\n\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_k\",\"model\":\"m\",\"usage\":{\"cost\":0.000001}}}\n\ndata:   \n\ndata: {\"type\":\"message_stop\"}\n\n")
+	}))
+	defer up.Close()
+	a := meter(6, 5)
+	ts := newTicketServer(t, up.URL, a)
+	defer ts.cleanup()
+	if status, body := ts.post(pathMessages, ticketBody); status != 200 {
+		t.Fatalf("keepalive stream: %d %s", status, body)
+	}
+	if a.left() != 5 {
+		t.Fatalf("left %d: the keepalive stranded the lease that settled cost 1 against hold 5", a.left())
+	}
+	if status, body := ts.post(pathMessages, ticketBody); status != 200 {
+		t.Fatalf("the next request was falsely denied after the keepalive: %d %s", status, body)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("hits=%d", hits.Load())
+	}
+}
+
+type partsReader struct{ parts [][]byte }
+
+func (p *partsReader) Read(b []byte) (int, error) {
+	for len(p.parts) > 0 && len(p.parts[0]) == 0 {
+		p.parts = p.parts[1:]
+	}
+	if len(p.parts) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(b, p.parts[0])
+	p.parts[0] = p.parts[0][n:]
+	return n, nil
+}
+
+func (p *partsReader) Close() error { return nil }
+
+func TestMeteredUsageTapKeepaliveFraming(t *testing.T) {
+	const (
+		start = `data: {"type":"message_start","message":{"id":"m1","model":"m","usage":{"cost":0.000002}}}`
+		stop  = `data: {"type":"message_stop"}`
+	)
+	for _, tc := range []struct {
+		name     string
+		parts    []string
+		wantLeft int64
+	}{
+		{"empty-data keepalive", []string{start + "\n\ndata:\n\n", stop + "\n\n"}, 8},
+		{"whitespace-only payload", []string{start + "\n\ndata:   \n\n", stop + "\n\n"}, 8},
+		{"crlf framing", []string{start + "\r\n\r\ndata:\r\n\r\n", stop + "\r\n\r\n"}, 8},
+		{"bare cr framing", []string{start + "\r\rdata:\r\r", stop + "\r\r"}, 8},
+		{"crlf split across reads", []string{start + "\r", "\n\r", "\ndata:\r\n\r\n", stop + "\r\n\r\n"}, 8},
+		{"done sentinel", []string{start + "\n\ndata:\n\n", "data: [DONE]\n\n"}, 8},
+		{"terminal line without newline", []string{start + "\n\n", stop}, 8},
+		{"bare error event line fails closed", []string{"event: error\n\n", start + "\n\n", stop + "\n\n"}, 5},
+		{"named error with empty data fails closed", []string{"event: error\ndata:\n\n", start + "\n\n", stop + "\n\n"}, 5},
+		{"named error with unrelated data fails closed", []string{"event: error\ndata: {\"type\":\"ping\"}\n\n", start + "\n\n", stop + "\n\n"}, 5},
+		{"error payload fails closed", []string{`data: {"type":"error"}` + "\n\n", start + "\n\n", stop + "\n\n"}, 5},
+		{"named ping with empty data is a keepalive", []string{"event: ping\ndata:\n\n", start + "\n\n", stop + "\n\n"}, 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := meter(10, 5)
+			l, ok := a.Acquire()
+			if !ok {
+				t.Fatal("admission refused a metered pool with one full hold left")
+			}
+			parts := make([][]byte, len(tc.parts))
+			for i, p := range tc.parts {
+				parts[i] = []byte(p)
+			}
+			resp := &http.Response{
+				StatusCode:    200,
+				Header:        http.Header{"Content-Type": []string{"text/event-stream"}},
+				ContentLength: -1,
+				Body:          &partsReader{parts},
+			}
+			TapUsage(resp, l, nil)
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if got := a.left(); got != tc.wantLeft {
+				t.Fatalf("left=%d want=%d for %q", got, tc.wantLeft, tc.parts)
+			}
+		})
+	}
+	t.Run("close before EOF preserves the hold", func(t *testing.T) {
+		a := meter(10, 5)
+		l, _ := a.Acquire()
+		resp := &http.Response{
+			StatusCode:    200,
+			Header:        http.Header{"Content-Type": []string{"text/event-stream"}},
+			ContentLength: -1,
+			Body:          io.NopCloser(strings.NewReader(start + "\n\n" + stop)),
+		}
+		TapUsage(resp, l, nil)
+		buf := make([]byte, 10)
+		if _, err := resp.Body.Read(buf); err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if got := a.left(); got != 5 {
+			t.Fatalf("close mid-frame settled or stranded the lease: left=%d", got)
+		}
+	})
 }

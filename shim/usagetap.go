@@ -52,8 +52,10 @@ type usageTapReader struct {
 	pending                         func(string, int64, int64, int64, int64)
 	receipt                         *TapReceipt
 	sse, gz, refused, invalid, done bool
+	cr                              bool // the last read ended on a bare CR that already framed its line
 	left                            int64
-	buf                             []byte
+	buf                             []byte // the start of a line whose end has not arrived yet
+	name                            string // the SSE name of the event being read
 	once                            sync.Once
 	seen                            wireObserved
 }
@@ -120,32 +122,102 @@ func (u *usageTapReader) Close() error {
 	return u.ReadCloser.Close()
 }
 
+// scan feeds one read to the line framer. SSE ends a line at CRLF, LF or a
+// bare CR, exactly as the relay's own parser does: a provider that frames on
+// CR must settle its lease too, not strand it on a tap that never saw a
+// whole line. A CR that ends the read frames its line at once; an LF
+// opening the next read is then the second half of that CRLF and is dropped,
+// never fed as the blank line that would end the event early.
 func (u *usageTapReader) scan(chunk []byte) {
+	if u.cr && len(chunk) > 0 {
+		u.cr = false
+		if chunk[0] == '\n' {
+			chunk = chunk[1:]
+		}
+	}
 	for len(chunk) > 0 && !u.done && !u.invalid {
-		line, rest, whole := bytes.Cut(chunk, []byte{'\n'})
-		if len(u.buf)+len(line) > maxJSONCapture {
-			u.invalid = true
+		i := bytes.IndexAny(chunk, "\r\n")
+		if i < 0 {
+			if len(u.buf)+len(chunk) > maxJSONCapture {
+				u.invalid = true
+				return
+			}
+			u.buf = append(u.buf, chunk...)
 			return
 		}
-		if !whole {
-			u.buf = append(u.buf, line...)
-			return
+		end := i + 1
+		if chunk[i] == '\r' {
+			if end == len(chunk) {
+				u.cr = true
+			} else if chunk[end] == '\n' {
+				end++
+			}
 		}
-		if len(u.buf) > 0 {
-			line = append(u.buf, line...)
-			u.buf = nil
-		}
-		_, payload, _, ok := dataPayload(line)
-		if ok {
-			u.event(bytes.TrimSpace(payload))
-		}
-		chunk = rest
+		u.line(chunk[:end])
+		chunk = chunk[end:]
 	}
 }
 
-func (u *usageTapReader) event(data []byte) {
+// line frames one whole SSE line, terminator included. The tap parses only
+// data payloads, but it remembers the event name the provider put on the
+// frame: an empty-data frame the protocol does not name is a keepalive with
+// nothing to settle, while one it names as a failure is a response whose
+// cost will never be known and must keep its hold.
+func (u *usageTapReader) line(line []byte) {
+	stripped := bytes.TrimRight(line, "\r\n")
+	if len(u.buf)+len(stripped) > maxJSONCapture {
+		u.invalid = true
+		return
+	}
+	stripped = append(u.buf, stripped...)
+	u.buf = nil
+	if len(stripped) == 0 {
+		// The blank line ends the event. A named failure that carried no
+		// data is still a named failure.
+		if failedEvent(u.name) {
+			u.invalid = true
+		}
+		u.name = ""
+		return
+	}
+	if _, payload, _, ok := dataPayload(stripped); ok {
+		u.event(u.name, bytes.TrimSpace(payload))
+		return
+	}
+	if name, ok := eventName(stripped); ok {
+		u.name = name
+	}
+}
+
+// eventName takes the field value of an SSE event line; a line with no colon
+// is a field name with an empty value. ok is false for fields the tap does
+// not track.
+func eventName(line []byte) (string, bool) {
+	if bytes.Equal(line, []byte("event")) {
+		return "", true
+	}
+	if !bytes.HasPrefix(line, []byte("event:")) {
+		return "", false
+	}
+	return string(bytes.TrimSpace(line[len("event:"):])), true
+}
+
+// failedEvent reports whether a frame's name — the SSE event name or the
+// payload's type — is one the provider means as a failure. A failure leaves
+// the response's cost unknown, so its hold is kept, not settled.
+func failedEvent(name string) bool {
+	return name == "error" || name == "response.failed" || name == "response.incomplete"
+}
+
+func (u *usageTapReader) event(name string, data []byte) {
 	if bytes.Equal(data, []byte("[DONE]")) {
 		u.report(true)
+		return
+	}
+	if len(data) == 0 {
+		if failedEvent(name) {
+			u.invalid = true
+		}
 		return
 	}
 	var ev struct {
@@ -155,7 +227,7 @@ func (u *usageTapReader) event(data []byte) {
 		Response wireMessage     `json:"response"`
 		Error    json.RawMessage `json:"error"`
 	}
-	if json.Unmarshal(data, &ev) != nil || ev.Type == "error" || ev.Type == "response.failed" || ev.Type == "response.incomplete" || len(ev.Error) > 0 && string(ev.Error) != "null" {
+	if json.Unmarshal(data, &ev) != nil || failedEvent(name) || failedEvent(ev.Type) || len(ev.Error) > 0 && string(ev.Error) != "null" {
 		u.invalid = true
 		return
 	}
@@ -200,8 +272,10 @@ func (u *usageTapReader) finish() {
 	}
 	if u.sse {
 		// A final data line need not end in a newline, but must be terminal.
-		if _, payload, _, ok := dataPayload(u.buf); ok {
-			u.event(bytes.TrimSpace(payload))
+		pending := u.buf
+		u.buf = nil
+		if len(pending) > 0 {
+			u.line(pending)
 		}
 		return
 	}
