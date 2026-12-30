@@ -213,12 +213,12 @@ func TestNoLibraryOsExitFixture(t *testing.T) {
 }
 
 func isAllowedBlockingFileOpen(filename, pkgName, fnName string, call *ast.CallExpr, info *types.Info) bool {
-	if strings.HasPrefix(filename, "util/paths/") || strings.HasPrefix(filename, "cmd/testdata/") {
+	if strings.HasPrefix(filename, "cmd/testdata/") {
 		return true
 	}
 	if call == nil {
 		// Function-value references (e.g. `var r = os.ReadFile`) bypass call-site
-		// argument checks and are never allowed outside util/paths.
+		// argument checks and are never allowed.
 		return false
 	}
 	if pkgName == "syscall" && fnName == "Open" {
@@ -237,13 +237,16 @@ func isAllowedBlockingFileOpen(filename, pkgName, fnName string, call *ast.CallE
 		})
 		return safe
 	}
+	if pkgName == "io/fs" || pkgName == "os.Root" {
+		return false
+	}
 	switch fnName {
 	case "ReadFile":
 		// procfs pseudo-files are not regular files on Linux/procfs.
 		return filename == "util/proc/start_linux.go" || filename == "util/proc_table_other.go"
-	case "WriteFile", "Create":
-		// Every production write/create outside util/paths must go through
-		// util/paths.AtomicWrite or util/paths.OpenRegularFile.
+	case "WriteFile", "Create", "DirFS", "OpenRoot", "OpenInRoot":
+		// Every production write/create/fs-root open must go through
+		// util/paths.AtomicWrite, OpenRegularFile, OpenRegular, or OpenDir.
 		return false
 	case "Open":
 		// Only os.DevNull is allowed directly; directories use util/paths.OpenDir.
@@ -258,21 +261,49 @@ func isAllowedBlockingFileOpen(filename, pkgName, fnName string, call *ast.CallE
 		if lit, ok := call.Args[0].(*ast.BasicLit); ok && lit.Value == `"/dev/tty"` {
 			return true
 		}
-		// Require O_NONBLOCK or O_EXCL on any raw os.OpenFile outside util/paths.
-		var safe bool
+		// Require O_NONBLOCK, or BOTH O_CREATE and O_EXCL (atomic exclusive create).
+		var hasNonBlock, hasCreate, hasExcl bool
 		ast.Inspect(call.Args[1], func(n ast.Node) bool {
 			id, ok := n.(*ast.Ident)
 			if !ok {
 				return true
 			}
-			if guardMember(id, info, "syscall") == "O_NONBLOCK" || guardMember(id, info, "os") == "O_EXCL" {
-				safe = true
+			if guardMember(id, info, "syscall") == "O_NONBLOCK" {
+				hasNonBlock = true
 			}
-			return !safe
+			switch guardMember(id, info, "os") {
+			case "O_CREATE":
+				hasCreate = true
+			case "O_EXCL":
+				hasExcl = true
+			}
+			return !(hasNonBlock || (hasCreate && hasExcl))
 		})
-		return safe
+		return hasNonBlock || (hasCreate && hasExcl)
 	}
 	return true
+}
+
+func blockingOpenTarget(id *ast.Ident, info *types.Info) (pkgName, fnName string) {
+	if name := guardMember(id, info, "os"); name == "ReadFile" || name == "Open" || name == "OpenFile" ||
+		name == "WriteFile" || name == "Create" || name == "DirFS" || name == "OpenRoot" || name == "OpenInRoot" {
+		return "os", name
+	}
+	if guardMember(id, info, "syscall") == "Open" {
+		return "syscall", "Open"
+	}
+	if guardMember(id, info, "io/fs") == "ReadFile" {
+		return "io/fs", "ReadFile"
+	}
+	if fn, ok := info.Uses[id].(*types.Func); ok && fn.Pkg() != nil && fn.Pkg().Path() == "os" {
+		if recv := fn.Signature().Recv(); recv != nil && strings.HasSuffix(recv.Type().String(), "os.Root") {
+			switch fn.Name() {
+			case "Open", "OpenFile", "ReadFile", "WriteFile", "Create":
+				return "os.Root", fn.Name()
+			}
+		}
+	}
+	return "", ""
 }
 
 func scanBlockingStateFileOpens(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
@@ -295,12 +326,8 @@ func scanBlockingStateFileOpens(fset *token.FileSet, files []*ast.File, pkg *typ
 			if !ok {
 				return true
 			}
-			pkgName, fnName := "", ""
-			if name := guardMember(id, info, "os"); name == "ReadFile" || name == "Open" || name == "OpenFile" || name == "WriteFile" || name == "Create" {
-				pkgName, fnName = "os", name
-			} else if guardMember(id, info, "syscall") == "Open" {
-				pkgName, fnName = "syscall", "Open"
-			} else {
+			pkgName, fnName := blockingOpenTarget(id, info)
+			if pkgName == "" {
 				return true
 			}
 			call := callForIdent[id]
@@ -320,15 +347,16 @@ func scanBlockingStateFileOpens(fset *token.FileSet, files []*ast.File, pkg *typ
 func TestNoBlockingStateFileOpens(t *testing.T) {
 	t.Parallel()
 	walkTypedPackages(t, scanBlockingStateFileOpens)
-	assertGuardFixture(t, "other/read.go", `package sample
+	assertGuardFixture(t, "util/paths/other.go", `package sample
 import (
+	"io/fs"
 	"os"
 	"syscall"
 )
 var readVal = os.ReadFile
 var writeVal = os.WriteFile
 var sysOpenVal = syscall.Open
-func probe(p string) {
+func probe(d, p string) {
 	_, _ = readVal(p)
 	_ = writeVal(p, nil, 0o600)
 	_, _ = sysOpenVal(p, syscall.O_RDONLY, 0)
@@ -336,6 +364,7 @@ func probe(p string) {
 	_, _ = os.Open(p)
 	_, _ = os.Open(os.DevNull)
 	_, _ = os.OpenFile(p, os.O_CREATE|os.O_WRONLY, 0o600)
+	_, _ = os.OpenFile(p, os.O_RDONLY|os.O_EXCL, 0)
 	_, _ = os.OpenFile(p, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	_, _ = os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	_, _ = os.OpenFile("/dev/tty", os.O_RDWR, 0)
@@ -344,6 +373,114 @@ func probe(p string) {
 	_, _ = syscall.Open(p, syscall.O_CREAT|syscall.O_RDWR, 0o600)
 	_, _ = syscall.Open(p, syscall.O_RDONLY|syscall.O_NONBLOCK, 0)
 	_, _ = syscall.Open(os.DevNull, syscall.O_RDONLY, 0)
+	_, _ = fs.ReadFile(os.DirFS(d), p)
+	r, _ := os.OpenRoot(d)
+	_, _ = r.Open(p)
 }
-`, scanBlockingStateFileOpens, 6, 7, 8, 13, 14, 16, 20, 21, 22)
+`, scanBlockingStateFileOpens, 7, 8, 9, 14, 15, 17, 18, 22, 23, 24, 27, 27, 28, 29)
+}
+
+func exprHasLockFlags(expr ast.Expr, info *types.Info) (hasEx, hasNB bool) {
+	ast.Inspect(expr, func(n ast.Node) bool {
+		id, ok := n.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		switch guardMember(id, info, "syscall") {
+		case "LOCK_EX":
+			hasEx = true
+		case "LOCK_NB":
+			hasNB = true
+		}
+		return !(hasEx && hasNB)
+	})
+	return hasEx, hasNB
+}
+
+func isUnboundedContextExpr(expr ast.Expr, info *types.Info) bool {
+	expr = ast.Unparen(expr)
+	if id, ok := expr.(*ast.Ident); ok && id.Name == "nil" {
+		return true
+	}
+	if call, ok := expr.(*ast.CallExpr); ok {
+		name := guardMember(guardIdent(call.Fun), info, "context")
+		return name == "Background" || name == "TODO"
+	}
+	return false
+}
+
+func scanUnboundedLaunchLocks(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
+	var findings []string
+	const pathsPkg = "github.com/akleizor/ccmorph/util/paths"
+	for _, f := range files {
+		filename := fset.PositionFor(f.Pos(), false).Filename
+		if filename == "util/paths/flock.go" || filename == "util/paths/livelock.go" ||
+			filename == "util/paths/usagestore.go" || strings.HasPrefix(filename, "cmd/testdata/") {
+			continue
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			id := guardIdent(call.Fun)
+			if guardMember(id, info, "syscall") == "Flock" && len(call.Args) >= 2 {
+				if ex, nb := exprHasLockFlags(call.Args[1], info); ex && !nb {
+					findings = append(findings, fmt.Sprintf("%s: unbounded blocking syscall.Flock(LOCK_EX); use util/paths.FlockWithin or OpenLockedFileContext with a deadline", fset.PositionFor(call.Pos(), false)))
+				}
+				return true
+			}
+			switch guardMember(id, info, pathsPkg) {
+			case "FlockFile":
+				if len(call.Args) >= 2 {
+					if ex, nb := exprHasLockFlags(call.Args[1], info); ex && !nb {
+						findings = append(findings, fmt.Sprintf("%s: unbounded blocking paths.FlockFile(LOCK_EX); use paths.FlockWithin or LOCK_NB", fset.PositionFor(call.Pos(), false)))
+					}
+				}
+			case "OpenLockedFile":
+				if len(call.Args) >= 3 {
+					if ex, nb := exprHasLockFlags(call.Args[2], info); ex && !nb {
+						findings = append(findings, fmt.Sprintf("%s: unbounded blocking paths.OpenLockedFile(LOCK_EX); use paths.OpenLockedFileContext with a deadline or LOCK_NB", fset.PositionFor(call.Pos(), false)))
+					}
+				}
+			case "OpenLockedFileContext":
+				if len(call.Args) >= 4 && isUnboundedContextExpr(call.Args[0], info) {
+					if ex, nb := exprHasLockFlags(call.Args[3], info); ex && !nb {
+						findings = append(findings, fmt.Sprintf("%s: paths.OpenLockedFileContext with unbounded context; pass a deadline context or LOCK_NB", fset.PositionFor(call.Pos(), false)))
+					}
+				}
+			case "FlockContext":
+				if len(call.Args) >= 3 && isUnboundedContextExpr(call.Args[0], info) {
+					if ex, nb := exprHasLockFlags(call.Args[2], info); ex && !nb {
+						findings = append(findings, fmt.Sprintf("%s: paths.FlockContext with unbounded context; pass a deadline context or LOCK_NB", fset.PositionFor(call.Pos(), false)))
+					}
+				}
+			}
+			return true
+		})
+	}
+	return findings
+}
+
+func TestNoUnboundedLaunchLocks(t *testing.T) {
+	t.Parallel()
+	walkTypedPackages(t, scanUnboundedLaunchLocks)
+	assertGuardFixture(t, "other/lock.go", `package sample
+import (
+	"context"
+	"os"
+	"syscall"
+	"github.com/akleizor/ccmorph/util/paths"
+)
+func probe(ctx context.Context, f *os.File, p string) {
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	_ = paths.FlockFile(int(f.Fd()), syscall.LOCK_EX)
+	_ = paths.FlockFile(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	_, _ = paths.OpenLockedFile(p, os.O_CREATE|os.O_RDWR, syscall.LOCK_EX)
+	_, _ = paths.OpenLockedFile(p, os.O_CREATE|os.O_RDWR, syscall.LOCK_EX|syscall.LOCK_NB)
+	_, _ = paths.OpenLockedFileContext(context.Background(), p, os.O_CREATE|os.O_RDWR, syscall.LOCK_EX)
+	_, _ = paths.OpenLockedFileContext(ctx, p, os.O_CREATE|os.O_RDWR, syscall.LOCK_EX)
+}
+`, scanUnboundedLaunchLocks, 9, 11, 13, 15)
 }

@@ -3861,6 +3861,33 @@ func collectMarshalWrappers(pkgs []typedBuildPkg) map[*types.Func]map[int]bool {
 	return wrappers
 }
 
+func selectedFieldObj(info *types.Info, sel *ast.SelectorExpr) types.Object {
+	if s := info.Selections[sel]; s != nil {
+		if v, ok := s.Obj().(*types.Var); ok && v.IsField() {
+			return v.Origin()
+		}
+	}
+	return nil
+}
+
+func markSelfUpdateRHS(info *types.Info, rhs ast.Expr, lhsField types.Object, writeOnly map[*ast.Ident]bool) {
+	switch e := ast.Unparen(rhs).(type) {
+	case *ast.SelectorExpr:
+		if selectedFieldObj(info, e) == lhsField {
+			writeOnly[e.Sel] = true
+		}
+	case *ast.CallExpr:
+		if id, ok := ast.Unparen(e.Fun).(*ast.Ident); ok && id.Name == "append" && len(e.Args) >= 1 {
+			if _, ok := info.Uses[id].(*types.Builtin); ok {
+				markSelfUpdateRHS(info, e.Args[0], lhsField, writeOnly)
+			}
+		}
+	case *ast.BinaryExpr:
+		markSelfUpdateRHS(info, e.X, lhsField, writeOnly)
+		markSelfUpdateRHS(info, e.Y, lhsField, writeOnly)
+	}
+}
+
 func collectProductionUses(pkgs []typedBuildPkg) (map[types.Object]bool, map[*types.Struct]bool) {
 	used := map[types.Object]bool{}
 	marshaled := map[*types.Struct]bool{}
@@ -3892,9 +3919,16 @@ func collectProductionUses(pkgs []typedBuildPkg) (map[types.Object]bool, map[*ty
 					}
 				case *ast.AssignStmt:
 					if node.Tok != token.DEFINE {
-						for _, lhs := range node.Lhs {
-							if sel, ok := lhs.(*ast.SelectorExpr); ok {
-								writeOnly[sel.Sel] = true
+						for i, lhs := range node.Lhs {
+							sel, ok := lhs.(*ast.SelectorExpr)
+							if !ok {
+								continue
+							}
+							writeOnly[sel.Sel] = true
+							if i < len(node.Rhs) {
+								if lhsField := selectedFieldObj(p.info, sel); lhsField != nil {
+									markSelfUpdateRHS(p.info, node.Rhs[i], lhsField, writeOnly)
+								}
 							}
 						}
 					}
@@ -4075,6 +4109,7 @@ type S struct {
 	UsedField      int
 	WriteOnlyField int
 	CounterField   int
+	SelfOnly       []int
 	Nested         struct {
 		DeadNested int
 	}
@@ -4094,6 +4129,7 @@ func entry(p *S, raw []byte) {
 		p.WriteOnlyField = 2
 		p.CounterField++
 		p.CounterField += 3
+		p.SelfOnly = append(p.SelfOnly, 1)
 		p.Nested.DeadNested = 4
 	}
 	s := S{UsedField: UsedConst, WriteOnlyField: 1}
@@ -4106,7 +4142,7 @@ func entry(p *S, raw []byte) {
 }
 `, func(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
 		return scanUnusedProductionSymbols([]typedBuildPkg{{fset: fset, files: files, pkg: pkg, info: info}})
-	}, 4, 5, 8, 9, 11, 16, 19, 23)
+	}, 4, 5, 8, 9, 10, 12, 17, 20, 24)
 }
 
 const bridgeOwnerPkg = "github.com/akleizor/ccmorph/agentproxy"

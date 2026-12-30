@@ -663,12 +663,16 @@ a later request can retry. Native pass-through sessions remain unchanged.
 
 Startup identifies the connecting and native-Claude handoff stages. If adapter
 startup lasts over one second it shows progress, then repeats the wait status
-every five seconds. The adapter readiness timeout defaults to 600 seconds; set
-`env.CCMORPH_ADAPTER_START_TIMEOUT` to change it. If readiness times out, the
-session does not start. The daemon reports a lease failure with the underlying
-timeout error; a standalone adapter reports `adapter timed out after <seconds>s;
-session not started.` This bounds ccmorph's adapter wait, not Claude Code's
-subsequent MCP initialization or the gateway's time to answer a real prompt.
+every five seconds. Set `env.CCMORPH_ADAPTER_START_TIMEOUT` in seconds to change
+how long the launcher waits for a standalone adapter to report ready or for
+response headers on each daemon lease request. The launcher uses 600 seconds
+if the setting is unset or invalid. A standalone timeout reports
+`adapter timed out after <seconds>s; session not started.` A lease header timeout
+can be retried and is reported as a lease failure if retries run out.
+
+A newly spawned daemon has a separate 15-second readiness polling window.
+The adapter setting does not change that window or set a timeout for the
+whole launch, Claude Code's MCP initialization, or a gateway prompt.
 
 ### Guarded ticket launches
 

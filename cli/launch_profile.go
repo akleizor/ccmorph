@@ -11,6 +11,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -90,59 +91,42 @@ func (l *profileStore) resolveActiveName(name string) (string, bool) {
 	return name, false
 }
 
-// readActiveFile reads a regular active file, strips trailing newlines, and
-// resolves legacy case without modifying the file. It returns false when
-// the file is missing, not regular, or unreadable.
-func (l *profileStore) readActiveFile() (string, bool) {
-	f := filepath.Join(l.env.dir, "active")
-	if !paths.IsRegular(f) {
-		return "", false
+// readActiveFile reads the default pointer without changing it. Only an
+// absent file is os.ErrNotExist; an unusable pointer is never absence.
+func (l *profileStore) readActiveFile() (string, error) {
+	path := filepath.Join(l.env.dir, "active")
+	f, err := paths.OpenRegularFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if paths.IsLinkErr(err) {
+		return "", fmt.Errorf("invalid active-profile file: %v: %w", symlinkedConfig(path), err)
 	}
-	b, err := paths.ReadRegularFile(f)
 	if err != nil {
-		return "", false
+		return "", fmt.Errorf("invalid active-profile file: %w", err)
 	}
-	name, _ := l.resolveActiveName(strings.TrimRight(string(b), "\n"))
-	return name, true
+	defer f.Close()
+	b, err := io.ReadAll(f)
+	if err != nil {
+		return "", fmt.Errorf("invalid active-profile file: %w", err)
+	}
+	return strings.TrimRight(string(b), "\n"), nil
 }
 
-// readActiveSpelling is the one validation of the active file's spelling: the
-// name a regular, un-symlinked active file spells, whether a live profile
-// already answered to it during that read, or ("", false, nil) only when no
-// active file exists. A file that exists but cannot be read or tightened is
-// invalid, never absent, so no caller launches bare on evidence it could not
-// gather. The name is the spelling alone: resolveDefault is the reader that
-// requires a live profile to answer to it.
+// readActiveSpelling validates the pointer's name but does not require a
+// matching profile, so a stale default keeps its original spelling.
 func (l *profileStore) readActiveSpelling() (string, bool, error) {
-	f := filepath.Join(l.env.dir, "active")
-	fi, err := os.Lstat(f)
+	name, err := l.readActiveFile()
+	if errors.Is(err, os.ErrNotExist) {
+		return "", false, nil
+	}
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return "", false, nil
-		}
-		return "", false, errors.New("invalid active-profile file")
+		return "", false, err
 	}
-	if !fi.Mode().IsRegular() {
-		return "", false, errors.New("invalid active-profile file")
-	}
-	if os.Chmod(f, 0o600) != nil {
-		return "", false, errors.New("invalid active-profile file")
-	}
-	b, err := paths.ReadRegularFile(f)
-	if err != nil {
-		return "", false, errors.New("invalid active-profile file")
-	}
-	name, found := l.resolveActiveName(strings.TrimRight(string(b), "\n"))
 	if !profile.ValidName(name) {
 		return "", false, errors.New("invalid active profile '" + name + "'")
 	}
+	name, found := l.resolveActiveName(name)
 	return name, found, nil
 }
 
-// readActive returns the stored default profile name, or an empty string if
-// none is set.
-// It validates the name without requiring a matching config file, so rm, mv,
-// and diagnostics can still use a stale default.
 func (l *profileStore) readActive() (string, bool) {
 	name, _, err := l.readActiveSpelling()
 	if err != nil {
@@ -152,11 +136,7 @@ func (l *profileStore) readActive() (string, bool) {
 	return name, true
 }
 
-// resolveDefault is the one answer to "which profile runs by default?": the
-// live profile the active file names, ("", nil) when no active file exists, or
-// the refusal the pointer earns — an invalid spelling, an unreadable file, or
-// a name no profile in this state root answers to. Callers pass the returned
-// name on, so a launch that crosses an exec never reads the pointer again.
+// resolveDefault requires the stored name to identify a live profile.
 func (l *profileStore) resolveDefault() (string, error) {
 	name, found, err := l.readActiveSpelling()
 	if err != nil || name == "" {

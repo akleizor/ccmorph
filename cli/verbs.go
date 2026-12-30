@@ -264,6 +264,9 @@ func (g profileGuard) accountsHint() {
 // noProfileMsg is the one answer every verb gives a name with no .conf: the
 // profiles that do exist, or how to make the first.
 func (g profileGuard) noProfileMsg(name string) string {
+	if conf := filepath.Join(g.env.dir, name+".conf"); paths.Lexists(conf) && !paths.IsRegular(conf) {
+		return conf + " is not a regular file"
+	}
 	if twin := g.env.profiles.caseTwin(name); twin != "" {
 		return "no profile '" + name + "'. Did you mean '" + twin + "'? Profile names match letter case exactly."
 	}

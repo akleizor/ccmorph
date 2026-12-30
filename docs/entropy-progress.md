@@ -17,7 +17,7 @@ in [docs/adr/README.md](adr/README.md).
 - **Runtime and single-owner source guards:**
   - `cmd/ccmorph-core/runtime_guards_test.go`:
     `TestHTTPServersSetReadHeaderTimeout`, `TestNoLibraryOsExit`,
-    `TestNoBlockingStateFileOpens`
+    `TestNoBlockingStateFileOpens`, `TestNoUnboundedLaunchLocks`
   - `cmd/ccmorph-core/arch_guards_test.go`:
     `TestLivenessProbeSingleOwner`, `TestFlockSingleOwner`,
     `TestNoPureForwardingWrappers`, `TestShellQuoteSingleOwner`,

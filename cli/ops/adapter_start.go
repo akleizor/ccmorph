@@ -85,14 +85,6 @@ func AdapterFiles(root, name string) []string {
 	return files
 }
 
-func openAdapterLog(logPath string) *os.File {
-	logf, err := paths.OpenRegularFile(logPath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
-	if err != nil {
-		logf, _ = os.OpenFile(os.DevNull, os.O_WRONLY, 0)
-	}
-	return logf
-}
-
 func startAdapterCmd(core, profile, bare string, lifetime []string, detach bool, ready, logf *os.File, tb *budget.TicketBudget) (*exec.Cmd, error) {
 	argv := []string{"adapter", profile, "--auto"}
 	if bare != "" {
@@ -215,7 +207,7 @@ func spawnAdapterProcess(ctx context.Context, core, profile, model string, lifet
 	// marker, an internal that a person saw in "Starting adapter for
 	// 'work (claude-sonnet-5-5[1m])'" and in no other screen (#971).
 	bare := modelid.TrimWindowMarker(model)
-	logf := openAdapterLog(logPath)
+	logf, _ := paths.OpenLogOrNull(logPath)
 	if logf == nil {
 		return 1
 	}

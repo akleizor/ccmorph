@@ -1,6 +1,7 @@
 package store
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -129,15 +130,16 @@ func liveRemovalGuardPath(profiles string) string {
 
 // guardLiveRemoval takes the removal guard, waiting for a removal under way to
 // finish, and returns its release. A removal holds it only for an open, a
-// non-blocking flock and an unlink, so the wait is that long.
+// non-blocking flock and an unlink; a stalled removal cannot wait forever.
 func guardLiveRemoval(profiles string) (func(), error) {
-	f, err := paths.OpenRegularFile(liveRemovalGuardPath(profiles), os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
+	lock := liveRemovalGuardPath(profiles)
+	f, err := paths.OpenRegularFile(lock, os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	if err := paths.FlockFile(int(f.Fd()), syscall.LOCK_EX); err != nil {
+	if !paths.FlockWithin(f, syscall.LOCK_EX) {
 		f.Close()
-		return nil, err
+		return nil, fmt.Errorf("profile removal lock %s is busy", lock)
 	}
 	return func() { f.Close() }, nil
 }

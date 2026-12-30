@@ -442,9 +442,11 @@ func (cp contextPlanner) projectContextSettings(name string, acwArg, penv []stri
 			l.err("'" + name + "' will not start without its settings policy (" + filepath.Join(l.profileDirs, name, settingscompose.PolicyFile) + ")")
 			return false
 		}
-		if gen := filepath.Join(l.profileDirs, name, settingscompose.GeneratedFile); paths.Lexists(gen) && !paths.IsFile(gen) {
-			l.err("'" + name + "' has a non-regular settings file (" + gen + ")")
-			return false
+		if gen := filepath.Join(l.profileDirs, name, settingscompose.GeneratedFile); paths.Lexists(gen) {
+			if err := store.ValidateSettingsFile(gen); err != nil {
+				l.err(err.Error())
+				return false
+			}
 		}
 		l.warn("'" + name + "': using previously generated settings")
 	}
@@ -501,14 +503,11 @@ func (flow *contextProjector) probeNudge(name string) *exec.Cmd {
 		return nil
 	}
 	flow.env.logInit()
-	f, err := paths.OpenRegularFile(flow.env.logPath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
-	if err != nil {
-		f, _ = os.OpenFile(os.DevNull, os.O_WRONLY, 0)
-	}
+	f, _ := paths.OpenLogOrNull(flow.env.logPath)
 	cmd := exec.Command(bin, "cli", "models", "probe", "--declared-only", "--profile", name, "--deadline", "30")
 	cmd.Env = append(os.Environ(), flow.env.handoff()...)
 	cmd.Stdout, cmd.Stderr = f, f
-	err = cmd.Start()
+	err := cmd.Start()
 	if f != nil {
 		f.Close()
 	}

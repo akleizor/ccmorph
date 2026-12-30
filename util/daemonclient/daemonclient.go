@@ -423,16 +423,26 @@ func LockStartup(stateDir string) (*os.File, func(), error) {
 	return lockStartupContext(context.Background(), stateDir)
 }
 
+func startupLockContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, ok := ctx.Deadline(); ok {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, min(daemonStartTimeout, wire.AdapterReadyLimit()))
+}
+
 func lockStartupContext(ctx context.Context, stateDir string) (*os.File, func(), error) {
+	ctx, cancel := startupLockContext(ctx)
+	defer cancel()
+	lockPath := DaemonLockPath(stateDir)
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("%s: %w", lockPath, err)
 	}
 	if err := os.MkdirAll(DaemonRunDir(stateDir), 0o700); err != nil {
 		return nil, nil, err
 	}
-	lf, err := paths.OpenLockedFileContext(ctx, DaemonLockPath(stateDir), os.O_CREATE|os.O_RDWR, syscall.LOCK_EX)
+	lf, err := paths.OpenLockedFileContext(ctx, lockPath, os.O_CREATE|os.O_RDWR, syscall.LOCK_EX)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("%s: %w", lockPath, err)
 	}
 	return lf, func() {
 		_ = paths.FlockFile(int(lf.Fd()), syscall.LOCK_UN)
@@ -461,12 +471,8 @@ func recheckUnderLock(ctx context.Context, sockPath string, reusable func(Daemon
 	return ok
 }
 
-func spawnDaemonChild(core, stateDir, profileDirs string, lf *os.File) (<-chan struct{}, string, error) {
-	logPath := DaemonLogPath(stateDir)
-	logFile, err := paths.OpenRegularFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		logFile, _ = os.OpenFile(os.DevNull, os.O_WRONLY, 0)
-	}
+func spawnDaemonChild(core, stateDir, profileDirs string, lf *os.File) (<-chan struct{}, error, error) {
+	logFile, logErr := paths.OpenLogOrNull(DaemonLogPath(stateDir))
 	if logFile != nil {
 		defer logFile.Close()
 	}
@@ -483,14 +489,18 @@ func spawnDaemonChild(core, stateDir, profileDirs string, lf *os.File) (<-chan s
 	cmd.Env = wire.WithEnvVar(os.Environ(), DaemonLockFDEnv, "3")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
-		return nil, logPath, err
+		return nil, logErr, err
 	}
 	died := make(chan struct{})
 	go func() { _ = cmd.Wait(); close(died) }()
-	return died, logPath, nil
+	return died, logErr, nil
 }
 
-func waitDaemonReady(ctx context.Context, sockPath, logPath string, died <-chan struct{}) error {
+func waitDaemonReady(ctx context.Context, sockPath, logPath string, logErr error, died <-chan struct{}) error {
+	logHint := "see " + logPath
+	if logErr != nil {
+		logHint = fmt.Sprintf("could not open log %s: %v", logPath, logErr)
+	}
 	deadline := time.Now().Add(daemonStartTimeout)
 	pollCl, closeClient := unixClient(sockPath, 2*time.Second)
 	defer closeClient()
@@ -515,11 +525,11 @@ func waitDaemonReady(ctx context.Context, sockPath, logPath string, died <-chan 
 			return ctx.Err()
 		case <-died:
 			timer.Stop()
-			return fmt.Errorf("daemon exited before readiness (see %s)", logPath)
+			return fmt.Errorf("daemon exited before readiness (%s)", logHint)
 		case <-timer.C:
 		}
 	}
-	return fmt.Errorf("daemon did not become ready within %ds (see %s)", int(daemonStartTimeout.Seconds()), logPath)
+	return fmt.Errorf("daemon did not become ready within %ds (%s)", int(daemonStartTimeout.Seconds()), logHint)
 }
 
 func desiredCoreIdentity(core, coreVersion string) string {
@@ -554,7 +564,9 @@ func ensureDaemonRunning(ctx context.Context, core, stateDir, profileDirs, wantB
 		return "", err
 	}
 
-	lf, unlock, err := lockStartupContext(ctx, stateDir)
+	lockCtx, cancelLock := startupLockContext(ctx)
+	lf, unlock, err := lockStartupContext(lockCtx, stateDir)
+	cancelLock()
 	if err != nil {
 		return "", err
 	}
@@ -568,11 +580,11 @@ func ensureDaemonRunning(ctx context.Context, core, stateDir, profileDirs, wantB
 	}
 	_ = os.Remove(supPath)
 
-	died, logPath, err := spawnDaemonChild(core, stateDir, profileDirs, lf)
+	died, logErr, err := spawnDaemonChild(core, stateDir, profileDirs, lf)
 	if err != nil {
 		return "", err
 	}
-	if err := waitDaemonReady(ctx, sockPath, logPath, died); err != nil {
+	if err := waitDaemonReady(ctx, sockPath, DaemonLogPath(stateDir), logErr, died); err != nil {
 		return "", err
 	}
 	return sockPath, nil

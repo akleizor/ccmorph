@@ -581,16 +581,10 @@ func TestProvisionOKSeesAuthFilesStillNeedingProvisioning(t *testing.T) {
 	}
 }
 
-// blockLiveLockDir puts a regular file where paths.LiveLockPath's .locks directory
-// goes, so the profile's live lock cannot be made. It checks the path first:
-// the refusal's repro blocked <profiles>/.locks, which no lock uses.
-func blockLiveLockDir(t *testing.T, profiles string) {
+// blockLiveLock blocks the live lock without obstructing the writer lock.
+func blockLiveLock(t *testing.T, profiles string) {
 	t.Helper()
-	locks := filepath.Join(filepath.Dir(profiles), ".locks")
-	if filepath.Dir(paths.LiveLockPath(profiles, "p")) != locks {
-		t.Fatalf("the fixture must block the directory paths.LiveLockPath names: %s", paths.LiveLockPath(profiles, "p"))
-	}
-	if err := os.WriteFile(locks, []byte("not a directory\n"), 0o600); err != nil {
+	if err := os.MkdirAll(paths.LiveLockPath(profiles, "p"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -635,7 +629,7 @@ func TestSetupProfileRefusesProvisioningWhenTheLiveLockCannotBeMade(t *testing.T
 					}
 				}
 			}
-			blockLiveLockDir(t, profiles)
+			blockLiveLock(t, profiles)
 			var logs, errs []string
 			if SetupProfile(profiles, "p", "gateway",
 				func(s string) { logs = append(logs, s) },
@@ -668,7 +662,7 @@ func TestSetupProfileRefusesProvisioningWhenTheLiveLockCannotBeMade(t *testing.T
 func TestSetupProfileWithoutLiveSkipsOnlyTheLockedWrite(t *testing.T) {
 	t.Run("an unmakeable lock skips the write and names why", func(t *testing.T) {
 		_, profiles, dir := provisionFixture(t)
-		blockLiveLockDir(t, profiles)
+		blockLiveLock(t, profiles)
 		var logs, errs []string
 		if !SetupProfileWithoutLive(profiles, "p", "gateway",
 			func(s string) { logs = append(logs, s) },
@@ -715,7 +709,7 @@ func TestSetupProfileWithoutLiveSkipsOnlyTheLockedWrite(t *testing.T) {
 		t.Run("an unmakeable lock still refuses "+tc.name, func(t *testing.T) {
 			home, profiles, dir := provisionFixture(t)
 			tc.invalid(t, home, dir)
-			blockLiveLockDir(t, profiles)
+			blockLiveLock(t, profiles)
 			var errs []string
 			if SetupProfileWithoutLive(profiles, "p", "gateway", func(string) {}, func(s string) { errs = append(errs, s) }) {
 				t.Fatalf("%s must fail the setup", tc.name)

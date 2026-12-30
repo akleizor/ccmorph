@@ -162,6 +162,38 @@ func TestMaterializeNamesBadSettingsFiles(t *testing.T) {
 	}
 }
 
+func TestMaterializeReportsHeldSettingsLock(t *testing.T) {
+	f := newFixture(t)
+	path := filepath.Join(f.profile, lockFile)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := paths.OpenLockedFile(path, os.O_CREATE|os.O_RDWR, syscall.LOCK_EX|syscall.LOCK_NB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	type result struct {
+		code   int
+		stderr string
+	}
+	done := make(chan result, 1)
+	go func() {
+		code, stderr := f.run("materialize")
+		done <- result{code, stderr}
+	}()
+	select {
+	case got := <-done:
+		if got.code == 0 || !strings.Contains(got.stderr, path+": lock busy") {
+			t.Fatalf("materialize = %d %q; want busy error for %s", got.code, got.stderr, path)
+		}
+	case <-time.After(2 * paths.LockWait):
+		lock.Close()
+		<-done
+		t.Fatalf("materialize blocked on %s", path)
+	}
+}
+
 func TestMaterializeReadsBaseFileOncePerPass(t *testing.T) {
 	f := newFixture(t)
 	var stderr bytes.Buffer

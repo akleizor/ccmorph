@@ -90,7 +90,7 @@ func (s *sessionState) settingsArgv(verb, name string, rest ...string) []string 
 
 func (l *launcher) conf(name string) string { return l.runtimeEnv().conf(name) }
 
-func (l *launcher) readActiveFile() (string, bool) { return l.runtimeEnv().profiles.readActiveFile() }
+func (l *launcher) readActiveFile() (string, error) { return l.runtimeEnv().profiles.readActiveFile() }
 
 func (l *launcher) readActive() (string, bool) { return l.runtimeEnv().profiles.readActive() }
 

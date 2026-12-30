@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"os"
@@ -37,13 +38,14 @@ func update[T any](path string, change func(map[string]T) error) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
-	f, err := paths.OpenRegularFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	lockPath := path + ".lock"
+	f, err := paths.OpenRegularFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	if err = paths.FlockFile(int(f.Fd()), syscall.LOCK_EX); err != nil {
-		return err
+	if !paths.FlockWithin(f, syscall.LOCK_EX) {
+		return fmt.Errorf("%s: lock busy", lockPath)
 	}
 	m := map[string]T{}
 	if err = read(path, &m); err != nil {

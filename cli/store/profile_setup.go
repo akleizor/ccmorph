@@ -92,13 +92,20 @@ func setupProfile(profiles, name, kind string, withoutLive bool, log, errf func(
 	if paths.IsSymlink(dir) || paths.IsSymlink(canonical) {
 		return fail("refusing symlinked profile state for '" + name + "'")
 	}
-	unlock, serialized := setupSerialize(profiles, name)
+	unlock, serialized, lockErr := setupSerialize(profiles, name)
 	defer unlock()
-	releaseExclusive := setupUpgradeLive(profiles, name, serialized, log)
+	if lockErr != nil {
+		if !withoutLive {
+			return fail(lockErr.Error())
+		}
+		log(lockErr.Error())
+	}
+	live, liveErr := HoldLive(profiles, name, log)
+	releaseExclusive := setupUpgradeLive(profiles, name, live, serialized, log)
 	if releaseExclusive != nil {
 		defer releaseExclusive()
 	}
-	busy := setupHistoryBusy(dir, name, serialized, releaseExclusive != nil, log)
+	busy := setupHistoryBusy(dir, name, serialized, lockErr, releaseExclusive != nil, liveErr, log)
 	unreachable, ok := setupSharedDirs(dir, canonical, name, log, fail)
 	if !ok || !setupProvisionProfile(dir, name, kind, withoutLive, log, fail) {
 		return false
@@ -108,13 +115,7 @@ func setupProfile(profiles, name, kind string, withoutLive bool, log, errf func(
 			return false
 		}
 	}
-	// #185: transcripts parked beside the profile (a v0.5.0 launch, an earlier
-	// failed merge) exist nowhere else; merge them into the shared store or
-	// report them, so their sessions return to /resume.
-	if !busy && !unreachable["projects"] {
-		mergeParks(dir, canonical+"/projects", log)
-	}
-	if !busy && !setupPromptHistory(canonical+"/history.jsonl", dir+"/history.jsonl", name, log, errf, fail) {
+	if !busy && !setupIdleHistory(dir, canonical, name, unreachable["projects"], log, errf, fail) {
 		return false
 	}
 
@@ -127,8 +128,15 @@ func setupProfile(profiles, name, kind string, withoutLive bool, log, errf func(
 	return true
 }
 
-func setupUpgradeLive(profiles, name string, serialized bool, log func(string)) func() {
-	live, _ := HoldLive(profiles, name, log)
+func setupIdleHistory(dir, canonical, name string, projectsUnreachable bool, log, errf func(string), fail func(string) bool) bool {
+	// #185: recover transcripts parked by older launches or failed merges.
+	if !projectsUnreachable {
+		mergeParks(dir, canonical+"/projects", log)
+	}
+	return setupPromptHistory(canonical+"/history.jsonl", dir+"/history.jsonl", name, log, errf, fail)
+}
+
+func setupUpgradeLive(profiles, name string, live *os.File, serialized bool, log func(string)) func() {
 	// #185: the merge runs only while this launch is the sole holder of the
 	// profile's live lock. Another launch may have registered after the pid
 	// sample below, or not yet at all; the lock covers its whole session.
@@ -169,7 +177,7 @@ func setupUpgradeLive(profiles, name string, serialized bool, log func(string)) 
 	return nil
 }
 
-func setupHistoryBusy(dir, name string, serialized, exclusive bool, log func(string)) bool {
+func setupHistoryBusy(dir, name string, serialized bool, lockErr error, exclusive bool, liveErr error, log func(string)) bool {
 	pids := liveSessions(dir)
 	// A live session's sandbox watches the dirs its config tree resolves
 	// through, and its transcript appends reopen by pathname: swapping
@@ -178,12 +186,16 @@ func setupHistoryBusy(dir, name string, serialized, exclusive bool, log func(str
 	// never a failure, never a half-migrated dir (#177).
 	busy := !serialized || !exclusive || len(pids) > 0
 	if serialized && !exclusive {
-		log("another launch of '" + name + "' is live or starting; shared history left unchanged")
+		if liveErr != nil && !errors.Is(liveErr, paths.ErrLiveHeld) {
+			log("shared history for '" + name + "' left unchanged: " + liveErr.Error())
+		} else {
+			log("another launch of '" + name + "' is live or starting; shared history left unchanged")
+		}
 	}
 	if len(pids) > 0 {
 		log("profile '" + name + "' has live session(s) " + strings.Join(pidsText(pids), ",") + "; shared history left unchanged")
 	}
-	if !serialized {
+	if !serialized && lockErr == nil {
 		log("setup lock for '" + name + "' is held elsewhere; shared history left unchanged")
 	}
 	return busy
@@ -426,27 +438,30 @@ func repairSharedPromptHistory(hSrc, hLink, name string, log func(string), fail 
 // CCMORPH_PROFILE_LOCK_HELD and passes straight through. The lock is taken
 // without waiting: a holder prompting its user must never hang a launch, so
 // contention defers the merge to the next launch instead (#177).
-func setupSerialize(profiles, name string) (func(), bool) {
+func setupSerialize(profiles, name string) (func(), bool, error) {
 	conf := filepath.Join(filepath.Dir(profiles), name+".conf")
 	for _, held := range strings.Split(os.Getenv("CCMORPH_PROFILE_LOCK_HELD"), ":") {
 		if held == conf {
-			return func() {}, true
+			return func() {}, true, nil
 		}
 	}
 	lock := paths.WriterLockPath(filepath.Dir(profiles), name)
-	if os.MkdirAll(filepath.Dir(lock), 0o700) != nil {
-		return func() {}, false
+	if err := os.MkdirAll(filepath.Dir(lock), 0o700); err != nil {
+		return func() {}, false, fmt.Errorf("cannot prepare profile writer lock %s: %w", lock, err)
 	}
-	f, err := paths.OpenRegularFile(lock, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	f, err := paths.OpenRegularFile(lock, os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
-		return func() {}, false
+		return func() {}, false, err
 	}
 	if err := paths.FlockFile(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		f.Close()
-		return func() {}, false
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return func() {}, false, nil
+		}
+		return func() {}, false, fmt.Errorf("cannot take profile writer lock %s: %w", lock, err)
 	}
 	return func() {
 		paths.FlockFile(int(f.Fd()), syscall.LOCK_UN)
 		f.Close()
-	}, true
+	}, true, nil
 }

@@ -407,7 +407,7 @@ func (d cliDispatcher) secureDirs(allowInvalidActive bool) bool {
 	os.Chmod(l.dir, 0o700)
 	os.Chmod(l.profileDirs, 0o700)
 	active := filepath.Join(l.dir, "active")
-	if !paths.IsSymlink(active) {
+	if fi, err := os.Lstat(active); err == nil && fi.Mode().IsRegular() && fi.Mode().Perm()&0o400 != 0 {
 		os.Chmod(active, 0o600)
 	}
 	for _, c := range confs {
@@ -420,15 +420,11 @@ func (d cliDispatcher) secureDirs(allowInvalidActive bool) bool {
 // checkStateDirs checks security without creating directories or migrating state.
 func checkStateDirs(l *runtimeEnv, allowInvalidActive bool) ([]string, error) {
 	for _, root := range []string{l.dir, l.profileDirs} {
-		fi, err := os.Lstat(root)
-		switch {
-		case errors.Is(err, os.ErrNotExist):
-		case err != nil:
+		if err := checkStateDirectory(root); err != nil {
+			if err.Err == syscall.ELOOP {
+				return nil, fmt.Errorf("refusing symlinked state root %q: %w", root, err)
+			}
 			return nil, err
-		case fi.Mode()&os.ModeSymlink != 0:
-			return nil, fmt.Errorf("refusing symlinked state root '%s'", root)
-		case !fi.IsDir():
-			return nil, fmt.Errorf("state root '%s' is not a directory", root)
 		}
 	}
 	entries, err := os.ReadDir(l.dir)
@@ -454,6 +450,23 @@ func checkStateDirs(l *runtimeEnv, allowInvalidActive bool) ([]string, error) {
 		confs = append(confs, path)
 	}
 	return confs, nil
+}
+
+// checkStateDirectory accepts absence: launch creates its own directories.
+func checkStateDirectory(path string) *os.PathError {
+	fi, err := os.Lstat(path)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+	case err != nil:
+		return err.(*os.PathError)
+	case fi.Mode()&os.ModeSymlink != 0:
+		return &os.PathError{Op: "lstat", Path: path, Err: syscall.ELOOP}
+	case !fi.IsDir():
+		return &os.PathError{Op: "lstat", Path: path, Err: syscall.ENOTDIR}
+	default:
+		return nil
+	}
 }
 
 func symlinkedConfig(path string) error {

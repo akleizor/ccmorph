@@ -100,6 +100,26 @@ type ClaudeOAuthCredentials struct {
 	RateLimitTier    string `json:"rateLimitTier"`
 }
 
+// UnmarshalJSON keeps usable credentials when the expiry is absent or malformed.
+func (c *ClaudeOAuthCredentials) UnmarshalJSON(data []byte) error {
+	type credentials ClaudeOAuthCredentials
+	doc := struct {
+		*credentials
+		Expiry json.RawMessage `json:"expiresAt"`
+	}{credentials: (*credentials)(c)}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return err
+	}
+	c.ExpiresAt = 0
+	var expiry json.Number
+	if json.Unmarshal(doc.Expiry, &expiry) == nil {
+		if n, err := expiry.Int64(); err == nil {
+			c.ExpiresAt = n
+		}
+	}
+	return nil
+}
+
 // ReadClaudeOAuth reads the native sign-in. fileFallback allows the profile file
 // when a macOS keychain item cannot be read.
 func ReadClaudeOAuth(dir string, readKeychain func(string, string) ([]byte, error), fileFallback bool) (ClaudeOAuthCredentials, error) {

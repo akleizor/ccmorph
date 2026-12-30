@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/util/bridge"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 type fakeDaemonOpts struct {
@@ -549,34 +551,79 @@ func TestDaemonAcquireLeaseStopsAfterBoundedDrainingRetries(t *testing.T) {
 }
 
 func TestDaemonEnsureRunningPassesLockFDToChild(t *testing.T) {
+	for _, tc := range []struct {
+		name, diagnostic string
+		directory        bool
+	}{
+		{"regular-log", "(see ", false},
+		{"directory-log", "(could not open log ", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := t.TempDir()
+			profiles := filepath.Join(state, "profiles")
+			if err := os.MkdirAll(profiles, 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			logPath := DaemonLogPath(state)
+			if tc.directory {
+				if err := os.MkdirAll(logPath, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			outFile := filepath.Join(t.TempDir(), "lockfd.out")
+			script := filepath.Join(t.TempDir(), "fake-core")
+			body := "#!/bin/sh\nset -e\nprintf out\nprintf err >&2\n" +
+				"fd=\"$" + DaemonLockFDEnv + "\"\n" +
+				"open=no\n" +
+				"if [ -n \"$fd\" ] && [ -e \"/dev/fd/$fd\" ]; then open=yes; fi\n" +
+				"printf '%s:%s' \"$fd\" \"$open\" > '" + outFile + "'\n" +
+				"exit 1\n"
+			if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			_, err := ensureDaemonRunning(context.Background(), script, state, profiles, desiredCoreIdentity(script, ""), AmbientProxyFingerprint())
+			if err == nil || !strings.Contains(err.Error(), "daemon exited before readiness "+tc.diagnostic+logPath) {
+				t.Fatalf("startup error = %v; want child exit with %s%s", err, tc.diagnostic, logPath)
+			}
+			raw, readErr := os.ReadFile(outFile)
+			if readErr != nil {
+				t.Fatalf("fake-core did not write output: %v (ensureDaemonRunning err=%v)", readErr, err)
+			}
+			if got := strings.TrimSpace(string(raw)); got != "3:yes" {
+				t.Fatalf("child observed %q, want 3:yes", got)
+			}
+		})
+	}
+}
+
+func TestStartupLockBoundsDeadlineFreeWait(t *testing.T) {
+	t.Setenv("CCMORPH_ADAPTER_START_TIMEOUT", "0.05")
 	state := t.TempDir()
-	profiles := filepath.Join(state, "profiles")
-	if err := os.MkdirAll(profiles, 0o700); err != nil {
+	_, unlock, err := LockStartup(state)
+	if err != nil {
 		t.Fatal(err)
 	}
-
-	outFile := filepath.Join(t.TempDir(), "lockfd.out")
-	script := filepath.Join(t.TempDir(), "fake-core")
-	body := "#!/bin/sh\n" +
-		"fd=\"$" + DaemonLockFDEnv + "\"\n" +
-		"open=no\n" +
-		"if [ -n \"$fd\" ] && [ -e \"/dev/fd/$fd\" ]; then open=yes; fi\n" +
-		"printf '%s:%s' \"$fd\" \"$open\" > '" + outFile + "'\n" +
-		"exit 1\n"
-	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	_, err := ensureDaemonRunning(context.Background(), script, state, profiles, desiredCoreIdentity(script, ""), AmbientProxyFingerprint())
-	if err == nil {
-		t.Fatal("expected ensureDaemonRunning to fail because fake-core exits 1")
-	}
-	raw, readErr := os.ReadFile(outFile)
-	if readErr != nil {
-		t.Fatalf("fake-core did not write output: %v (ensureDaemonRunning err=%v)", readErr, err)
-	}
-	if got := strings.TrimSpace(string(raw)); got != "3:yes" {
-		t.Fatalf("child observed %q, want 3:yes", got)
+	defer func() { unlock() }()
+	done := make(chan error, 1)
+	go func() {
+		_, release, err := LockStartup(state)
+		if release != nil {
+			release()
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), DaemonLockPath(state)) {
+			t.Fatalf("startup lock error = %v; want timeout naming %s", err, DaemonLockPath(state))
+		}
+	case <-time.After(paths.LockWait):
+		unlock()
+		unlock = func() {}
+		<-done
+		t.Fatal("startup lock ignored CCMORPH_ADAPTER_START_TIMEOUT")
 	}
 }
 

@@ -3,6 +3,7 @@ package ctxwindow
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -95,11 +96,13 @@ func ProfileLockCtx(ctx context.Context, profile string, fn func() error) (bool,
 		return false, err
 	}
 	defer f.Close()
-	if err := paths.FlockContext(ctx, int(f.Fd()), syscall.LOCK_EX); err != nil {
+	wait, cancel := context.WithTimeout(ctx, paths.LockWait)
+	defer cancel()
+	if err := paths.FlockContext(wait, int(f.Fd()), syscall.LOCK_EX); err != nil {
 		if ctx.Err() != nil {
 			return false, nil
 		}
-		return false, err
+		return false, fmt.Errorf("%s: %w", f.Name(), err)
 	}
 	return ran()
 }
@@ -145,8 +148,8 @@ func AcquireProfileLocks(names []string) (heldEnv string, release func(), err er
 		if slices.ContainsFunc(taken, func(prev os.FileInfo) bool { return os.SameFile(fi, prev) }) {
 			continue // same lock inode under a different name
 		}
-		if err := paths.FlockFile(int(f.Fd()), syscall.LOCK_EX); err != nil {
-			return "", nil, err
+		if !paths.FlockWithin(f, syscall.LOCK_EX) {
+			return "", nil, fmt.Errorf("%s: lock busy", f.Name())
 		}
 		taken = append(taken, fi)
 	}

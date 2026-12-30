@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -35,7 +34,7 @@ var authStatusDeadline = 10 * time.Second
 // so it runs before the state dirs are secured.
 func (flow *doctorRunner) doctorVerb(args []string) int {
 	if len(args) > 0 && args[0] == "check" {
-		if !(cliDispatcher{env: flow.env}).secureDirs(false) {
+		if !(cliDispatcher{env: flow.env}).secureDirs(true) {
 			flow.env.err("cannot secure ccmorph directories")
 			return 1
 		}
@@ -72,22 +71,54 @@ func (flow *doctorRunner) doctorVerb(args []string) int {
 }
 
 func (flow *doctorRunner) diagnose(name string, verbose bool) int {
-	if _, err := checkStateDirs(flow.env, false); err != nil {
+	if _, err := checkStateDirs(flow.env, true); err != nil {
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) && pathErr.Path == flow.env.profileDirs {
+			d := doctorDiagnosis{name: name}
+			d.reportHomeBlocker(pathErr)
+			return d.verdict()
+		}
 		printStatus("FAIL", "state directory: "+err.Error())
+		return 1
+	}
+	if !flow.reportDaemonFiles() {
 		return 1
 	}
 	return flow.diagnoseProfile(name, verbose)
 }
 
+// reportDaemonFiles checks the paths serve needs without starting or locking it.
+func (flow *doctorRunner) reportDaemonFiles() bool {
+	ok := true
+	sock := daemonclient.DaemonSocketPath(flow.env.dir)
+	if paths.Lexists(sock) {
+		fi, err := os.Lstat(sock)
+		if err != nil || fi.Mode()&os.ModeSocket == 0 {
+			printStatus("FAIL", "daemon socket: "+sock+" is not a usable Unix socket; remove or relocate the obstruction")
+			ok = false
+		}
+	}
+	lock := daemonclient.DaemonLockPath(flow.env.dir)
+	if paths.Lexists(lock) {
+		f, err := paths.OpenRegularFile(lock, os.O_RDWR, 0)
+		if err != nil {
+			printStatus("FAIL", "daemon startup lock: "+err.Error()+"; restore read/write access or remove the obstruction with serve stopped")
+			ok = false
+		} else {
+			f.Close()
+		}
+	}
+	return ok
+}
+
 func (flow *doctorRunner) diagnoseProfile(name string, verbose bool) int {
 	if name == "" {
-		// readActiveFile, the read the launch's readActive stands on — not
-		// readActive itself: doctor keeps its own reading of the default. An
-		// empty or unreadable one is no profile selected, not a refusal, and
-		// doctor never writes, where readActive re-tightens the file to 0600.
-		if read, ok := flow.env.profiles.readActiveFile(); ok {
-			name = read
+		read, err := flow.env.profiles.readActiveFile()
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			printStatus("FAIL", err.Error())
+			return 1
 		}
+		name, _ = flow.env.profiles.resolveActiveName(read)
 	}
 	if name == "" {
 		return flow.diagnoseNoProfile()
@@ -248,42 +279,26 @@ func (d *doctorDiagnosis) reportProfile(recreate string) {
 	}
 }
 
-// homeBlocker names the path that stops a launch from making the profile
-// home, with what to do about it; both empty when nothing does. The launch's
-// own MkdirAll (store.SetupProfile) walks these two paths, so doctor reads
-// them the same way: a path that is simply missing is ordinary absence — the
-// launch makes it — while anything else that is not a folder (Lstat under a
-// file answers ENOTDIR, which a bare exists-check misreads as absence), or
-// cannot be read, is the blocker the verdict must name.
-func (d *doctorDiagnosis) homeBlocker() (blocker, fix string) {
-	for _, p := range []string{d.env.profileDirs, d.home} {
-		fi, err := os.Lstat(p)
-		switch {
-		case errors.Is(err, fs.ErrNotExist):
-			// Not there yet: the first launch makes it.
-		case err != nil:
-			return err.Error(), "check the permissions on " + p
-		case fi.IsDir():
-		case fi.Mode()&os.ModeSymlink != 0:
-			return p + " is a symlink", "replace the symlink at " + p + " with a directory"
-		default:
-			return p + " is not a directory",
-				"remove " + p + " so the first launch can create the profile home: ccmorph run " + d.name
+func (d *doctorDiagnosis) reportHomeBlocker(pathErr *os.PathError) {
+	path := pathErr.Path
+	blocker, fix := pathErr.Error(), "check the permissions on "+path
+	switch pathErr.Err {
+	case syscall.ELOOP:
+		blocker, fix = path+" is a symlink", "replace the symlink at "+path+" with a directory"
+	case syscall.ENOTDIR:
+		blocker, fix = path+" is not a directory", "remove "+path+" so the first launch can create the profile home"
+		if d.name != "" {
+			fix += ": ccmorph run " + d.name
 		}
 	}
-	return "", ""
+	d.report("FAIL", "profile home: cannot be created — "+blocker, fix)
 }
 
 func (d *doctorDiagnosis) reportHome() {
 	name, home := d.name, d.home
-	blocker, fix := d.homeBlocker()
-	switch {
-	case blocker != "":
-		// GH-291: a launch genuinely cannot make the home — something other
-		// than a folder sits at the home or where the state keeps its
-		// profiles, or a path cannot be read — so this is a real failed
-		// check, and its fix names the blocker and what clears it.
-		d.report("FAIL", "profile home: cannot be created — "+blocker, fix)
+	switch err := checkStateDirectory(home); {
+	case err != nil:
+		d.reportHomeBlocker(err)
 	case paths.IsDir(home):
 		d.report("OK", "profile home: "+home)
 	default:

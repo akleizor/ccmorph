@@ -737,6 +737,25 @@ func TestRemoveLiveTakesAFreeLockAndKeepsAHeldOne(t *testing.T) {
 	}
 }
 
+func TestRemoveLiveRefusesABusyRemovalGuardAudit57(t *testing.T) {
+	_, profiles, _ := provisionFixture(t)
+	lock := paths.LiveLockPath(profiles, "p")
+	mustWrite(t, lock, "")
+	guard := liveRemovalGuardPath(profiles)
+	holder, err := os.OpenFile(guard, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Close()
+	if err := syscall.Flock(int(holder.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	err = RemoveLive(profiles, "p")
+	if err == nil || !strings.Contains(err.Error(), guard+" is busy") || !paths.Lexists(lock) {
+		t.Fatalf("busy removal guard must leave the live lock alone: %v", err)
+	}
+}
+
 // GH-837 (merge gate): a launch opens the live lock and only then flocks it.
 // An rm that unlinks in that window leaves the launch locking an inode the
 // path no longer names, while the next HoldLive makes and locks a second file
@@ -1218,5 +1237,42 @@ func TestSetupKeepsHistoryWhoseStoreLinksAtIt(t *testing.T) {
 	}
 	if !ProfileOK(profiles, "p") {
 		t.Error("a profile sharing its prompt history must pass the fast path")
+	}
+}
+
+func TestSetupRefusesUnusableWriterLockAudit57(t *testing.T) {
+	for _, kind := range []string{"directory", "fifo", "mode-000", "dangling-link", "blocked-parent"} {
+		t.Run(kind, func(t *testing.T) {
+			_, profiles, _ := provisionFixture(t)
+			lock := paths.WriterLockPath(filepath.Dir(profiles), "p")
+			var err error
+			if kind != "blocked-parent" {
+				if err := os.MkdirAll(filepath.Dir(lock), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			switch kind {
+			case "directory":
+				err = os.Mkdir(lock, 0o700)
+			case "fifo":
+				err = syscall.Mkfifo(lock, 0o600)
+			case "mode-000":
+				if os.Geteuid() == 0 {
+					t.Skip("root can write mode-000 files")
+				}
+				err = os.WriteFile(lock, nil, 0)
+			case "dangling-link":
+				err = os.Symlink(filepath.Join(profiles, "missing"), lock)
+			case "blocked-parent":
+				err = os.WriteFile(filepath.Dir(lock), nil, 0o600)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var report string
+			if SetupProfile(profiles, "p", "gateway", func(string) {}, func(msg string) { report += msg }) || !strings.Contains(report, lock) {
+				t.Fatalf("setup must refuse and name %s, got %q", lock, report)
+			}
+		})
 	}
 }

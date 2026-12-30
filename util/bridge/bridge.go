@@ -216,10 +216,7 @@ func serveBridge(profile string, cmd *exec.Cmd, port int, key, tmp, logPath stri
 		cleanup(0)
 		return signalExitCode(s)
 	}
-	logf, err := paths.OpenRegularFile(logPath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
-	if err != nil {
-		logf, _ = os.Open(os.DevNull)
-	}
+	logf, _ := paths.OpenLogOrNull(logPath)
 	// SharedBridge owns this process, not the job whose launch happened to start it.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	env := cmd.Env

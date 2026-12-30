@@ -133,6 +133,7 @@ func (r rmFlow) finishRemoval(name string) int {
 	// refuses the legacy-length name a pre-#373 default can spell, and a refused
 	// read is an active file left naming a profile that no longer exists (#551).
 	active, _ := l.profiles.readActiveFile()
+	active, _ = l.profiles.resolveActiveName(active)
 	clearedDefault := active == name
 	if clearedDefault {
 		if err := os.Remove(filepath.Join(l.dir, "active")); err != nil && !os.IsNotExist(err) {

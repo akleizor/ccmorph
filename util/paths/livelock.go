@@ -27,9 +27,9 @@ func WriterLockPath(configDir, name string) string {
 	return filepath.Join(configDir, ".locks", name+".lock")
 }
 
-// LockWait bounds every lock the launch path takes: a holder stuck on a
-// stalled volume defers the work to the next launch instead of hanging the
-// session, which INTENT promise 8 forbids (#185). Tests shorten it directly.
+// LockWait bounds the wait for per-profile file locks on the launch path
+// (INTENT promise 8, #185). Daemon readiness uses daemonStartTimeout;
+// adapter readiness uses CCMORPH_ADAPTER_START_TIMEOUT.
 const LockWait = 2 * time.Second
 
 // FlockWithin takes how on f, retrying without blocking until LockWait

@@ -53,6 +53,19 @@ func OpenRegularFile(path string, flags int, perm os.FileMode) (*os.File, error)
 	return f, nil
 }
 
+// OpenLogOrNull opens path as a regular append-only log file (mode 0600),
+// falling back to write-only os.DevNull when path cannot be opened so child
+// stdout/stderr always receive a writable descriptor. The returned error is
+// non-nil when the fallback was used.
+func OpenLogOrNull(path string) (*os.File, error) {
+	f, err := OpenRegularFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err == nil {
+		return f, nil
+	}
+	devNull, _ := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	return devNull, err
+}
+
 // OpenDir opens a directory without waiting on a FIFO in its place.
 func OpenDir(path string) (*os.File, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)

@@ -518,10 +518,10 @@ to the generated file are folded back into that layer on the next launch.
 
 - A change to `~/.claude/settings.json` reaches profiles on their next launch
   unless their layer overrides or removes the changed key.
-- A profile directory left behind by a deleted conf keeps its `settings.json`, and
-  doctor then reports it as a broken settings home. One stale throwaway accounted
-  for 25 of 26 failures until it was removed, so profile directories need
-  reconciling against confs — nothing does that automatically.
+- `doctor` recognizes profiles by their `*.conf` files, not by leftover settings
+  directories. It ignores an orphan directory; `doctor <name>` reports
+  `no profile '<name>'` if the conf is gone. Plain `doctor` reports the same
+  error if the selected default still names that profile.
 
 ### Host opt-ins live in `local.sh`, never in shipped source
 

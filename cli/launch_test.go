@@ -2035,18 +2035,14 @@ func TestSetupDirProceedsForVerbsThatStartNoSession(t *testing.T) {
 	}
 }
 
-// cliBlockLiveLockDir puts a regular file where LiveLockPath's .locks directory
-// goes, so the profile's live lock cannot be made (#217's fixture).
-func cliBlockLiveLockDir(t *testing.T, profiles string) string {
+// cliBlockLiveLock blocks the live lock without obstructing the writer lock.
+func cliBlockLiveLock(t *testing.T, profiles string) string {
 	t.Helper()
-	blocker := filepath.Join(filepath.Dir(profiles), ".locks")
-	if filepath.Dir(paths.LiveLockPath(profiles, "p")) != blocker {
-		t.Fatalf("the fixture must block the directory LiveLockPath names: %s", paths.LiveLockPath(profiles, "p"))
-	}
-	if err := os.WriteFile(blocker, []byte("not a directory\n"), 0o600); err != nil {
+	lock := paths.LiveLockPath(profiles, "p")
+	if err := os.MkdirAll(lock, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	return blocker
+	return lock
 }
 
 // setupDirStderr runs setupDir with stderr captured.
@@ -2090,7 +2086,7 @@ func TestSetupDirLeavesTheAuthFilesToALaunchWhenTheLiveLockCannotBeMade(t *testi
 			if err := os.WriteFile(claudeJSON, []byte(claudeSeed), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			blocker := cliBlockLiveLockDir(t, profiles)
+			blocker := cliBlockLiveLock(t, profiles)
 			t.Cleanup(func() { store.ReleaseLive(profiles, "p") })
 
 			ok, note := setupDirStderr(t, &launcher{profileDirs: profiles}, "p", "proxy", tc.policy)
@@ -2155,7 +2151,7 @@ func TestSetupDirStillRefusesAnInvalidAuthFileWhenTheLiveLockCannotBeMade(t *tes
 			if err := os.Symlink(target, filepath.Join(dir, ".claude.json")); err != nil {
 				t.Fatal(err)
 			}
-			cliBlockLiveLockDir(t, profiles)
+			cliBlockLiveLock(t, profiles)
 			t.Cleanup(func() { store.ReleaseLive(profiles, "p") })
 
 			ok, note := setupDirStderr(t, &launcher{profileDirs: profiles}, "p", "proxy", tc.policy)
@@ -2970,8 +2966,8 @@ func TestReadActiveRescuesOnlyAValidSpelling(t *testing.T) {
 	}
 	t.Setenv("HOME", t.TempDir())
 	l := &launcher{dir: state, profileDirs: filepath.Join(t.TempDir(), "profiles")}
-	if name, ok := l.readActiveFile(); name != "\u212A" || !ok {
-		t.Fatalf("readActiveFile = %q, %v; the invalid spelling must come back as written", name, ok)
+	if name, err := l.readActiveFile(); name != "\u212A" || err != nil {
+		t.Fatalf("readActiveFile = %q, %v; the invalid spelling must come back as written", name, err)
 	}
 	var rc int
 	var out string

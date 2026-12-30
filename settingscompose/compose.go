@@ -158,7 +158,9 @@ func locked(profileDir string, fn func()) {
 	f, err := paths.OpenRegularFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	require(err)
 	defer f.Close()
-	require(paths.FlockFile(int(f.Fd()), syscall.LOCK_EX))
+	if !paths.FlockWithin(f, syscall.LOCK_EX) {
+		require(fmt.Errorf("%s: lock busy", path))
+	}
 	fn()
 }
 
