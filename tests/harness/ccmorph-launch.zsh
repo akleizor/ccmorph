@@ -120,6 +120,11 @@ _ccm_ensure_test_core() {
     if [[ "${_CCM_TEST_CORE_BUILT_ROOT:-}" == "$root" && -x "$root/libexec/ccmorph-test-core" ]]; then
       return 0
     fi
+    if [[ -x "$root/libexec/ccmorph-test-core" ]] &&
+       [[ -z "$(command find "$root" \( -name .git -o -name dist -o -name libexec \) -prune -o \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' -o -name 'Makefile' -o -path '*/util/bridge/antigravity_catalog.json' \) -newer "$root/libexec/ccmorph-test-core" -print -quit 2>/dev/null)" ]]; then
+      export _CCM_TEST_CORE_BUILT_ROOT="$root"
+      return 0
+    fi
     command make -C "$root" test-harness >/dev/null || return
     export _CCM_TEST_CORE_BUILT_ROOT="$root"
   else

@@ -23,15 +23,25 @@ import threading
 import time
 
 
-def drain(m, chunks):
-    while True:
-        try:
-            data = os.read(m, 4096)
-        except OSError:
-            return
-        if not data:
-            return
-        chunks.append(data)
+def drain(m, chunks, cond=None):
+    try:
+        while True:
+            try:
+                data = os.read(m, 4096)
+            except OSError:
+                return
+            if not data:
+                return
+            if cond is not None:
+                with cond:
+                    chunks.append(data)
+                    cond.notify_all()
+            else:
+                chunks.append(data)
+    finally:
+        if cond is not None:
+            with cond:
+                cond.notify_all()
 
 
 def machine_busy():
@@ -92,6 +102,9 @@ def parse_script(argv):
         elif flag == "--wait-for" and i + 1 < len(argv):
             actions.append(("wait", argv[i + 1]))
             i += 2
+        elif flag == "--wait-file" and i + 2 < len(argv):
+            actions.append(("wait_file", (argv[i + 1], argv[i + 2])))
+            i += 3
         elif flag == "--write" and i + 1 < len(argv):
             actions.append(("write", argv[i + 1]))
             i += 2
@@ -108,17 +121,51 @@ def parse_script(argv):
     return Script(actions), argv[i:]
 
 
-def wait_for_output(p, chunks, marker, budget=45.0, tick=0.1):
+def wait_for_output(p, chunks, marker, cond=None, budget=45.0, tick=0.1):
     # A marker wait is a wait like any other: the budget is idle-machine
     # seconds, and a child that exits before its marker answers at once.
     needle = marker.encode()
     spent = 0.0
     while spent < budget:
-        if needle in b"".join(chunks):
-            return True
+        t0 = time.monotonic()
+        if cond is not None:
+            with cond:
+                if needle in b"".join(chunks):
+                    return True
+                if p.poll() is not None:
+                    return needle in b"".join(chunks)
+                cond.wait(timeout=tick)
+            dt = time.monotonic() - t0
+            spent += (dt if dt > 0.0 else tick) / machine_busy()
+        else:
+            if needle in b"".join(chunks):
+                return True
+            try:
+                p.wait(timeout=tick)
+                return needle in b"".join(chunks)
+            except subprocess.TimeoutExpired:
+                spent += tick / machine_busy()
+    return False
+
+
+def wait_for_file(p, path, marker, budget=45.0, tick=0.05):
+    # Wait until a redirected file holds `marker`, returning early if the child exits.
+    needle = marker.encode()
+    spent = 0.0
+    while spent < budget:
+        try:
+            with open(path, "rb") as f:
+                if needle in f.read():
+                    return True
+        except OSError:
+            pass
         try:
             p.wait(timeout=tick)
-            return needle in b"".join(chunks)
+            try:
+                with open(path, "rb") as f:
+                    return needle in f.read()
+            except OSError:
+                return False
         except subprocess.TimeoutExpired:
             spent += tick / machine_busy()
     return False
@@ -148,12 +195,17 @@ def run_scripted(script, command):
         in_s = -1
         os.close(out_s)
         out_s = -1
-        reader = threading.Thread(target=drain, args=(out_m, chunks), daemon=True)
+        cond = threading.Condition()
+        reader = threading.Thread(target=drain, args=(out_m, chunks, cond), daemon=True)
         reader.start()
         rc = 0
         for kind, value in script.actions:
             if kind == "wait":
-                if not wait_for_output(p, chunks, value):
+                if not wait_for_output(p, chunks, value, cond=cond):
+                    rc = 124
+                    break
+            elif kind == "wait_file":
+                if not wait_for_file(p, value[0], value[1]):
                     rc = 124
                     break
             elif kind == "write":

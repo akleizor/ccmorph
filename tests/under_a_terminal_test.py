@@ -119,3 +119,51 @@ def test_a_command_without_flags_keeps_the_plain_runner():
     # runner flag, and the plain single-pty path answers as it always did.
     argv = ["env", "PATH=/bin", "zsh", "-c", "true"]
     assert under_a_terminal.parse_script(argv) == (None, argv)
+
+
+def test_wait_for_output_wakes_immediately_when_drain_reads_marker():
+    import threading
+    import time
+
+    class RunningProc:
+        def poll(self):
+            return None
+
+    r_fd, w_fd = os.pipe()
+    chunks = []
+    cond = threading.Condition()
+    reader = threading.Thread(target=under_a_terminal.drain, args=(r_fd, chunks, cond), daemon=True)
+    reader.start()
+
+    def write_later():
+        time.sleep(0.02)
+        os.write(w_fd, b"Prompt> ")
+        os.close(w_fd)
+
+    writer = threading.Thread(target=write_later, daemon=True)
+    writer.start()
+    t0 = time.monotonic()
+    found = under_a_terminal.wait_for_output(
+        RunningProc(), chunks, "Prompt> ", cond=cond, budget=20.0, tick=10.0
+    )
+    elapsed = time.monotonic() - t0
+    reader.join(timeout=2)
+    os.close(r_fd)
+    assert found is True
+    assert elapsed < 5.0
+
+
+def test_wait_file_parses_and_waits_for_redirected_prompt(tmp_path):
+    target = tmp_path / "err.log"
+    script, cmd = under_a_terminal.parse_script(
+        ["--wait-file", str(target), "Select [", "--signal", "TERM", "sh", "-c", "true"]
+    )
+    assert script.actions == [("wait_file", (str(target), "Select [")), ("signal", "TERM")]
+    assert cmd == ["sh", "-c", "true"]
+
+    rc = under_a_terminal.main([
+        "--wait-file", str(target), "Select [",
+        "--signal", "TERM",
+        "sh", "-c", 'trap "exit 0" TERM; printf "Select [1-1]: " > "$1"; sleep 30', "_", str(target),
+    ])
+    assert rc == 0
