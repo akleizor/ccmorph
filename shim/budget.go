@@ -32,6 +32,7 @@ type TicketAllowance struct {
 	remaining int64
 	max       int64
 	hold      int64
+	highWater int64
 }
 
 // NewTicketAllowance is the guard for one launch, seeded from the caller's
@@ -97,7 +98,9 @@ func guardPathRefusedBody(method, path string) []byte {
 }
 
 // NewLaunchAllowance keeps the static maximum and the metered hold mutually
-// exclusive. The latter is an admission limit, not a provider-side price cap.
+// exclusive. The latter is an admission limit, not a provider-side price cap;
+// after a priced response settles, its observed cost also raises the reserve a
+// later request must cover.
 func NewLaunchAllowance(b *budget.TicketBudget) *TicketAllowance {
 	if !b.Metered() {
 		return NewTicketAllowance(b.Remaining, b.MaxAttempt)
@@ -111,18 +114,32 @@ type Lease struct {
 	once sync.Once
 }
 
+// admissible reports whether a metered request can cover its whole reserve,
+// letting the relay refuse before resolving a route; Acquire repeats the check
+// atomically when it takes the hold.
+func (a *TicketAllowance) admissible() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.hold == 0 {
+		return a.remaining >= a.max
+	}
+	return a.remaining >= max(a.hold, a.highWater)
+}
+
 // Acquire returns a lease only for a refundable hold. A static reservation
-// is final, even if the attempt never returns a response.
+// is final, even if the attempt never returns a response. A metered admission
+// must cover its whole reserve (or the highest settled cost, if larger), never
+// a partial hold that lets a request bill past the remaining cap.
 func (a *TicketAllowance) Acquire() (*Lease, bool) {
 	if a.hold == 0 {
 		return nil, a.reserve()
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.remaining <= 0 {
+	hold := max(a.hold, a.highWater)
+	if a.remaining < hold {
 		return nil, false
 	}
-	hold := min(a.remaining, a.hold)
 	a.remaining -= hold
 	return &Lease{pool: a, hold: hold}, true
 }
@@ -135,6 +152,7 @@ func (l *Lease) settle(cost int64, known bool) {
 		a := l.pool
 		a.mu.Lock()
 		defer a.mu.Unlock()
+		a.highWater = max(a.highWater, cost)
 		// Outstanding holds plus the free balance never exceed the initial balance.
 		a.remaining = max(0, a.remaining+l.hold-cost)
 	})

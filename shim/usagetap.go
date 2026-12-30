@@ -54,6 +54,9 @@ type usageTapReader struct {
 	sse, gz, refused, invalid, done bool
 	left                            int64
 	buf                             []byte
+	eventName                       []byte
+	dataBuf                         []byte
+	hasData                         bool
 	once                            sync.Once
 	seen                            wireObserved
 }
@@ -115,9 +118,63 @@ func (u *usageTapReader) Read(p []byte) (int, error) {
 }
 
 func (u *usageTapReader) Close() error {
+	if u.sse && !u.done && !u.invalid {
+		u.flushEvent()
+	}
 	// Partial counters still count against a monthly cap, never as a refund.
 	u.report(false)
 	return u.ReadCloser.Close()
+}
+
+// sseEventField returns the event type carried by an SSE "event:" line.
+func sseEventField(line []byte) ([]byte, bool) {
+	line = bytes.TrimRight(line, "\r\n")
+	if !bytes.HasPrefix(line, []byte("event:")) {
+		return nil, bytes.Equal(line, []byte("event"))
+	}
+	return bytes.TrimSpace(line[len("event:"):]), true
+}
+
+func failClosedSSEEvent(name []byte) bool {
+	return bytes.Equal(name, []byte("error")) || bytes.Equal(name, []byte("response.failed")) || bytes.Equal(name, []byte("response.incomplete"))
+}
+
+func (u *usageTapReader) scanLine(line []byte) {
+	if len(bytes.TrimRight(line, "\r\n")) == 0 {
+		u.flushEvent()
+		return
+	}
+	if name, ok := sseEventField(line); ok {
+		u.eventName = append(u.eventName[:0], name...)
+		return
+	}
+	_, payload, _, ok := dataPayload(line)
+	if !ok {
+		return
+	}
+	if !u.hasData {
+		u.dataBuf = append(u.dataBuf[:0], payload...)
+		u.hasData = true
+		return
+	}
+	if len(u.dataBuf)+1+len(payload) > maxJSONCapture {
+		u.invalid = true
+		return
+	}
+	u.dataBuf = append(u.dataBuf, '\n')
+	u.dataBuf = append(u.dataBuf, payload...)
+}
+
+func (u *usageTapReader) flushEvent() {
+	name, data, hasData := u.eventName, u.dataBuf, u.hasData
+	u.eventName, u.dataBuf, u.hasData = u.eventName[:0], u.dataBuf[:0], false
+	if failClosedSSEEvent(name) {
+		u.invalid = true
+		return
+	}
+	if hasData {
+		u.event(bytes.TrimSpace(data))
+	}
 }
 
 func (u *usageTapReader) scan(chunk []byte) {
@@ -135,15 +192,15 @@ func (u *usageTapReader) scan(chunk []byte) {
 			line = append(u.buf, line...)
 			u.buf = nil
 		}
-		_, payload, _, ok := dataPayload(line)
-		if ok {
-			u.event(bytes.TrimSpace(payload))
-		}
+		u.scanLine(line)
 		chunk = rest
 	}
 }
 
 func (u *usageTapReader) event(data []byte) {
+	if len(data) == 0 {
+		return // empty-data SSE keepalive, not a malformed event
+	}
 	if bytes.Equal(data, []byte("[DONE]")) {
 		u.report(true)
 		return
@@ -199,9 +256,13 @@ func (u *usageTapReader) finish() {
 		return
 	}
 	if u.sse {
-		// A final data line need not end in a newline, but must be terminal.
-		if _, payload, _, ok := dataPayload(u.buf); ok {
-			u.event(bytes.TrimSpace(payload))
+		// A final line need not end in a newline, but must be terminal.
+		if len(u.buf) > 0 {
+			u.scanLine(u.buf)
+			u.buf = nil
+		}
+		if !u.invalid {
+			u.flushEvent()
 		}
 		return
 	}
