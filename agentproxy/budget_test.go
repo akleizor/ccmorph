@@ -350,7 +350,11 @@ data: {"type":"message_stop"}
 	gate := NewBudgetGate(t.TempDir())
 	gate.ReadLimit = func(string, string) (float64, bool, error) { return 1, true, nil }
 	gate.ReadSpend = func(string) (float64, error) { return 0, nil }
-	p, err := Start(ca, Options{Dir: t.TempDir(), Origin: origin, Profile: "p", Budget: gate, Ticket: shim.NewLaunchAllowance(&budget.TicketBudget{Remaining: 10, Reserve: 10})})
+	// Full-hold admission (#2292): each 5-micro response is admitted only on
+	// the whole 10-micro hold. The 15-micro balance covers two whole holds —
+	// settling to 10 then 5 micro left — and the third attempt is denied
+	// rather than admitted on a 5-micro partial hold.
+	p, err := Start(ca, Options{Dir: t.TempDir(), Origin: origin, Profile: "p", Budget: gate, Ticket: shim.NewLaunchAllowance(&budget.TicketBudget{Remaining: 15, Reserve: 10})})
 	if err != nil {
 		t.Fatal(err)
 	}
