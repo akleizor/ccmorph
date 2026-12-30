@@ -34,7 +34,7 @@ func TapUsageReceipt(r *http.Response, lease *Lease, pending func(string, int64,
 	if !success && (!refused || lease == nil) {
 		return
 	}
-	r.Body = &usageTapReader{ReadCloser: r.Body, lease: lease, pending: pending, receipt: receipt, sse: sse, refused: refused, gz: strings.EqualFold(r.Header.Get("Content-Encoding"), "gzip"), left: r.ContentLength}
+	r.Body = &usageTapReader{ReadCloser: r.Body, lease: lease, pending: pending, receipt: receipt, sse: sse, refused: refused, gz: strings.EqualFold(r.Header.Get("Content-Encoding"), "gzip"), fixedLen: r.ContentLength > 0, left: r.ContentLength}
 }
 
 const maxJSONCapture = 4 << 20
@@ -52,8 +52,14 @@ type usageTapReader struct {
 	pending                         func(string, int64, int64, int64, int64)
 	receipt                         *TapReceipt
 	sse, gz, refused, invalid, done bool
+	cr                              bool // last read ended on a bare CR: drop a leading LF
+	fixedLen                        bool // response promised a positive Content-Length
+	unpacked                        bool // gzip body decoded once a complete read arrived
 	left                            int64
 	buf                             []byte
+	eventName                       []byte
+	dataBuf                         []byte
+	hasData                         bool
 	once                            sync.Once
 	seen                            wireObserved
 }
@@ -108,42 +114,133 @@ func (u *usageTapReader) Read(p []byte) (int, error) {
 	} else {
 		u.invalid = true
 	}
-	if err == io.EOF || u.left == 0 {
+	// The promised byte count completing is not the stream's end: a consumer
+	// that stops reading after the last Content-Length byte and Closes has
+	// still abandoned an unterminated SSE frame, and Close's report(false)
+	// must preserve the hold for the retry that pays. A completed body still
+	// has to be decoded (gzip) and its complete events and JSON handled now,
+	// because the caller may Close without ever reading io.EOF.
+	if err == io.EOF {
 		u.finish()
+	} else if u.fixedLen && u.left == 0 {
+		u.completeBody()
 	}
 	return n, err
 }
 
 func (u *usageTapReader) Close() error {
 	// Partial counters still count against a monthly cap, never as a refund.
+	// Never flush a pending event here: a stream closed before its blank-line
+	// boundary is unfinished, and report(false) preserves the hold for the
+	// retry that pays.
 	u.report(false)
 	return u.ReadCloser.Close()
 }
 
+// sseEventField returns the event type carried by an SSE "event:" line.
+func sseEventField(line []byte) ([]byte, bool) {
+	line = bytes.TrimRight(line, "\r\n")
+	if !bytes.HasPrefix(line, []byte("event:")) {
+		return nil, bytes.Equal(line, []byte("event"))
+	}
+	return bytes.TrimSpace(line[len("event:"):]), true
+}
+
+func failClosedSSEEvent(name []byte) bool {
+	return bytes.Equal(name, []byte("error")) || bytes.Equal(name, []byte("response.failed")) || bytes.Equal(name, []byte("response.incomplete"))
+}
+
+func (u *usageTapReader) scanLine(line []byte) {
+	if len(bytes.TrimRight(line, "\r\n")) == 0 {
+		u.flushEvent()
+		return
+	}
+	if name, ok := sseEventField(line); ok {
+		u.eventName = append(u.eventName[:0], name...)
+		return
+	}
+	_, payload, _, ok := dataPayload(line)
+	if !ok {
+		return
+	}
+	if !u.hasData {
+		u.dataBuf = append(u.dataBuf[:0], payload...)
+		u.hasData = true
+		return
+	}
+	if len(u.dataBuf)+1+len(payload) > maxJSONCapture {
+		u.invalid = true
+		return
+	}
+	u.dataBuf = append(u.dataBuf, '\n')
+	u.dataBuf = append(u.dataBuf, payload...)
+}
+
+func (u *usageTapReader) flushEvent() {
+	name, data, hasData := u.eventName, u.dataBuf, u.hasData
+	u.eventName, u.dataBuf, u.hasData = u.eventName[:0], u.dataBuf[:0], false
+	if failClosedSSEEvent(name) {
+		u.invalid = true
+		return
+	}
+	if hasData {
+		u.event(bytes.TrimSpace(data))
+	}
+}
+
+// scan frames SSE lines the way the relay's parser does: a line ends at
+// CRLF, LF or a bare CR. A CR ending a read is a line end at once; a leading
+// LF on the next read is the second half of that CRLF and is dropped, never
+// read as a blank line ending the event early.
 func (u *usageTapReader) scan(chunk []byte) {
 	for len(chunk) > 0 && !u.done && !u.invalid {
-		line, rest, whole := bytes.Cut(chunk, []byte{'\n'})
-		if len(u.buf)+len(line) > maxJSONCapture {
-			u.invalid = true
+		if u.cr {
+			u.cr = false
+			if chunk[0] == '\n' {
+				chunk = chunk[1:]
+				continue
+			}
+		}
+		i := bytes.IndexAny(chunk, "\r\n")
+		if i < 0 {
+			if len(u.buf)+len(chunk) > maxJSONCapture {
+				u.invalid = true
+				return
+			}
+			u.buf = append(u.buf, chunk...)
 			return
 		}
-		if !whole {
-			u.buf = append(u.buf, line...)
+		line := chunk[:i]
+		if len(u.buf)+len(line) > maxJSONCapture {
+			u.invalid = true
 			return
 		}
 		if len(u.buf) > 0 {
 			line = append(u.buf, line...)
 			u.buf = nil
 		}
-		_, payload, _, ok := dataPayload(line)
-		if ok {
-			u.event(bytes.TrimSpace(payload))
+		if chunk[i] == '\r' {
+			if i == len(chunk)-1 {
+				u.scanLine(line)
+				u.cr = true
+				return
+			}
+			if chunk[i+1] == '\n' {
+				chunk = chunk[i+2:]
+			} else {
+				chunk = chunk[i+1:]
+			}
+		} else {
+			chunk = chunk[i+1:]
 		}
-		chunk = rest
+		u.scanLine(line)
 	}
 }
 
 func (u *usageTapReader) event(data []byte) {
+	if len(data) == 0 {
+		return // empty-data SSE keepalive, not a malformed event
+	}
 	if bytes.Equal(data, []byte("[DONE]")) {
 		u.report(true)
 		return
@@ -199,12 +296,39 @@ func (u *usageTapReader) finish() {
 		return
 	}
 	if u.sse {
-		// A final data line need not end in a newline, but must be terminal.
-		if _, payload, _, ok := dataPayload(u.buf); ok {
-			u.event(bytes.TrimSpace(payload))
+		// A final line need not end in a newline, but must be terminal.
+		if len(u.buf) > 0 {
+			u.scanLine(u.buf)
+			u.buf = nil
+		}
+		if !u.invalid {
+			u.flushEvent()
 		}
 		return
 	}
+	u.finishJSON()
+}
+
+// completeBody runs when a promised Content-Length is exhausted, which may
+// happen without Read ever returning io.EOF. At that point the whole body has
+// arrived: decode it and process complete events and JSON, but never flush a
+// pending SSE event or line that has no blank-line terminator — that frame is
+// unfinished until EOF or a terminator arrives, and Close must preserve the
+// hold.
+func (u *usageTapReader) completeBody() {
+	if u.invalid || u.done {
+		return
+	}
+	if u.gz && !u.unpackGzip() {
+		return
+	}
+	if u.sse {
+		return
+	}
+	u.finishJSON()
+}
+
+func (u *usageTapReader) finishJSON() {
 	var m wireMessage
 	if len(u.buf) > 0 && json.Unmarshal(u.buf, &m) != nil {
 		return
@@ -221,6 +345,9 @@ func (u *usageTapReader) finish() {
 }
 
 func (u *usageTapReader) unpackGzip() bool {
+	if u.unpacked {
+		return true
+	}
 	gr, err := gzip.NewReader(bytes.NewReader(u.buf))
 	if err != nil {
 		return false
@@ -230,6 +357,7 @@ func (u *usageTapReader) unpackGzip() bool {
 	if err != nil || len(raw) > maxJSONCapture {
 		return false
 	}
+	u.unpacked = true
 	u.buf = nil
 	if u.sse {
 		u.scan(raw)
