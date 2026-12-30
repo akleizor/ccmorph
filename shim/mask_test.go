@@ -3,9 +3,12 @@ package shim
 import (
 	"bufio"
 	"bytes"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"io"
+	"math/big"
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
@@ -595,15 +598,15 @@ func TestMaskPassKeepsReplacerOrder(t *testing.T) {
 			b[i] = alpha[r.Intn(len(alpha))]
 		}
 		s := string(b)
-		if before.replace(s) != ref.Replace(s) || after.replace(s) != ref.Replace(s) {
-			t.Fatalf("%q: replacer %q, no card %q, card %q", s, ref.Replace(s), before.replace(s), after.replace(s))
+		if before.replace(s, false) != ref.Replace(s) || after.replace(s, false) != ref.Replace(s) {
+			t.Fatalf("%q: replacer %q, no card %q, card %q", s, ref.Replace(s), before.replace(s, false), after.replace(s, false))
 		}
 	}
 	// The scan steps bytes where the Replacer steps runes: a value never starts
 	// inside a multi-byte rune, so both must leave UTF-8 text alike.
 	for _, s := range []string{"密码 abcdef", "x😀abcdefghij😀", "abcdef密xyzxyz", "前缀 cdefgh 后缀"} {
-		if before.replace(s) != ref.Replace(s) || after.replace(s) != ref.Replace(s) {
-			t.Errorf("utf-8 %q: replacer %q, no card %q, card %q", s, ref.Replace(s), before.replace(s), after.replace(s))
+		if before.replace(s, false) != ref.Replace(s) || after.replace(s, false) != ref.Replace(s) {
+			t.Errorf("utf-8 %q: replacer %q, no card %q, card %q", s, ref.Replace(s), before.replace(s, false), after.replace(s, false))
 		}
 	}
 	sec := "zq" + card + "xy"
@@ -611,5 +614,166 @@ func TestMaskPassKeepsReplacerOrder(t *testing.T) {
 	in := "k " + sec + " and " + card + " end"
 	if got, want := maskOne(t, m, in), "k "+m.known[sec]+" and "+m.known[card]+" end"; got != want {
 		t.Errorf("longer secret split by its card: %q -> %q, want %q", in, got, want)
+	}
+}
+
+func TestExpandedMaskRules(t *testing.T) {
+	const mixed = "4Qm9Wf2b8Yv5Sg7tK3r6Zp1u"
+	const hex16 = "8fa04d1e9c722b61"
+	var (
+		hex32    = strings.Repeat(hex16, 2)
+		hex64    = strings.Repeat(hex16, 4)
+		key      = ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, 32))
+		wif      = testBase58Check(append(append([]byte{0x80}, key[:32]...), 1))
+		xprv     = testBase58Check(append(append([]byte{0x04, 0x88, 0xad, 0xe4}, make([]byte, 42)...), key[:32]...))
+		stellar  = "SAAACAQDAQCQMBYIBEFAWDANBYHR" + "AEISCMKBKFQXDAMRUGY4DUPB6NKI"
+		phone    = "138001" + "38000"
+		cnID     = "110105" + "19491231" + "002X"
+		iban     = "DE89 3704 0044 0532 0130 00"
+		uuid     = "b48f20af-4a30-4796-bba0-a" + phone
+		telegram = "123456789:AA" + mixed + "pK1w7Hx4F"
+	)
+	keyArray, err := json.Marshal(toInts(key))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, pre, value, post, kind string }{
+		{"vendor-opaque", "key: ", "nvapi-" + mixed + mixed, ".", "API_KEY"},
+		{"vendor-exact", "", "fc-" + hex32, "", "API_KEY"},
+		{"vendor-opaque-dotted", "", "SG." + mixed[:22] + "." + (mixed + mixed)[:43], "", "API_KEY"},
+		{"vendor-wide", "", "whsec_" + mixed + "a/R+9=" + mixed, "", "API_KEY"},
+		{"vendor-nested-prefix", "", "sk-or-v1-" + hex64, "", "API_KEY"},
+		{"telegram", "", telegram, "", "TOKEN"},
+		{"telegram-url", "https://api.telegram.org/bot", telegram, "/sendMessage", "TOKEN"},
+		{"zhipu", "", hex32 + "." + mixed[:16], "", "API_KEY"},
+		{"slack", "https://hooks.slack.com/services/T123/B456/", mixed, "", "TOKEN"},
+		{"bare-slack-host", "hooks.slack.com/services/T123/B456/", mixed, "", "TOKEN"},
+		{"discord", "https://discord.com/api/webhooks/123456789012345678/", mixed + mixed + "4QR", "", "TOKEN"},
+		{"feishu", "https://open.feishu.cn/open-apis/bot/v2/hook/", uuid, "", "TOKEN"},
+		{"lark", "https://open.larksuite.com/open-apis/bot/v2/hook/", uuid, "", "TOKEN"},
+		{"dingtalk", "https://oapi.dingtalk.com/robot/send?access_token=", hex64, "&test=1", "TOKEN"},
+		{"wecom", "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?type=test&key=", uuid, "", "TOKEN"},
+		{"wif", "", wif, "", "SECRET"},
+		{"bip32", "", xprv, "", "SECRET"},
+		{"solana-base58", "", testBase58(key), "", "SECRET"},
+		{"solana-json", "keypair: ", string(keyArray), "", "SECRET"},
+		{"sui", "", "suiprivkey1" + strings.Repeat("qr", 29), "", "SECRET"},
+		{"nostr", "", "nsec1" + strings.Repeat("qp", 29), "", "SECRET"},
+		{"age", "", "AGE-" + "SECRET-KEY-1" + strings.Repeat("QR", 29), "", "SECRET"},
+		{"aptos", "", "ed25519-priv-0x" + hex64, "", "SECRET"},
+		{"zcash", "", "se" + "cret-extended-key-main1" + strings.Repeat("qr", 80), "", "SECRET"},
+		{"stellar", "", stellar, "", "SECRET"},
+		{"evm-flag", "--private-key ", "0x" + hex64, "", "SECRET"},
+		{"evm-signer", `{"signer":"`, hex64, `"}`, "SECRET"},
+		{"evm-cjk", "我的私鑰是", hex64, "", "SECRET"},
+		{"evm-constructor", `new Wallet("`, "0x" + hex64, `")`, "SECRET"},
+		{"cn-id", "", cnID, "", "ID"},
+		{"iban-grouped", "account ", iban, " paid today", "IBAN"},
+		{"iban-electronic", "", "gb82west" + "12345698765432", "", "IBAN"},
+		{"phone-prose", "Call ", phone, " tomorrow", "PHONE"},
+		{"phone-json", `{"customerMobile":"`, phone, `"}`, "PHONE"},
+		{"phone-cjk", "手機：", phone, "", "PHONE"},
+		{"phone-no", "phone no. ", phone, "", "PHONE"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := testMasker(t, "")
+			want := tc.pre + tc.value + tc.post
+			got := maskOne(t, m, want)
+			ph := placeholderRE.FindStringSubmatch(got)
+			if len(ph) != 3 || ph[1] != tc.kind || got != tc.pre+ph[0]+tc.post {
+				t.Fatalf("want one %s placeholder with surrounding text unchanged; got %q", tc.kind, got)
+			}
+			delta := func(text string) string {
+				return deltaEvent(0, `{"type":"text_delta","text":`+string(Quote(text))+`}`)
+			}
+			half := len(tc.pre) + len(ph[0])/2
+			restored := unmask(t, m, delta(got[:half])+delta(got[half:]))
+			_, _, _, _, text, ok := deltaOf(bytes.Split([]byte(restored), []byte("\n")))
+			if !ok || text != want || strings.Count(restored, "event: content_block_delta") != 1 {
+				t.Fatalf("split SSE restored %q, want one delta carrying %q", restored, want)
+			}
+			if again := maskOne(t, testMasker(t, ""), want); again != got {
+				t.Fatalf("placeholder changed across fresh sessions: %q, %q", got, again)
+			}
+		})
+	}
+	for _, tc := range []struct{ name, plain string }{
+		{"model", "pplx-embed-v1"}, {"field", "sk_task_id"},
+		{"long-slug", "tvly-embed-model-production-version-178"},
+		{"zhipu-filename", hex32 + ".bundle0123456789"}, {"telegram-overlong", telegram + "X"},
+		{"lookalike-host", "https://not.example/robot/send?access_token_id=" + hex64},
+		{"embedded-hook-host", "https://not.example/hooks.slack.com/services/T123/B456/" + mixed},
+		{"wif-checksum", changeLast(wif)}, {"bip32-checksum", changeLast(xprv)},
+		{"solana-signature", testBase58(ed25519.Sign(key, []byte("fixture")))},
+		{"solana-array-overflow", "[999," + strings.Repeat("2,", 62) + "0]"},
+		{"solana-array-not-a-key", "[" + strings.Repeat("2,", 63) + "0]"},
+		{"stellar-checksum", changeLast(stellar)},
+		{"bare-hex", hex64}, {"tx-hash", "deployer tx hash: 0x" + hex64},
+		{"wallet-metadata", "private_key_hash=" + hex64}, {"cursor", "nextPageToken=" + hex64},
+		{"wallet-prefix-reference", "privateKeyToPublic(" + hex64 + ")"},
+		{"cn-id-checksum", cnID[:17] + "0"}, {"cn-id-date", "110105194902300025"},
+		{"iban-checksum", iban[:len(iban)-1] + "1"}, {"iban-length", iban + "1"},
+		{"iban-country", "XX58" + strings.ReplaceAll(iban[4:], " ", "")},
+		{"uuid", uuid}, {"phone-hash", hex32 + phone},
+		{"phone-order", "order " + phone + " shipped"}, {"phone-session", "session-" + phone},
+		{"phone-cjk-order", "订单号是" + phone}, {"phone-unit", phone + " ms"}, {"phone-cjk-unit", phone + " 条"},
+		{"phone-json-id", `{"order_id":"` + phone + `"}`}, {"phone-kv", "user_id=" + phone},
+		{"phone-id-field", `{"phoneId":"` + phone + `"}`},
+		{"phone-json-newline", "{\"order_id\":\n\"" + phone + "\"}"},
+		{"phone-path", "/orders/" + phone}, {"phone-currency", "$" + phone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := maskOne(t, testMasker(t, ""), tc.plain); got != tc.plain {
+				t.Fatalf("rewrote ordinary data: %q -> %q", tc.plain, got)
+			}
+		})
+	}
+}
+
+func toInts(key []byte) []int {
+	out := make([]int, len(key))
+	for i, b := range key {
+		out[i] = int(b)
+	}
+	return out
+}
+
+func changeLast(v string) string {
+	if v[len(v)-1] == 'A' {
+		return v[:len(v)-1] + "B"
+	}
+	return v[:len(v)-1] + "A"
+}
+
+func testBase58Check(payload []byte) string {
+	h := sha256.Sum256(payload)
+	h = sha256.Sum256(h[:])
+	return testBase58(append(payload, h[:4]...))
+}
+
+func testBase58(raw []byte) string {
+	const alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+	n, radix, rem := new(big.Int).SetBytes(raw), big.NewInt(58), new(big.Int)
+	var out []byte
+	for n.Sign() != 0 {
+		n.QuoRem(n, radix, rem)
+		out = append(out, alphabet[rem.Int64()])
+	}
+	for i := 0; i < len(raw) && raw[i] == 0; i++ {
+		out = append(out, '1')
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return string(out)
+}
+
+func TestMaskPhoneInStructuredToolInput(t *testing.T) {
+	phone := "138001" + "38000"
+	in := `{"messages":[{"content":[{"type":"tool_use","input":{"order_id":"` + phone + `","mobile":"` + phone + `"}}]}]}`
+	out, counts, ok := testMasker(t, "").maskRequest(parseDoc([]byte(in)))
+	ph := placeholderRE.FindString(string(out))
+	if !ok || ph == "" || counts["PHONE"] != 1 || string(out) != strings.Replace(in, `"mobile":"`+phone, `"mobile":"`+ph, 1) {
+		t.Fatalf("only mobile should mask, got %s (%v)", out, counts)
 	}
 }

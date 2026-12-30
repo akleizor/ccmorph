@@ -31,7 +31,7 @@ func TestUsageStoreReadLockReadsWithoutAnUnopenableLockAndKeepsIt(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	f, err := TryUsageStoreReadLock(base)
+	f, err := UsageStoreLockWithin(base, false, 0)
 	if err != nil || f != nil {
 		t.Fatalf("a foreign lock poisoned the reader or was replaced: %v %v", err, f)
 	}
@@ -59,7 +59,7 @@ func TestUsageStoreReadLockProceedsWithoutAnUnmovableLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.Chmod(base, 0o700) })
-	f, err := TryUsageStoreReadLock(base)
+	f, err := UsageStoreLockWithin(base, false, 0)
 	if err != nil || f != nil {
 		t.Fatalf("a stuck stale lock bricked the reader: %v %v", err, f)
 	}

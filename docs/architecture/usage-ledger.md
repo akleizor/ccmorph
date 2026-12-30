@@ -36,17 +36,13 @@ preserving inode identity. A quota call compacts at most one closed
 day, held to a statusline's budget: a day folder over 2000 entries or 2 MiB of
 receipts, or an archive and index over 2 MiB, is left whole after reading at
 most that much, and no step starts after half a second.
-`ccmorph-core usage-compact` drains the backlog and those larger days. A report refuses a busy
-store with a plain error rather than printing a partial total. No daemon is added.
+`ccmorph-core usage-compact` drains the backlog and those larger days. No daemon is added.
 Every store read opens a receipt or archive without waiting on the open and
 refuses anything but a regular file, so a FIFO or device left under a
 receipt's name is named, never waited on. A receipt still there that a run
-cannot read is skipped and named by quota, the report and the export alike,
-and each still totals every other receipt, so the three agree: the report
-goes on; quota carries that total beside its reason and fails the run; the
-export writes nothing over the export already there and fails the run. A
-receipt gone between listing and read is the store's own relocation, which
-all three skip. A response held under both a flat name and a day folder's
+cannot read is skipped and named by quota and export. Quota carries the total
+of the remaining receipts beside its error. Export fails without replacing
+existing output. Both skip receipts relocated between listing and reading. A response held under both a flat name and a day folder's
 counts once in every reader, by the day folder's copy.
 
 The row is initially written in the day folder of the row's own UTC stamp, so a response id quoted in a Claude
@@ -164,10 +160,6 @@ post; only the model work is skipped.
 The map applies to any matching request on that profile, including subagents; it
 does not install a default map. Existing RC `tier.*` pins
 run earlier in the proxy, so a map sees the pinned ID when a host has one.
-Outcomes are appended with `ccmorph-core shim outcome <task>
-accepted|rejected|escalated|parked` to `<state>/ccmorph/outcomes.jsonl`
-(`{task, outcome, timestamp}`), joined to rows by task.
-
 **Ownership.** The shim owns the write, ccmorph owns the format and retention.
 Compaction changes storage only; no retention pruning deletes rows or days.
 The consumer — Helm, or anything joining response ids — reads the live rows and
@@ -199,15 +191,12 @@ host are the paths with no row, and a Remote Control session's traffic is
 already recorded by the add-on adapter that relays it, so the hook leaves those
 rows alone. Coverage is per launched session, not per profile.
 
-### What the gateway billed: the export and the report
+### What the gateway billed: quota and export
 
 A monitor reading transcripts cannot price gateway-routed traffic itself: the gateway serves
 a model the client did not ask for and bills its own price, so the model a transcript names
 is not the model that answered and a list price is not what was paid. The receipts above are
-the record of what each turn cost, and two readers in this repo answer from them: the export
-and the report. A third reader this section described from the first release — a private
-usage-summary over a sqlite index — never shipped; #69 took the description out, and the
-suite now fails if the document names a `scripts/` path the repo does not ship.
+the record of what each turn cost. Quota and usage export read these receipts.
 
 **The export.** `ccmorph-core usage-export` (`quota/export.go`) turns the receipts into a ccusage config dir, so the
 ledger is ccusage and not a report tool of our own. It lives in `share/`, the one tree
@@ -223,7 +212,7 @@ already holds fails the whole export before anything is written, naming the fold
 exactly like a malformed receipt **[test]** — one `YYYY-MM-DD.jsonl` per local-time day,
 and a `ccusage.json` that prices a billed or estimated cost as is and leaves every other
 turn to ccusage's own list prices. It runs no Python, starts no service, and reads no
-transcript and no credential. It reads the store through `shim.ReadUsageReceipts`, the reader the report and quota use, keys a response with `wire.ResponseKey` and prices it with quota's `priceOf`, so a turn is one turn, and billed, estimated or unpriced the same way, in all three. The export is stricter than quota on one point: a complete receipt it cannot place fails the whole export, where quota skips it. Each receipt's own `timestamp` decides
+transcript and no credential. It reads the store through `shim.ReadUsageReceipts`, the same store walk quota uses, keys a response with `wire.ResponseKey` and prices it with quota's `priceOf`, so a turn is one turn, and billed, estimated or unpriced the same way, in both. The export is stricter than quota on one point: a complete receipt it cannot place fails the whole export, where quota skips it. Each receipt's own `timestamp` decides
 its day and its range, never the file's mtime **[test]**, and the exported stamp is UTC
 milliseconds with a `Z`, the one spelling ccusage reads **[test]**. A turn the gateway
 billed exports that billed `cost` (`costSource: gateway`); a turn the shim priced itself
@@ -252,29 +241,6 @@ eight digits YYYYMMDD — dashes, an unpadded field, an empty value — is answe
 that format and an example, never a parse error **[test]**, and the help page keeps its
 authored lines — the ccusage command on its own line, ready to copy — with every option
 described **[test]**.
-
-**The report.** `ccmorph-core shim report [--days N]` is the spend window over
-the same receipts plus the outcome log, one day by default and wider with `--days`
-**[test]**. It reads the outcome log first, then the day folders its rows need, beside
-any rows still flat at the top level — a row never sits in a folder before its stamp's
-UTC day — and each row's own `timestamp` still decides the window **[test]**. A report
-with no task verdict in its window opens only its window's day folders; one with a
-verdict reads every folder, because a task's earlier usage has no bound. After its rows
-are read it compacts any closed day folders, which moves rows into their archive and
-never changes the totals **[test]**. It prints the total spend (the gateway's billed costs
-only), unknown spend rows
-(no cost, not estimated), estimated spend (a models.dev list price, never billed), and
-spend by served model, where the model is `served_model` else `response_model` with one
-trailing `[1m]` stripped and a row carrying neither is `(unknown)` **[test]**. Under
-`tasks with outcomes` it prints the accepted count, the cost per accepted task —
-whole-task, so a task's usage before the window counts, and `n/a` the moment any accepted task's
-spend is unknown — and the first-pass and escalated shares **[test]**. A billed cost that
-is not a finite non-negative number under the shim's bound is unknown spend, never a total
-and never fatal **[test]**, and only `*.json` names are read, so the writer's own in-flight
-`tmp*` name is never a second copy of a row **[test]**. The report prints aggregates only —
-no task name, no path, no state directory **[test]** — a model label carrying a newline or
-an escape cannot forge a line of it **[test]**, and the daily publish runs exactly
-`report --days 1` and sends its stdout on **[test]**.
 
 ### The usage hook: subscription, long-lived token and provider
 

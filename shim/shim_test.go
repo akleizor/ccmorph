@@ -1506,59 +1506,6 @@ func TestNonStreamResponseRowAndUnwritableState(t *testing.T) {
 	u.response([]byte(`{"id":"msg_k"}`), nil)
 }
 
-func TestOutcomeAndReport(t *testing.T) {
-	state := t.TempDir()
-	t.Setenv("XDG_STATE_HOME", state)
-	if err := recordOutcome("issue-42", "accepted"); err != nil {
-		t.Fatal(err)
-	}
-	b, _ := os.ReadFile(filepath.Join(state, "ccmorph", "outcomes.jsonl"))
-	if !regexp.MustCompile(`^\{"task":"issue-42","outcome":"accepted","timestamp":"[^"]+\+00:00"\}\n$`).Match(b) {
-		t.Fatal(string(b))
-	}
-	if st, _ := os.Stat(filepath.Join(state, "ccmorph", "outcomes.jsonl")); st.Mode().Perm() != 0o600 {
-		t.Fatal(st.Mode())
-	}
-	for _, in := range []string{`{"task":"x","outcome":"great","timestamp":"2026-01-01T00:00:00+00:00"}`, `{"task":"a/b"}`} {
-		if parseTimeRow(in) {
-			t.Fatal(in)
-		}
-	}
-}
-
-func TestRecordOutcomeRefusesUnwritableLog(t *testing.T) {
-	state := t.TempDir()
-	t.Setenv("XDG_STATE_HOME", state)
-	logPath := filepath.Join(state, "ccmorph", "outcomes.jsonl")
-	if err := os.MkdirAll(logPath, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := recordOutcome("issue-42", "accepted"); err == nil || !strings.Contains(err.Error(), logPath) {
-		t.Fatalf("recordOutcome error = %v, want refusal naming %s", err, logPath)
-	}
-}
-
-func parseTimeRow(line string) bool {
-	d := parseDoc([]byte(line))
-	if d == nil {
-		return false
-	}
-	task, _ := d.str("task")
-	outcome, _ := d.str("outcome")
-	return wire.ValidTaskTag(task) && (outcome == "accepted")
-}
-
-func TestParseTime(t *testing.T) {
-	for _, s := range []string{"2026-10-27T01:02:03.456789+00:00", "2026-10-27T01:02:03Z", "2026-10-27T01:02:03", "2026-10-27 01:02:03+08:00", "2026-10-27"} {
-		if _, ok := parseTime(s); !ok {
-			t.Errorf("%s", s)
-		}
-	}
-	if _, ok := parseTime("yesterday"); ok {
-		t.Fatal()
-	}
-}
-
 // --- catalogue --------------------------------------------------------------------------
 
 func catalogueServer(t *testing.T, body string, hits *int) *Catalogue {
