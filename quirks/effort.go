@@ -29,9 +29,9 @@ func initEffortRegex() {
 		quote := `["'` + "`" + `]?`
 		field := `\b(?:output_config\.effort|reasoning_effort|effort|output_config)\b` + quote
 		list := `(?:one of|supported values|allowed values|input should be)`
-		effortStrip = regexp.MustCompile(`(?i)(?:\b(?:(?:unknown|unrecognized|unsupported) (?:field|parameter)|does not support)\s*[:"' ` + "`" + `]*` + field + `(?:$|[\s,:;]|\.$)|` + field + `[:\s]+(?:is\s+)?(?:not supported|unsupported|unrecognized|unknown field|extra inputs are not permitted)\b)`)
-		effortError = regexp.MustCompile(`(?i)(?:\b(?:invalid|unsupported|unknown)\s+(?:value for\s+)?` + quote + field + `(?:$|[\s,:;]|\.$)|` + field + `[:\s]+(?:(?:value\s+)?` + quote + `(?:` + strings.Join(effortLevels, "|") + `)` + quote + `\s+)?(?:is\s+)?(?:invalid|unsupported|not supported|must be|expected|` + list + `)\b)`)
-		effortChoices = regexp.MustCompile(`\b` + list + `\b[:\s\[({]*((?:` + quote + `(?:` + strings.Join(effortLevels, "|") + `)\b` + quote + `(?:\s*,\s*(?:or\s+)?|\s+or\s+|\s*)?)+)`)
+		effortStrip = regexp.MustCompile(`(?i)(?:\b(?:(?:unknown|unrecognized|unsupported)\s+(?:request\s+)?(?:field|parameter|argument)(?:\s+supplied)?|does not support)\s*[:"' ` + "`" + `]*` + field + `(?:$|[\s,:;]|\.$)|` + field + `[:\s]+(?:is\s+)?(?:not supported|unsupported|unrecognized|unknown field|extra inputs are not permitted)\b)`)
+		effortError = regexp.MustCompile(`(?i)(?:\b(?:invalid|unsupported|unknown)\s+(?:value for\s+)?` + quote + field + `(?:$|[\s,:;]|\.$)|` + field + `[:\s]+(?:(?:value\s+)?` + quote + `(?:` + strings.Join(effortLevels, "|") + `)` + quote + `\s+)?(?:is\s+)?(?:not\s+)?(?:invalid|unsupported|not supported|must be|expected|` + list + `)\b)`)
+		effortChoices = regexp.MustCompile(`\b` + list + `(?:\s+(?:is|are))?\b[:\s\[({]*((?:` + quote + `(?:` + strings.Join(effortLevels, "|") + `)\b` + quote + `(?:\s*,\s*(?:(?:or|and)\s+)?|\s+(?:or|and)\s+|\s*)?)+)`)
 	})
 }
 
@@ -117,12 +117,21 @@ func (c *effortCache) resend(body, response []byte) []byte {
 	var envelope struct {
 		Message string
 		Detail  string
-		Error   struct{ Message string }
+		Param   string
+		Error   struct {
+			Message string
+			Param   string
+		}
 	}
 	text := string(response)
 	if json.Unmarshal(response, &envelope) == nil {
 		if joined := strings.TrimSpace(envelope.Error.Message + "\n" + envelope.Message + "\n" + envelope.Detail); joined != "" {
 			text = joined
+			if param := strings.TrimSpace(envelope.Error.Param); param != "" {
+				text = param + ": " + text
+			} else if param := strings.TrimSpace(envelope.Param); param != "" {
+				text = param + ": " + text
+			}
 		}
 	}
 	strip := effortStrip.MatchString(text)
@@ -184,6 +193,12 @@ func lowerEffort(text, effort string, strip bool) (string, bool) {
 	}
 	if strip || i == 0 {
 		return "", strip
+	}
+	// Translators map Anthropic "max" to wire "xhigh"; if upstream rejects
+	// "xhigh" without listing allowed values, stepping max->xhigh would resend
+	// the same rejected wire value.
+	if effort == "max" && strings.Contains(text, "xhigh") && !strings.Contains(text, "max") {
+		return "high", false
 	}
 	return effortLevels[i-1], false
 }
