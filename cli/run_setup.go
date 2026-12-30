@@ -74,17 +74,7 @@ func (flow *adapterSession) rememberListing(base, key, body string) {
 	flow.adapter.listings[listingKey(base, key)] = body
 }
 
-// forgetListing drops the memoized listing for (base, key). A 200 that is not a
-// listing is no answer, so a retry must reach the gateway again instead of
-// re-reading the malformed body the first ask stored (#747).
-func (flow *adapterSession) forgetListing(base, key string) {
-	delete(flow.adapter.listings, listingKey(base, key))
-}
-
-// pickerOutcome is one project-picker pass as the launch reads it: done, refused
-// (the picker said why), or unreached — the listing the pruning needs never
-// arrived and the cache judged nothing, which is the gateway's state and not the
-// profile's config error (#723).
+// pickerOutcome distinguishes a picker refusal from a silent gateway (#723).
 type pickerOutcome int
 
 const (
@@ -120,7 +110,7 @@ func (flow *adapterSession) awaitListing(name, base, key string) bool {
 	for i := 1; i <= gatewayListingRetries; i++ {
 		// What the picker's ask memoized is the body that made the pass
 		// unreached; a retry's own malformed answer would be just as useless.
-		flow.forgetListing(base, key)
+		delete(flow.adapter.listings, listingKey(base, key))
 		shown = true
 		secs := int(time.Duration(i) * gatewayListingPause / time.Second)
 		if tty {

@@ -238,12 +238,6 @@ func ValidModel(model string) bool {
 	return true
 }
 
-// mappedTargetFromFields is the id the shim serves for bare, or bare when nothing rewrites
-// it: the map's target is final, so it sizes the session.
-func mappedTargetFromFields(fields map[string]string, bare string) string {
-	return mappedTarget(fields, parseModelMap(fields), bare)
-}
-
 // parseModelMap is the conf's model_map as a JSON object; nil when absent or
 // not one, which mappedTarget reads as "no mapping".
 func parseModelMap(fields map[string]string) obj {

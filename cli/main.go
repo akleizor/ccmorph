@@ -113,7 +113,14 @@ func (l *launchController) dispatch(args []string) int {
 	case "", "-h", "--help", "help":
 		return d.dispatchHelp(first, args)
 	case "-v", "-V", "--version", "version":
-		return d.dispatchVersion(args)
+		if helpAsked(args[1:]) {
+			return (&verbCLI{env: l.env}).usage("version")
+		}
+		if len(args) > 1 {
+			return (profileGuard{env: l.env}).extraArg("version", args[1])
+		}
+		fmt.Println("ccmorph " + l.env.version)
+		return 0
 	case "_backend_env":
 		fmt.Println(strings.Join(l.env.env.backend, "\n"))
 		return 0
@@ -133,12 +140,19 @@ func (l *launchController) dispatch(args []string) int {
 		return (&doctorRunner{env: l.env}).doctorVerb(args[1:])
 	}
 	// These verbs can diagnose or bypass an invalid pointer, or replace it with use.
-	if !d.secureDirs(allowsInvalidActive(first)) {
+	if !d.secureDirs(first == "list" || first == "use" || first == "run") {
 		l.env.err("cannot secure ccmorph directories")
 		return 1
 	}
-	if _, ok := retiredVerbs[first]; ok {
-		return dispatchRetired(l, first, args)
+	if replacement, ok := retiredVerbs[first]; ok {
+		if replacement == "" {
+			target := "<profile>"
+			if len(args) > 1 {
+				target = strings.Join(args[1:], " ")
+			}
+			return l.retired(first, "get "+target+" api_key", nil)
+		}
+		return l.retired(first, replacement, args)
 	}
 	switch first {
 	case "run":
@@ -167,10 +181,6 @@ func dispatchInternal(l *launchController, first string, args []string) int {
 	}
 }
 
-func allowsInvalidActive(verb string) bool {
-	return verb == "list" || verb == "use" || verb == "run"
-}
-
 func (d cliDispatcher) dispatchHelp(first string, args []string) int {
 	l := d.env
 	rest := args[min(1, len(args)):]
@@ -192,18 +202,6 @@ func (d cliDispatcher) dispatchHelp(first string, args []string) int {
 		topic = rest[0]
 	}
 	return (&verbCLI{env: l}).usage(topic)
-}
-
-func (d cliDispatcher) dispatchVersion(args []string) int {
-	l := d.env
-	if helpAsked(args[1:]) {
-		return (&verbCLI{env: l}).usage("version")
-	}
-	if len(args) > 1 {
-		return (profileGuard{env: l}).extraArg("version", args[1])
-	}
-	fmt.Println("ccmorph " + l.version)
-	return 0
 }
 
 func (d cliDispatcher) dispatchHelpAndArity(first string, rest []string) (int, bool) {
@@ -230,34 +228,24 @@ func (d cliDispatcher) dispatchHelpAndArity(first string, rest []string) (int, b
 		}
 		return (&verbCLI{env: l}).usage(first), true
 	case "router":
-		return d.dispatchRouterHelp(rest)
-	}
-	return d.dispatchArityHelp(first, rest)
-}
-
-func (d cliDispatcher) dispatchRouterHelp(rest []string) (int, bool) {
-	l := d.env
-	// Help wins before any router action, so router on --help never turns
-	// the router on (#784). Words after dispatch's -- are the worker's
-	// claude flags, as words after a run profile are Claude Code's.
-	own := rest
-	if i := slices.Index(rest, "--"); i >= 0 {
-		own = rest[:i]
-	}
-	if !helpAsked(own) {
-		return 0, false
-	}
-	if len(rest) > 0 {
-		if page, ok := routerSubHelp[rest[0]]; ok {
-			fmt.Print(page)
-			return 0, true
+		// Help wins before any router action, so router on --help never turns
+		// the router on (#784). Words after dispatch's -- are the worker's
+		// claude flags, as words after a run profile are Claude Code's.
+		own := rest
+		if i := slices.Index(rest, "--"); i >= 0 {
+			own = rest[:i]
 		}
+		if !helpAsked(own) {
+			return 0, false
+		}
+		if len(rest) > 0 {
+			if page, ok := routerSubHelp[rest[0]]; ok {
+				fmt.Print(page)
+				return 0, true
+			}
+		}
+		return (&verbCLI{env: l}).usage("router"), true
 	}
-	return (&verbCLI{env: l}).usage("router"), true
-}
-
-func (d cliDispatcher) dispatchArityHelp(first string, rest []string) (int, bool) {
-	l := d.env
 	n, public := verbArity[first]
 	if !public {
 		return 0, false
@@ -285,18 +273,6 @@ func (d cliDispatcher) dispatchArityHelp(first string, rest []string) (int, bool
 		return (profileGuard{env: l}).extraArg(first, words[n]), true
 	}
 	return 0, false
-}
-
-func dispatchRetired(l *launchController, first string, args []string) int {
-	replacement := retiredVerbs[first]
-	if replacement == "" {
-		target := "<profile>"
-		if len(args) > 1 {
-			target = strings.Join(args[1:], " ")
-		}
-		return l.retired(first, "get "+target+" api_key", nil)
-	}
-	return l.retired(first, replacement, args)
 }
 
 // unknown answers a word no verb matched. A word that names a command — a
@@ -499,8 +475,38 @@ func (l *launchController) runVerb(args []string) int {
 	if rc != 0 {
 		return rc
 	}
-	rest = prepareRunVerbClaudeArgs(rest)
-	return execRunLaunch(l, account, interactive, rest)
+	args = prepareRunVerbClaudeArgs(rest)
+	sub := "0"
+	if l.env.claudeArgs.hasClaudeSubcommand(args) {
+		sub = "1"
+	}
+	// The launch replaces this process, so the PID the caller holds is the launcher.
+	env := append(l.env.handoff(), "_CCMORPH_LAUNCHER_PID="+strconv.Itoa(l.env.launcherPID),
+		"_CCMORPH_NOTICE="+l.session.run.notice, "_CCMORPH_LAUNCH_PROFILE="+account, "_CCMORPH_NATIVE_ARGS=1",
+		"_CCMORPH_INTERACTIVE="+map[bool]string{true: "1", false: "0"}[interactive],
+		"CCMORPH_SUBCOMMAND_LAUNCH="+sub)
+	core := filepath.Join(l.env.libexec, "ccmorph-core")
+	// When the configured core is this same executable (the normal case for
+	// `ccmorph run`), stay in-process: same PID, no extra execve, and the
+	// process keeps its `ccmorph` name (so tmux/ps never see `ccmorph-core`).
+	// A different target (a test stub or a redirected CCMORPH_LIB_DIR install)
+	// still execs that binary.
+	if exe, err := os.Executable(); err == nil && paths.SameFile(exe, core) {
+		for _, e := range env {
+			if k, v, ok := strings.Cut(e, "="); ok {
+				os.Setenv(k, v)
+			}
+		}
+		return Main(args)
+	}
+	base := os.Environ()
+	for _, e := range env {
+		k, _, _ := strings.Cut(e, "=")
+		base = wire.EnvDrop(base, k) // getenv takes the first copy, so ours must be the only one
+	}
+	err := syscall.Exec(core, append([]string{core, "launch"}, args...), append(base, env...))
+	l.env.err("cannot start the launch: " + err.Error())
+	return 1
 }
 
 func (d cliDispatcher) parseRunVerbArgs(args []string) (account string, interactive bool, rest []string, rc int) {
@@ -518,9 +524,21 @@ func (d cliDispatcher) parseRunVerbArgs(args []string) (account string, interact
 	if len(args) > 0 && !l.claudeArgs.runFlag(args[0]) {
 		return "", false, nil, l.badName("run", args[0])
 	}
-	account, interactive, args, rc = d.consumeRunProfile(args, interactive)
-	if rc != 0 {
-		return "", false, nil, rc
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		switch {
+		case l.exists(args[0]):
+			account, args = args[0], args[1:]
+			if len(args) > 0 && (args[0] == "-i" || args[0] == "--interactive") {
+				interactive, args = true, args[1:]
+			}
+		case l.claudeArgs.isClaudeSubcommand(args[0]):
+			// Leave native subcommands in the forwarded argv.
+		case !profile.ValidName(args[0]):
+			return "", false, nil, l.badName("run", args[0])
+		default:
+			l.noProfile(args[0])
+			return "", false, nil, 1
+		}
 	}
 	if account == "" && !hasI {
 		account, rc = d.resolveRunDefaultProfile()
@@ -529,28 +547,6 @@ func (d cliDispatcher) parseRunVerbArgs(args []string) (account string, interact
 		}
 	}
 	return account, interactive, args, 0
-}
-
-func (d cliDispatcher) consumeRunProfile(args []string, interactive bool) (string, bool, []string, int) {
-	l := d.env
-	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
-		return "", interactive, args, 0
-	}
-	if l.exists(args[0]) {
-		account, rest := args[0], args[1:]
-		if len(rest) > 0 && (rest[0] == "-i" || rest[0] == "--interactive") {
-			interactive, rest = true, rest[1:]
-		}
-		return account, interactive, rest, 0
-	}
-	if l.claudeArgs.isClaudeSubcommand(args[0]) {
-		return "", interactive, args, 0
-	}
-	if !profile.ValidName(args[0]) {
-		return "", false, nil, l.badName("run", args[0])
-	}
-	l.noProfile(args[0])
-	return "", false, nil, 1
 }
 
 // resolveRunDefaultProfile resolves the default once and hands the live name to
@@ -600,38 +596,4 @@ func prepareRunVerbClaudeArgs(args []string) []string {
 		return []string{"--version"}
 	}
 	return args
-}
-
-func execRunLaunch(l *launchController, account string, interactive bool, args []string) int {
-	sub := "0"
-	if l.env.claudeArgs.hasClaudeSubcommand(args) {
-		sub = "1"
-	}
-	// The launch replaces this process, so the PID the caller holds is the launcher.
-	env := append(l.env.handoff(), "_CCMORPH_LAUNCHER_PID="+strconv.Itoa(l.env.launcherPID),
-		"_CCMORPH_NOTICE="+l.session.run.notice, "_CCMORPH_LAUNCH_PROFILE="+account, "_CCMORPH_NATIVE_ARGS=1",
-		"_CCMORPH_INTERACTIVE="+map[bool]string{true: "1", false: "0"}[interactive],
-		"CCMORPH_SUBCOMMAND_LAUNCH="+sub)
-	core := filepath.Join(l.env.libexec, "ccmorph-core")
-	// When the configured core is this same executable (the normal case for
-	// `ccmorph run`), stay in-process: same PID, no extra execve, and the
-	// process keeps its `ccmorph` name (so tmux/ps never see `ccmorph-core`).
-	// A different target (a test stub or a redirected CCMORPH_LIB_DIR install)
-	// still execs that binary.
-	if exe, err := os.Executable(); err == nil && paths.SameFile(exe, core) {
-		for _, e := range env {
-			if k, v, ok := strings.Cut(e, "="); ok {
-				os.Setenv(k, v)
-			}
-		}
-		return Main(args)
-	}
-	base := os.Environ()
-	for _, e := range env {
-		k, _, _ := strings.Cut(e, "=")
-		base = wire.EnvDrop(base, k) // getenv takes the first copy, so ours must be the only one
-	}
-	err := syscall.Exec(core, append([]string{core, "launch"}, args...), append(base, env...))
-	l.env.err("cannot start the launch: " + err.Error())
-	return 1
 }

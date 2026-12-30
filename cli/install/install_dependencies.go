@@ -11,19 +11,6 @@ import (
 	"github.com/akleizor/ccmorph/util"
 )
 
-// installCheckClaude is the required-dependency gate: Claude Code is named,
-// never installed by the installer.
-func installCheckClaude(stdout io.Writer) bool {
-	if _, err := exec.LookPath("claude"); err == nil {
-		return false
-	}
-	fmt.Fprintln(stdout, "Missing required dependencies:")
-	fmt.Fprintln(stdout, "  - claude (Claude Code CLI)")
-	fmt.Fprintln(stdout, ops.ClaudeMissing)
-	fmt.Fprintln(stdout, "Install those first, then re-run.")
-	return true
-}
-
 // installPackageCommand keeps only real package-manager install steps; a
 // project URL is not something the installer can offer to run.
 func installPackageCommand(step string) []string {
@@ -34,7 +21,12 @@ func installPackageCommand(step string) []string {
 }
 
 func (r *installRun) checkDependencies() int {
-	if installCheckClaude(r.stdout) {
+	// Claude Code is required but is never installed here.
+	if _, err := exec.LookPath("claude"); err != nil {
+		fmt.Fprintln(r.stdout, "Missing required dependencies:")
+		fmt.Fprintln(r.stdout, "  - claude (Claude Code CLI)")
+		fmt.Fprintln(r.stdout, ops.ClaudeMissing)
+		fmt.Fprintln(r.stdout, "Install those first, then re-run.")
 		return 1
 	}
 

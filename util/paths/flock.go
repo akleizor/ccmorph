@@ -30,10 +30,6 @@ func flockRetry(ctx context.Context, flock func(int, int) error, fd, how int) er
 	}
 }
 
-func flockContended(err error) bool {
-	return errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)
-}
-
 // FlockContext applies how to fd, polling a contended lock until acquired or
 // ctx ends. A blocking acquire without a deadline waits at most LockWait.
 func FlockContext(ctx context.Context, fd, how int) error {
@@ -56,7 +52,7 @@ func FlockContext(ctx context.Context, fd, how int) error {
 	}()
 	for {
 		err := flockRetry(ctx, syscall.Flock, fd, how|syscall.LOCK_NB)
-		if !flockContended(err) {
+		if !(errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)) {
 			return err
 		}
 		if tick == nil {

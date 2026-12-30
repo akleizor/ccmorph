@@ -335,12 +335,6 @@ func CatalogueWindow(catalogue obj, modelID, ownedBy string) *Limit {
 	return windowOf(entry)
 }
 
-// catalogueTag is the provenance record stored beside a catalogue-derived window.
-func catalogueTag(found *Limit) obj {
-	return obj{"source": "catalogue", "value": found.Value, "input": numOrNil(found.Input),
-		"context": numOrNil(found.Context), "fetched": time.Now().UTC().Format("2006-01-02")}
-}
-
 func numOrNil(p *int64) val {
 	if p == nil {
 		return nil
@@ -403,7 +397,24 @@ func (c *Cache) sourceTable(ctx context.Context, source obj, timeout time.Durati
 		}
 	}
 	if hasURL {
-		loadSourceRows(table, source, ctx, u, timeout)
+		rowsKey, _ := source["rows"].(string)
+		idKey, _ := source["id"].(string)
+		windowKey, _ := source["window"].(string)
+		defaultKey, _ := source["default"].(string)
+		rows, _ := fetchJSONDict(ctx, u, timeout)[rowsKey].([]any)
+		for _, raw := range rows {
+			row := asObj(raw)
+			model, hasModel := row[idKey].(string)
+			window, hasWindow := asPosInt(row[windowKey])
+			if !hasModel || !hasWindow {
+				continue
+			}
+			def := int64(-1)
+			if n, ok := anyInt(row[defaultKey]); defaultKey != "" && ok {
+				def = n
+			}
+			table[model] = [2]int64{def, window}
+		}
 	}
 	if len(table) > 0 {
 		os.Remove(down)
@@ -415,27 +426,6 @@ func (c *Cache) sourceTable(ctx context.Context, source obj, timeout time.Durati
 		}
 	}
 	return table
-}
-
-func loadSourceRows(table map[string][2]int64, source obj, ctx context.Context, u string, timeout time.Duration) {
-	rowsKey, _ := source["rows"].(string)
-	idKey, _ := source["id"].(string)
-	windowKey, _ := source["window"].(string)
-	defaultKey, _ := source["default"].(string)
-	rows, _ := fetchJSONDict(ctx, u, timeout)[rowsKey].([]any)
-	for _, raw := range rows {
-		row := asObj(raw)
-		model, hasModel := row[idKey].(string)
-		window, hasWindow := asPosInt(row[windowKey])
-		if !hasModel || !hasWindow {
-			continue
-		}
-		def := int64(-1)
-		if n, ok := anyInt(row[defaultKey]); defaultKey != "" && ok {
-			def = n
-		}
-		table[model] = [2]int64{def, window}
-	}
 }
 
 func sourceOwnedModels(rows []obj, out map[string]int64, ownedBy []any) map[string]bool {

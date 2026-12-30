@@ -444,7 +444,16 @@ func (d *Server) listenControl() error {
 	d.control.srv = srv
 	d.mu.Unlock()
 
-	d.writeControlRecords()
+	rec, _ := json.Marshal(daemonclient.DaemonRecord{
+		PID: os.Getpid(), Socket: d.control.sockPath, Binary: d.control.binID,
+		Version: d.currentVersion(), Supervised: d.supervised,
+	})
+	_ = paths.AtomicWrite(paths.WriteIn{Path: daemonclient.DaemonRecordPath(d.stateDir), Temp: ".daemon-", Data: append(rec, '\n'), Mode: 0o600})
+	if d.supervised {
+		_ = paths.AtomicWrite(paths.WriteIn{Path: daemonclient.DaemonSupervisedPath(d.stateDir), Temp: ".daemon-sup-", Data: []byte(strconv.Itoa(os.Getpid()) + "\n"), Mode: 0o600})
+	} else {
+		_ = os.Remove(daemonclient.DaemonSupervisedPath(d.stateDir))
+	}
 
 	go func() {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -462,32 +471,6 @@ func (d *Server) listenControl() error {
 	d.armIdleDaemonLocked()
 	d.mu.Unlock()
 	return nil
-}
-
-func (d *Server) writeControlRecords() {
-	rec, _ := json.Marshal(daemonclient.DaemonRecord{
-		PID:        os.Getpid(),
-		Socket:     d.control.sockPath,
-		Binary:     d.control.binID,
-		Version:    d.currentVersion(),
-		Supervised: d.supervised,
-	})
-	_ = paths.AtomicWrite(paths.WriteIn{
-		Path: daemonclient.DaemonRecordPath(d.stateDir),
-		Temp: ".daemon-",
-		Data: append(rec, '\n'),
-		Mode: 0o600,
-	})
-	if d.supervised {
-		_ = paths.AtomicWrite(paths.WriteIn{
-			Path: daemonclient.DaemonSupervisedPath(d.stateDir),
-			Temp: ".daemon-sup-",
-			Data: []byte(strconv.Itoa(os.Getpid()) + "\n"),
-			Mode: 0o600,
-		})
-	} else {
-		_ = os.Remove(daemonclient.DaemonSupervisedPath(d.stateDir))
-	}
 }
 
 // Done is closed when the daemon shuts down (idle exit, drain completion, or Close).

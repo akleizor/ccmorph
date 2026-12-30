@@ -129,20 +129,6 @@ func numberPrompt(n int) string {
 // takes, named together.
 const numberMiss = "Please choose a number or part of a name."
 
-// matchRows is the typed half of the numbered menu (#387): the rows whose id
-// or visible text contains the fragment, case folded.
-
-func matchRows(rows []menuRow, fragment string) []menuRow {
-	needle := strings.ToLower(fragment)
-	var out []menuRow
-	for _, r := range rows {
-		if strings.Contains(strings.ToLower(r.id), needle) || strings.Contains(strings.ToLower(r.text), needle) {
-			out = append(out, r)
-		}
-	}
-	return out
-}
-
 func (p numberedPicker) numbered(prompt string, rows []string, display string) (string, int) {
 	if len(rows) == 0 {
 		uiErr(p.theme, "no available choices")
@@ -228,7 +214,13 @@ func (m *menuState) submit(answer string) (menuRow, bool) {
 		if n, err := strconv.Atoi(answer); err == nil && n >= 1 && n <= len(m.rows) && answer == strconv.Itoa(n) {
 			return m.rows[n-1], true
 		}
-		matches := matchRows(m.rows, answer)
+		needle := strings.ToLower(answer)
+		var matches []menuRow
+		for _, r := range m.rows {
+			if strings.Contains(strings.ToLower(r.id), needle) || strings.Contains(strings.ToLower(r.text), needle) {
+				matches = append(matches, r)
+			}
+		}
 		switch len(matches) {
 		case 1:
 			return matches[0], true

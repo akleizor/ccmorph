@@ -60,7 +60,8 @@ func installMainWith(args []string, version string, stdin io.Reader, stdout, std
 	if opts.supportsInstall {
 		return 0
 	}
-	if installIsWindowsOS(opts.osName) {
+	if name := strings.ToLower(opts.osName); name == "windows" || strings.HasPrefix(name, "mingw") ||
+		strings.HasPrefix(name, "msys") || strings.HasPrefix(name, "cygwin") {
 		fmt.Fprintln(stderr, "ccmorph runs on macOS and Linux, including WSL. On Windows, open a WSL shell and run this again there.")
 		return 1
 	}
@@ -131,12 +132,6 @@ func parseInstallArgs(args []string) (installArgs, error) {
 		return opts, fmt.Errorf("ccmorph install: --arch requires a non-empty value")
 	}
 	return opts, nil
-}
-
-func installIsWindowsOS(osName string) bool {
-	name := strings.ToLower(osName)
-	return name == "windows" || strings.HasPrefix(name, "mingw") ||
-		strings.HasPrefix(name, "msys") || strings.HasPrefix(name, "cygwin")
 }
 
 func installResolveLayout(opts installArgs) (installLayout, error) {
@@ -257,17 +252,6 @@ func installRemoveFile(path string) error {
 	return nil
 }
 
-func installSecureEnv(configRoot, secureLib string) []string {
-	env := make([]string, 0, len(os.Environ())+2)
-	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "CCMORPH_STATE_DIR=") || strings.HasPrefix(kv, "CCMORPH_LIB_DIR=") {
-			continue
-		}
-		env = append(env, kv)
-	}
-	return append(env, "CCMORPH_STATE_DIR="+configRoot, "CCMORPH_LIB_DIR="+secureLib)
-}
-
 func (r *installRun) runInstallCommand(argv []string, env []string) error {
 	cmd := exec.Command(argv[0], argv[1:]...)
 	// Hand a real terminal straight through (sudo needs it), but never let
@@ -369,28 +353,6 @@ func (r *installRun) run() int {
 	}
 
 	same := installSameDirectory(sourceRoot, configRoot)
-	if code := r.placeManifest(same); code != 0 {
-		return code
-	}
-	if code := r.linkInstall(coreSrc, same); code != 0 {
-		return code
-	}
-	if code := r.secureInstall(); code != 0 {
-		return code
-	}
-
-	fmt.Fprintf(r.stdout, "Installed infrastructure to %s and the ccmorph command to %s\n", configRoot, binRoot)
-
-	ctx := r.hintContext()
-	installLegacyBlockHint(r.stdout, ctx)
-	ccmorphCmd := installPathHint(r.stdout, ctx)
-	installCompletionHint(r.stdout, ctx)
-	installClosingReport(r.stdout, ctx, r.snapshot, r.newVer, ccmorphCmd)
-	return 0
-}
-
-func (r *installRun) placeManifest(same bool) int {
-	sourceRoot, configRoot := r.layout.SourceRoot, r.layout.ConfigRoot
 	if !same {
 		for _, dir := range installLayoutDirs {
 			if code := r.makeDirs(installJoin(configRoot, dir)); code != 0 {
@@ -413,11 +375,7 @@ func (r *installRun) placeManifest(same bool) int {
 			return 1
 		}
 	}
-	return 0
-}
 
-func (r *installRun) linkInstall(coreSrc string, same bool) int {
-	sourceRoot, configRoot, binRoot := r.layout.SourceRoot, r.layout.ConfigRoot, r.layout.BinRoot
 	if driver := installDriverArtifact(sourceRoot, r.args.osName, r.args.arch); driver != "" {
 		if code := r.placeBinary(driver, "libexec/ccmorph-driver-agy"); code != 0 {
 			return code
@@ -439,6 +397,17 @@ func (r *installRun) linkInstall(coreSrc string, same bool) int {
 		return 1
 	}
 
+	if code := r.secureInstall(); code != 0 {
+		return code
+	}
+
+	fmt.Fprintf(r.stdout, "Installed infrastructure to %s and the ccmorph command to %s\n", configRoot, binRoot)
+
+	ctx := installHintContext{configRoot: r.layout.ConfigRoot, binRoot: r.layout.BinRoot, osName: r.args.osName, home: os.Getenv("HOME"), shell: os.Getenv("SHELL"), pathEnv: os.Getenv("PATH"), zdotdir: os.Getenv("ZDOTDIR"), readFile: paths.ReadRegularFile}
+	installLegacyBlockHint(r.stdout, ctx)
+	ccmorphCmd := installPathHint(r.stdout, ctx)
+	installCompletionHint(r.stdout, ctx)
+	installClosingReport(r.stdout, ctx, r.snapshot, r.newVer, ccmorphCmd)
 	return 0
 }
 
@@ -462,7 +431,15 @@ func (r *installRun) secureInstall() int {
 	} else {
 		secureArgv = []string{secureRoot + "/libexec/ccmorph-core", "ccmorph", "_secure"}
 	}
-	if err := r.runInstallCommand(secureArgv, installSecureEnv(configRoot, secureLib)); err != nil {
+	env := make([]string, 0, len(os.Environ())+2)
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "CCMORPH_STATE_DIR=") || strings.HasPrefix(kv, "CCMORPH_LIB_DIR=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env, "CCMORPH_STATE_DIR="+configRoot, "CCMORPH_LIB_DIR="+secureLib)
+	if err := r.runInstallCommand(secureArgv, env); err != nil {
 		return 1
 	}
 
@@ -474,17 +451,4 @@ func (r *installRun) secureInstall() int {
 		}
 	}
 	return 0
-}
-
-func (r *installRun) hintContext() installHintContext {
-	return installHintContext{
-		configRoot: r.layout.ConfigRoot,
-		binRoot:    r.layout.BinRoot,
-		osName:     r.args.osName,
-		home:       os.Getenv("HOME"),
-		shell:      os.Getenv("SHELL"),
-		pathEnv:    os.Getenv("PATH"),
-		zdotdir:    os.Getenv("ZDOTDIR"),
-		readFile:   paths.ReadRegularFile,
-	}
 }

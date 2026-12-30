@@ -144,7 +144,7 @@ func ParseDiscovered(fields map[string]string) Discovered {
 // RouteKnown reports whether d.Values carries model directly or through a glob
 // pattern after mapping through fields' model_map.
 func (d Discovered) RouteKnown(fields map[string]string, model string) bool {
-	_, found := windowKey(d.Values, mappedTargetFromFields(fields, model))
+	_, found := windowKey(d.Values, mappedTarget(fields, parseModelMap(fields), model))
 	return found
 }
 

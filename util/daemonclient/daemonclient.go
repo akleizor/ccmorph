@@ -153,24 +153,19 @@ func DaemonSupervisedPath(stateDir string) string {
 	return filepath.Join(paths.RunDir(stateDir), "daemon.supervised")
 }
 
-// resolveStateDir canonicalizes p even when leaf directories do not exist yet,
-// matching os.path.realpath so DaemonSocketPath returns the same path before
-// and after MkdirAll under symlinked parents like macOS /var -> /private/var.
-func resolveStateDir(p string) string {
-	if p == "" {
-		return ""
-	}
-	if real, err := paths.ResolveReal(p); err == nil {
-		return real
-	}
-	return paths.Resolve(p)
-}
-
 // DaemonSocketPath returns a deterministic owner-only Unix socket path for
 // stateDir that stays within macOS's 104-byte sun_path bound even inside deep
 // test temp directories.
 func DaemonSocketPath(stateDir string) string {
-	real := resolveStateDir(stateDir)
+	// Canonicalize even when the leaf has not been created, so symlinked
+	// parents do not change the socket path after MkdirAll.
+	var real string
+	if stateDir != "" {
+		var err error
+		if real, err = paths.ResolveReal(stateDir); err != nil {
+			real = paths.Resolve(stateDir)
+		}
+	}
 	direct := filepath.Join(paths.RunDir(real), "daemon.sock")
 	if len(direct) <= maxUnixSockPathLen {
 		return direct
@@ -440,28 +435,6 @@ func lockStartupContext(ctx context.Context, stateDir string) (*os.File, func(),
 		_ = lf.Close()
 	}, nil
 }
-
-func recheckUnderLock(ctx context.Context, sockPath string, reusable func(DaemonHealth) bool) bool {
-	h, err := probeDaemonHealthContext(ctx, sockPath)
-	if err != nil {
-		return false
-	}
-	if !h.Draining {
-		if reusable(h) {
-			return true
-		}
-		// Auto-spawned daemon running an older binary or stale ambient proxy
-		// environment: drain it so existing sessions finish cleanly while our
-		// new daemon takes daemon.sock.
-		_ = sendDaemonDrainContext(ctx, sockPath)
-		waitSocketGoneContext(ctx, sockPath, 2*time.Second)
-		return false
-	}
-	waitSocketGoneContext(ctx, sockPath, 2*time.Second)
-	ok, _ := probeReusable(ctx, sockPath, reusable)
-	return ok
-}
-
 func spawnDaemonChild(core, stateDir, profileDirs string, lf *os.File) (<-chan struct{}, error, error) {
 	logFile, logErr := paths.OpenLogOrNull(DaemonLogPath(stateDir))
 	if logFile != nil {
@@ -563,8 +536,20 @@ func ensureDaemonRunning(ctx context.Context, core, stateDir, profileDirs, wantB
 	}
 	defer unlock()
 
-	if recheckUnderLock(ctx, sockPath, reusable) {
-		return sockPath, nil
+	if h, err := probeDaemonHealthContext(ctx, sockPath); err == nil {
+		if !h.Draining {
+			if reusable(h) {
+				return sockPath, nil
+			}
+			// Drain an outdated daemon without interrupting its sessions.
+			_ = sendDaemonDrainContext(ctx, sockPath)
+		}
+		waitSocketGoneContext(ctx, sockPath, 2*time.Second)
+		if h.Draining {
+			if ok, _ := probeReusable(ctx, sockPath, reusable); ok {
+				return sockPath, nil
+			}
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return "", err

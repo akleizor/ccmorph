@@ -280,25 +280,22 @@ type sessionLease struct {
 
 func (r *acpRunner) openSessionLease(ctx context.Context, c *acpClient, in acpTurnInput) (sessionLease, error) {
 	if prev := r.claimSession(in.fp, in.msgHashes, in.toolTag); prev != nil {
-		if lease, ok := resumeSessionLease(prev, in); ok {
-			return lease, nil
+		// Cannot clear a previously set effort back to default on an existing session.
+		if !(prev.effort != "" && in.effort == "") {
+			var dm []mediaAttachment
+			deltaBare, _, _ := flattenMessageSlice(in.messages[len(prev.msgHashes):], &dm, toolNamesByUseID(in.messages[:len(prev.msgHashes)]), true, true)
+			dp := appendTurnSuffix(deltaBare, in.toolFooter, in.toolChoiceNote, in.jsonSchema)
+			if len(dp) > acpMaxPromptBytes && in.toolFooter != "" {
+				dp = appendTurnSuffix(deltaBare, "", in.toolChoiceNote, in.jsonSchema)
+			}
+			if (dp != "" || len(dm) > 0) && len(dp) <= acpMaxPromptBytes {
+				return sessionLease{id: prev.sessionID, prompt: dp, media: dm, needEffort: prev.effort != in.effort}, nil
+			}
 		}
 		c.closeSession(context.Background(), prev.sessionID)
 	}
 
-	sysAppend, prompt, media, err := prepareNewSessionPrompt(c, in)
-	if err != nil {
-		return sessionLease{}, err
-	}
-	sid, err := c.newSession(ctx, in.workDir, sysAppend)
-	if err != nil {
-		return sessionLease{}, err
-	}
-	return sessionLease{id: sid, prompt: prompt, media: media, needModel: true, needEffort: true}, nil
-}
-
-func prepareNewSessionPrompt(c *acpClient, in acpTurnInput) (sysAppend, prompt string, media []mediaAttachment, err error) {
-	sysAppend, prompt, media = in.sys, in.fullPrompt, in.fullMedia
+	sysAppend, prompt, media := in.sys, in.fullPrompt, in.fullMedia
 	if c.canSysAppend && in.sys != "" {
 		prompt = in.messagesPrompt
 	}
@@ -317,27 +314,15 @@ func prepareNewSessionPrompt(c *acpClient, in acpTurnInput) (sysAppend, prompt s
 	}
 	if len(prompt) > acpMaxPromptBytes {
 		if !seeded && len(in.messages) > 1 {
-			return "", "", nil, fmt.Errorf("prompt is too long: %d tokens > %d maximum", (len(prompt)+3)/4, acpMaxPromptBytes/4)
+			return sessionLease{}, fmt.Errorf("prompt is too long: %d tokens > %d maximum", (len(prompt)+3)/4, acpMaxPromptBytes/4)
 		}
-		return "", "", nil, fmt.Errorf("single turn or tool definitions exceed %s prompt limit (%d bytes > %d bytes)", c.backend.name(), len(prompt), acpMaxPromptBytes)
+		return sessionLease{}, fmt.Errorf("single turn or tool definitions exceed %s prompt limit (%d bytes > %d bytes)", c.backend.name(), len(prompt), acpMaxPromptBytes)
 	}
-	return sysAppend, prompt, media, nil
-}
-
-func resumeSessionLease(prev *cachedSession, in acpTurnInput) (sessionLease, bool) {
-	// Cannot clear a previously set effort back to default on an existing session.
-	if !(prev.effort != "" && in.effort == "") {
-		var dm []mediaAttachment
-		deltaBare, _, _ := flattenMessageSlice(in.messages[len(prev.msgHashes):], &dm, toolNamesByUseID(in.messages[:len(prev.msgHashes)]), true, true)
-		dp := appendTurnSuffix(deltaBare, in.toolFooter, in.toolChoiceNote, in.jsonSchema)
-		if len(dp) > acpMaxPromptBytes && in.toolFooter != "" {
-			dp = appendTurnSuffix(deltaBare, "", in.toolChoiceNote, in.jsonSchema)
-		}
-		if (dp != "" || len(dm) > 0) && len(dp) <= acpMaxPromptBytes {
-			return sessionLease{id: prev.sessionID, prompt: dp, media: dm, needEffort: prev.effort != in.effort}, true
-		}
+	sid, err := c.newSession(ctx, in.workDir, sysAppend)
+	if err != nil {
+		return sessionLease{}, err
 	}
-	return sessionLease{}, false
+	return sessionLease{id: sid, prompt: prompt, media: media, needModel: true, needEffort: true}, nil
 }
 
 func seedPriorHistory(in acpTurnInput, sysAppend string) (string, string, []mediaAttachment, bool) {

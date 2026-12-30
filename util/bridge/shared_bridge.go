@@ -244,9 +244,13 @@ func owns(stateDir string, pid int, tmp string) (yours, known bool) {
 	if tmp == "" {
 		return false, true
 	}
-	return ownedDaemon(pid, func(argv []string) bool {
-		return driverForArgvIn(stateDir, argv).lifecycle.ownsArgv(argv, tmp)
-	})
+	if pid <= 0 {
+		return false, true
+	}
+	if argv, ok := argvOfPID(pid); ok {
+		return driverForArgvIn(stateDir, argv).lifecycle.ownsArgv(argv, tmp), true
+	}
+	return false, proc.Probe(pid) == proc.Gone
 }
 
 // retirable is the PID a retirement may signal for the bridge its handle
@@ -438,15 +442,3 @@ func RetireRoute(ctx context.Context, authDir, pid, tmp, holder string) {
 // that cannot answer for a pid, as an unreadable table or a row without argv
 // does.
 var argvOfPID = util.ArgvOf
-
-// ownedDaemon distinguishes a non-owner or dead PID from an unreadable PID
-// that might still own the daemon.
-func ownedDaemon(pid int, match func([]string) bool) (yours, known bool) {
-	if pid <= 0 {
-		return false, true
-	}
-	if argv, ok := argvOfPID(pid); ok {
-		return match(argv), true
-	}
-	return false, proc.Probe(pid) == proc.Gone
-}

@@ -194,7 +194,34 @@ func (s *hostsSupervisor) watch(ctx context.Context, ticks <-chan time.Time) {
 func (s *hostsSupervisor) cycle(ctx context.Context, now time.Time) {
 	s.reloadConfig(ctx)
 	edgeWant, ready := s.reconcileEdges(now)
-	s.reconcileHosts(now, edgeWant, ready)
+	hostWant := make(map[string]*managedRC)
+	for folder, spec := range s.snapshot.Hosts {
+		if s.snapshot.UnreadableRoutes[spec.Route] {
+			continue
+		}
+		args := []string{"rc", spec.Route}
+		if edge := edgeWant[spec.Route]; edge != nil {
+			args = append(args, edge.args[3:]...)
+		}
+		args = append(args, "--")
+		if s.snapshot.Permission != "" && !slices.ContainsFunc(spec.Args, func(a string) bool {
+			return a == "--permission-mode" || strings.HasPrefix(a, "--permission-mode=")
+		}) {
+			args = append(args, "--permission-mode", s.snapshot.Permission)
+		}
+		args = append(args, spec.Args...)
+		hostWant[folder] = &managedRC{
+			args:   args,
+			folder: folder,
+			log:    filepath.Join(s.rt.LogRoot(), "host-"+agentproxy.EdgeName(folder)+".log"),
+		}
+	}
+	s.reconcile(now, s.hosts, hostWant)
+	for _, m := range s.hosts {
+		if _, ok := ready[m.args[1]]; ok && m.process == nil && !m.next.After(now) {
+			s.begin(now, m)
+		}
+	}
 	s.tendInference(now, ready)
 	if s.publish {
 		s.publishHosted()
@@ -228,7 +255,21 @@ func (s *hostsSupervisor) reconcileEdges(now time.Time) (map[string]*managedRC, 
 		if s.snapshot.UnreadableRoutes[route] {
 			continue
 		}
-		edgeWant[route] = s.desiredEdge(route)
+		args := []string{"rc", route, "--edge"}
+		for _, tier := range slices.Sorted(maps.Keys(s.snapshot.Tiers[route])) {
+			args = append(args, "--tier", tier+"="+s.snapshot.Tiers[route][tier])
+		}
+		stamp, err := MtimeOf(filepath.Join(s.rt.StateRoot(), route+".conf"))
+		_, failed := s.reload.failed[route]
+		if cur := s.edges[route]; cur != nil && (err != nil || failed) {
+			// Do not replace a live edge on the strength of an unread profile edit.
+			stamp = cur.stamp
+		}
+		edgeWant[route] = &managedRC{
+			args:  args,
+			log:   filepath.Join(s.rt.LogRoot(), "edge-"+agentproxy.EdgeName(route)+".log"),
+			stamp: stamp,
+		}
 	}
 	s.reconcile(now, s.edges, edgeWant)
 	ready := make(map[string]EdgeRecord)
@@ -246,57 +287,6 @@ func (s *hostsSupervisor) reconcileEdges(now time.Time) (map[string]*managedRC, 
 		}
 	}
 	return edgeWant, ready
-}
-
-func (s *hostsSupervisor) desiredEdge(route string) *managedRC {
-	args := []string{"rc", route, "--edge"}
-	for _, tier := range slices.Sorted(maps.Keys(s.snapshot.Tiers[route])) {
-		args = append(args, "--tier", tier+"="+s.snapshot.Tiers[route][tier])
-	}
-	stamp, err := MtimeOf(filepath.Join(s.rt.StateRoot(), route+".conf"))
-	_, failed := s.reload.failed[route]
-	if cur := s.edges[route]; cur != nil && (err != nil || failed) {
-		// Do not replace a live edge on the strength of an unread profile edit.
-		stamp = cur.stamp
-	}
-	return &managedRC{
-		args:  args,
-		log:   filepath.Join(s.rt.LogRoot(), "edge-"+agentproxy.EdgeName(route)+".log"),
-		stamp: stamp,
-	}
-}
-
-func (s *hostsSupervisor) reconcileHosts(now time.Time, edgeWant map[string]*managedRC, ready map[string]EdgeRecord) {
-	hostWant := make(map[string]*managedRC)
-	for folder, spec := range s.snapshot.Hosts {
-		if s.snapshot.UnreadableRoutes[spec.Route] {
-			continue
-		}
-		args := []string{"rc", spec.Route}
-		if edge := edgeWant[spec.Route]; edge != nil {
-			args = append(args, edge.args[3:]...)
-		}
-		args = append(args, "--")
-		if s.snapshot.Permission != "" && !hasPermissionMode(spec.Args) {
-			args = append(args, "--permission-mode", s.snapshot.Permission)
-		}
-		args = append(args, spec.Args...)
-		hostWant[folder] = &managedRC{
-			args:   args,
-			folder: folder,
-			log:    filepath.Join(s.rt.LogRoot(), "host-"+agentproxy.EdgeName(folder)+".log"),
-		}
-	}
-	s.reconcile(now, s.hosts, hostWant)
-	for _, m := range s.hosts {
-		if _, ok := ready[m.args[1]]; ok && m.process == nil && !m.next.After(now) {
-			s.begin(now, m)
-		}
-	}
-}
-
-func hasPermissionMode(args []string) bool {
-	return slices.ContainsFunc(args, func(a string) bool { return a == "--permission-mode" || strings.HasPrefix(a, "--permission-mode=") })
 }
 
 func (s *hostsSupervisor) begin(now time.Time, m *managedRC) {
@@ -363,30 +353,6 @@ func (s *hostsSupervisor) adopt(now time.Time, m *managedRC, route string, edge 
 	}
 }
 
-func (s *hostsSupervisor) collectMove(now time.Time) bool {
-	m := s.move.proc
-	if m == nil {
-		return false
-	}
-	if m.running() {
-		return true
-	}
-	target := s.move.rehand
-	s.move.proc, s.move.rehand = nil, ""
-	if m.err != nil {
-		s.move.fail(now, target)
-		s.logf("inference %s: %v (see %s)", m.args[1], m.err, m.log)
-		return false
-	}
-	if target == "" {
-		s.move.applyRetry = managedRC{}
-		s.recordAsk(m.args[1])
-	} else {
-		delete(s.move.rehandRetry, target)
-	}
-	return false
-}
-
 func (m *inferenceMove) fail(now time.Time, target string) {
 	retry := &m.applyRetry
 	if target != "" {
@@ -422,24 +388,6 @@ func (s *hostsSupervisor) applyInferenceTarget(word string, ready map[string]Edg
 	return target
 }
 
-func (s *hostsSupervisor) inferenceWords(shared string) []string {
-	words := []string{shared}
-	sessions := agentproxy.SessionsDir(s.bridge)
-	entries, err := os.ReadDir(sessions)
-	if err != nil {
-		return words
-	}
-	for _, entry := range entries {
-		if entry.IsDir() || ValidateSessionID(entry.Name()) != nil {
-			continue
-		}
-		if word := ReadInference(filepath.Join(sessions, entry.Name())); word != "" {
-			words = append(words, word)
-		}
-	}
-	return words
-}
-
 func (s *hostsSupervisor) rehandInferenceTarget(now time.Time, word string, ready map[string]EdgeRecord) string {
 	if len(ready) != 1 {
 		return ""
@@ -465,7 +413,21 @@ func (s *hostsSupervisor) unheldInferenceTarget(now time.Time, word string, pid 
 	seen := make(map[string]bool)
 	var readyFailed []string
 	next := 0
-	for _, w := range s.inferenceWords(word) {
+	words := []string{word}
+	sessions := agentproxy.SessionsDir(s.bridge)
+	entries, err := os.ReadDir(sessions)
+	if err != nil {
+		entries = nil
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || ValidateSessionID(entry.Name()) != nil {
+			continue
+		}
+		if word := ReadInference(filepath.Join(sessions, entry.Name())); word != "" {
+			words = append(words, word)
+		}
+	}
+	for _, w := range words {
 		for _, profile := range ChainTargets(w) {
 			if seen[profile] {
 				continue
@@ -495,8 +457,21 @@ func (s *hostsSupervisor) unheldInferenceTarget(now time.Time, word string, pid 
 }
 
 func (s *hostsSupervisor) tendInference(now time.Time, ready map[string]EdgeRecord) {
-	if s.collectMove(now) {
-		return
+	if m := s.move.proc; m != nil {
+		if m.running() {
+			return
+		}
+		target := s.move.rehand
+		s.move.proc, s.move.rehand = nil, ""
+		if m.err != nil {
+			s.move.fail(now, target)
+			s.logf("inference %s: %v (see %s)", m.args[1], m.err, m.log)
+		} else if target == "" {
+			s.move.applyRetry = managedRC{}
+			s.recordAsk(m.args[1])
+		} else {
+			delete(s.move.rehandRetry, target)
+		}
 	}
 	word := ReadInference(agentproxy.InferencePath(s.bridge))
 	if s.baselinePending {
@@ -550,7 +525,7 @@ func (s *hostsSupervisor) hostedPath() string {
 	return agentproxy.HostedPath(s.bridge)
 }
 
-func (s *hostsSupervisor) hostedRecord() HostedRecord {
+func (s *hostsSupervisor) publishHosted() {
 	started, ok := agentproxy.ProcStarted(os.Getpid())
 	stamp := Null[string]()
 	if ok {
@@ -562,12 +537,9 @@ func (s *hostsSupervisor) hostedRecord() HostedRecord {
 			overrides[alias] = m
 		}
 	}
-	return HostedRecord{Routes: Some(append([]string{}, s.snapshot.Routes...)), Overrides: Some(overrides),
+	rec := HostedRecord{Routes: Some(append([]string{}, s.snapshot.Routes...)), Overrides: Some(overrides),
 		Supervisor: Some(SupervisorRecord{PID: Some(os.Getpid()), Started: stamp})}
-}
-
-func (s *hostsSupervisor) publishHosted() {
-	if err := WriteStateRecord(s.hostedPath(), s.hostedRecord(), AtomicWriteOptions{MkdirMode: PrivateDirMode}); err != nil {
+	if err := WriteStateRecord(s.hostedPath(), rec, AtomicWriteOptions{MkdirMode: PrivateDirMode}); err != nil {
 		s.logf("publish hosted: %v", err)
 		return
 	}

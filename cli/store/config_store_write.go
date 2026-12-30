@@ -32,24 +32,29 @@ func ConfigStore(a StoreArgs, errw io.Writer) (string, int) {
 	if a.Wrote != nil {
 		*a.Wrote = false
 	}
-	var (
-		exit          int
-		projectedJSON string
-		err           error
-	)
+	var projectedJSON string
+	var err error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		out.Reset()
-		exit, projectedJSON, err = configStoreAttempt(a, &out, errw)
+		projectedJSON, err = configStoreAttempt(a, &out, errw)
 		if err == nil || !errors.Is(err, errConcurrentStoreWrite) {
 			break
 		}
 	}
 	if err != nil {
-		reportStoreError(a.Wrote, err, errw)
+		if a.Wrote != nil {
+			*a.Wrote = true
+		}
+		var r *refusal
+		if errors.As(err, &r) {
+			fmt.Fprintf(errw, "ccmorph: %v\n", err)
+		} else {
+			fmt.Fprintf(errw, "ccmorph: could not save/read configuration: %v\n", err)
+		}
 		return out.String(), 1
 	}
-	if exit != 0 || len(materialize) == 0 || op != "prepare-launch" {
-		return out.String(), exit
+	if len(materialize) == 0 || op != "prepare-launch" {
+		return out.String(), 0
 	}
 	if a.Wrote != nil {
 		*a.Wrote = true
@@ -63,19 +68,7 @@ func ConfigStore(a StoreArgs, errw io.Writer) (string, int) {
 	return out.String(), 0
 }
 
-func reportStoreError(wrote *bool, err error, errw io.Writer) {
-	if wrote != nil {
-		*wrote = true
-	}
-	var r *refusal
-	if errors.As(err, &r) {
-		fmt.Fprintf(errw, "ccmorph: %v\n", err)
-	} else {
-		fmt.Fprintf(errw, "ccmorph: could not save/read configuration: %v\n", err)
-	}
-}
-
-func configStoreAttempt(a StoreArgs, out, errw io.Writer) (int, string, error) {
+func configStoreAttempt(a StoreArgs, out, errw io.Writer) (string, error) {
 	// A prepare-launch reads the profile layer and may remove model and
 	// effortLevel from it. That whole-file write holds the profile's live lock
 	// exclusively from the read to the rename; under a live session the lock is
@@ -92,28 +85,24 @@ func configStoreAttempt(a StoreArgs, out, errw io.Writer) (int, string, error) {
 			}
 		}
 	}
-	return configStoreRun(a, layerWrite, out, errw)
-}
-
-func configStoreRun(a StoreArgs, layerWrite bool, out, errw io.Writer) (int, string, error) {
 	if a.Op == "snapshot" {
 		// The snapshot answers before any parse: broken settings still snapshot,
 		// the way a save still compares the bytes it started from.
 		originals, err := readStoreOriginals(a.Conf, a.Settings)
 		if err != nil {
-			return 0, "", err
+			return "", err
 		}
 		fmt.Fprintln(out, fingerprint(originals[0], originals[1]))
-		return 0, "", nil
+		return "", nil
 	}
 	s, err := readStoreState(a)
 	if err != nil {
-		return 0, "", err
+		return "", err
 	}
 	switch a.Op {
 	case "get", "model-settings":
 		if err := checkSavedEfforts(a.Conf, s.defaults); err != nil {
-			return 0, "", err
+			return "", err
 		}
 		if a.Op == "get" {
 			fields := s.defaults
@@ -124,10 +113,10 @@ func configStoreRun(a StoreArgs, layerWrite bool, out, errw io.Writer) (int, str
 		} else {
 			fmt.Fprintln(out, ordjson.CompactString(s.projected))
 		}
-		return 0, "", nil
+		return "", nil
 	}
 	if err := saveStoreState(a, s, layerWrite, errw); err != nil {
-		return 0, "", err
+		return "", err
 	}
 	switch {
 	case a.Op == "prepare-launch":
@@ -137,9 +126,8 @@ func configStoreRun(a StoreArgs, layerWrite bool, out, errw io.Writer) (int, str
 	case a.Op == "seed-model-defaults" && a.Key == "model":
 		printStoreValue(out, s.defaults, "model")
 	}
-	return 0, ordjson.CompactString(s.projected), nil
+	return ordjson.CompactString(s.projected), nil
 }
-
 func printStoreValue(out io.Writer, fields *ordjson.Obj, key string) {
 	v, _ := fields.Get(key)
 	if v == nil {
@@ -167,7 +155,13 @@ func saveStoreState(a StoreArgs, s *storeState, layerWrite bool, errw io.Writer)
 	if a.Wrote != nil && wrote {
 		*a.Wrote = true
 	}
-	removeReplacedStoreCredential(a, s.fields, credentialField)
+	// The old login item is no longer needed only after the new conf commits.
+	if runtime.GOOS == "darwin" && !a.Change.KeepCredential && credentialField != "" {
+		old, _ := ordjson.GetKey(s.fields, credentialField).(string)
+		if old != a.Change.Credential && profile.IsLoginKeychainRef(old) {
+			keychainDeleteRef(old)
+		}
+	}
 	return nil
 }
 
@@ -392,15 +386,4 @@ func rollbackStoreTargets(applied []storeTarget, errw io.Writer) error {
 		}
 	}
 	return nil
-}
-
-func removeReplacedStoreCredential(a StoreArgs, fields *ordjson.Obj, credentialField string) {
-	// A replacement stops referencing the old login item. Remove it only
-	// after the new conf is committed; a failed save still needs the old item.
-	if runtime.GOOS == "darwin" && !a.Change.KeepCredential && credentialField != "" {
-		old, _ := ordjson.GetKey(fields, credentialField).(string)
-		if old != a.Change.Credential && profile.IsLoginKeychainRef(old) {
-			keychainDeleteRef(old)
-		}
-	}
 }

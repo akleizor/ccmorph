@@ -245,10 +245,54 @@ func writePickerRows(in PickerIn, rows []any, values []string, fresh bool, isExc
 	// account bootstrap; a row an older launch left there for a value the
 	// picker now carries would show twice.
 	rewriteJSON(profiles, name, filepath.Join(home, ".claude.json"), func(doc *ordjson.Obj) bool {
-		return trimPickerCache(doc, values)
+		cur, has := doc.Get("additionalModelOptionsCache")
+		items, ok := cur.([]any)
+		if !has || !ok {
+			return false
+		}
+		kept := []any{}
+		for _, r := range items {
+			if v, _ := ordjson.GetKey(ordjson.AsObj(r), "value").(string); !slices.Contains(values, v) {
+				kept = append(kept, r)
+			}
+		}
+		if len(kept) == len(items) {
+			return false
+		}
+		doc.Set("additionalModelOptionsCache", kept)
+		return true
 	}, save)
 	layerEdit := func(doc *ordjson.Obj) bool {
-		return editPickerLayer(doc, in, rows, values, fresh, isExcl, modelMap)
+		beforeModels, _ := doc.Get("availableModels")
+		beforeModel, _ := doc.Get("model")
+		beforePicker, _ := doc.Get("modelPicker")
+		picker := ordjson.New()
+		picker.Set("options", rows)
+		doc.Set("modelPicker", picker)
+		changed := func() bool {
+			am, _ := doc.Get("availableModels")
+			md, _ := doc.Get("model")
+			return !ordjson.Equal(am, beforeModels) || !ordjson.Equal(md, beforeModel) || !ordjson.Equal(picker, beforePicker)
+		}
+		stored := undisguisePickerModel(doc, values)
+		current, ok := currentPickerAllowlist(doc, isExcl)
+		if !ok {
+			return false
+		}
+		launch := in.Launch
+		keepLaunch := pickerMappedAlias(launch, modelMap, isExcl) && !isExcl(launch)
+		if !fresh {
+			if keepLaunch && !slices.Contains(current, any(launch)) {
+				current = append(current, launch)
+			}
+			if current == nil {
+				current = []any{}
+			}
+			doc.Set("availableModels", current)
+			return changed()
+		}
+		doc.Set("availableModels", freshPickerAllowlist(current, values, []any{in.Own, stored}, launch, keepLaunch, isExcl))
+		return changed()
 	}
 	if err := rewriteJSON(profiles, name, layer, layerEdit, save); errors.Is(err, store.ErrProfileInUse) {
 		// A profile with a session open never frees its live lock, so the rows
@@ -270,59 +314,6 @@ func writePickerRows(in PickerIn, rows []any, values []string, fresh bool, isExc
 			}
 		}
 	}
-}
-
-func trimPickerCache(doc *ordjson.Obj, values []string) bool {
-	cur, has := doc.Get("additionalModelOptionsCache")
-	items, ok := cur.([]any)
-	if !has || !ok {
-		return false
-	}
-	kept := []any{}
-	for _, r := range items {
-		if v, _ := ordjson.GetKey(ordjson.AsObj(r), "value").(string); !slices.Contains(values, v) {
-			kept = append(kept, r)
-		}
-	}
-	if len(kept) == len(items) {
-		return false
-	}
-	doc.Set("additionalModelOptionsCache", kept)
-	return true
-}
-
-func editPickerLayer(doc *ordjson.Obj, in PickerIn, rows []any, values []string, fresh bool, isExcl func(string) bool, modelMap *ordjson.Obj) bool {
-	beforeModels, _ := doc.Get("availableModels")
-	beforeModel, _ := doc.Get("model")
-	beforePicker, _ := doc.Get("modelPicker")
-	picker := ordjson.New()
-	picker.Set("options", rows)
-	doc.Set("modelPicker", picker)
-	changed := func() bool {
-		am, _ := doc.Get("availableModels")
-		md, _ := doc.Get("model")
-		return !ordjson.Equal(am, beforeModels) || !ordjson.Equal(md, beforeModel) ||
-			!ordjson.Equal(picker, beforePicker)
-	}
-	stored := undisguisePickerModel(doc, values)
-	current, ok := currentPickerAllowlist(doc, isExcl)
-	if !ok {
-		return false // an allowlist that is not a list is left as it is
-	}
-	launch := in.Launch
-	keepLaunch := pickerMappedAlias(launch, modelMap, isExcl) && !isExcl(launch)
-	if !fresh {
-		if keepLaunch && !slices.Contains(current, any(launch)) {
-			current = append(current, launch)
-		}
-		if current == nil {
-			current = []any{}
-		}
-		doc.Set("availableModels", current)
-		return changed()
-	}
-	doc.Set("availableModels", freshPickerAllowlist(current, values, []any{in.Own, stored}, launch, keepLaunch, isExcl))
-	return changed()
 }
 
 func pickerMappedAlias(id string, modelMap *ordjson.Obj, isExcl func(string) bool) bool {
@@ -384,7 +375,15 @@ func freshPickerAllowlist(current []any, values []string, keepModels []any, laun
 	if keepLaunch && !slices.Contains(values, launch) {
 		kept = append(kept, launch)
 	}
-	return uniquePickerModels(append(kept, toAny(values)...))
+	seen := map[string]bool{}
+	merged := []any{}
+	for _, s := range append(kept, toAny(values)...) {
+		if !seen[s.(string)] {
+			seen[s.(string)] = true
+			merged = append(merged, s)
+		}
+	}
+	return merged
 }
 
 func pickerTierCovers(fam []string, model string) bool {
@@ -404,18 +403,6 @@ func pickerTiers(current []any) []string {
 		}
 	}
 	return fam
-}
-
-func uniquePickerModels(models []any) []any {
-	seen := map[string]bool{}
-	merged := []any{}
-	for _, s := range models {
-		if !seen[s.(string)] {
-			seen[s.(string)] = true
-			merged = append(merged, s)
-		}
-	}
-	return merged
 }
 
 // pickerModels are the model ids of a settings document's modelPicker rows.

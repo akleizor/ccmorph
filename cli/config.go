@@ -29,16 +29,7 @@ func (flow *configFlow) getSet(verb string, args []string) int {
 	if verb == "set" && len(args) > 3 {
 		return (profileGuard{env: flow.env}).extraArg(verb, args[3])
 	}
-	ed := settingEditor{env: flow.env}
-	name, args, ok := ed.resolveSettingProfile(verb, args)
-	if !ok {
-		return 1
-	}
-	return ed.chooseSetting(verb, name, args)
-}
-
-func (ed settingEditor) resolveSettingProfile(verb string, args []string) (string, []string, bool) {
-	l := ed.env
+	l := flow.env
 	// --json is a flag wherever it stands, so a leading one moves behind the
 	// profile slot before any word is read as a profile (#788).
 	jsonFirst := false
@@ -69,13 +60,14 @@ func (ed settingEditor) resolveSettingProfile(verb string, args []string) (strin
 			name = names[0]
 		}
 	}
-	if !(&configFlow{env: l}).requireProfile(&name, verb) {
-		return "", nil, false
+	if !flow.requireProfile(&name, verb) {
+		return 1
 	}
 	// The chooser's pick takes args[0]'s place whether the menu ran or not —
 	// name is args[0] when it did not.
 	args = append([]string{name}, args[min(1, len(args)):]...)
-	return name, args, true
+	ed := settingEditor{env: l}
+	return ed.chooseSetting(verb, name, args)
 }
 
 func (ed settingEditor) chooseSetting(verb, name string, args []string) int {
@@ -83,7 +75,7 @@ func (ed settingEditor) chooseSetting(verb, name string, args []string) int {
 	if len(args) > 1 {
 		key = args[1]
 	}
-	if needsSettingValue(verb, key, args) {
+	if verb == "set" && (key == "model" || key == "effort") && (len(args) == 2 || (len(args) > 2 && interactive(args[2]))) {
 		v, done, rc := ed.pickSettingValue(name, key)
 		if done {
 			return rc
@@ -106,32 +98,6 @@ func (ed settingEditor) chooseSetting(verb, name string, args []string) int {
 			args = append(args, v)
 		}
 	}
-	return ed.applySetting(verb, name, key, args)
-}
-
-func needsSettingValue(verb, key string, args []string) bool {
-	return verb == "set" && (key == "model" || key == "effort") && (len(args) == 2 || (len(args) > 2 && interactive(args[2])))
-}
-
-func (ed settingEditor) pickSettingValue(name, key string) (value string, done bool, rc int) {
-	l := ed.env
-	var ok bool
-	if key == "model" {
-		value, ok = (&configFlow{env: l}).pickModelDefault(name)
-	} else {
-		value, ok = (&configFlow{env: l}).pickValue(key, name)
-	}
-	if !ok {
-		return "", true, 1
-	}
-	if value == "" {
-		// The picker kept a default that was never set: nothing to store.
-		return "", true, 0
-	}
-	return value, false, 0
-}
-
-func (ed settingEditor) applySetting(verb, name, key string, args []string) int {
 	l := ed.env
 	// get is the one public read of a profile, so scripts never parse its .conf;
 	// --json adds the tier map ({alias: model}) a launch resolves.
@@ -154,6 +120,24 @@ func (ed settingEditor) applySetting(verb, name, key string, args []string) int 
 		return ed.getProfileSetting(name, key, args)
 	}
 	return ed.setProfileSetting(name, key, args)
+}
+
+func (ed settingEditor) pickSettingValue(name, key string) (value string, done bool, rc int) {
+	l := ed.env
+	var ok bool
+	if key == "model" {
+		value, ok = (&configFlow{env: l}).pickModelDefault(name)
+	} else {
+		value, ok = (&configFlow{env: l}).pickValue(key, name)
+	}
+	if !ok {
+		return "", true, 1
+	}
+	if value == "" {
+		// The picker kept a default that was never set: nothing to store.
+		return "", true, 0
+	}
+	return value, false, 0
 }
 
 func (ed settingEditor) getProfileDetails(name, key string) int {
@@ -272,9 +256,30 @@ func (ed settingEditor) setProfileSetting(name, key string, args []string) int {
 	}
 	defer release()
 	value := args[2]
-	clearBudget := key == "monthly_budget_usd" && (value == "0" || strings.EqualFold(value, "none") || strings.EqualFold(value, "off"))
-	if !ed.validateSettingSave(name, key, value, clearBudget) {
-		return 1
+	clearBudget := key == "monthly_budget_usd" && slices.Contains([]string{"0", "none", "off"}, strings.ToLower(value))
+	replacement := value
+	if key == "monthly_budget_usd" {
+		replacement = strings.TrimSpace(value)
+		if clearBudget {
+			replacement = ""
+		} else if _, err := profile.ParseMonthlyBudget(replacement); err != nil {
+			l.err(err.Error())
+			return 1
+		}
+	}
+	// A set is judged on the conf it will leave behind: overwriting the one
+	// value the file refuses is the repair, and every other refusal still
+	// stands (GH-839).
+	if _, err := l.profiles.readProfile(name, func(line string) { fmt.Fprintln(os.Stderr, line) }); err != nil {
+		repairable := (key == "effort" && slices.Contains(profile.Efforts(), value)) || key == "monthly_budget_usd"
+		if !repairable {
+			l.err(err.Error())
+			return 1
+		}
+		if _, rerr := profile.ReadForSave(l.dir, name, true, profile.Defaults(), func(string) {}, map[string]string{key: replacement}); rerr != nil {
+			l.err(rerr.Error())
+			return 1
+		}
 	}
 	// unchecked is a save no listing vouched for, in the sentence that says so
 	// after the save stands; empty when the save was checked or none was asked
@@ -302,37 +307,41 @@ func (ed settingEditor) setProfileSetting(name, key string, args []string) int {
 	if _, rc := l.profiles.runStore(set, os.Stderr); rc != 0 {
 		return 1
 	}
-	ed.printSettingSaved(name, key, value, unchecked, clearBudget)
+	// stdout carries the value alone on its own line, for a script to capture.
+	// On the terminal the Saved sentence goes to, that line is an echo: a full
+	// terminal folds it into the sentence, as every picker folds its answer
+	// (#361); a dumb one cannot erase, so there it is left out (#358).
+	if clearBudget {
+		if isTTY(2) {
+			fmt.Fprintf(os.Stderr, "%sCleared%s %s %s %s(live)%s\n",
+				l.colors.accent, l.colors.reset, name, key, l.colors.dim, l.colors.reset)
+		}
+		return 0
+	}
+	shared := sameTerminal(os.Stdout, os.Stderr)
+	fold := shared && os.Getenv("TERM") != "dumb"
+	if !shared || fold {
+		fmt.Println(value)
+	}
+	if fold {
+		_, columns := ui.TermSize()
+		ui.EraseLines(valueRows(value, columns))
+	}
+	if isTTY(2) {
+		when := "(new sessions)"
+		if key == "monthly_budget_usd" {
+			when = "(live)"
+		}
+		fmt.Fprintf(os.Stderr, "%sSaved%s %s %s = %s%s%s %s%s%s\n",
+			l.colors.accent, l.colors.reset, name, key, l.colors.bold, value, l.colors.reset, l.colors.dim, when, l.colors.reset)
+	}
+	if unchecked != "" {
+		// The save stands — custom ids stay allowed — but it says what nobody
+		// could check, on the channel a person reads: stdout kept carrying the
+		// value alone, for the script that captured it (gh728).
+		say(name + ": saved unchecked — " + unchecked)
+	}
 	return 0
-}
-
-func (ed settingEditor) validateSettingSave(name, key, value string, clearBudget bool) bool {
-	l := ed.env
-	replacement := value
-	if key == "monthly_budget_usd" {
-		replacement = strings.TrimSpace(value)
-		if clearBudget {
-			replacement = ""
-		} else if _, err := profile.ParseMonthlyBudget(replacement); err != nil {
-			l.err(err.Error())
-			return false
-		}
-	}
-	// A set is judged on the conf it will leave behind: overwriting the one
-	// value the file refuses is the repair, and every other refusal still
-	// stands (GH-839).
-	if _, err := l.profiles.readProfile(name, func(line string) { fmt.Fprintln(os.Stderr, line) }); err != nil {
-		repairable := (key == "effort" && slices.Contains(profile.Efforts(), value)) || key == "monthly_budget_usd"
-		if !repairable {
-			l.err(err.Error())
-			return false
-		}
-		if _, rerr := profile.ReadForSave(l.dir, name, true, profile.Defaults(), func(string) {}, map[string]string{key: replacement}); rerr != nil {
-			l.err(rerr.Error())
-			return false
-		}
-	}
-	return true
 }
 
 func (ed settingEditor) checkSettingModel(name, value string) (unchecked string, ok bool) {
@@ -368,44 +377,6 @@ func (ed settingEditor) checkSettingModel(name, value string) (unchecked string,
 	return unchecked, true
 }
 
-func (ed settingEditor) printSettingSaved(name, key, value, unchecked string, clearBudget bool) {
-	l := ed.env
-	// stdout carries the value alone on its own line, for a script to capture.
-	// On the terminal the Saved sentence goes to, that line is an echo: a full
-	// terminal folds it into the sentence, as every picker folds its answer
-	// (#361); a dumb one cannot erase, so there it is left out (#358).
-	if clearBudget {
-		if isTTY(2) {
-			fmt.Fprintf(os.Stderr, "%sCleared%s %s %s %s(live)%s\n",
-				l.colors.accent, l.colors.reset, name, key, l.colors.dim, l.colors.reset)
-		}
-		return
-	}
-	shared := sameTerminal(os.Stdout, os.Stderr)
-	fold := shared && os.Getenv("TERM") != "dumb"
-	if !shared || fold {
-		fmt.Println(value)
-	}
-	if fold {
-		_, columns := ui.TermSize()
-		ui.EraseLines(valueRows(value, columns))
-	}
-	if isTTY(2) {
-		when := "(new sessions)"
-		if key == "monthly_budget_usd" {
-			when = "(live)"
-		}
-		fmt.Fprintf(os.Stderr, "%sSaved%s %s %s = %s%s%s %s%s%s\n",
-			l.colors.accent, l.colors.reset, name, key, l.colors.bold, value, l.colors.reset, l.colors.dim, when, l.colors.reset)
-	}
-	if unchecked != "" {
-		// The save stands — custom ids stay allowed — but it says what nobody
-		// could check, on the channel a person reads: stdout kept carrying the
-		// value alone, for the script that captured it (gh728).
-		say(name + ": saved unchecked — " + unchecked)
-	}
-}
-
 // configEditor owns `ccmorph config` connection and defaults edits.
 type configEditor struct{ env *runtimeEnv }
 
@@ -438,9 +409,9 @@ func (flow *configFlow) config(args []string) int {
 		return 1
 	}
 	typ := f["type"]
-	connection := configConnection{endpoint: f["base_url"], credential: f["api_key"]}
-	if connection.credential == "" {
-		connection.credential = f["token"]
+	endpoint, credential := f["base_url"], f["api_key"]
+	if credential == "" {
+		credential = f["token"]
 	}
 	model, rc := flow.env.profiles.configStore("get", name, "model")
 	if rc != 0 {
@@ -450,33 +421,54 @@ func (flow *configFlow) config(args []string) int {
 	if rc != 0 {
 		return 1
 	}
-	ed := configEditor{env: flow.env}
-	if !ed.editConfigConnection(name, typ, f, &connection) {
-		return 1
+	l := flow.env
+	ed := configEditor{env: l}
+	section := "all"
+	if isTTY(0) {
+		section = "defaults"
+		if typ == "apikey" || typ == "token" {
+			rows := "defaults\tModel and effort\tDefaults for new sessions"
+			if typ == "apikey" {
+				rows += "\nconnection\tConnection\tEndpoint or API key"
+			} else {
+				rows += "\nconnection\tSign-in token\tReplace the stored token"
+			}
+			s, rc := ui.Select("native", "Settings — "+name, rows, "", ops.FzfInstallStep)
+			if rc != 0 {
+				return 1
+			}
+			section = s
+		}
+	}
+	credentialChanged := false
+	if section != "defaults" && typ == "apikey" {
+		endpoint, ok = ed.configureEndpoint(name, endpoint, f)
+		if !ok {
+			return 1
+		}
+	}
+	if section != "defaults" && (typ == "apikey" || typ == "token") {
+		credential, credentialChanged, ok = ed.configureCredential(section, typ, credential, f)
+		if !ok {
+			return 1
+		}
 	}
 	if err := profile.Validate(name, f); err != nil {
 		flow.env.err(err.Error())
 		return 1
 	}
-	return ed.saveProfileConfig(name, typ, model, effort, snapshot, connection)
-}
-
-func (ed configEditor) saveProfileConfig(name, typ, model, effort, snapshot string, connection configConnection) int {
-	l := ed.env
-	section, endpoint, credential := connection.section, connection.endpoint, connection.credential
-	var ok bool
 	// Only a model the person answered, even the same id, is saved as theirs:
 	// keeping it (Enter, the Keep row, or a connection-only edit) leaves an
 	// imported model's model_source marker in place (#862).
 	modelKept := true
 	if section != "connection" {
 		preview := []string{endpoint, credential}
-		if model, modelKept, ok = (&configFlow{env: l}).promptDefault("model", name, model, typ, endpoint, preview); !ok {
-			(&configFlow{env: l}).configInputEnded()
+		if model, modelKept, ok = flow.promptDefault("model", name, model, typ, endpoint, preview); !ok {
+			flow.configInputEnded()
 			return 1
 		}
-		if effort, _, ok = (&configFlow{env: l}).promptDefault("effort", name, effort, typ, endpoint, preview); !ok {
-			(&configFlow{env: l}).configInputEnded()
+		if effort, _, ok = flow.promptDefault("effort", name, effort, typ, endpoint, preview); !ok {
+			flow.configInputEnded()
 			return 1
 		}
 	}
@@ -490,7 +482,7 @@ func (ed configEditor) saveProfileConfig(name, typ, model, effort, snapshot stri
 	}
 	say("Model: " + ui.ValueOrUnsaved(model, "model", ops.Maskable(typ, endpoint)) + " · Effort: " + ui.ValueOrUnsaved(effort, "effort", ops.Maskable(typ, endpoint)))
 	save := l.profiles.storeArgs("configure", name, "")
-	change := store.StoreChange{Effort: effort, Snapshot: snapshot, Type: typ, Endpoint: endpoint, Credential: credential, KeepCredential: !connection.credentialChanged}
+	change := store.StoreChange{Effort: effort, Snapshot: snapshot, Type: typ, Endpoint: endpoint, Credential: credential, KeepCredential: !credentialChanged}
 	if !modelKept {
 		change.Model = model
 	}
@@ -500,46 +492,6 @@ func (ed configEditor) saveProfileConfig(name, typ, model, effort, snapshot stri
 	}
 	fmt.Println("Saved " + name + " (new sessions)")
 	return 0
-}
-
-type configConnection struct {
-	section, endpoint, credential string
-	credentialChanged             bool
-}
-
-func (ed configEditor) editConfigConnection(name, typ string, f map[string]string, connection *configConnection) bool {
-	section := "all"
-	if isTTY(0) {
-		section = "defaults"
-		if typ == "apikey" || typ == "token" {
-			rows := "defaults\tModel and effort\tDefaults for new sessions"
-			if typ == "apikey" {
-				rows += "\nconnection\tConnection\tEndpoint or API key"
-			} else {
-				rows += "\nconnection\tSign-in token\tReplace the stored token"
-			}
-			s, rc := ui.Select("native", "Settings — "+name, rows, "", ops.FzfInstallStep)
-			if rc != 0 {
-				return false
-			}
-			section = s
-		}
-	}
-	connection.section = section
-	var ok bool
-	if section != "defaults" && typ == "apikey" {
-		connection.endpoint, ok = ed.configureEndpoint(name, connection.endpoint, f)
-		if !ok {
-			return false
-		}
-	}
-	if section != "defaults" && (typ == "apikey" || typ == "token") {
-		connection.credential, connection.credentialChanged, ok = ed.configureCredential(section, typ, connection.credential, f)
-		if !ok {
-			return false
-		}
-	}
-	return true
 }
 
 func (ed configEditor) configureEndpoint(name, endpoint string, f map[string]string) (string, bool) {

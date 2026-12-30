@@ -25,9 +25,8 @@ func posIntPtr(v any) *int64 {
 	return nil
 }
 
-// limitWindow uses the tighter of a model's input limit and total context.
-func limitWindow(limit any) *Limit {
-	o := asObj(limit)
+func windowOf(entry obj) *Limit {
+	o := asObj(entry["limit"])
 	input, context := posIntPtr(o["input"]), posIntPtr(o["context"])
 	switch {
 	case input != nil && context != nil:
@@ -38,10 +37,6 @@ func limitWindow(limit any) *Limit {
 		return &Limit{*context, nil, context}
 	}
 	return nil
-}
-
-func windowOf(entry obj) *Limit {
-	return limitWindow(entry["limit"])
 }
 
 // CanonicalCatalogueWindow is an exact canonical-leaf match in the flat
@@ -68,10 +63,6 @@ func CanonicalCatalogueWindow(catalogue obj, modelID, ownedBy string) *Limit {
 		}
 		// An exact match with no usable window falls through to the family tier.
 	}
-	return familyCatalogueWindow(catalogue, modelID, ownedBy)
-}
-
-func familyCatalogueWindow(catalogue obj, modelID, ownedBy string) *Limit {
 	var bestKey string
 	var best *Limit
 	for k, v := range catalogue {

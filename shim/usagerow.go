@@ -39,13 +39,17 @@ import (
 // The cost is the same models.dev list price the shim uses, marked
 // estimated_cost because a subscription bills nothing per token.
 
-func parseUsageRowArgs(args []string) (profile, pricing string, ok bool) {
+// UsageRowMain is `ccmorph-core usage-row --profile NAME --pricing ID`: the Stop
+// hook. It reads Claude Code's hook JSON on stdin and never fails the session:
+// anything unreadable is no rows and exit 0.
+func UsageRowMain(args []string, stdin io.Reader) int {
+	var profile, pricing string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
 		case a == "--profile" || a == "--pricing":
 			if i+1 >= len(args) {
-				return "", "", false
+				return 2
 			}
 			i++
 			if a == "--profile" {
@@ -58,18 +62,10 @@ func parseUsageRowArgs(args []string) (profile, pricing string, ok bool) {
 		case strings.HasPrefix(a, "--pricing="):
 			pricing = strings.TrimPrefix(a, "--pricing=")
 		default:
-			return "", "", false
+			return 2
 		}
 	}
-	return profile, pricing, profile != ""
-}
-
-// UsageRowMain is `ccmorph-core usage-row --profile NAME --pricing ID`: the Stop
-// hook. It reads Claude Code's hook JSON on stdin and never fails the session:
-// anything unreadable is no rows and exit 0.
-func UsageRowMain(args []string, stdin io.Reader) int {
-	profile, pricing, ok := parseUsageRowArgs(args)
-	if !ok {
+	if profile == "" {
 		return 2
 	}
 	// Inside a Remote Control edge the edge's adapter records every response under
@@ -125,21 +121,10 @@ type transcriptResponse struct {
 }
 
 func recordTranscript(ctx context.Context, profile, pricing, path string) int {
-	data, offset, cursorPath, c, ok := readTranscriptTail(path)
-	if !ok {
-		return 0
-	}
-	since := parseCursorSince(c.Since)
-	order, responses, next := foldTranscriptResponses(data, offset, since)
-	return flushTranscriptResponses(ctx, profile, pricing, cursorPath, c, order, responses, next)
-}
-
-func readTranscriptTail(path string) ([]byte, int64, string, cursor, bool) {
 	f, st, err := paths.OpenRegular(path)
 	if err != nil {
-		return nil, 0, "", cursor{}, false
+		return 0
 	}
-	defer f.Close()
 	cursorPath := cursorFile(path)
 	c := readCursor(cursorPath)
 	offset := c.Offset
@@ -147,36 +132,24 @@ func readTranscriptTail(path string) ([]byte, int64, string, cursor, bool) {
 		offset = 0
 	}
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
-		return nil, 0, "", cursor{}, false
+		f.Close()
+		return 0
 	}
 	data, err := io.ReadAll(io.LimitReader(f, 64<<20))
+	f.Close()
 	if err != nil {
-		return nil, 0, "", cursor{}, false
+		return 0
 	}
-	return data, offset, cursorPath, c, true
-}
-
-// parseCursorSince parses a cursor's start time, which separates the history a
-// resumed transcript already held from the turns this launch served, even when
-// a fork copied that history into a file created after the mark.
-func parseCursorSince(sinceRaw string) time.Time {
-	if sinceRaw == "" {
-		return time.Time{}
-	}
-	t, err := time.Parse(time.RFC3339Nano, sinceRaw)
+	// A cursor mark excludes history already held when a launch starts.
+	since, err := time.Parse(time.RFC3339Nano, c.Since)
 	if err != nil {
-		return time.Time{}
+		since = time.Time{}
 	}
-	return t
-}
 
-// foldTranscriptResponses folds Claude Code's per-content-block transcript
-// lines into one response entry per message.id and requestId.
-// A thinking block, a text block and a tool_use block are three lines with one
-// message.id, one requestId and the same usage. The response is the unit —
-// its lines are folded into one row here, never written one each, or a
-// dashboard summing rows counts that spend once per block.
-func foldTranscriptResponses(data []byte, offset int64, since time.Time) ([]string, map[string]*transcriptResponse, int64) {
+	// A thinking block, a text block and a tool_use block are three lines with one
+	// message.id, one requestId and the same usage. The response is the unit —
+	// its lines are folded into one row here, never written one each, or a
+	// dashboard summing rows counts that spend once per block.
 	var order []string
 	responses := map[string]*transcriptResponse{}
 	next := offset
@@ -215,17 +188,13 @@ func foldTranscriptResponses(data []byte, offset int64, since time.Time) ([]stri
 			r.timestamp = e.Timestamp
 		}
 	}
-	return order, responses, next
-}
 
-// flushTranscriptResponses writes each folded response and advances the cursor
-// only past lines whose row is on disk. A failed write holds it at that
-// response's first line, so the next Stop retries it; a name every spill
-// already holds is permanent and must not stall the read.
-// The cursor is written once, at the end. A pass the hook's timeout stops
-// writes it from the signal handler instead (see UsageRowMain), so a long
-// backlog drains across Stops rather than rereading from the same offset forever.
-func flushTranscriptResponses(ctx context.Context, profile, pricing, cursorPath string, c cursor, order []string, responses map[string]*transcriptResponse, next int64) int {
+	// Advance the cursor only past lines whose row is on disk. A failed write
+	// holds it at the response's first line so the next Stop can retry.
+	// A name collision across all spills is permanent and does not pin it.
+	// The cursor is written once, at the end. A pass the hook's timeout stops
+	// writes it from the signal handler instead (see UsageRowMain), so a long
+	// backlog drains across Stops rather than rereading from the same offset forever.
 	written := 0
 	at := next
 	held := false
@@ -349,7 +318,29 @@ func writeUsageRow(profile, pricing, responseID, model, timestamp, session, turn
 		}
 	}
 	s := newSidecar(profile, "transcript")
-	applyTranscriptTags(s, session)
+	if wire.ValidTaskTag(session) {
+		s.tags.session = &session
+	}
+	taskEnv := strings.TrimSpace(os.Getenv("_CCMORPH_USAGE_TASK"))
+	if taskEnv == "" {
+		taskEnv = strings.TrimSpace(os.Getenv("CCMORPH_TASK"))
+	}
+	if wire.ValidTaskTag(taskEnv) {
+		s.tags.task = &taskEnv
+	}
+	parentEnv := strings.TrimSpace(os.Getenv("_CCMORPH_USAGE_PARENT"))
+	if wire.ValidTaskTag(parentEnv) && parentEnv != session {
+		s.tags.parent = &parentEnv
+	}
+	attemptEnv := strings.TrimSpace(os.Getenv("_CCMORPH_USAGE_ATTEMPT"))
+	if attemptEnv == "" {
+		attemptEnv = strings.TrimSpace(os.Getenv("CCMORPH_ATTEMPT"))
+	}
+	if wire.ValidAttemptTag(attemptEnv) {
+		if n, _ := strconv.Atoi(attemptEnv); n > 0 && n < 1000 {
+			s.tags.attempt = n
+		}
+	}
 	// A session whose traffic a ccmorph adapter already relays (a Remote Control
 	// session, or a launch nested inside one) writes its own row for the same
 	// response. One turn, one row: the writer that saw the traffic keeps it.
@@ -411,32 +402,6 @@ func archivedTimestamp(responseID, turnID, timestamp string) string {
 		}
 	}
 	return timestamp
-}
-
-func applyTranscriptTags(s *UsageSidecar, session string) {
-	if wire.ValidTaskTag(session) {
-		s.tags.session = &session
-	}
-	taskEnv := strings.TrimSpace(os.Getenv("_CCMORPH_USAGE_TASK"))
-	if taskEnv == "" {
-		taskEnv = strings.TrimSpace(os.Getenv("CCMORPH_TASK"))
-	}
-	if wire.ValidTaskTag(taskEnv) {
-		s.tags.task = &taskEnv
-	}
-	parentEnv := strings.TrimSpace(os.Getenv("_CCMORPH_USAGE_PARENT"))
-	if wire.ValidTaskTag(parentEnv) && parentEnv != session {
-		s.tags.parent = &parentEnv
-	}
-	attemptEnv := strings.TrimSpace(os.Getenv("_CCMORPH_USAGE_ATTEMPT"))
-	if attemptEnv == "" {
-		attemptEnv = strings.TrimSpace(os.Getenv("CCMORPH_ATTEMPT"))
-	}
-	if wire.ValidAttemptTag(attemptEnv) {
-		if n, _ := strconv.Atoi(attemptEnv); n > 0 && n < 1000 {
-			s.tags.attempt = n
-		}
-	}
 }
 
 // recordedElsewhere is true when a ccmorph row was written for this same
@@ -652,52 +617,44 @@ func mergeExisting(s *UsageSidecar, responseID, turnID, timestamp string, usage 
 			continue
 		}
 		for _, row := range rows {
-			usage = mergeExistingRow(s, row, turnID, usage)
+			d := parseDoc(row.Data)
+			if d == nil {
+				continue
+			}
+			if rid, ok := d.str("route_id"); !ok || rid != s.routeID {
+				continue
+			}
+			if tid, ok := d.str("turn_id"); !ok || tid != turnID {
+				continue
+			}
+			if prevTask, ok := d.str("task"); ok && wire.ValidTaskTag(prevTask) {
+				s.tags.task = &prevTask
+			}
+			if prevParent, ok := d.str("parent"); ok && wire.ValidTaskTag(prevParent) {
+				s.tags.parent = &prevParent
+			}
+			if asp, ok := d.last("attempt"); ok {
+				if n, err := strconv.Atoi(strings.TrimSpace(string(d.b[asp.Start:asp.End]))); err == nil && n > 0 && n < 1000 {
+					s.tags.attempt = n
+				}
+			}
+			sp, ok := d.last("usage")
+			if !ok {
+				continue
+			}
+			// bucketsOf drops the row's own estimated_cost (it is no bucket), and the
+			// billed cost is dropped with it: this pass's lines, not the old row, carry
+			// the numbers, and the estimate is recomputed from them.
+			var old usageRow
+			for _, n := range bucketsOf(d.b, sp, true) {
+				if n.key != "cost" {
+					old = append(old, n)
+				}
+			}
+			usage = maxUsage(old, usage)
 		}
 	}
 	return usage
-}
-
-func mergeExistingRow(s *UsageSidecar, row storedUsageRow, turnID string, usage usageRow) usageRow {
-	d := parseDoc(row.Data)
-	if d == nil {
-		return usage
-	}
-	if rid, ok := d.str("route_id"); !ok || rid != s.routeID {
-		return usage
-	}
-	if tid, ok := d.str("turn_id"); !ok || tid != turnID {
-		return usage
-	}
-	restoreSidecarTags(s, d)
-	sp, ok := d.last("usage")
-	if !ok {
-		return usage
-	}
-	// bucketsOf drops the row's own estimated_cost (it is no bucket), and the
-	// billed cost is dropped with it: this pass's lines, not the old row, carry
-	// the numbers, and the estimate is recomputed from them.
-	var old usageRow
-	for _, n := range bucketsOf(d.b, sp, true) {
-		if n.key != "cost" {
-			old = append(old, n)
-		}
-	}
-	return maxUsage(old, usage)
-}
-
-func restoreSidecarTags(s *UsageSidecar, d *doc) {
-	if prevTask, ok := d.str("task"); ok && wire.ValidTaskTag(prevTask) {
-		s.tags.task = &prevTask
-	}
-	if prevParent, ok := d.str("parent"); ok && wire.ValidTaskTag(prevParent) {
-		s.tags.parent = &prevParent
-	}
-	if asp, ok := d.last("attempt"); ok {
-		if n, err := strconv.Atoi(strings.TrimSpace(string(d.b[asp.Start:asp.End]))); err == nil && n > 0 && n < 1000 {
-			s.tags.attempt = n
-		}
-	}
 }
 
 // maxUsage is the per-key maximum of two usage rows: the counts a response

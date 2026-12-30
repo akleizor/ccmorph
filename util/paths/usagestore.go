@@ -410,13 +410,6 @@ func parseArchiveGeneration(dayPath string, data, meta []byte) ([]archiveFileEnt
 	return idx.Files, nil
 }
 
-func validArchiveFileName(name string) bool {
-	return name != "" &&
-		filepath.Base(name) == name &&
-		!strings.ContainsAny(name, "/\\\x00") &&
-		strings.HasSuffix(name, ".json")
-}
-
 func buildArchiveRows(dayPath string, data []byte, files []archiveFileEntry) ([]UsageArchiveRow, error) {
 	var lines [][]byte
 	if len(data) > 0 {
@@ -431,7 +424,7 @@ func buildArchiveRows(dayPath string, data []byte, files []archiveFileEntry) ([]
 	rows := make([]UsageArchiveRow, len(lines))
 	for i, line := range lines {
 		f := files[i]
-		if !validArchiveFileName(f.Name) || f.MTimeNS == nil || len(bytes.TrimSpace(line)) == 0 ||
+		if !(f.Name != "" && filepath.Base(f.Name) == f.Name && !strings.ContainsAny(f.Name, "/\\\x00") && strings.HasSuffix(f.Name, ".json")) || f.MTimeNS == nil || len(bytes.TrimSpace(line)) == 0 ||
 			(i > 0 && files[i-1].Name >= f.Name) {
 			return nil, fmt.Errorf("%s: invalid archive row metadata at line %d", dayPath, i+1)
 		}

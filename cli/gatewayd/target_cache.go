@@ -169,7 +169,25 @@ func (c *TargetCache) Resolve(pick agentproxy.Pick) (agentproxy.Target, error) {
 		return t, nil
 	}
 
-	e.once.Do(func() { c.populate(e, meta, pick) })
+	e.once.Do(func() {
+		var t agentproxy.Target
+		var hb heldBridge
+		var dead func() bool
+		var err error
+		if isGateway(meta.Type) {
+			t, dead, err = c.build(meta, pick)
+		} else {
+			t, err = targetFromMeta(meta, c.base)
+			if err == nil {
+				t, hb.b, hb.auth, err = resolveNonGatewayTarget(c.ctx, meta.Type, meta.Env, t, c.cfg.StateDir, c.cfg.ProfileDirs, c.cfg.Core, c.cfg.CoreVersion, c.cfg.LogPath, pick.Word, ClaudeAuthCmd)
+			}
+		}
+		// Admitted callers hold a use through once.Do; the final release
+		// detaches the bridge if Close evicted this entry during the build.
+		c.mu.Lock()
+		e.t, e.err, e.at, e.bridge, e.gatewayDead = t, err, c.cfg.Now(), hb, dead
+		c.mu.Unlock()
+	})
 	release := sync.OnceFunc(func() { c.releaseUse(pick.Word, e) })
 	if e.err != nil {
 		release()
@@ -312,27 +330,6 @@ func (c *TargetCache) build(meta *CachedConfMeta, pick agentproxy.Pick) (agentpr
 		return agentproxy.Target{}, nil, errors.New("no gateway adapter configured")
 	}
 	return c.cfg.Gateway(c.ctx, t, pick)
-}
-
-func (c *TargetCache) populate(e *cachedTarget, meta *CachedConfMeta, pick agentproxy.Pick) {
-	var t agentproxy.Target
-	var hb heldBridge
-	var dead func() bool
-	var err error
-	if isGateway(meta.Type) {
-		t, dead, err = c.build(meta, pick)
-	} else {
-		t, err = targetFromMeta(meta, c.base)
-		if err == nil {
-			t, hb.b, hb.auth, err = resolveNonGatewayTarget(c.ctx, meta.Type, meta.Env, t, c.cfg.StateDir,
-				c.cfg.ProfileDirs, c.cfg.Core, c.cfg.CoreVersion, c.cfg.LogPath, pick.Word, ClaudeAuthCmd)
-		}
-	}
-	c.mu.Lock()
-	// Every admitted caller holds a use until once.Do returns. If Close
-	// evicted e during this build, the final releaseUse detaches this hold.
-	e.t, e.err, e.at, e.bridge, e.gatewayDead = t, err, c.cfg.Now(), hb, dead
-	c.mu.Unlock()
 }
 
 func (e *cachedTarget) cancelIdleLocked() {

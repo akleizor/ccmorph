@@ -40,10 +40,16 @@ func whyUnreachableWithin(endpoint string, err error, waited time.Duration, viaP
 	if errors.As(err, &vp) && vp.ViaProxy() {
 		viaProxy = true
 	}
-	host, port := hostPort(endpoint)
 	where := ""
-	if host != "" {
-		where = host + " port " + port
+	if u, err := url.Parse(profile.RedactURL(endpoint)); err == nil && u.Hostname() != "" {
+		port := u.Port()
+		if port == "" {
+			port = "80"
+			if u.Scheme == "https" {
+				port = "443"
+			}
+		}
+		where = u.Hostname() + " port " + port
 	}
 	at := func(cause string) string { return appendReachLocation(cause, ": ", where) }
 	noAnswer := func(detail string) string {
@@ -69,7 +75,15 @@ func whyUnreachableWithin(endpoint string, err error, waited time.Duration, viaP
 	case isTLSFailure(err):
 		return at("secure connection failed")
 	case isTimeout(err):
-		return noAnswer(reachTimeoutDetail(waited, claim))
+		n := max(int((waited+time.Second/2)/time.Second), 1)
+		if claim > 0 {
+			n = min(n, max(int((claim+time.Second/2)/time.Second), 1))
+		}
+		unit := "seconds"
+		if n == 1 {
+			unit = "second"
+		}
+		return noAnswer(fmt.Sprintf(" after %d %s", n, unit))
 	case viaProxy:
 		return noAnswer("")
 	}
@@ -82,19 +96,6 @@ func appendReachLocation(cause, sep, where string) string {
 	}
 	return cause + sep + where
 }
-
-func reachTimeoutDetail(waited, claim time.Duration) string {
-	n := max(int((waited+time.Second/2)/time.Second), 1)
-	if claim > 0 {
-		n = min(n, max(int((claim+time.Second/2)/time.Second), 1))
-	}
-	unit := "seconds"
-	if n == 1 {
-		unit = "second"
-	}
-	return fmt.Sprintf(" after %d %s", n, unit)
-}
-
 func isTimeout(err error) bool {
 	var ne net.Error
 	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) ||
@@ -106,12 +107,11 @@ func isTLSFailure(err error) bool {
 	var hostErr x509.HostnameError
 	var authErr x509.UnknownAuthorityError
 	var recErr tls.RecordHeaderError
-	return errors.As(err, &certErr) || errors.As(err, &hostErr) ||
+	if errors.As(err, &certErr) || errors.As(err, &hostErr) ||
 		errors.As(err, &authErr) || errors.As(err, &recErr) ||
-		errors.Is(err, http.ErrSchemeMismatch) || isTLSError(err)
-}
-
-func isTLSError(err error) bool {
+		errors.Is(err, http.ErrSchemeMismatch) {
+		return true
+	}
 	for e := err; e != nil; e = errors.Unwrap(e) {
 		if _, ok := e.(tls.AlertError); ok {
 			return true
@@ -124,22 +124,6 @@ func isTLSError(err error) bool {
 	msg := err.Error()
 	return strings.HasPrefix(msg, "tls: ") || strings.Contains(msg, ": tls: ")
 }
-
-func hostPort(endpoint string) (host, port string) {
-	u, err := url.Parse(profile.RedactURL(endpoint))
-	if err != nil || u.Hostname() == "" {
-		return "", ""
-	}
-	port = u.Port()
-	if port == "" {
-		port = "80"
-		if u.Scheme == "https" {
-			port = "443"
-		}
-	}
-	return u.Hostname(), port
-}
-
 func reachProgressAfter() time.Duration {
 	return min(wire.EnvDuration("CCMORPH_REACH_PROGRESS", 1), time.Second)
 }
@@ -196,11 +180,7 @@ type GatewayVerdict struct {
 // ReachGatewayStatus is the strict sibling of ReachListing for a caller that is
 // about to end something it cannot un-end.
 func ReachGatewayStatus(base, key, via string, strip []string, progress func()) GatewayVerdict {
-	return reachGatewayStatus(base, key, via, strip, progress, time.Now)
-}
-
-func reachGatewayStatus(base, key, via string, strip []string, progress func(), now func() time.Time) GatewayVerdict {
-	r, code := reachRoute(context.Background(), base, key, via, strip, progress, now, true)
+	r, code := reachRoute(context.Background(), base, key, via, strip, progress, time.Now, true)
 	return GatewayVerdict{Code: code, Why: r.Why}
 }
 

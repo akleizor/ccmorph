@@ -330,7 +330,16 @@ func startInstance(ctx context.Context, opts InstanceOptions, p *prober) (*Insta
 
 	usable, native, recyclesIDs := usableNative(rows)
 	if len(usable) == 0 {
-		return nil, noUsableModels(opts.Profile, required, opts.Budget != nil)
+		if opts.Budget != nil {
+			return nil, &RefusalError{
+				Message: "no model has a known dialect; choose a model with declared endpoints or relaunch without the budget knobs",
+				Refused: true,
+			}
+		}
+		if required == "" {
+			return nil, &RefusalError{Message: util.NoModelReason(opts.Profile), Refused: true}
+		}
+		return nil, errors.New("no usable models on this endpoint; refusing to start")
 	}
 
 	randomDeviceID := env["CCMORPH_RANDOM_DEVICE_ID"] == "1"
@@ -346,28 +355,20 @@ func startInstance(ctx context.Context, opts InstanceOptions, p *prober) (*Insta
 		logf:          opts.Logf,
 	}
 
-	var shimOpts shim.Options
+	shimOpts := shim.Options{Port: opts.Port, RandomDeviceID: randomDeviceID}
 	if native {
-		shimOpts = shim.Options{
-			Port:           opts.Port,
-			Target:         upstream,
-			PreserveIDs:    true,
-			RetryTransport: true,
-			RandomDeviceID: randomDeviceID,
-			Budget:         opts.Budget,
-		}
+		shimOpts.Target = upstream
+		shimOpts.PreserveIDs = true
+		shimOpts.RetryTransport = true
+		shimOpts.Budget = opts.Budget
 	} else {
 		if err := inst.bringUpTranslator(env, opts.Budget); err != nil {
 			return nil, err
 		}
-		shimOpts = shim.Options{
-			Port:           opts.Port,
-			Target:         "http://127.0.0.1:" + strconv.Itoa(inst.translation.port),
-			PreserveIDs:    !recyclesIDs,
-			RandomDeviceID: randomDeviceID,
-			Guarded:        opts.Budget != nil,
-			EnsureModel:    inst.ensureModel,
-		}
+		shimOpts.Target = "http://127.0.0.1:" + strconv.Itoa(inst.translation.port)
+		shimOpts.PreserveIDs = !recyclesIDs
+		shimOpts.Guarded = opts.Budget != nil
+		shimOpts.EnsureModel = inst.ensureModel
 	}
 	route := newRouteMap(opts.Profile, routeIdentity, upstream, key, usable, modelMap, native, opts.Budget != nil)
 
@@ -384,19 +385,6 @@ func startInstance(ctx context.Context, opts InstanceOptions, p *prober) (*Insta
 		opts.Logf("serving %d model(s) for profile %s on :%d (in-process translator :%d)", len(usable), opts.Profile, inst.Port, inst.translation.port)
 	}
 	return inst, nil
-}
-
-func noUsableModels(profileName, required string, guarded bool) error {
-	if guarded {
-		return &RefusalError{
-			Message: "no model has a known dialect; choose a model with declared endpoints or relaunch without the budget knobs",
-			Refused: true,
-		}
-	}
-	if required == "" {
-		return &RefusalError{Message: util.NoModelReason(profileName), Refused: true}
-	}
-	return errors.New("no usable models on this endpoint; refusing to start")
 }
 
 func (inst *Instance) startInstanceShim(shimOpts shim.Options, senv map[string]string) error {

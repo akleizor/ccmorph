@@ -219,8 +219,15 @@ func edgeServes(record, route string) map[string]any {
 	if json.Unmarshal(b, &edge) != nil || edge == nil {
 		return nil
 	}
-	if !edgeRecordMatches(edge, record, route) {
-		return nil
+	if r, ok := edge["route"]; ok {
+		if r != route {
+			return nil
+		}
+	} else {
+		names, err := os.ReadDir(filepath.Dir(record))
+		if err != nil || !slices.ContainsFunc(names, func(n os.DirEntry) bool { return n.Name() == filepath.Base(record) }) {
+			return nil
+		}
 	}
 	pid, ok1 := edge["pid"].(float64)
 	port, ok2 := edge["port"].(float64)
@@ -237,22 +244,6 @@ func edgeServes(record, route string) map[string]any {
 		return nil
 	}
 	return edge
-}
-
-func edgeRecordMatches(edge map[string]any, record, route string) bool {
-	if r, ok := edge["route"]; ok {
-		return r == route
-	}
-	names, err := os.ReadDir(filepath.Dir(record))
-	if err != nil {
-		return false
-	}
-	for _, n := range names {
-		if n.Name() == filepath.Base(record) {
-			return true
-		}
-	}
-	return false
 }
 
 // RouteEdge is route's shared edge under edges if it can serve now.
@@ -429,20 +420,13 @@ func sessionChain(sessions, session string) []string {
 	return nil
 }
 
-// sessionsBeside is the per-session words' folder beside a switch file; ""
-// when there is no switch file to be beside.
-func sessionsBeside(switchFile string) string {
-	if switchFile == "" {
-		return ""
-	}
-	return SessionsDir(filepath.Dir(switchFile))
-}
-
 // switchChain is the ordered preference chain on disk: this session's own chain
 // when it has one, else the chain every host shares, with the via label.
 func switchChain(switchFile, session string) (chain []string, via string) {
-	if own := sessionChain(sessionsBeside(switchFile), session); len(own) > 0 {
-		return own, " (session)"
+	if switchFile != "" {
+		if own := sessionChain(SessionsDir(filepath.Dir(switchFile)), session); len(own) > 0 {
+			return own, " (session)"
+		}
 	}
 	return inferenceChain(switchFile), ""
 }
@@ -463,7 +447,7 @@ func edgeRecordAtPort(bridge string, port int) (edgePortRec, bool) {
 	files, _ := filepath.Glob(filepath.Join(paths.GlobQuote(EdgesDir(bridge)), "*.json"))
 	sort.Strings(files)
 	var out edgePortRec
-	claim := 0
+	found := false
 	for _, f := range files {
 		b, err := paths.ReadRegularFile(f)
 		if err != nil {
@@ -480,39 +464,27 @@ func edgeRecordAtPort(bridge string, port int) (edgePortRec, bool) {
 			continue
 		}
 		base := strings.TrimSuffix(filepath.Base(f), ".json")
-		if rec.Route != nil {
-			if !profileName.MatchString(*rec.Route) || *rec.Route != base {
-				continue
-			}
-		} else if !profileName.MatchString(base) {
+		if !profileName.MatchString(base) || (rec.Route != nil && *rec.Route != base) {
 			continue
 		}
-		switch claim {
-		case 0:
-			out = edgePortRec{route: base, pid: rec.PID, modelMap: rec.ModelMap}
-			if rec.Tiers != nil {
-				out.tiers = *rec.Tiers
-				out.hasTiers = true
-			}
-		case 1:
+		if found {
 			return edgePortRec{}, false // two usable rows claim this port: no single route
 		}
-		claim++
+		found = true
+		out = edgePortRec{route: base, pid: rec.PID, modelMap: rec.ModelMap}
+		if rec.Tiers != nil {
+			out.tiers, out.hasTiers = *rec.Tiers, true
+		}
 	}
-	return out, claim == 1
-}
-
-func edgeAtPort(bridge string, port int) (route string, pid int, ok bool) {
-	rec, ok := edgeRecordAtPort(bridge, port)
-	return rec.route, rec.pid, ok
+	return out, found
 }
 
 // EdgeRoute is the route whose edge record alone holds this proxy port, ""
 // when no single usable record claims it — the one port lookup, read by the
 // hook's router as well as by EdgeSessionProfile below (#1187).
 func EdgeRoute(bridge string, port int) string {
-	route, _, _ := edgeAtPort(bridge, port)
-	return route
+	rec, _ := edgeRecordAtPort(bridge, port)
+	return rec.route
 }
 
 // EdgeRouteTiers returns the tiers and model_map published by the single edge
@@ -567,7 +539,8 @@ func EdgeSessionProfile(bridge, session, account string, port int) string {
 	if len(chain) == 1 && chain[0] == "account" {
 		return account
 	}
-	route, pid, have := edgeAtPort(bridge, port)
+	rec, have := edgeRecordAtPort(bridge, port)
+	route, pid := rec.route, rec.pid
 	if !have {
 		return ""
 	}

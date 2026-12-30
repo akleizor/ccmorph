@@ -26,15 +26,6 @@ const (
 
 var validationWindow = regexp.MustCompile(`(?i)(?:max_model_len|max_total_tokens|maximum context length is)\D{0,20}(\d[\d,]*)`)
 
-// retryLater identifies HTTP replies that do not constitute a model verdict.
-func retryLater(code int) bool {
-	switch code {
-	case 408, 429, 502, 503, 504:
-		return true
-	}
-	return false
-}
-
 var validationShapes = []struct {
 	path, stop string
 	anthropic  bool
@@ -67,20 +58,18 @@ func ValidationWindow(ctx context.Context, base, key, model string, op Opener, t
 		}
 		detail := unicodeGT.Replace(DecodeHexBodies(decodeReplace(he.Body)))
 		if m := validationWindow.FindStringSubmatch(detail); m != nil {
-			if n, ok := parseCount(m[1]); ok {
+			if n, err := strconv.ParseInt(strings.ReplaceAll(m[1], ",", ""), 10, 64); err == nil && n > 0 {
 				return n, true
 			}
 		}
-		if !retryLater(he.Code) {
+		switch he.Code {
+		case 408, 429, 502, 503, 504:
+			// A retry-later reply is not a model verdict.
+		default:
 			answered = true // the gateway judged the request and named no window
 		}
 	}
 	return 0, answered
-}
-
-func parseCount(s string) (int64, bool) {
-	n, err := strconv.ParseInt(strings.ReplaceAll(s, ",", ""), 10, 64)
-	return n, err == nil && n > 0
 }
 
 var unicodeGT = strings.NewReplacer(`\u003e`, ">")
@@ -106,7 +95,7 @@ func metadataSize(ctx context.Context, model, owner string, declared map[string]
 		return sized{model: model, value: n}
 	}
 	if found := CatalogueLookup(ctx, model, owner, cache, timeout); found != nil {
-		return sized{model: model, value: found.Value, source: catalogueTag(found)}
+		return sized{model: model, value: found.Value, source: obj{"source": "catalogue", "value": found.Value, "input": numOrNil(found.Input), "context": numOrNil(found.Context), "fetched": time.Now().UTC().Format("2006-01-02")}}
 	}
 	return sized{model: model}
 }
@@ -127,24 +116,6 @@ func collectSizes(results []sized, today string) (values map[string]int64, sourc
 		}
 	}
 	return values, sources, missed
-}
-
-func unsizedRows(rows []obj, fields map[string]string, discovered Discovered, today string) []obj {
-	known := discovered.Values
-	maps.Copy(known, ManualValues(fields))
-	excluded := excludedIDs(fields)
-	var todo []obj
-	for _, row := range rows {
-		id, _ := row["id"].(string)
-		if !ValidModel(id) || excluded[id] || RecentlyMissed(discovered.Misses[id], today) {
-			continue
-		}
-		// Launch filters listing IDs as served; manual globs also suppress fetches.
-		if _, covered := windowKey(known, id); !covered {
-			todo = append(todo, row)
-		}
-	}
-	return todo
 }
 
 func sizeRow(ctx context.Context, row obj, declared map[string]int64, cache *Cache, to time.Duration, isProvider bool, base, key string, op Opener) sized {
@@ -172,38 +143,6 @@ func sizeRow(ctx context.Context, row obj, declared map[string]int64, cache *Cac
 	return r
 }
 
-func sizeRowsParallel(ctx context.Context, rest []obj, declared map[string]int64, cache *Cache, to time.Duration, isProvider bool, base, key string, op Opener) []sized {
-	results := make([]sized, len(rest))
-	work := make(chan int, len(rest))
-	var wg sync.WaitGroup
-	for range min(sizingWorkers, len(rest)) {
-		wg.Go(func() {
-			for i := range work {
-				results[i] = sizeRow(ctx, rest[i], declared, cache, to, isProvider, base, key, op)
-			}
-		})
-	}
-	for i := range rest {
-		work <- i
-	}
-	close(work)
-	wg.Wait()
-	return results
-}
-
-func logSizedListing(log io.Writer, profile string, values map[string]int64, sources map[string]obj, missed map[string]string) {
-	for _, model := range slices.Sorted(maps.Keys(values)) {
-		note := ""
-		if _, tagged := sources[model]; tagged {
-			note = " (catalogue estimate)"
-		}
-		fmt.Fprintf(log, "sized %s:%s %d%s\n", profile, model, values[model], note)
-	}
-	for _, model := range slices.Sorted(maps.Keys(missed)) {
-		fmt.Fprintf(log, "no size for %s:%s; launch fallback applies\n", profile, model)
-	}
-}
-
 // SizeListing fills gaps in the already-fetched listing before launch. It logs
 // results and records a retry date only for completed lookups without a size.
 func SizeListing(ctx context.Context, log io.Writer, profile, body, base, key string, op Opener) int {
@@ -227,7 +166,21 @@ func SizeListing(ctx context.Context, log io.Writer, profile, body, base, key st
 	}
 	fields := snap.Fields
 	today := time.Now().UTC().Format(time.DateOnly)
-	todo := unsizedRows(ListingRows(data), fields, ParseDiscovered(fields), today)
+	discovered := ParseDiscovered(fields)
+	known := discovered.Values
+	maps.Copy(known, ManualValues(fields))
+	excluded := excludedIDs(fields)
+	var todo []obj
+	for _, row := range ListingRows(data) {
+		id, _ := row["id"].(string)
+		if !ValidModel(id) || excluded[id] || RecentlyMissed(discovered.Misses[id], today) {
+			continue
+		}
+		// Launch filters listing IDs as served; manual globs also suppress fetches.
+		if _, covered := windowKey(known, id); !covered {
+			todo = append(todo, row)
+		}
+	}
 	if len(todo) == 0 {
 		return 0
 	}
@@ -247,7 +200,22 @@ func SizeListing(ctx context.Context, log io.Writer, profile, body, base, key st
 	// Claude started (#603). Each row keeps its own outcome, applied in listing
 	// order afterwards: a listing can name one model twice, and the serial loop
 	// let the later row's answer win.
-	results := sizeRowsParallel(ctx, rest, declared, cache, to, fields["type"] == "provider", base, key, op)
+	isProvider := fields["type"] == "provider"
+	results := make([]sized, len(rest))
+	work := make(chan int, len(rest))
+	var wg sync.WaitGroup
+	for range min(sizingWorkers, len(rest)) {
+		wg.Go(func() {
+			for i := range work {
+				results[i] = sizeRow(ctx, rest[i], declared, cache, to, isProvider, base, key, op)
+			}
+		})
+	}
+	for i := range rest {
+		work <- i
+	}
+	close(work)
+	wg.Wait()
 	values, sources, missed := collectSizes(results, today)
 	// Pass the caller's context to SaveDiscoveredCtx so its deadline bounds
 	// the wait for the profile lock, which someone at a `ccmorph rm` prompt
@@ -258,7 +226,16 @@ func SizeListing(ctx context.Context, log io.Writer, profile, body, base, key st
 	} else if !saved {
 		return 1
 	}
-	logSizedListing(log, profile, values, sources, missed)
+	for _, model := range slices.Sorted(maps.Keys(values)) {
+		note := ""
+		if _, tagged := sources[model]; tagged {
+			note = " (catalogue estimate)"
+		}
+		fmt.Fprintf(log, "sized %s:%s %d%s\n", profile, model, values[model], note)
+	}
+	for _, model := range slices.Sorted(maps.Keys(missed)) {
+		fmt.Fprintf(log, "no size for %s:%s; launch fallback applies\n", profile, model)
+	}
 	return 0
 }
 

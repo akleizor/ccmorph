@@ -330,87 +330,69 @@ type sessionCfgRoot struct {
 	dir     string
 }
 
-func sessionConfigRoots(profileDirs string) []sessionCfgRoot {
+func (flow *liveSessions) appendLegacy(sessions []LiveSession, table ops.ProcTable, seenClaude map[int]bool) []LiveSession {
+	l := flow.env
+	var daemonSessions map[string]string
+	var fetched bool
 	roots := []sessionCfgRoot{{profile: "", dir: paths.ClaudeHome()}}
-	if dirs, err := os.ReadDir(profileDirs); err == nil {
+	if dirs, err := os.ReadDir(l.profileDirs); err == nil {
 		for _, d := range dirs {
 			if d.IsDir() {
 				roots = append(roots, sessionCfgRoot{
 					profile: d.Name(),
-					dir:     filepath.Join(profileDirs, d.Name()),
+					dir:     filepath.Join(l.profileDirs, d.Name()),
 				})
 			}
 		}
 	}
-	return roots
-}
-
-type legacyDaemonLookup struct {
-	dir      string
-	fetched  bool
-	sessions map[string]string
-}
-
-func (d *legacyDaemonLookup) profile(relayPID int) string {
-	if !d.fetched {
-		d.sessions = daemonclient.DaemonSessions(d.dir)
-		d.fetched = true
-	}
-	return d.sessions[strconv.Itoa(relayPID)]
-}
-
-func (flow *liveSessions) appendLegacy(sessions []LiveSession, table ops.ProcTable, seenClaude map[int]bool) []LiveSession {
-	l := flow.env
-	daemon := &legacyDaemonLookup{dir: l.dir}
-	for _, root := range sessionConfigRoots(l.profileDirs) {
-		sessions = appendLegacyRootSessions(root, daemon, sessions, table, seenClaude)
-	}
-	return sessions
-}
-
-func appendLegacyRootSessions(root sessionCfgRoot, daemon *legacyDaemonLookup, sessions []LiveSession, table ops.ProcTable, seenClaude map[int]bool) []LiveSession {
-	entries, err := os.ReadDir(filepath.Join(root.dir, "sessions"))
-	if err != nil {
-		return sessions
-	}
-	for _, e := range entries {
-		if !strings.HasSuffix(e.Name(), ".json") {
+	for _, root := range roots {
+		entries, err := os.ReadDir(filepath.Join(root.dir, "sessions"))
+		if err != nil {
 			continue
 		}
-		pid, err := strconv.Atoi(strings.TrimSuffix(e.Name(), ".json"))
-		if err != nil || pid <= 0 || seenClaude[pid] {
-			continue
+		for _, e := range entries {
+			if !strings.HasSuffix(e.Name(), ".json") {
+				continue
+			}
+			pid, err := strconv.Atoi(strings.TrimSuffix(e.Name(), ".json"))
+			if err != nil || pid <= 0 || seenClaude[pid] {
+				continue
+			}
+			relayPID, relayArgs := ops.RelayAncestor(table, pid)
+			if relayPID <= 0 {
+				continue
+			}
+			cs, ok := readClaudeSessionFile(root.dir, pid)
+			if !ok {
+				continue
+			}
+			seenClaude[pid] = true
+			prof := root.profile
+			if prof == "" {
+				if !fetched {
+					daemonSessions = daemonclient.DaemonSessions(l.dir)
+					fetched = true
+				}
+				prof = daemonSessions[strconv.Itoa(relayPID)]
+			}
+			if prof == "" {
+				prof = ops.SessionAdapter(table, relayPID)
+			}
+			sess := LiveSession{
+				SessionID: cs.SessionID,
+				RelayPID:  relayPID,
+				ClaudePID: pid,
+				Profile:   prof,
+				Version:   versionFromCommand(relayArgs),
+				Outdated:  true,
+				CanReload: false,
+				Private:   privateViewProfile(root.dir) != "",
+				CWD:       cs.CWD,
+				Details:   SessionDetails{Name: cs.Name, Status: cs.Status, StatusUpdatedAt: cs.StatusUpdatedAt, ClaudeVersion: cs.Version},
+				StartedAt: cs.StartedAt / 1000,
+			}
+			sessions = append(sessions, sess)
 		}
-		relayPID, relayArgs := ops.RelayAncestor(table, pid)
-		if relayPID <= 0 {
-			continue
-		}
-		cs, ok := readClaudeSessionFile(root.dir, pid)
-		if !ok {
-			continue
-		}
-		seenClaude[pid] = true
-		prof := root.profile
-		if prof == "" {
-			prof = daemon.profile(relayPID)
-		}
-		if prof == "" {
-			prof = ops.SessionAdapter(table, relayPID)
-		}
-		sess := LiveSession{
-			SessionID: cs.SessionID,
-			RelayPID:  relayPID,
-			ClaudePID: pid,
-			Profile:   prof,
-			Version:   versionFromCommand(relayArgs),
-			Outdated:  true,
-			CanReload: false,
-			Private:   privateViewProfile(root.dir) != "",
-			CWD:       cs.CWD,
-			Details:   SessionDetails{Name: cs.Name, Status: cs.Status, StatusUpdatedAt: cs.StatusUpdatedAt, ClaudeVersion: cs.Version},
-			StartedAt: cs.StartedAt / 1000,
-		}
-		sessions = append(sessions, sess)
 	}
 	return sessions
 }
@@ -607,8 +589,18 @@ func (flow *liveSessions) reloadTarget(routes *adapterSession, target string, if
 		flow.env.err("session '" + target + "' is not idle (status: " + st + ")")
 		return nil
 	}
-	if match.Profile != "" && !flow.checkReloadProfile(routes, match.Profile) {
-		return nil
+	if name := match.Profile; name != "" {
+		if !profile.ValidName(name) || !flow.env.exists(name) {
+			flow.env.err("profile '" + name + "' no longer exists")
+			return nil
+		}
+		f, ok := flow.env.profiles.read(name)
+		if !ok {
+			return nil
+		}
+		if !(hopFlow{env: flow.env, routes: routes}).hopCheck(name, f) {
+			return nil
+		}
 	}
 	return match
 }
@@ -621,18 +613,6 @@ func findLiveSession(sessions []LiveSession, target string) *LiveSession {
 		}
 	}
 	return nil
-}
-
-func (flow *liveSessions) checkReloadProfile(routes *adapterSession, name string) bool {
-	if !profile.ValidName(name) || !flow.env.exists(name) {
-		flow.env.err("profile '" + name + "' no longer exists")
-		return false
-	}
-	f, ok := flow.env.profiles.read(name)
-	if !ok {
-		return false
-	}
-	return (hopFlow{env: flow.env, routes: routes}).hopCheck(name, f)
 }
 
 // execInstalled replaces this launcher process in-place with the currently

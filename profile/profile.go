@@ -339,52 +339,6 @@ func ParseConfLine(name, line string) (key, value string, err error) {
 	return k, v, nil
 }
 
-var freeformKeys = map[string]bool{
-	"type":               true,
-	"email":              true,
-	"token":              true,
-	"base_url":           true,
-	"api_key":            true,
-	"model":              true,
-	"adapter":            true,
-	"tag":                true,
-	"provider":           true,
-	"context_discovered": true,
-	"window_sources":     true,
-	"usage_route":        true,
-}
-
-var scalarKeyValidators = map[string]func(string) error{
-	"prepare_cmd":        checkPrepareCmd,
-	"excluded_models":    checkExcludedModels,
-	"model_map":          checkModelMap,
-	"monthly_budget_usd": checkMonthlyBudget,
-	"model_defaults":     checkModelDefaults,
-	"model_source":       checkModelSource,
-	"private":            checkPrivate,
-}
-
-func checkPrepareCmd(v string) error {
-	if strings.TrimSpace(v) == "" {
-		return fail("prepare_cmd must not be empty")
-	}
-	return nil
-}
-
-func checkExcludedModels(v string) error {
-	if v == "" || strings.ContainsAny(v, " \t\v\f") || strings.HasPrefix(v, ",") || strings.HasSuffix(v, ",") || strings.Contains(v, ",,") {
-		return fail("excluded_models must be comma-separated exact model IDs")
-	}
-	return nil
-}
-
-func checkModelMap(v string) error {
-	if !ValidModelMap(v) {
-		return fail("model_map must be a JSON object of unique model IDs to model IDs, and no key may carry the [1m] suffix")
-	}
-	return nil
-}
-
 // ParseMonthlyBudget parses a finite, positive USD amount written as a plain decimal.
 func ParseMonthlyBudget(v string) (float64, error) {
 	const invalid = "monthly_budget_usd must be a positive number"
@@ -398,28 +352,54 @@ func ParseMonthlyBudget(v string) (float64, error) {
 	return n, nil
 }
 
-func checkMonthlyBudget(v string) error {
-	_, err := ParseMonthlyBudget(v)
-	return err
-}
-
-func checkModelDefaults(v string) error {
-	if v != "1" {
-		return fail("invalid model defaults marker")
+func checkKey(name, k, v string, lists Lists) error {
+	switch k {
+	case "type", "email", "token", "base_url", "api_key", "model", "adapter", "tag", "provider",
+		"context_discovered", "window_sources", "usage_route":
+		return nil
 	}
-	return nil
-}
-
-func checkModelSource(v string) error {
-	if v != ModelSourceSettings {
-		return fail("invalid model source marker")
-	}
-	return nil
-}
-
-func checkPrivate(v string) error {
-	if v != "1" {
-		return fail("private must be 1")
+	switch {
+	case k == "prepare_cmd":
+		if strings.TrimSpace(v) == "" {
+			return fail("prepare_cmd must not be empty")
+		}
+	case k == "excluded_models":
+		if v == "" || strings.ContainsAny(v, " \t\v\f") || strings.HasPrefix(v, ",") || strings.HasSuffix(v, ",") || strings.Contains(v, ",,") {
+			return fail("excluded_models must be comma-separated exact model IDs")
+		}
+	case k == "model_map":
+		if !ValidModelMap(v) {
+			return fail("model_map must be a JSON object of unique model IDs to model IDs, and no key may carry the [1m] suffix")
+		}
+	case k == "monthly_budget_usd":
+		_, err := ParseMonthlyBudget(v)
+		return err
+	case k == "model_defaults":
+		if v != "1" {
+			return fail("invalid model defaults marker")
+		}
+	case k == "model_source":
+		if v != ModelSourceSettings {
+			return fail("invalid model source marker")
+		}
+	case k == "private":
+		if v != "1" {
+			return fail("private must be 1")
+		}
+	case k == "effort" || strings.HasPrefix(k, "effort."):
+		return checkEffortKey(name, k, v)
+	case strings.HasPrefix(k, "env."):
+		if !lists.ProfileEnv[strings.TrimPrefix(k, "env.")] {
+			return fail("disallowed environment key '%s' in '%s'", k, name)
+		}
+	case strings.HasPrefix(k, "context_window."):
+		m := strings.TrimPrefix(k, "context_window.")
+		if m == "" || strings.ContainsAny(m, "=\r\n") || !digits.MatchString(v) || strings.Trim(v, "0") == "" {
+			return fail("invalid context pin '%s' in '%s'", k, name)
+		}
+	default:
+		return failRepair("remove the unknown key '"+k+"' from "+name+".conf, or delete it: ccmorph rm "+name,
+			"unknown key '%s' in '%s'", k, name)
 	}
 	return nil
 }
@@ -441,41 +421,6 @@ func checkEffortKey(name, k, v string) error {
 	}
 	return failRepair("remove the key '"+k+"' from "+name+".conf, or delete it: ccmorph rm "+name,
 		"%s", effortMsg(name, v))
-}
-
-func checkEnvKey(name, k string, lists Lists) error {
-	if !lists.ProfileEnv[strings.TrimPrefix(k, "env.")] {
-		return fail("disallowed environment key '%s' in '%s'", k, name)
-	}
-	return nil
-}
-
-func checkContextWindowKey(name, k, v string) error {
-	m := strings.TrimPrefix(k, "context_window.")
-	if m == "" || strings.ContainsAny(m, "=\r\n") || !digits.MatchString(v) || strings.Trim(v, "0") == "" {
-		return fail("invalid context pin '%s' in '%s'", k, name)
-	}
-	return nil
-}
-
-func checkKey(name, k, v string, lists Lists) error {
-	if freeformKeys[k] {
-		return nil
-	}
-	if validate, ok := scalarKeyValidators[k]; ok {
-		return validate(v)
-	}
-	switch {
-	case k == "effort" || strings.HasPrefix(k, "effort."):
-		return checkEffortKey(name, k, v)
-	case strings.HasPrefix(k, "env."):
-		return checkEnvKey(name, k, lists)
-	case strings.HasPrefix(k, "context_window."):
-		return checkContextWindowKey(name, k, v)
-	default:
-		return failRepair("remove the unknown key '"+k+"' from "+name+".conf, or delete it: ccmorph rm "+name,
-			"unknown key '%s' in '%s'", k, name)
-	}
 }
 
 func checkType(name string, f map[string]string, lists Lists) error {

@@ -38,24 +38,6 @@ type event struct {
 }
 
 func str(m object, k string) string { v, _ := m[k].(string); return v }
-func parseDirectiveHead(r *Request, w string, seen map[string]bool, bad error) error {
-	name, value, slash := strings.Cut(w, "/")
-	if name == "" || slash && value == "" {
-		return bad
-	}
-	if metrics[name] != "" {
-		if _, err := fields(name); err == nil {
-			return bad
-		}
-		r.domain, r.tier = name, value
-		seen["domain"], seen["tier"] = true, slash
-		return nil
-	}
-	r.profile, r.model = name, value
-	seen["profile"], seen["model"] = true, slash
-	return nil
-}
-
 func directive(r *Request) error {
 	line, body, _ := strings.Cut(r.prompt, "\n")
 	parts := strings.Fields(line)
@@ -68,8 +50,19 @@ func directive(r *Request) error {
 	for i, w := range parts[1:] {
 		k, v, kv := strings.Cut(w, "=")
 		if !kv && i == 0 {
-			if err := parseDirectiveHead(r, w, seen, bad); err != nil {
-				return err
+			name, value, slash := strings.Cut(w, "/")
+			if name == "" || slash && value == "" {
+				return bad
+			}
+			if metrics[name] != "" {
+				if _, err := fields(name); err == nil {
+					return bad
+				}
+				r.domain, r.tier = name, value
+				seen["domain"], seen["tier"] = true, slash
+			} else {
+				r.profile, r.model = name, value
+				seen["profile"], seen["model"] = true, slash
 			}
 			continue
 		}
@@ -80,18 +73,12 @@ func directive(r *Request) error {
 		*ptr = v
 		seen[k] = true
 	}
-	if !validDirectiveTarget(*r) {
+	if r.profile != "" && (r.domain != "" || r.tier != "") ||
+		r.profile == "" && (r.domain == "" || r.model != "" || metrics[r.domain] == "") {
 		return bad
 	}
 	r.mode.fullPin = seen["profile"] && seen["model"]
 	return nil
-}
-
-func validDirectiveTarget(r Request) bool {
-	if r.profile != "" {
-		return r.domain == "" && r.tier == ""
-	}
-	return r.domain != "" && r.model == "" && metrics[r.domain] != ""
 }
 
 func frontmatter(cwd, name string) string {
@@ -123,26 +110,6 @@ func frontmatter(cwd, name string) string {
 	}
 	return ""
 }
-func resolvePreModel(ev event, in object, r *Request) (model string, fork bool, err error) {
-	name := str(in, "subagent_type")
-	model = str(in, "model")
-	if model == "" || model == "inherit" {
-		model = frontmatter(ev.Cwd, name)
-	}
-	fork = name == "fork"
-	if fork && r.profile == "" {
-		if r.homeModel == "" || model != "" && model != "inherit" {
-			return "", false, errors.New("unknown fork model or conflicting model override")
-		}
-		model = r.homeModel
-	}
-	if !r.mode.fullPin && model != "" && model != "inherit" {
-		r.model = model
-		r.profile = cmp.Or(r.profile, r.home)
-	}
-	return model, fork, nil
-}
-
 func resolveEdgeTarget(ctx context.Context, word, account, bridge string, port int) (string, error) {
 	switch word {
 	case account:
@@ -159,34 +126,6 @@ func resolveEdgeTarget(ctx context.Context, word, account, bridge string, port i
 	}
 }
 
-func applyProxyPin(r Request, ev event, in object, o *Option, account, bridge string, port int, fork bool) error {
-	dir, word := os.Getenv(agentproxy.DirEnv), o.Profile
-	if r.mode.edge {
-		dir = filepath.Join(bridge, "agents")
-		var err error
-		word, err = resolveEdgeTarget(context.Background(), word, account, bridge, port)
-		if err != nil {
-			return err
-		}
-	}
-	if dir == "" {
-		return errors.New("no agent proxy or edge")
-	}
-	delete(in, "model")
-	if modelid.IsTier(o.Model) {
-		if fork || os.Getenv(modelid.TierEnvKey(o.Model)) != "" {
-			return errors.New("need a concrete model")
-		}
-		in["model"] = o.Model
-	}
-	marker := agentproxy.NewPinMarker()
-	if err := agentproxy.LeaveMarkedPick(dir, ev.Session, marker, agentproxy.Pick{Word: word, Model: o.Model, Strict: true}); err != nil {
-		return err
-	}
-	in["prompt"] = agentproxy.AppendPinMarker(r.prompt, marker)
-	return nil
-}
-
 func applyPrePick(r Request, ev event, in object, o *Option, model, account, bridge string, port int, fork bool) error {
 	in["prompt"], in["effort"] = r.prompt, o.Effort
 	direct := !r.mode.edge && r.home == o.Profile
@@ -200,7 +139,31 @@ func applyPrePick(r Request, ev event, in object, o *Option, model, account, bri
 		}
 		return nil
 	default:
-		return applyProxyPin(r, ev, in, o, account, bridge, port, fork)
+		dir, word := os.Getenv(agentproxy.DirEnv), o.Profile
+		if r.mode.edge {
+			dir = filepath.Join(bridge, "agents")
+			var err error
+			word, err = resolveEdgeTarget(context.Background(), word, account, bridge, port)
+			if err != nil {
+				return err
+			}
+		}
+		if dir == "" {
+			return errors.New("no agent proxy or edge")
+		}
+		delete(in, "model")
+		if modelid.IsTier(o.Model) {
+			if fork || os.Getenv(modelid.TierEnvKey(o.Model)) != "" {
+				return errors.New("need a concrete model")
+			}
+			in["model"] = o.Model
+		}
+		marker := agentproxy.NewPinMarker()
+		if err := agentproxy.LeaveMarkedPick(dir, ev.Session, marker, agentproxy.Pick{Word: word, Model: o.Model, Strict: true}); err != nil {
+			return err
+		}
+		in["prompt"] = agentproxy.AppendPinMarker(r.prompt, marker)
+		return nil
 	}
 }
 
@@ -230,9 +193,21 @@ func (rt routerRuntime) pre(c Config, ev event) (object, error) {
 	if r.mode.edge {
 		r.home = agentproxy.EdgeSessionProfile(bridge, ev.Session, account, port)
 	}
-	model, fork, err := resolvePreModel(ev, in, &r)
-	if err != nil {
-		return nil, err
+	name := str(in, "subagent_type")
+	model := str(in, "model")
+	if model == "" || model == "inherit" {
+		model = frontmatter(ev.Cwd, name)
+	}
+	fork := name == "fork"
+	if fork && r.profile == "" {
+		if r.homeModel == "" || model != "" && model != "inherit" {
+			return nil, errors.New("unknown fork model or conflicting model override")
+		}
+		model = r.homeModel
+	}
+	if !r.mode.fullPin && model != "" && model != "inherit" {
+		r.model = model
+		r.profile = cmp.Or(r.profile, r.home)
 	}
 	d, err := rt.resolve(context.Background(), c, &r)
 	if err != nil {
@@ -257,23 +232,6 @@ type hookResp struct {
 	Error           any
 	IsError         bool `json:"is_error"`
 	Usage           usage
-}
-
-func (rt routerRuntime) runPreHook(decodeErr error, ev event, out io.Writer) error {
-	c, e := LoadConfig()
-	var msg object
-	err := cmp.Or(decodeErr, e)
-	if err == nil {
-		msg, err = rt.pre(c, ev)
-	}
-	if err != nil {
-		msg = object{"permissionDecision": "deny", "permissionDecisionReason": "ccmorph: " + err.Error()}
-	}
-	if msg == nil {
-		return nil
-	}
-	msg["hookEventName"] = "PreToolUse"
-	return json.NewEncoder(out).Encode(object{"hookSpecificOutput": msg})
 }
 
 func accumulateTranscriptUsage(path string, dst *usage) {
@@ -325,24 +283,6 @@ func settleHookPending(verb string, ev event, resp hookResp, now int64, m map[st
 	return v.settle(m)
 }
 
-func settleStopFailureHooks(verb string, ev event, resp hookResp, now int64, m map[string]record) error {
-	if ev.Agent != "" {
-		return settleHookPending(verb, ev, resp, now, m, "pending:"+ev.Agent)
-	}
-	var keys []string
-	for k, rec := range m {
-		if ev.Session != "" && rec.Pending != nil && rec.Session == ev.Session && k == "pending:"+rec.Pending.ID {
-			keys = append(keys, k)
-		}
-	}
-	for _, k := range keys {
-		if err := settleHookPending(verb, ev, resp, now, m, k); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func (rt routerRuntime) hook(verb string, in io.Reader, out io.Writer) error {
 	var ev event
 	err := json.NewDecoder(in).Decode(&ev)
@@ -350,7 +290,20 @@ func (rt routerRuntime) hook(verb string, in io.Reader, out io.Writer) error {
 		return nil
 	}
 	if verb == "pre" {
-		return rt.runPreHook(err, ev, out)
+		c, e := LoadConfig()
+		var msg object
+		err = cmp.Or(err, e)
+		if err == nil {
+			msg, err = rt.pre(c, ev)
+		}
+		if err != nil {
+			msg = object{"permissionDecision": "deny", "permissionDecisionReason": "ccmorph: " + err.Error()}
+		}
+		if msg == nil {
+			return nil
+		}
+		msg["hookEventName"] = "PreToolUse"
+		return json.NewEncoder(out).Encode(object{"hookSpecificOutput": msg})
 	}
 	if err != nil {
 		return err
@@ -361,7 +314,21 @@ func (rt routerRuntime) hook(verb string, in io.Reader, out io.Writer) error {
 	now := time.Now().Unix()
 	return changeState(now, func(m map[string]record) error {
 		if verb == "stopfailure" {
-			return settleStopFailureHooks(verb, ev, resp, now, m)
+			if ev.Agent != "" {
+				return settleHookPending(verb, ev, resp, now, m, "pending:"+ev.Agent)
+			}
+			var keys []string
+			for k, rec := range m {
+				if ev.Session != "" && rec.Pending != nil && rec.Session == ev.Session && k == "pending:"+rec.Pending.ID {
+					keys = append(keys, k)
+				}
+			}
+			for _, k := range keys {
+				if err := settleHookPending(verb, ev, resp, now, m, k); err != nil {
+					return err
+				}
+			}
+			return nil
 		}
 		key := "pending:" + ev.ID
 		if ev.Agent != "" && m["pending:"+ev.Agent].Pending != nil {

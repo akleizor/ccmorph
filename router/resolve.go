@@ -34,25 +34,6 @@ type judge struct {
 
 var invalid = errors.New("classifier failed or returned invalid data")
 
-func judgeQuestions(key string) object {
-	questions := object{}
-	choice := func(name, options string) {
-		criteria := map[string]string{}
-		for _, v := range strings.Fields(options) {
-			criteria[v] = v
-		}
-		questions[name] = object{"type": "choice", "criteria": criteria, "instructions": "Select the best " + name}
-	}
-	choice("tier", "small mid top")
-	if key == "task" {
-		choice("domain", "code mechanical writing search design vision")
-	} else {
-		choice("vision", "yes no")
-		choice("image_gen", "yes no")
-	}
-	return questions
-}
-
 func classifierRequest(j *judge, key, text string) (url, header, cred string, body object, err error) {
 	f, err := fields(j.Profile)
 	if err != nil || f["type"] != "apikey" {
@@ -78,57 +59,43 @@ func classifierRequest(j *judge, key, text string) (url, header, cred string, bo
 	return url, header, cred, body, nil
 }
 
-func prepareAsk(c Config, key, text string, questions object) (url, header, cred string, body object, err error) {
-	j := cmp.Or(c.Decider, c.Classifier)
-	if c.Decider == nil {
-		return classifierRequest(j, key, text)
-	}
-	url, header = j.URL, "Authorization"
-	body = object{"state": object{key: text}, "questions": questions, "model": j.Model}
-	if j.KeyEnv != "" {
-		cred = os.Getenv(j.KeyEnv)
-		if cred == "" {
-			return "", "", "", nil, invalid
-		}
-	}
-	return url, header, cred, body, nil
-}
-
-type askReply struct {
-	Answers map[string]struct{ Choice string }
-	Content []struct{ Text string }
-}
-
-func decodeAskReply(c Config, questions object, reply askReply, dst any) error {
-	if c.Decider == nil {
-		for _, part := range reply.Content {
-			if part.Text != "" {
-				return json.Unmarshal([]byte(part.Text), dst)
-			}
-		}
-		return invalid
-	}
-	result := object{}
-	for k := range questions {
-		v := reply.Answers[k].Choice
-		if k == "domain" || k == "tier" {
-			result[k] = v
-		} else if v == "yes" || v == "no" {
-			result[k] = v == "yes"
-		}
-	}
-	b, _ := json.Marshal(result)
-	return json.Unmarshal(b, dst)
-}
-
 func ask(ctx context.Context, c Config, key, text string, dst any) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	questions := judgeQuestions(key)
-	url, header, cred, body, err := prepareAsk(c, key, text, questions)
-	if err != nil {
-		return err
+	questions := object{}
+	choice := func(name, options string) {
+		criteria := map[string]string{}
+		for _, v := range strings.Fields(options) {
+			criteria[v] = v
+		}
+		questions[name] = object{"type": "choice", "criteria": criteria, "instructions": "Select the best " + name}
+	}
+	choice("tier", "small mid top")
+	if key == "task" {
+		choice("domain", "code mechanical writing search design vision")
+	} else {
+		choice("vision", "yes no")
+		choice("image_gen", "yes no")
+	}
+	j := cmp.Or(c.Decider, c.Classifier)
+	var url, header, cred string
+	var body object
+	if c.Decider == nil {
+		var err error
+		url, header, cred, body, err = classifierRequest(j, key, text)
+		if err != nil {
+			return err
+		}
+	} else {
+		url, header = j.URL, "Authorization"
+		body = object{"state": object{key: text}, "questions": questions, "model": j.Model}
+		if j.KeyEnv != "" {
+			cred = os.Getenv(j.KeyEnv)
+			if cred == "" {
+				return invalid
+			}
+		}
 	}
 	b, _ := json.Marshal(body)
 	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(b))
@@ -161,11 +128,32 @@ func ask(ctx context.Context, c Config, key, text string, dst any) error {
 		return cmp.Or(ctx.Err(), invalid)
 	}
 	defer resp.Body.Close()
-	var reply askReply
+	var reply struct {
+		Answers map[string]struct{ Choice string }
+		Content []struct{ Text string }
+	}
 	if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&reply) != nil {
 		return cmp.Or(ctx.Err(), invalid)
 	}
-	return decodeAskReply(c, questions, reply, dst)
+	if c.Decider == nil {
+		for _, part := range reply.Content {
+			if part.Text != "" {
+				return json.Unmarshal([]byte(part.Text), dst)
+			}
+		}
+		return invalid
+	}
+	result := object{}
+	for k := range questions {
+		v := reply.Answers[k].Choice
+		if k == "domain" || k == "tier" {
+			result[k] = v
+		} else if v == "yes" || v == "no" {
+			result[k] = v == "yes"
+		}
+	}
+	b, _ = json.Marshal(result)
+	return json.Unmarshal(b, dst)
 }
 
 func labels(c Config, o Option, state map[string]record) Label {
@@ -211,10 +199,11 @@ func classifyRoutes(ctx context.Context, c Config, r *Request) error {
 		if hit.Until > r.snap.now || hit.Label == nil && r.snap.routes[i].Label.Tier != "" {
 			continue
 		}
-		rec, err := classifyRoute(ctx, c, o.Model, r.snap.now)
-		if err != nil {
-			return err
+		var l Label
+		if err := ask(ctx, c, "model", o.Model, &l); err != nil || level(l.Tier) < 0 {
+			return cmp.Or(ctx.Err(), invalid)
 		}
+		rec := record{Until: r.snap.now + week, Label: &l}
 		r.snap.state[key] = rec
 		dirty[key] = rec
 		r.snap.routes[i].Label = labels(c, o, r.snap.state)
@@ -226,14 +215,6 @@ func classifyRoutes(ctx context.Context, c Config, r *Request) error {
 		})
 	}
 	return nil
-}
-
-func classifyRoute(ctx context.Context, c Config, model string, now int64) (record, error) {
-	var l Label
-	if err := ask(ctx, c, "model", model, &l); err != nil || level(l.Tier) < 0 {
-		return record{}, cmp.Or(ctx.Err(), invalid)
-	}
-	return record{Until: now + week, Label: &l}, nil
 }
 
 func classifyTask(ctx context.Context, c Config, r *Request) error {
@@ -254,24 +235,48 @@ func classifyTask(ctx context.Context, c Config, r *Request) error {
 	return nil
 }
 
-func normalizeRequest(r *Request) error {
+// resolve freezes all external inputs before ranking. Explicit hints do not
+// need a task classifier. Stored judgments never replace operator labels.
+func (rt routerRuntime) resolve(ctx context.Context, c Config, r *Request) (Decision, error) {
+	if err := ctx.Err(); err != nil {
+		return Decision{}, err
+	}
+	now := time.Now()
+	judgeOn := !r.mode.noJudge && !r.mode.fullPin && (c.Decider != nil || c.Classifier != nil)
+	if judgeOn {
+		if err := classifyTask(ctx, c, r); err != nil {
+			return Decision{}, err
+		}
+	}
 	r.domain = cmp.Or(r.domain, "code")
 	if tiered(r.domain) {
 		r.tier = cmp.Or(r.tier, "mid")
 	} else if r.tier != "" {
-		return errors.New("flat domain cannot have a tier")
+		return Decision{}, errors.New("flat domain cannot have a tier")
 	}
 	if r.lang == "" && strings.ContainsFunc(r.prompt, func(v rune) bool { return unicode.Is(unicode.Han, v) }) {
 		r.lang = "zh"
 	}
 	r.effort = cmp.Or(r.effort, map[string]string{"small": "low", "top": "high"}[r.tier], "medium")
 	if !slices.Contains(profile.Efforts(), r.effort) {
-		return errors.New("invalid effort")
+		return Decision{}, errors.New("invalid effort")
 	}
-	return nil
-}
-
-func decideWithFallback(ctx context.Context, c Config, r *Request, judgeOn bool) (Decision, error) {
+	s, err := rt.inventoryContext(ctx, c, *r, now)
+	if err != nil {
+		return Decision{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return Decision{}, err
+	}
+	r.snap = s
+	if judgeOn {
+		if err := classifyRoutes(ctx, c, r); err != nil {
+			return Decision{}, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return Decision{}, err
+	}
 	d, err := Decide(c, *r)
 	for err != nil && r.maxTier != "" && level(r.tier) > 0 {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -292,39 +297,4 @@ func decideWithFallback(ctx context.Context, c Config, r *Request, judgeOn bool)
 		}
 	}
 	return d, err
-}
-
-// resolve freezes all external inputs before ranking. Explicit hints do not
-// need a task classifier. Stored judgments never replace operator labels.
-func (rt routerRuntime) resolve(ctx context.Context, c Config, r *Request) (Decision, error) {
-	if err := ctx.Err(); err != nil {
-		return Decision{}, err
-	}
-	now := time.Now()
-	judgeOn := !r.mode.noJudge && !r.mode.fullPin && (c.Decider != nil || c.Classifier != nil)
-	if judgeOn {
-		if err := classifyTask(ctx, c, r); err != nil {
-			return Decision{}, err
-		}
-	}
-	if err := normalizeRequest(r); err != nil {
-		return Decision{}, err
-	}
-	s, err := rt.inventoryContext(ctx, c, *r, now)
-	if err != nil {
-		return Decision{}, err
-	}
-	if err := ctx.Err(); err != nil {
-		return Decision{}, err
-	}
-	r.snap = s
-	if judgeOn {
-		if err := classifyRoutes(ctx, c, r); err != nil {
-			return Decision{}, err
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return Decision{}, err
-	}
-	return decideWithFallback(ctx, c, r, judgeOn)
 }

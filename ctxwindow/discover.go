@@ -201,68 +201,6 @@ func (s *probeState) addNote(profile, subject, reason string, failed bool) {
 	s.notes = append(s.notes, Note{Reason: reason, Subject: subject, Profile: profile, Failed: failed})
 }
 
-func (s *probeState) loadSnapshot(profile string, snaps map[string]*Snapshot) (map[string]string, map[string]obj) {
-	// Reuse the selection snapshot for sweeps. An explicit profile also
-	// contributes its identity, values and source tags from just one read.
-	snap := snaps[profile]
-	if snap == nil {
-		snap, _ = profileSnapshot(profile)
-	}
-	if snap == nil {
-		return nil, nil
-	}
-	s.identities[profile] = snap.ID
-	stored := ParseDiscovered(snap.Fields)
-	for m, v := range stored.Values {
-		s.baseline[profile+":"+m] = v
-	}
-	return snap.Fields, stored.Sources
-}
-
-func (s *probeState) listProfileModels(ctx context.Context, profile, base, key string, listTO time.Duration) ([]string, map[string]int64, []obj, bool) {
-	models, declared, listingRows, err := listModelsFn(ctx, base, key, listTO, BuildOpener())
-	check(ctx)
-	if err == nil {
-		return models, declared, listingRows, true
-	}
-	s.addNote(profile, profile, WhyUnreachable(err, base), true)
-	if len(s.opts.Only) == 0 {
-		return nil, nil, nil, false
-	}
-	// Explicit model selection is enough for a catalogue lookup; an
-	// unavailable gateway is not evidence of model absence.
-	fmt.Fprintf(stderr, "[%s] gateway metadata unavailable; trying catalogue for requested models\n", profile)
-	return slices.Sorted(maps.Keys(s.opts.Only)), map[string]int64{}, nil, true
-}
-
-func (s *probeState) selectModels(profile string, models []string, fields map[string]string) []string {
-	if len(s.opts.Only) > 0 {
-		for _, wanted := range slices.Sorted(maps.Keys(s.opts.Only)) {
-			if !slices.Contains(models, wanted) {
-				s.addNote(profile, profile, missingModel(wanted, models), true)
-			}
-		}
-	}
-	excluded := excludedIDs(fields)
-	return slices.DeleteFunc(slices.Clone(models), func(model string) bool {
-		if len(s.opts.Only) > 0 {
-			return !s.opts.Only[model]
-		}
-		return excluded[model]
-	})
-}
-
-func rowOwners(listingRows []obj) map[string]string {
-	ownedBy := map[string]string{}
-	for _, row := range listingRows {
-		if ob, ok := asStr(row["owned_by"]); ok {
-			id, _ := asStr(row["id"])
-			ownedBy[id] = ob
-		}
-	}
-	return ownedBy
-}
-
 func (s *probeState) probeModel(ctx context.Context, profile, model string, fields map[string]string, tags map[string]obj, declared map[string]int64, ownedBy map[string]string, pending map[string]bool) {
 	check(ctx)
 	if pending[model] {
@@ -307,7 +245,22 @@ func (s *probeState) probeModel(ctx context.Context, profile, model string, fiel
 }
 
 func (s *probeState) probeProfile(ctx context.Context, profile string, snaps map[string]*Snapshot) {
-	fields, tags := s.loadSnapshot(profile, snaps)
+	// Reuse the selection snapshot for sweeps. An explicit profile also
+	// contributes its identity, values and source tags from just one read.
+	snap := snaps[profile]
+	if snap == nil {
+		snap, _ = profileSnapshot(profile)
+	}
+	var fields map[string]string
+	var tags map[string]obj
+	if snap != nil {
+		s.identities[profile] = snap.ID
+		stored := ParseDiscovered(snap.Fields)
+		for m, v := range stored.Values {
+			s.baseline[profile+":"+m] = v
+		}
+		fields, tags = snap.Fields, stored.Sources
+	}
 	env, err := ccmorphEnv(ctx, profile)
 	check(ctx)
 	if err != nil {
@@ -334,12 +287,32 @@ func (s *probeState) probeProfile(ctx context.Context, profile string, snaps map
 		lt = listTimeout
 	}
 	listTO := time.Duration(lt * float64(time.Second))
-	models, declared, listingRows, ok := s.listProfileModels(ctx, profile, base, key, listTO)
-	if !ok {
-		s.stopRoute(ctx)
-		return
+	models, declared, listingRows, err := listModelsFn(ctx, base, key, listTO, BuildOpener())
+	check(ctx)
+	if err != nil {
+		s.addNote(profile, profile, WhyUnreachable(err, base), true)
+		if len(s.opts.Only) == 0 {
+			s.stopRoute(ctx)
+			return
+		}
+		// An unavailable gateway is not evidence of model absence.
+		fmt.Fprintf(stderr, "[%s] gateway metadata unavailable; trying catalogue for requested models\n", profile)
+		models, declared, listingRows = slices.Sorted(maps.Keys(s.opts.Only)), map[string]int64{}, nil
 	}
-	models = s.selectModels(profile, models, fields)
+	if len(s.opts.Only) > 0 {
+		for _, wanted := range slices.Sorted(maps.Keys(s.opts.Only)) {
+			if !slices.Contains(models, wanted) {
+				s.addNote(profile, profile, missingModel(wanted, models), true)
+			}
+		}
+	}
+	excluded := excludedIDs(fields)
+	models = slices.DeleteFunc(slices.Clone(models), func(model string) bool {
+		if len(s.opts.Only) > 0 {
+			return !s.opts.Only[model]
+		}
+		return excluded[model]
+	})
 	sized := make(map[string]int64)
 	for _, model := range models {
 		if v, ok := declared[model]; ok && !pinnedValue(fields["context_window."+model]) {
@@ -349,7 +322,13 @@ func (s *probeState) probeProfile(ctx context.Context, profile string, snaps map
 	raised, pending := ProviderWindows(ctx, sized, listingRows, fields, listTO, s.cache)
 	check(ctx)
 	maps.Copy(declared, raised)
-	ownedBy := rowOwners(listingRows)
+	ownedBy := map[string]string{}
+	for _, row := range listingRows {
+		if ob, ok := asStr(row["owned_by"]); ok {
+			id, _ := asStr(row["id"])
+			ownedBy[id] = ob
+		}
+	}
 	for _, model := range models {
 		s.probeModel(ctx, profile, model, fields, tags, declared, ownedBy, pending)
 	}

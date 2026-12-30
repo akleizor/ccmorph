@@ -138,16 +138,6 @@ func emitAdapterProgress(errw io.Writer, profile, label string, waited, said int
 	}
 }
 
-func terminateAdapter(cmd *exec.Cmd, died <-chan struct{}) {
-	_ = cmd.Process.Signal(syscall.SIGTERM)
-	select {
-	case <-died:
-	case <-time.After(200 * time.Millisecond):
-		_ = cmd.Process.Signal(syscall.SIGKILL)
-		<-died
-	}
-}
-
 func waitAdapterReady(ctx context.Context, cmd *exec.Cmd, died <-chan struct{}, readyPath, profile, bare string, out, errw io.Writer) int {
 	limit := wire.AdapterReadyLimit()
 	label := profile
@@ -177,7 +167,13 @@ func waitAdapterReady(ctx context.Context, cmd *exec.Cmd, died <-chan struct{}, 
 		}
 		select {
 		case <-ctxDone:
-			terminateAdapter(cmd, died)
+			_ = cmd.Process.Signal(syscall.SIGTERM)
+			select {
+			case <-died:
+			case <-time.After(200 * time.Millisecond):
+				_ = cmd.Process.Signal(syscall.SIGKILL)
+				<-died
+			}
 			return 1
 		case <-died:
 			// The last line may have landed between the read above and the exit.
