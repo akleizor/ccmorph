@@ -10,6 +10,14 @@
 - Document that bridge teardown kills surviving members of the driver's process group as soon as the driver is confirmed to have exited.
 - Document that `CCMORPH_PRELAUNCH` kills any surviving descendants in its process group when the script exits.
 
+## v0.6.78 — 2026-12-30
+
+- **Zero-key public context-window discovery & 400 effort auto-clamp**: fall back across `models.dev`, OpenRouter, HuggingFace, and ModelScope (including `:tag` suffix stripping) for context-window discovery, and automatically step down and cache unsupported reasoning/output effort levels on HTTP 400 — including OpenAI `error.param` and translated `max`→`high` responses (#2265, #2266).
+- **Single `bin/ccmorph` binary & `make build`**: rename `cmd/ccmorph-core` to `cmd/ccmorph` building `bin/ccmorph` directly with explicit `--internal` sub-command dispatch, rename `make shim` to `make build`, and keep `libexec/` solely for out-of-process helper binaries (#2287).
+- **Expanded MIT PII masking & slimmer UI**: add MIT-licensed masking rules in `shim/mask_rules.go`, remove legacy v1 `shim report`/`outcome`, and slim `cli/ui/` (#2264).
+- **Codebase slimming & legacy debt harvest (−7.6k prod Go LOC)**: de-fragment over-split Go helpers (#2260, #2261), remove the retired self-made installer and historical migration layers (#2263), drop the dead external-translator subprocess chain (#2270), flatten CLI launch/store glue and retired aliases (#2271), drop `type=proxy` fold / `NonFiniteToNull` / inline `context_discovered` compat (#2272), cut obsolete adapter external-child supervision and RC env self-forking (#2284), and add machine-checked `.features/*.yaml` capability maps (#2283).
+- **Fixes & test stability**: persist wire usage receipts for non-shim targets (#2262), report `InputEnded` on SIGHUP search exit (#2269), and stabilize/speed up Go, Python, and Zsh suites (#2253, #2254, #2257, #2268).
+
 ## v0.6.77 — 2026-12-30
 
 - **Self-contained root (`CCMORPH_HOME` / `--home <dir>`)**: redirect profile config (`<dir>/config`), derived state (`<dir>/state`), and shared Claude harness layer (`<dir>/claude`) into one writable directory so ccmorph works cleanly when `$HOME` is read-only or sandboxed, without writing to `$HOME` (#2250).
