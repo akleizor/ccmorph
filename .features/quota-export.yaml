@@ -1,0 +1,15 @@
+feature_name: quota-export
+purpose: Report provider quotas and recorded spend, and export local usage records.
+user_flow: Run ccmorph quota to see limits and spend, or use the usage-export command to export records.
+entry_points:
+  - cli/quota.go
+  - quota/quota.go
+  - quota/spend.go
+  - quota/export.go
+  - share/usage-export
+packages:
+  - quota
+related_features:
+  - profiles
+  - http-shim
+  - subagent-router

@@ -1,0 +1,16 @@
+feature_name: context-window
+purpose: Resolve context limits for a profile model and apply them to sessions.
+user_flow: Use ccmorph models probe to refresh limits or ccmorph models context to view or override a limit.
+entry_points:
+  - cli/context.go
+  - ctxwindow/discover.go
+  - ctxwindow/resolve.go
+  - ctxwindow/launch.go
+  - util/modelsdev/modelsdev.go
+packages:
+  - ctxwindow
+  - util/modelsdev
+related_features:
+  - profiles
+  - session-launch
+  - http-shim

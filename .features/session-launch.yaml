@@ -1,0 +1,20 @@
+feature_name: session-launch
+purpose: Start or resume a Claude Code session with the selected profile and native arguments.
+user_flow: Run ccmorph run with a profile, choose one interactively, or use ccmorph hop to continue on another profile.
+entry_points:
+  - cli/entry.go
+  - cli/main.go
+  - cli/run.go
+  - cli/hop.go
+  - cli/menus.go
+packages:
+  - cli
+  - cli/ops
+  - cli/ui
+related_features:
+  - profiles
+  - http-shim
+  - translator-adapter
+  - bridge-acp
+  - context-window
+  - subagent-router

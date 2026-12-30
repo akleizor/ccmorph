@@ -125,6 +125,10 @@ route. Only route resolution starts a bridge, never this check.
 
 ## Code layout
 
+The machine-checked feature map in `.features/` links each capability to its
+entry points and Go packages. [`.go-arch-lint.yml`](../.go-arch-lint.yml) is the
+single source of truth for Go import rules.
+
 The `ccmorph` command is `ccmorph-core` itself: `bin/ccmorph` is a link to
 `libexec/ccmorph-core`, and the binary run under the name `ccmorph` (`cli/entry.go`)
 finds its install by following that link, reads the host's `local.sh` as `NAME=value`

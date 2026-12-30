@@ -1,0 +1,17 @@
+feature_name: profiles
+purpose: Keep each profile configuration and credentials separate while sharing session history.
+user_flow: Use ccmorph add to set up a profile, ccmorph list to view profiles, or ccmorph use to set the default.
+entry_points:
+  - cli/add.go
+  - cli/verbs.go
+  - cli/inspect.go
+  - profile/profile.go
+  - settingscompose/compose.go
+packages:
+  - profile
+  - settingscompose
+  - cli/store
+related_features:
+  - session-launch
+  - context-window
+  - quota-export
