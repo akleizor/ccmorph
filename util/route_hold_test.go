@@ -36,8 +36,8 @@ func TestMain(m *testing.M) {
 	if users := os.Getenv("CCMORPH_TEST_HOLD_USERS"); users != "" {
 		os.Exit(RouteHold([]string{users}, nil, os.Stdout, io.Discard))
 	}
-	if len(os.Args) > 2 && os.Args[1] == "util" && os.Args[2] == "route-hold" {
-		os.Exit(RouteHold(os.Args[3:], os.Stdin, os.Stdout, os.Stderr))
+	if len(os.Args) > 3 && os.Args[1] == "--internal" && os.Args[2] == "util" && os.Args[3] == "route-hold" {
+		os.Exit(RouteHold(os.Args[4:], os.Stdin, os.Stdout, os.Stderr))
 	}
 	lib, err := filepath.Abs("../lib") // resolve bundled manifests as an installed binary does
 	if err != nil {
@@ -47,12 +47,12 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// coreCopy is this test binary under the name ccmorph-core: a hard link, or a copy
+// coreCopy is this test binary under the name ccmorph: a hard link, or a copy
 // where the temp dir is on another volume. Never a symlink: darwin names a process
-// after the file a symlink resolves to, never as the core (#408).
+// after the file a symlink resolves to, never as ccmorph (#408).
 func coreCopy(t *testing.T) string {
 	t.Helper()
-	core := filepath.Join(t.TempDir(), "ccmorph-core")
+	core := filepath.Join(t.TempDir(), "ccmorph")
 	if os.Link(os.Args[0], core) == nil {
 		return core
 	}
@@ -236,8 +236,8 @@ func TestArgvOfKeepsArgumentBoundaries(t *testing.T) {
 }
 
 // TestEndRouteHoldSignalsOnlyTheRouteHold: endHold signals a PID only while the process
-// table shows the core's route hold on the users file, proven by the executable (comm
-// ccmorph-core) and the exact operands — a reused PID or a look-alike argv may be
+// table shows the binary's route hold on the users file, proven by the executable (comm
+// ccmorph) and the exact operands — a reused PID or a look-alike argv may be
 // another session's process, whose hold, and the bridge it keeps alive, would end with
 // it (#408).
 func TestEndRouteHoldSignalsOnlyTheRouteHold(t *testing.T) {
@@ -265,22 +265,22 @@ func TestEndRouteHoldSignalsOnlyTheRouteHold(t *testing.T) {
 			}
 		})
 	}
-	survives("another program with the words in one argument", holdProc(t, os.Args[0], users, os.Args[0], "-c", "import time; time.sleep(60)", "util route-hold "+users))
-	survives("another program under the name ccmorph-core", holdProc(t, os.Args[0], users, core, "util", "route-hold", users))
-	survives("ccmorph-core holding another users file", holdProc(t, core, users+"x", core, "util", "route-hold", users+"x"))
-	survives("ccmorph-core with an extra operand", holdProc(t, core, users, core, "util", "route-hold", users, "more"))
+	survives("another program with the words in one argument", holdProc(t, os.Args[0], users, os.Args[0], "-c", "import time; time.sleep(60)", "--internal util route-hold "+users))
+	survives("another program under the name ccmorph", holdProc(t, os.Args[0], users, core, "--internal", "util", "route-hold", users))
+	survives("ccmorph holding another users file", holdProc(t, core, users+"x", core, "--internal", "util", "route-hold", users+"x"))
+	survives("ccmorph with an extra operand", holdProc(t, core, users, core, "--internal", "util", "route-hold", users, "more"))
 	// the joined command line cannot tell one operand from the words it spells: this
 	// process holds another file whose name ends the way a route's argv does.
-	survives("ccmorph-core holding a file named like the route's argv", func() *exec.Cmd {
-		look := filepath.Join(t.TempDir(), "ccmorph-core util route-hold "+users)
+	survives("ccmorph holding a file named like the route's argv", func() *exec.Cmd {
+		look := filepath.Join(t.TempDir(), "ccmorph --internal util route-hold "+users)
 		if err := os.MkdirAll(filepath.Dir(look), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		return holdProc(t, core, look, core, "util", "route-hold", look)
+		return holdProc(t, core, look, core, "--internal", "util", "route-hold", look)
 	}())
 	t.Run("the route's own holder", func(t *testing.T) {
 		t.Parallel()
-		h := holdProc(t, core, users, core, "util", "route-hold", users)
+		h := holdProc(t, core, users, core, "--internal", "util", "route-hold", users)
 		EndRouteHold(strconv.Itoa(h.Process.Pid), users)
 		if !waitGone(h.Process.Pid, 3e9) {
 			t.Fatal("the route's own holder must still be ended")
@@ -299,7 +299,7 @@ func TestRouteHoldFlag(t *testing.T) {
 	env := append(os.Environ(), "CCMORPH_TEST_HOLD_USERS=")
 	start := func(t *testing.T, stdin io.Reader, args ...string) (*exec.Cmd, io.Reader, <-chan error) {
 		t.Helper()
-		cmd := exec.Command(core, append([]string{"util", "route-hold"}, args...)...)
+		cmd := exec.Command(core, append([]string{"--internal", "util", "route-hold"}, args...)...)
 		cmd.Env = env
 		cmd.Stdin = stdin
 		stdout, err := cmd.StdoutPipe()
@@ -358,13 +358,13 @@ func TestRouteHoldFlag(t *testing.T) {
 	}
 	t.Run("usage", func(t *testing.T) {
 		for _, args := range [][]string{{users, "--bogus"}, {users, "a", "b"}, {users, routeHoldExitStdin, "--bogus"}} {
-			cmd := exec.Command(core, append([]string{"util", "route-hold"}, args...)...)
+			cmd := exec.Command(core, append([]string{"--internal", "util", "route-hold"}, args...)...)
 			cmd.Env = env
 			var stderr strings.Builder
 			cmd.Stderr = &stderr
 			err := cmd.Run()
 			var exit *exec.ExitError
-			if !errors.As(err, &exit) || exit.ExitCode() != 2 || !strings.Contains(stderr.String(), "usage: ccmorph-core util route-hold") {
+			if !errors.As(err, &exit) || exit.ExitCode() != 2 || !strings.Contains(stderr.String(), "usage: ccmorph --internal util route-hold") {
 				t.Errorf("%v: exit %v, stderr %q: want 2 and the usage line", args, err, stderr.String())
 			}
 		}

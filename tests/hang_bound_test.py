@@ -688,7 +688,7 @@ def test_hang_bound_reads_its_environment_override():
 EXPORTER = Path(__file__).resolve().parent.parent / "share/usage-export"
 
 
-@pytest.mark.skipif(not CORE.exists(), reason=f"{CORE} is not built: run `make shim` first")
+@pytest.mark.skipif(not CORE.exists(), reason=f"{CORE} is not built: run `make build` first")
 def test_a_held_store_lock_bounds_quota_and_export(tmp_path):
     """A compaction's exclusive hold over a real-sized day is a wait no hot
     path may outlive (INTENT 8, #654): the statusline's quota read and an
@@ -707,7 +707,7 @@ def test_a_held_store_lock_bounds_quota_and_export(tmp_path):
     env = {**os.environ, "XDG_STATE_HOME": str(tmp_path)}
     with open(store / ".move.lock", "w") as held:
         fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        quota_run = subprocess.run([str(CORE), "quota", "--json"],
+        quota_run = subprocess.run([str(CORE), "--internal", "quota", "--json"],
                                    input="ledger\tgateway\t\t\n", env=env,
                                    capture_output=True, text=True, timeout=HANG_TIMEOUT)
         export_run = subprocess.run([str(EXPORTER), "--source", str(store),
@@ -719,13 +719,13 @@ def test_a_held_store_lock_bounds_quota_and_export(tmp_path):
     assert "usage store busy" in export_run.stderr, export_run.stderr
 
 
-@pytest.mark.skipif(not CORE.exists(), reason=f"{CORE} is not built: run `make shim` first")
+@pytest.mark.skipif(not CORE.exists(), reason=f"{CORE} is not built: run `make build` first")
 def test_quota_leaves_a_day_too_large_for_the_statusline_to_usage_compact(tmp_path):
     """The quota read that wins the store lock itself compacts at most one
     closed day, and only one its hot-path budget covers (INTENT 8, #654): a
     day folder over quota's autoCompactMaxFiles (2000) is left whole, so the
     statusline never pays for a real-sized day's rewrite, and
-    `ccmorph-core usage-compact` still drains it."""
+    `ccmorph --internal usage-compact` still drains it."""
     store = tmp_path / "ccmorph" / "usage"
     day = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=3)).strftime("%Y-%m-%d")
     folder = store / day
@@ -736,25 +736,25 @@ def test_quota_leaves_a_day_too_large_for_the_statusline_to_usage_compact(tmp_pa
             "timestamp": f"{day}T09:00:00Z", "profile": "ledger", "complete": True,
             "usage": {"input_tokens": 10, "cost": 0.01}}))
     env = {**os.environ, "XDG_STATE_HOME": str(tmp_path)}
-    quota_run = subprocess.run([str(CORE), "quota", "--json"],
+    quota_run = subprocess.run([str(CORE), "--internal", "quota", "--json"],
                                input="ledger\tgateway\t\t\n", env=env,
                                capture_output=True, text=True, timeout=HANG_TIMEOUT)
     assert quota_run.returncode == 0, (quota_run.stdout, quota_run.stderr)
     assert not (store / f"{day}.jsonl").exists(), "the statusline's read compacted a day over its budget"
     assert len(list(folder.iterdir())) == 2100
-    compact_run = subprocess.run([str(CORE), "usage-compact"], env=env,
+    compact_run = subprocess.run([str(CORE), "--internal", "usage-compact"], env=env,
                                  capture_output=True, text=True, timeout=HANG_TIMEOUT)
     assert compact_run.returncode == 0, compact_run.stderr
     assert "compacted 1 usage day(s)" in compact_run.stdout, compact_run.stdout
     assert (store / f"{day}.jsonl").exists() and not folder.exists()
 
 
-@pytest.mark.skipif(not CORE.exists(), reason=f"{CORE} is not built: run `make shim` first")
+@pytest.mark.skipif(not CORE.exists(), reason=f"{CORE} is not built: run `make build` first")
 def test_quota_leaves_a_day_of_large_receipts_to_usage_compact(tmp_path):
     """The statusline's budget bounds the bytes a day costs, not only its entry
     count (INTENT 8, #654): three receipts of a megabyte each are far under
     quota's autoCompactMaxFiles but over its 2 MiB autoCompactMaxBytes, so the
-    quota read leaves the day whole, and `ccmorph-core usage-compact` still
+    quota read leaves the day whole, and `ccmorph --internal usage-compact` still
     drains it."""
     store = tmp_path / "ccmorph" / "usage"
     day = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=3)).strftime("%Y-%m-%d")
@@ -766,20 +766,20 @@ def test_quota_leaves_a_day_of_large_receipts_to_usage_compact(tmp_path):
             "timestamp": f"{day}T09:00:00Z", "profile": "ledger", "complete": True,
             "usage": {"input_tokens": 10, "cost": 0.01}, "note": "x" * (1 << 20)}))
     env = {**os.environ, "XDG_STATE_HOME": str(tmp_path)}
-    quota_run = subprocess.run([str(CORE), "quota", "--json"],
+    quota_run = subprocess.run([str(CORE), "--internal", "quota", "--json"],
                                input="ledger\tgateway\t\t\n", env=env,
                                capture_output=True, text=True, timeout=HANG_TIMEOUT)
     assert quota_run.returncode == 0, (quota_run.stdout, quota_run.stderr)
     assert not (store / f"{day}.jsonl").exists(), "the statusline's read compacted a day over its byte budget"
     assert len(list(folder.iterdir())) == 3
-    compact_run = subprocess.run([str(CORE), "usage-compact"], env=env,
+    compact_run = subprocess.run([str(CORE), "--internal", "usage-compact"], env=env,
                                  capture_output=True, text=True, timeout=HANG_TIMEOUT)
     assert compact_run.returncode == 0, compact_run.stderr
     assert "compacted 1 usage day(s)" in compact_run.stdout, compact_run.stdout
     assert (store / f"{day}.jsonl").exists() and not folder.exists()
 
 
-@pytest.mark.skipif(not CORE.exists(), reason=f"{CORE} is not built: run `make shim` first")
+@pytest.mark.skipif(not CORE.exists(), reason=f"{CORE} is not built: run `make build` first")
 def test_quota_never_waits_on_a_fifo_in_a_closed_day(tmp_path):
     """A FIFO left under a receipt's name in a closed day never holds the quota
     read that wins the store lock and compacts that day itself (INTENT 8,
@@ -802,7 +802,7 @@ def test_quota_never_waits_on_a_fifo_in_a_closed_day(tmp_path):
         "usage": {"input_tokens": 10, "cost": 0.01}}))
     os.mkfifo(folder / "unusable.json", 0o600)
     env = {**os.environ, "XDG_STATE_HOME": str(tmp_path)}
-    quota_run = subprocess.run([str(CORE), "quota", "--json"],
+    quota_run = subprocess.run([str(CORE), "--internal", "quota", "--json"],
                                input="ledger\tgateway\t\t\n", env=env,
                                capture_output=True, text=True, timeout=HANG_TIMEOUT)
     entry = json.loads(quota_run.stdout)["profiles"][0]
@@ -853,7 +853,7 @@ def test_quota_fixture_stamp_at_the_pinned_month_opening(zone, instant, days_fro
         assert month_row_stamp(day, now) == dt.datetime.fromisoformat(expected.replace("Z", "+00:00"))
 
 
-@pytest.mark.skipif(not CORE.exists(), reason=f"{CORE} is not built: run `make shim` first")
+@pytest.mark.skipif(not CORE.exists(), reason=f"{CORE} is not built: run `make build` first")
 def test_usage_compact_never_waits_on_a_fifo_archive_index(tmp_path):
     """A FIFO left under a closed day's archive-index name, with the day's folder
     beside it and no archive, is the one store name the #654 landing left
@@ -873,7 +873,7 @@ def test_usage_compact_never_waits_on_a_fifo_archive_index(tmp_path):
         "usage": {"input_tokens": 10, "cost": 0.01}}))
     os.mkfifo(store / f"{day}.jsonl.idx", 0o600)
     env = {**os.environ, "XDG_STATE_HOME": str(tmp_path)}
-    compact_run = subprocess.run([str(CORE), "usage-compact"], env=env,
+    compact_run = subprocess.run([str(CORE), "--internal", "usage-compact"], env=env,
                                  capture_output=True, text=True, timeout=HANG_TIMEOUT)
     assert compact_run.returncode == 1, (compact_run.returncode, compact_run.stderr)
     assert f"day {day}" in compact_run.stderr, compact_run.stderr
@@ -881,7 +881,7 @@ def test_usage_compact_never_waits_on_a_fifo_archive_index(tmp_path):
     assert "compacted 0 usage day(s)" in compact_run.stdout, compact_run.stdout
     assert (folder / "row.json").exists(), "the compaction took the damaged day's row"
     assert not (store / f"{day}.jsonl").exists(), "the compaction published over damaged bytes"
-    quota_run = subprocess.run([str(CORE), "quota", "--json"],
+    quota_run = subprocess.run([str(CORE), "--internal", "quota", "--json"],
                                input="ledger\tgateway\t\t\n", env=env,
                                capture_output=True, text=True, timeout=HANG_TIMEOUT)
     assert quota_run.returncode in (0, 1), quota_run.stderr  # an answer, never a wait

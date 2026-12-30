@@ -96,7 +96,7 @@ func put(t *testing.T, path, text string) {
 // is checked on the command itself in TestCcmorphRunsTheCoreAsTheCommand.
 func stubCore(t *testing.T, dir, body string) {
 	t.Helper()
-	core := filepath.Join(dir, "libexec", "ccmorph-core")
+	core := filepath.Join(dir, "bin", "ccmorph")
 	put(t, core, "#!/bin/sh\n"+body+"\n")
 	os.Chmod(core, 0o755)
 }

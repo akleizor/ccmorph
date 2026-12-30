@@ -40,14 +40,14 @@ def _payload(prompt, event='UserPromptSubmit', session='sid-1118'):
 def layout(tmp_path):
     """The shipped plugin and core beside each other, code path with a space,
     profiles under a separately redirected state root."""
-    core = ROOT / 'libexec' / 'ccmorph-core'
+    core = ROOT / 'bin' / 'ccmorph'
     if not core.exists():
-        pytest.fail('libexec/ccmorph-core is missing — run `make shim` first')
+        pytest.fail('bin/ccmorph is missing — run `make build` first')
     code = tmp_path / 'installed code'
     plugin = code / 'share' / 'claude-plugin'
-    (code / 'libexec').mkdir(parents=True)
+    (code / 'bin').mkdir(parents=True)
     (plugin / 'hooks').mkdir(parents=True)
-    shutil.copy2(core, code / 'libexec' / 'ccmorph-core')
+    shutil.copy2(core, code / 'bin' / 'ccmorph')
     shutil.copy2(HOOKS, plugin / 'hooks' / 'hooks.json')
     shutil.copytree(ROOT / 'share' / 'claude-plugin' / 'commands', plugin / 'commands')
     state = tmp_path / 'profiles home'
@@ -112,7 +112,7 @@ def test_the_plugin_ships_the_hook_beside_the_untouched_session_end_hook():
     command = _hook_command()
     # The hook runs the core the plugin sits beside, by shell expansion of the
     # root Claude Code gives a plugin hook — never PATH, never a hardcoded home.
-    assert command == '"$CLAUDE_PLUGIN_ROOT/../../libexec/ccmorph-core" cli _slash_prompt'
+    assert command == '"$CLAUDE_PLUGIN_ROOT/../../bin/ccmorph" --internal cli _slash_prompt'
 
 
 @pytest.mark.parametrize('prompt', ['/ccmorph:profile', '/ccmorph:profile  '])

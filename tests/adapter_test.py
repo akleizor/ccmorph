@@ -471,7 +471,7 @@ class AdapterTest(unittest.TestCase):
             fixture = self.home / "adapter-fixture"
             fixture.mkdir(exist_ok=True)
             # The adapter takes its two timings from the environment.
-            binary = fixture / "ccmorph-core"
+            binary = fixture / "ccmorph"
             binary.unlink(missing_ok=True)  # a new inode: macOS kills a signed binary rewritten in place
             shutil.copy2(CORE, binary)
             env.update({f"CCMORPH_ADAPTER_{name}": str(value) for name, value in constants.items()})

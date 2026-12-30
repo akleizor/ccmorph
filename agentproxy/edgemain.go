@@ -17,7 +17,7 @@ import (
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
-// EdgeMain is `ccmorph-core edge-proxy`: the Remote Control edge's proxy,
+// EdgeMain is `ccmorph --internal edge-proxy`: the Remote Control edge's proxy,
 // started by `ccmorph-rc <route> --edge` (or by a bridge that brings up its
 // own). Its configuration arrives through the environment, never argv; the
 // route key itself arrives as a 0600 file that is deleted on read, so it is in

@@ -463,13 +463,13 @@ var waitProbe = func(cmd *exec.Cmd) { _ = cmd.Wait() }
 // before returning (awaitProbes). Callers outside a pass — add and the
 // --probe-nudge stage — return without waiting, as they always have.
 func (flow *contextProjector) probeNudge(name string) *exec.Cmd {
-	bin := filepath.Join(flow.env.libexec, "ccmorph-core")
+	bin := coreBin(flow.env.libexec)
 	if !paths.IsExecutable(bin) {
 		return nil
 	}
 	flow.env.logInit()
 	f, _ := paths.OpenLogOrNull(flow.env.logPath)
-	cmd := exec.Command(bin, "cli", "models", "probe", "--declared-only", "--profile", name, "--deadline", "30")
+	cmd := exec.Command(bin, "--internal", "cli", "models", "probe", "--declared-only", "--profile", name, "--deadline", "30")
 	cmd.Env = append(os.Environ(), flow.env.handoff()...)
 	cmd.Stdout, cmd.Stderr = f, f
 	err := cmd.Start()

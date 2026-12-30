@@ -110,7 +110,7 @@ func (flow *adapterSession) providerStart(name string) bool {
 	}
 	flow.env.logInit()
 	ctx := flow.prepCtx()
-	b, err := gatewayd.AcquireBridge(ctx, flow.env.dir, filepath.Join(flow.env.libexec, "ccmorph-core"), Version, logOrNull(flow.env.logPath), name, os.Stderr)
+	b, err := gatewayd.AcquireBridge(ctx, flow.env.dir, coreBin(flow.env.libexec), Version, logOrNull(flow.env.logPath), name, os.Stderr)
 	if err != nil && !errors.Is(err, bridge.ErrBridgeNotStarted) && ctx.Err() == nil {
 		flow.env.err(err.Error())
 	}
@@ -151,7 +151,7 @@ func (flow *adapterSession) routeHold(root, name string) (string, bool) {
 		return "", false
 	}
 	defer pr.Close()
-	cmd := exec.Command(filepath.Join(flow.env.libexec, "ccmorph-core"), "util", "route-hold", users)
+	cmd := exec.Command(coreBin(flow.env.libexec), "--internal", "util", "route-hold", users)
 	if hp := bridge.BridgeHoldersPath(flow.providerSnapshot().td); hp != "" {
 		cmd.Env = append(os.Environ(), "CCMORPH_BRIDGE_HOLDERS="+hp)
 	}

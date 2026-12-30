@@ -123,7 +123,7 @@ Architectural north star: `ccmorph` is a **thin, low-friction layer over native 
    - `#2037` (`#2068`, `#2127`, `#2128`, `#2129`, `#2141`, `#2157`): dissolved the old misc helper file, split `util/{setup,migrate,history,fetch}.go`, retired installer-only `util` verbs, and cut the former shell bootstrapper from 1,628 to 156 LOC by delegating to Go (-1,412 net LOC).
    - `#1991` (`#1962`–`#1964`, `#2150`, `#2158`, `#2160`): ported Remote Control launcher and `rc-hosts` supervisor from Python to native Go (`rc/launcher.go`, `rc/hosts.go`) and cut `addons/remote-control/` over to thin POSIX sh wrappers (-14,344 net LOC).
    - Removed the core installer and uninstaller. Homebrew manages packages;
-     `make shim` builds the source checkout. The Remote Control add-on is separate.
+     `make build` builds the source checkout. The Remote Control add-on is separate.
    - Next: `SLIM-18`/`SLIM-19` final `util/` filename tidy-up and post-`#1991` cleanup.
 2. **Router v2 rewrite & benchmark hardening (Track 1 — `v0.6.61+`)**:
    - Shipped `#1941`, `#1943`, `#1944` (disabled by default; single `Authorize` policy gate; no implicit parent fallback; direct quota windows; tri-state `image_gen`/`vision`; atomic `state.json`; append-only `outcomes.jsonl`; strict `pin-<id>.json`; headless `dispatch` with preflight failover), shared per-profile gateway adapters (`#1942`), and benchmark ID suffix/alias normalization (`#2145`).

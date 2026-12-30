@@ -113,10 +113,17 @@ func TestProjectionStripsEveryLaunchKey(t *testing.T) {
 	}
 }
 
-// A stub ccmorph-core that records its argument vector and one environment value.
+// A stub ccmorph that records its argument vector and one environment value.
 func stubCore(t *testing.T, envVar string) (dir string, argv func() string, env func() string) {
 	t.Helper()
-	dir = t.TempDir()
+	root := t.TempDir()
+	dir = filepath.Join(root, "libexec")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	read := func(name string) func() string {
 		return func() string {
 			b, _ := os.ReadFile(filepath.Join(dir, name))
@@ -129,11 +136,11 @@ func stubCore(t *testing.T, envVar string) (dir string, argv func() string, env 
 		body += "printf '%s' \"${" + envVar + "-}\" > '" + filepath.Join(dir, "env.log") + "'\n"
 		body += "printf 'A=1\\000.'\n" // launch-env's NUL-joined answer
 	}
-	// A session env file (the 7th operand) is copied, with its mode, while it exists.
+	// A session env file (the 8th operand, after --internal) is copied, with its mode, while it exists.
 	// cp -p keeps the mode: the Go side then reads it back, so the check is the
 	// same on BSD and GNU userlands.
-	body += "if [ -n \"${7-}\" ]; then cp -p \"$7\" '" + filepath.Join(dir, "file.log") + "'; fi\n"
-	if err := os.WriteFile(filepath.Join(dir, "ccmorph-core"), []byte(body), 0o755); err != nil {
+	body += "if [ -n \"${8-}\" ]; then cp -p \"$8\" '" + filepath.Join(dir, "file.log") + "'; fi\n"
+	if err := os.WriteFile(coreBin(dir), []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	envf := read("env.log")
@@ -171,12 +178,12 @@ func TestRunClaudeKeepsTheLaunchEnvironmentOffTheCommandLine(t *testing.T) {
 	if strings.Contains(seen, key) {
 		t.Fatalf("credential on the command line: %q", seen)
 	}
-	// `util claude-session <tuning> <profile> <launch> <backend> <env file> -- ...`
+	// `--internal util claude-session <tuning> <profile> <launch> <backend> <env file> -- ...`
 	fields := strings.Split(strings.TrimSuffix(seen, "\n"), "\n")
-	if len(fields) < 9 || fields[1] != "claude-session" || fields[7] != "--" {
+	if len(fields) < 10 || fields[0] != "--internal" || fields[2] != "claude-session" || fields[8] != "--" {
 		t.Fatalf("argv %q", seen)
 	}
-	envFile := fields[6]
+	envFile := fields[7]
 	copied, err := os.Stat(filepath.Join(dir, "file.log"))
 	if err != nil {
 		t.Fatalf("the stub did not see the session env file: %v", err)
@@ -314,9 +321,13 @@ func fifoWriter(path, body string) {
 // session on its profile (#285). The stub is the whole child: its own pid is
 // the pid the record is keyed by.
 func TestRunClaudeReadsTheEndedSessionRecord(t *testing.T) {
-	dir := t.TempDir()
+	root := t.TempDir()
+	dir := filepath.Join(root, "libexec")
+	if err := os.MkdirAll(filepath.Join(root, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	body := "#!/bin/sh\nprintf %s sid-285 > \"$TMPDIR/ccmorph-session-end.$$\"\n"
-	if err := os.WriteFile(filepath.Join(dir, "ccmorph-core"), []byte(body), 0o755); err != nil {
+	if err := os.WriteFile(coreBin(dir), []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("TMPDIR", t.TempDir())
@@ -513,9 +524,13 @@ func TestAnEndedSessionReadsTheConfiguredStore(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(transcript), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	libexec := filepath.Join(root, "libexec")
+	if err := os.MkdirAll(filepath.Join(root, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	script := "#!/bin/sh\nf=\"$TMPDIR/ccmorph-session-end.$$\"\nprintf s1 > \"$f\"\n" +
 		"printf '%s' '{\"session_id\":\"s1\",\"transcript_path\":\"" + transcript + "\"}' > \"$f.json\"\n"
-	if err := os.WriteFile(filepath.Join(root, "ccmorph-core"), []byte(script), 0o700); err != nil {
+	if err := os.WriteFile(coreBin(libexec), []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	spoken := `{"type":"user","sessionId":"s1","uuid":"u1","timestamp":"2026-01-01T00:00:00.000Z","message":{"role":"user","content":"hi"}}` + "\n"
@@ -527,7 +542,7 @@ func TestAnEndedSessionReadsTheConfiguredStore(t *testing.T) {
 		if err := os.WriteFile(transcript, []byte(c.body), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		l := &launcher{libexec: root, profileDirs: filepath.Join(root, "profiles")}
+		l := &launcher{libexec: libexec, profileDirs: filepath.Join(root, "profiles")}
 		if rc := l.runner().runClaude([]string{"CLAUDE_CONFIG_DIR=" + cfg}, nil); rc != 0 {
 			t.Fatalf("%s: launch rc %d", c.name, rc)
 		}
@@ -879,7 +894,7 @@ func TestAPassOffAProviderStopsItsBridge(t *testing.T) {
 
 // routeFixture is a provider profile with what a route needs: a state dir
 // holding codex.conf and its auth directory, cliproxyapi on PATH (only its
-// presence is asked for), and a stub ccmorph-core that logs and fakes a
+// presence is asked for), and a stub ccmorph that logs and fakes a
 // bridge-start and runs whatever hold the test asks route-hold to take.
 type routeFixture struct {
 	l     *launcher
@@ -887,13 +902,17 @@ type routeFixture struct {
 	log   string
 }
 
-// coreCopy is this test binary under the name ccmorph-core: a hard link, or a
+// coreCopy is this test binary under the name ccmorph: a hard link, or a
 // copy where the temp dir is on another volume. Never a symlink: darwin names a
 // process after the file a symlink resolves to, so a linked holder would read
 // as cli.test, never as the core (#408).
 func coreCopy(t *testing.T) string {
 	t.Helper()
-	core := filepath.Join(t.TempDir(), "ccmorph-core")
+	bin := filepath.Join(t.TempDir(), "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	core := filepath.Join(bin, "ccmorph")
 	if os.Link(os.Args[0], core) == nil {
 		return core
 	}
@@ -925,7 +944,7 @@ var testStateRoot string
 // it runs util's own route-hold, so the process table shows the fixture's
 // holder the way it shows the real one (#408).
 func TestMain(m *testing.M) {
-	if len(os.Args) > 1 && os.Args[1] == "quota" && os.Getenv("CCMORPH_TEST_QUOTA_NO_EXEC") == "1" {
+	if len(os.Args) > 2 && os.Args[1] == "--internal" && os.Args[2] == "quota" && os.Getenv("CCMORPH_TEST_QUOTA_NO_EXEC") == "1" {
 		_, _ = io.WriteString(os.Stderr, "quota unexpectedly spawned the test executable\n")
 		os.Exit(99)
 	}
@@ -947,12 +966,12 @@ func TestMain(m *testing.M) {
 			}
 		}
 	}
-	if os.Getenv("CCMORPH_TEST_HOLD_USERS") != "" && len(os.Args) > 2 && os.Args[1] == "util" {
-		switch os.Args[2] {
+	if os.Getenv("CCMORPH_TEST_HOLD_USERS") != "" && len(os.Args) > 3 && os.Args[1] == "--internal" && os.Args[2] == "util" {
+		switch os.Args[3] {
 		case "route-hold":
-			os.Exit(util.RouteHold(os.Args[3:], os.Stdin, os.Stdout, io.Discard))
+			os.Exit(util.RouteHold(os.Args[4:], os.Stdin, os.Stdout, io.Discard))
 		case "bridge-start":
-			os.Exit(bridge.NewBridgeStartVerb(adapter.GatewayHooks())(os.Args[3:], os.Stdin, os.Stdout, io.Discard))
+			os.Exit(bridge.NewBridgeStartVerb(adapter.GatewayHooks())(os.Args[4:], os.Stdin, os.Stdout, io.Discard))
 		default:
 			os.Exit(2)
 		}
@@ -1040,17 +1059,17 @@ func TestMain(m *testing.M) {
 	os.Exit(rc)
 }
 
-// The holder is this test binary under the name ccmorph-core running util's
+// The holder is this test binary under the name ccmorph running util's
 // route-hold, so its executable and argv are what the real holder's are, and a
 // retirement reading the process table can prove the PID is the route's holder
 // before it signals it (#408).
 func newRouteFixture(t *testing.T) *routeFixture {
 	return newRouteFixtureWithHold(t,
-		"CCMORPH_TEST_HOLD_USERS=\"$3\" exec '"+coreCopy(t)+"' util route-hold \"$3\"")
+		"CCMORPH_TEST_HOLD_USERS=\"$4\" exec '"+coreCopy(t)+"' --internal util route-hold \"$4\"")
 }
 
 // TestRouteHoldChild is the working holder the route fixture's stub
-// ccmorph-core runs for `util route-hold`: the test binary re-run, so no test
+// ccmorph runs for `--internal util route-hold`: the test binary re-run, so no test
 // depends on an interpreter being installed. It takes the shared lock the real
 // holder takes, answers one byte and waits to be signaled. Run on its own it
 // does nothing.
@@ -1160,7 +1179,14 @@ func newRouteFixtureWithHold(t *testing.T, hold string) *routeFixture {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	libexec := t.TempDir()
+	root := t.TempDir()
+	libexec := filepath.Join(root, "libexec")
+	if err := os.MkdirAll(libexec, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	starts := filepath.Join(libexec, "starts")
 	// The stub bridge's config dir comes from a clean directory of the test's
 	// own, never from $TMPDIR as given: owns() matches the cleaned
@@ -1168,11 +1194,11 @@ func newRouteFixtureWithHold(t *testing.T, hold string) *routeFixture {
 	// ending in '/' would make a live, held bridge read as dead.
 	bridges := filepath.Clean(t.TempDir())
 	body := "#!/bin/sh\n" +
-		"case \"$1 $2\" in\n" +
-		"'util route-hold')\n" +
+		"case \"$1 $2 $3\" in\n" +
+		"'--internal util route-hold')\n" +
 		hold + "\n" +
 		";;\n" +
-		"'util bridge-start')\n" +
+		"'--internal util bridge-start')\n" +
 		"printf x >> '" + starts + "'\n" +
 		"d=\"$(mktemp -d '" + bridges + "/gh300bridge.XXXXXX')\"\n" +
 		"ln -s \"$(command -v sleep)\" \"$d/config.yaml\"\n" +
@@ -1183,7 +1209,7 @@ func newRouteFixtureWithHold(t *testing.T, hold string) *routeFixture {
 		"printf 'PID=99999\\nPORT=4199\\nKEY=stub\\nTMPDIR=" + libexec + "\\n'\n" +
 		";;\n" +
 		"esac\n"
-	if err := os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte(body), 0o755); err != nil {
+	if err := os.WriteFile(coreBin(libexec), []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	fx := &routeFixture{
@@ -1737,7 +1763,7 @@ func TestUsageHookCoversSubTokenAndProvider(t *testing.T) {
 	cfg := filepath.Join(t.TempDir(), "xdg")
 	t.Setenv("XDG_CONFIG_HOME", cfg)
 	t.Setenv("HOMEBREW_PREFIX", "")
-	core := filepath.Join(cfg, "ccmorph", "libexec", "ccmorph-core")
+	core := filepath.Join(cfg, "ccmorph", "bin", "ccmorph")
 	if err := os.MkdirAll(filepath.Dir(core), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -1761,7 +1787,7 @@ func TestUsageHookCoversSubTokenAndProvider(t *testing.T) {
 			}
 			continue
 		}
-		want := core + " usage-row --profile " + c.name + " --pricing " + c.wantPricing
+		want := core + " --internal usage-row --profile " + c.name + " --pricing " + c.wantPricing
 		if hook != want {
 			t.Fatalf("%s/%s: hook = %q, want %q", c.name, c.typ, hook, want)
 		}
@@ -1780,11 +1806,16 @@ func TestUsageHookCoversSubTokenAndProvider(t *testing.T) {
 func TestUsageHookUnderACellarPathNamesTheStableOptPath(t *testing.T) {
 	t.Parallel()
 	home := t.TempDir()
-	cellar := filepath.Join(home, "Cellar", "ccmorph", "0.5.7", "libexec", "libexec")
+	cellarRoot := filepath.Join(home, "Cellar", "ccmorph", "0.5.7", "libexec")
+	cellar := filepath.Join(cellarRoot, "libexec")
+	cellarBin := filepath.Join(cellarRoot, "bin")
 	if err := os.MkdirAll(cellar, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(cellar, "ccmorph-core"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+	if err := os.MkdirAll(cellarBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cellarBin, "ccmorph"), []byte("#!/bin/sh\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	opt := filepath.Join(home, "opt", "ccmorph")
@@ -1795,8 +1826,8 @@ func TestUsageHookUnderACellarPathNamesTheStableOptPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := &launcher{libexec: cellar, profileDirs: "/p"}
-	want := filepath.Join(opt, "libexec", "libexec", "ccmorph-core") +
-		" usage-row --profile sub --pricing anthropic"
+	want := filepath.Join(opt, "libexec", "bin", "ccmorph") +
+		" --internal usage-row --profile sub --pricing anthropic"
 	if hook := l.runner().usageHookFor("sub", "sub", ""); hook != want {
 		t.Fatalf("hook = %q, want %q", hook, want)
 	}
@@ -1805,7 +1836,7 @@ func TestUsageHookUnderACellarPathNamesTheStableOptPath(t *testing.T) {
 	if err := os.Remove(opt); err != nil {
 		t.Fatal(err)
 	}
-	want = filepath.Join(cellar, "ccmorph-core") + " usage-row --profile sub --pricing anthropic"
+	want = filepath.Join(cellarBin, "ccmorph") + " --internal usage-row --profile sub --pricing anthropic"
 	if hook := l.runner().usageHookFor("sub", "sub", ""); hook != want {
 		t.Fatalf("without the opt link, hook = %q, want %q", hook, want)
 	}
@@ -1823,11 +1854,14 @@ func TestUsageHookFromABuildOutsideTheInstall(t *testing.T) {
 	if err := os.MkdirAll(worktree, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	installCore := func(dir string) {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+	installCore := func(root string) {
+		if err := os.MkdirAll(filepath.Join(root, "libexec"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(dir, "ccmorph-core"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Join(root, "bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "bin", "ccmorph"), []byte("#!/bin/sh\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1835,10 +1869,10 @@ func TestUsageHookFromABuildOutsideTheInstall(t *testing.T) {
 		cfg := filepath.Join(t.TempDir(), "xdg")
 		t.Setenv("XDG_CONFIG_HOME", cfg)
 		t.Setenv("HOMEBREW_PREFIX", "")
-		installed := filepath.Join(cfg, "ccmorph", "libexec")
-		installCore(installed)
+		installedRoot := filepath.Join(cfg, "ccmorph")
+		installCore(installedRoot)
 		l := &launcher{libexec: worktree, profileDirs: "/p"}
-		want := filepath.Join(installed, "ccmorph-core") + " usage-row --profile sub --pricing anthropic"
+		want := filepath.Join(installedRoot, "bin", "ccmorph") + " --internal usage-row --profile sub --pricing anthropic"
 		if hook := l.runner().usageHookFor("sub", "sub", ""); hook != want {
 			t.Fatalf("hook = %q, want the installed core %q", hook, want)
 		}
@@ -1850,10 +1884,10 @@ func TestUsageHookFromABuildOutsideTheInstall(t *testing.T) {
 		// shellenv names it; no prefix is ever hardcoded.
 		prefix := t.TempDir()
 		t.Setenv("HOMEBREW_PREFIX", prefix)
-		installed := filepath.Join(prefix, "opt", "ccmorph", "libexec", "libexec")
-		installCore(installed)
+		installedRoot := filepath.Join(prefix, "opt", "ccmorph", "libexec")
+		installCore(installedRoot)
 		l := &launcher{libexec: worktree, profileDirs: "/p"}
-		want := filepath.Join(installed, "ccmorph-core") + " usage-row --profile sub --pricing anthropic"
+		want := filepath.Join(installedRoot, "bin", "ccmorph") + " --internal usage-row --profile sub --pricing anthropic"
 		if hook := l.runner().usageHookFor("sub", "sub", ""); hook != want {
 			t.Fatalf("hook = %q, want brew's stable core %q", hook, want)
 		}
@@ -1864,7 +1898,7 @@ func TestUsageHookFromABuildOutsideTheInstall(t *testing.T) {
 		if err := os.MkdirAll(filepath.Join(dirs, "sub"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		keep := "/gone/build/libexec/ccmorph-core usage-row --profile sub --pricing anthropic"
+		keep := "/gone/build/bin/ccmorph --internal usage-row --profile sub --pricing anthropic"
 		settings := `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"` + keep + `"}]}]}}`
 		if err := os.WriteFile(filepath.Join(dirs, "sub", "settings.json"), []byte(settings), 0o644); err != nil {
 			t.Fatal(err)
@@ -1888,10 +1922,10 @@ func TestUsageHookFromABuildOutsideTheInstall(t *testing.T) {
 		cfg := filepath.Join(t.TempDir(), "xdg")
 		t.Setenv("XDG_CONFIG_HOME", cfg)
 		t.Setenv("HOMEBREW_PREFIX", "")
-		installed := filepath.Join(cfg, "ccmorph", "libexec")
-		installCore(installed)
-		l := &launcher{libexec: installed, profileDirs: "/p"}
-		want := filepath.Join(installed, "ccmorph-core") + " usage-row --profile sub --pricing anthropic"
+		installedRoot := filepath.Join(cfg, "ccmorph")
+		installCore(installedRoot)
+		l := &launcher{libexec: filepath.Join(installedRoot, "libexec"), profileDirs: "/p"}
+		want := filepath.Join(installedRoot, "bin", "ccmorph") + " --internal usage-row --profile sub --pricing anthropic"
 		if hook := l.runner().usageHookFor("sub", "sub", ""); hook != want {
 			t.Fatalf("hook = %q, want the launch's own path %q", hook, want)
 		}
@@ -1904,7 +1938,7 @@ func TestSettingsArgvCarriesTheHookOnlyWhenOneIsSet(t *testing.T) {
 	if got := l.runner().settingsArgv("materialize", "sub"); slices.Contains(got, "--usage-hook=") {
 		t.Fatalf("a launch without a hook carried one: %v", got)
 	}
-	l.provider.usageHook = "ccmorph-core usage-row --profile sub --pricing anthropic"
+	l.provider.usageHook = "ccmorph --internal usage-row --profile sub --pricing anthropic"
 	got := l.runner().settingsArgv("materialize", "sub")
 	want := "--usage-hook=" + l.provider.usageHook
 	if !slices.Contains(got, want) {
@@ -2232,7 +2266,10 @@ func TestLaunchPassWaitsForEveryProcessItStarts(t *testing.T) {
 	t.Cleanup(func() { probeListing, reachListing, launchListing = savedProbe, savedReach, savedListing })
 	proxy := newStubProxy(t, nil)
 	state, profiles := gatewayProfile(t, "gw983", "type=apikey\nbase_url=http://10.0.0.5:8080\napi_key=k\nenv.CCMORPH_UPSTREAM_PROXY="+proxy.URL)
-	libexec := t.TempDir()
+	root := t.TempDir()
+	libexec := filepath.Join(root, "libexec")
+	os.MkdirAll(libexec, 0o755)
+	os.MkdirAll(filepath.Join(root, "bin"), 0o755)
 	release := filepath.Join(libexec, "release")
 	if err := syscall.Mkfifo(release, 0o600); err != nil {
 		t.Fatal(err)
@@ -2241,9 +2278,9 @@ func TestLaunchPassWaitsForEveryProcessItStarts(t *testing.T) {
 	// Only the sizing probe blocks: it stands in for metadata work that takes
 	// longer than the session — exactly the case a pass must not leave behind.
 	body := "#!/bin/sh\n" + fakeDaemonExec(t, state) +
-		"if [ \"$1\" = adapter ]; then echo NATIVE=1; fi\nif [ \"$1 $2 $3\" = \"cli models probe\" ]; then echo $$ > '" + pidfile +
+		"if [ \"$1 $2\" = \"--internal adapter\" ]; then echo NATIVE=1; fi\nif [ \"$1 $2 $3 $4\" = \"--internal cli models probe\" ]; then echo $$ > '" + pidfile +
 		"'; read x < '" + release + "'; fi\nexit 0\n"
-	if err := os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte(body), 0o755); err != nil {
+	if err := os.WriteFile(coreBin(libexec), []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -2294,14 +2331,21 @@ func TestLaunchPassWaitsForEveryProcessItStarts(t *testing.T) {
 	}
 }
 
-// coreCalls is a stub ccmorph-core that appends each invocation's argument
+// coreCalls is a stub ccmorph that appends each invocation's argument
 // vector to a log, so a test can see every call, not only the last one.
 func coreCalls(t *testing.T) (dir string, calls func() string) {
 	t.Helper()
-	dir = t.TempDir()
+	root := t.TempDir()
+	dir = filepath.Join(root, "libexec")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	log := filepath.Join(dir, "calls.log")
 	body := "#!/bin/sh\n{ for a do printf '%s\\n' \"$a\"; done; printf '.\\n'; } >> '" + log + "'\n"
-	if err := os.WriteFile(filepath.Join(dir, "ccmorph-core"), []byte(body), 0o755); err != nil {
+	if err := os.WriteFile(coreBin(dir), []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	return dir, func() string {
@@ -2392,11 +2436,13 @@ func TestAnAdapterRefusalStandsAlone(t *testing.T) {
 		{"a bare death", "echo 'ccmorph: gw374b: adapter exited before readiness; session not started.' >&2; exit 1", "exited before readiness", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			state, profiles, libexec := t.TempDir(), t.TempDir(), t.TempDir()
+			state, profiles, root := t.TempDir(), t.TempDir(), t.TempDir()
+			libexec := filepath.Join(root, "libexec")
+			os.MkdirAll(filepath.Join(root, "bin"), 0o755)
 			os.MkdirAll(filepath.Join(profiles, "gw374b"), 0o755)
 			os.WriteFile(filepath.Join(state, "gw374b.conf"), []byte(
 				"type=apikey\nbase_url=http://127.0.0.1:9\napi_key=k"), 0o600)
-			os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte("#!/bin/sh\n"+fakeDaemonExec(t, state)+tc.body+"\n"), 0o755)
+			os.WriteFile(coreBin(libexec), []byte("#!/bin/sh\n"+fakeDaemonExec(t, state)+tc.body+"\n"), 0o755)
 
 			r, w, err := os.Pipe()
 			if err != nil {
@@ -2456,12 +2502,15 @@ func TestALaunchThatOpensNoSessionPassesThroughADeadGateway(t *testing.T) {
 			os.WriteFile(filepath.Join(state, "gw650.conf"), []byte(
 				"type=apikey\nbase_url=http://127.0.0.1:9\napi_key=k"), 0o600)
 			argv := tc.argv
-			libexec := t.TempDir()
+			root := t.TempDir()
+			libexec := filepath.Join(root, "libexec")
+			os.MkdirAll(libexec, 0o755)
+			os.MkdirAll(filepath.Join(root, "bin"), 0o755)
 			log := filepath.Join(libexec, "calls.log")
-			os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte(
+			os.WriteFile(coreBin(libexec), []byte(
 				"#!/bin/sh\n{ for a do printf '%s\\n' \"$a\"; done; printf '.\\n'; } >> '"+log+"'\n"+
 					fakeDaemonExec(t, state)+
-					"if [ \"$1\" = adapter ]; then\n"+
+					"if [ \"$1\" = --internal ] && [ \"$2\" = adapter ]; then\n"+
 					"  echo \"ccmorph: 'gw650': adapter exited before readiness; session not started.\" >&2\n"+
 					"  exit 1\nfi\nexit 0\n"), 0o755)
 
@@ -2524,12 +2573,15 @@ func TestALoneVersionStaysAPromptOffTheRunVerb(t *testing.T) {
 			os.MkdirAll(filepath.Join(profiles, "gw650"), 0o755)
 			os.WriteFile(filepath.Join(state, "gw650.conf"), []byte(
 				"type=apikey\nbase_url=http://127.0.0.1:9\napi_key=k"), 0o600)
-			libexec := t.TempDir()
+			root := t.TempDir()
+			libexec := filepath.Join(root, "libexec")
+			os.MkdirAll(libexec, 0o755)
+			os.MkdirAll(filepath.Join(root, "bin"), 0o755)
 			log := filepath.Join(libexec, "calls.log")
-			os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte(
+			os.WriteFile(coreBin(libexec), []byte(
 				"#!/bin/sh\n{ for a do printf '%s\\n' \"$a\"; done; printf '.\\n'; } >> '"+log+"'\n"+
 					fakeDaemonExec(t, state)+
-					"if [ \"$1\" = adapter ]; then\n"+
+					"if [ \"$1\" = --internal ] && [ \"$2\" = adapter ]; then\n"+
 					"  echo \"ccmorph: 'gw650': adapter exited before readiness; session not started.\" >&2\n"+
 					"  exit 1\nfi\nexit 0\n"), 0o755)
 
@@ -2620,8 +2672,8 @@ func TestLibexecForExecutableHandlesHardlinkedBin(t *testing.T) {
 	if got := libexecForExecutable("/opt/ccmorph/bin/ccmorph"); got != "/opt/ccmorph/libexec" {
 		t.Fatalf("bin/ccmorph -> %q, want /opt/ccmorph/libexec", got)
 	}
-	if got := libexecForExecutable("/opt/ccmorph/libexec/ccmorph-core"); got != "/opt/ccmorph/libexec" {
-		t.Fatalf("libexec/ccmorph-core -> %q, want /opt/ccmorph/libexec", got)
+	if got := libexecForExecutable("/opt/ccmorph/libexec/ccmorph-test"); got != "/opt/ccmorph/libexec" {
+		t.Fatalf("libexec/ccmorph-test -> %q, want /opt/ccmorph/libexec", got)
 	}
 }
 
@@ -2820,7 +2872,7 @@ func TestAReadAfterTheSameCommandsConfWriteSeesTheNewValueIssue561(t *testing.T)
 		{"mv's rename", func(t *testing.T) {
 			from, to := "moved", "renamed"
 			l := storeTestLauncher(t, from, "type=apikey\nbase_url=https://gw.test\n", "")
-			// The lock re-exec would start ccmorph-core; being already the locked
+			// The lock re-exec would start ccmorph; being already the locked
 			// child is what a test of the rename itself needs.
 			t.Setenv("CCMORPH_CONTEXT_LOCKED", from+","+to)
 			if f, ok := l.readQuiet(from); !ok || f["base_url"] != "https://gw.test" {
@@ -3008,7 +3060,10 @@ func TestGetJSONCarriesTheProfilesTierMap(t *testing.T) {
 func TestARunOnAGatewayThatNeverAnswersExitsTheGatewayClass(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		t.Setenv("HOME", t.TempDir())
-		state, profiles, libexec := t.TempDir(), t.TempDir(), t.TempDir()
+		state, profiles, root := t.TempDir(), t.TempDir(), t.TempDir()
+		libexec := filepath.Join(root, "libexec")
+		os.MkdirAll(libexec, 0o755)
+		os.MkdirAll(filepath.Join(root, "bin"), 0o755)
 		os.MkdirAll(filepath.Join(profiles, "gw723"), 0o755)
 		// The exclusion is what makes the picker judge rows at all; with the
 		// cache empty, nothing can be judged until the listing answers.
@@ -3017,7 +3072,7 @@ func TestARunOnAGatewayThatNeverAnswersExitsTheGatewayClass(t *testing.T) {
 		os.WriteFile(filepath.Join(profiles, "gw723", ".claude.json"),
 			[]byte(`{"additionalModelOptionsCache":[]}`), 0o600)
 		log := filepath.Join(libexec, "calls.log")
-		os.WriteFile(filepath.Join(libexec, "ccmorph-core"), []byte(
+		os.WriteFile(coreBin(libexec), []byte(
 			"#!/bin/sh\n{ for a do printf '%s\\n' \"$a\"; done; printf '.\\n'; } >> '"+log+"'\nexit 0\n"), 0o755)
 
 		r, w, err := os.Pipe()
@@ -3247,10 +3302,14 @@ func TestAnEndedSessionReadsARelativeConfiguredStore(t *testing.T) {
 	}
 	spoken := `{"type":"user","sessionId":"s1","uuid":"u1","timestamp":"2026-01-01T00:00:00.000Z","message":{"role":"user","content":"hi"}}` + "\n"
 	hint := "\nccmorph: resume: ccmorph run work --resume s1\n"
+	libexec := filepath.Join(root, "libexec")
+	if err := os.MkdirAll(filepath.Join(root, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	for _, named := range []string{transcript, "custom/projects/proj/s1.jsonl"} {
 		script := "#!/bin/sh\nf=\"$TMPDIR/ccmorph-session-end.$$\"\nprintf s1 > \"$f\"\n" +
 			"printf '%s' '{\"session_id\":\"s1\",\"transcript_path\":\"" + named + "\"}' > \"$f.json\"\n"
-		if err := os.WriteFile(filepath.Join(root, "ccmorph-core"), []byte(script), 0o700); err != nil {
+		if err := os.WriteFile(coreBin(libexec), []byte(script), 0o700); err != nil {
 			t.Fatal(err)
 		}
 		for _, c := range []struct{ name, body, want string }{
@@ -3260,7 +3319,7 @@ func TestAnEndedSessionReadsARelativeConfiguredStore(t *testing.T) {
 			if err := os.WriteFile(transcript, []byte(c.body), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			l := &launcher{libexec: root, profileDirs: filepath.Join(root, "profiles")}
+			l := &launcher{libexec: libexec, profileDirs: filepath.Join(root, "profiles")}
 			if rc := l.runner().runClaude([]string{"CLAUDE_CONFIG_DIR=custom"}, nil); rc != 0 {
 				t.Fatalf("%s named %q: launch rc %d", c.name, named, rc)
 			}
@@ -3423,7 +3482,11 @@ func TestMeteredLaunchSuppressesRouterAndAllowsProviderBridge(t *testing.T) {
 // The spawn side of the same gate is TestAnAdapterRefusalStandsAlone, whose
 // core is born 0755.
 func TestAdapterStartRefusesANonExecutableCore(t *testing.T) {
-	state, profiles, libexec := t.TempDir(), t.TempDir(), t.TempDir()
+	state, profiles, root := t.TempDir(), t.TempDir(), t.TempDir()
+	libexec := filepath.Join(root, "libexec")
+	if err := os.MkdirAll(filepath.Join(root, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.MkdirAll(filepath.Join(profiles, "gw374b"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -3431,7 +3494,7 @@ func TestAdapterStartRefusesANonExecutableCore(t *testing.T) {
 		"type=apikey\nbase_url=http://127.0.0.1:9\napi_key=k"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	core := filepath.Join(libexec, "ccmorph-core")
+	core := coreBin(libexec)
 	if err := os.WriteFile(core, []byte("#!/bin/sh\nexit 1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}

@@ -15,7 +15,7 @@ From source, with Git, Make and the Go version in `go.mod`:
 ```sh
 git clone https://github.com/akleizor/ccmorph
 cd ccmorph
-make shim
+make build
 ./bin/ccmorph doctor
 ```
 
@@ -62,7 +62,7 @@ Run `ccmorph doctor` to check your setup and `ccmorph add <name>` to create a pr
 
 Use `brew upgrade ccmorph` to update a Homebrew install and
 `brew uninstall ccmorph` to remove it. In a source checkout, run `git pull` and
-`make shim` from the checkout root. Remove the checkout's `bin` directory from
+`make build` from the checkout root. Remove the checkout's `bin` directory from
 `PATH` if you no longer want to use it.
 
 `ccmorph update` and `ccmorph uninstall` print instructions and exit with status

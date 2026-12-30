@@ -1003,7 +1003,7 @@ func TestEdgeMainLeaseValidationIgnoresTheCallersTicketBudget(t *testing.T) {
 	state := t.TempDir()
 	keyFile := filepath.Join(state, "route-key.1.abc")
 	write(t, keyFile, []byte("sk"))
-	t.Setenv("RC_DAEMON_CORE", filepath.Join(state, "ccmorph-core-daemon"))
+	t.Setenv("RC_DAEMON_CORE", filepath.Join(state, "ccmorph-daemon"))
 	t.Setenv("RC_DAEMON_LEASE", "1")
 	t.Setenv("RC_DAEMON_STATE", "")
 	t.Setenv("RC_DAEMON_PROFILES", "")

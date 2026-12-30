@@ -69,7 +69,7 @@ const (
 	shQuotedWord = `'(?:[^']|'\\'')*'`
 	// Recognize legacy bare $HOME and ~ as well as what paths.ShellQuote writes (#638).
 	usageWord     = `(?:[` + shSafeChars + `~$-]+|` + shQuotedWord + `)`
-	usageHookMark = "usage-row"
+	usageHookMark = "--internal usage-row"
 )
 
 var usageCommandRE = regexp.MustCompile(`^(` + usageWord + `) ` + usageHookMark + ` --profile ` + usageWord + ` --pricing ` + usageWord + `$`)
@@ -88,7 +88,7 @@ func isUsageCommand(command string) bool {
 	if strings.HasPrefix(core, "'") {
 		core = strings.ReplaceAll(core[1:len(core)-1], `'\''`, "'")
 	}
-	return filepath.Base(core) == "ccmorph-core"
+	return filepath.Base(core) == "ccmorph"
 }
 
 func hookCommand(entry value, match func(string) bool) string {

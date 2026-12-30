@@ -22,7 +22,7 @@ func TestMain(m *testing.M) {
 
 func coreCopy(t *testing.T) string {
 	t.Helper()
-	core := filepath.Join(t.TempDir(), "ccmorph-core")
+	core := filepath.Join(t.TempDir(), "ccmorph")
 	if os.Link(os.Args[0], core) == nil {
 		return core
 	}

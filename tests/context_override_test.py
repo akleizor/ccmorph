@@ -38,7 +38,7 @@ class ContextOverride(unittest.TestCase):
             def cli(*args):
                 return subprocess.run([str(ROOT / "bin/ccmorph"), *args], env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT)
             def resolve(*args):
-                return subprocess.run([str(ROOT / "libexec/ccmorph-test-core"), 'launch', '--model-window', *args], env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT)
+                return subprocess.run([str(ROOT / "libexec/ccmorph-test"), '--internal', 'launch', '--model-window', *args], env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT)
             result = cli('set', 'gw', 'context', 'a.b', '131072')
             self.assertNotEqual(result.returncode, 0)
             result = cli('models', 'context', 'gw', 'a.b', '131072')

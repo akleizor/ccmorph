@@ -1,4 +1,4 @@
-# The launch and its relaunch loop live in ccmorph-core (package cli). This
+# The launch and its relaunch loop live in ccmorph (package cli). This
 # shell hands it its paths and the run's state, and runs it as a child that
 # TERM and HUP reach: `kill <launcher pid>` names this shell, not the core.
 # Run <command...> as a child this shell waits on, and forward TERM and HUP to it.
@@ -82,16 +82,9 @@ _ccm_core_env() {
   )
 }
 
-# The install's own `ccmorph` command: bin/ccmorph beside libexec, or the core
-# with the `ccmorph` word a fixture's wrapper passes through — either way the
-# front door that reads local.sh, never the core's bare first-word dispatch.
+# The install's own `ccmorph` command: bin/ccmorph beside libexec.
 _ccm_cmd() {
-  local c="${_CCMORPH_LIBEXEC_DIR:h}/bin/ccmorph"
-  if [[ -x $c ]]; then
-    reply=("$c")
-  else
-    reply=("$_CCMORPH_LIBEXEC_DIR/ccmorph-core" ccmorph)
-  fi
+  reply=("${_CCMORPH_LIBEXEC_DIR:h}/bin/ccmorph")
 }
 
 # Run ccmorph with this shell's view of the run.
@@ -106,7 +99,7 @@ _ccm_core() {
 _ccm_launch_prod() {
   local -a reply
   _ccm_core_env
-  exec env "${reply[@]}" "$_CCMORPH_LIBEXEC_DIR/ccmorph-core" launch "$@"
+  exec env "${reply[@]}" "${_CCMORPH_LIBEXEC_DIR:h}/bin/ccmorph" --internal launch "$@"
 }
 
 _ccm_launch() { _ccm_fork_forward _ccm_launch_prod "$@"; }
@@ -116,19 +109,19 @@ _ccm_launch() { _ccm_fork_forward _ccm_launch_prod "$@"; }
 # fans out; stage calls and shards inherit the successful build for this root.
 _ccm_ensure_test_core() {
   local root="${1:A}"
-  if [[ -f "$root/Makefile" && -d "$root/cmd/ccmorph-core" ]]; then
-    if [[ "${_CCM_TEST_CORE_BUILT_ROOT:-}" == "$root" && -x "$root/libexec/ccmorph-test-core" ]]; then
+  if [[ -f "$root/Makefile" && -d "$root/cmd/ccmorph" ]]; then
+    if [[ "${_CCM_TEST_CORE_BUILT_ROOT:-}" == "$root" && -x "$root/libexec/ccmorph-test" ]]; then
       return 0
     fi
-    if [[ -x "$root/libexec/ccmorph-test-core" ]] &&
-       [[ -z "$(command find "$root" \( -name .git -o -name dist -o -name libexec \) -prune -o \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' -o -name 'Makefile' -o -path '*/util/bridge/antigravity_catalog.json' \) -newer "$root/libexec/ccmorph-test-core" -print -quit 2>/dev/null)" ]]; then
+    if [[ -x "$root/libexec/ccmorph-test" ]] &&
+       [[ -z "$(command find "$root" \( -name .git -o -name dist -o -name libexec \) -prune -o \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' -o -name 'Makefile' -o -path '*/util/bridge/antigravity_catalog.json' \) -newer "$root/libexec/ccmorph-test" -print -quit 2>/dev/null)" ]]; then
       export _CCM_TEST_CORE_BUILT_ROOT="$root"
       return 0
     fi
     command make -C "$root" test-harness >/dev/null || return
     export _CCM_TEST_CORE_BUILT_ROOT="$root"
   else
-    [[ -x "$root/libexec/ccmorph-test-core" ]]
+    [[ -x "$root/libexec/ccmorph-test" ]]
   fi
 }
 
@@ -136,7 +129,7 @@ _ccm_stage_core() {
   _ccm_ensure_test_core "$_CCMORPH_ROOT" || return
   local -a reply
   _ccm_core_env
-  exec env "${reply[@]}" "$_CCMORPH_ROOT/libexec/ccmorph-test-core" launch "$@"
+  exec env "${reply[@]}" "$_CCMORPH_ROOT/libexec/ccmorph-test" --internal launch "$@"
 }
 
 # Compatibility for the credential log-mode fixture's stage call.

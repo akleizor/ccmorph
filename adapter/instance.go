@@ -541,7 +541,7 @@ type inProcessSpec struct {
 	randomDeviceID bool
 }
 
-// serveInProcess runs the standalone `ccmorph-core adapter <profile>` translated
+// serveInProcess runs the standalone `ccmorph --internal adapter <profile>` translated
 // path with both the translator and the shim in-process: zero child translator,
 // zero tether, and zero config file on disk.
 func (run *adapterRun) serveInProcess(a *cliArgs, spec inProcessSpec) int {

@@ -19,7 +19,7 @@ list` is how a person sees what they have.
 
 Preconditions:
 
-- `make shim` has run.
+- `make build` has run.
 - A disposable home with two seeded profiles: `work` (API key, no saved model) and `gw` (API key,
   `model=claude-opus-4-1`). The driver seeds both; no real profile is read.
 

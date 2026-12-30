@@ -84,7 +84,7 @@ func maybeRunRouteExecOwner() {
 // ROUTE_START_FILE for the token and record poll/stop events in ROUTE_POLL_FILE
 // and ROUTE_STOP_FILE, avoiding /bin/sh per poll and FIFO signal races.
 func maybeRunFakeRouteCore() {
-	if len(os.Args) == 4 && os.Args[1] == "util" && os.Args[2] == "rc-proc-started" {
+	if len(os.Args) == 5 && os.Args[1] == "--internal" && os.Args[2] == "util" && os.Args[3] == "rc-proc-started" {
 		var output string
 		if startFile := os.Getenv("ROUTE_START_FILE"); startFile != "" {
 			data, err := os.ReadFile(startFile)
@@ -93,7 +93,7 @@ func maybeRunFakeRouteCore() {
 			}
 			output = string(data)
 		} else {
-			pid, err := strconv.Atoi(os.Args[3])
+			pid, err := strconv.Atoi(os.Args[4])
 			if err != nil {
 				os.Exit(2)
 			}
@@ -157,7 +157,7 @@ func TestMain(m *testing.M) {
 
 func routeCoreCopy(t *testing.T) string {
 	t.Helper()
-	core := filepath.Join(t.TempDir(), "ccmorph-core")
+	core := filepath.Join(t.TempDir(), "ccmorph")
 	exe, err := os.Executable()
 	if err != nil {
 		exe = os.Args[0]

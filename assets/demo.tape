@@ -1,4 +1,4 @@
-# Re-record from the repo root (after `make shim` builds libexec/ccmorph-core):
+# Re-record from the repo root (after `make build` builds bin/ccmorph):
 #   uv run --with pyte --with pillow python assets/demo/record.py
 Output assets/demo.gif
 Set Shell bash

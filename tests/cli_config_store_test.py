@@ -34,15 +34,15 @@ def test_production_core_does_not_dispatch_harness_modes(tmp_path):
     marker.write_text("keep")
     env = {"HOME": str(tmp_path), "PATH": str(tmp_path),
            "_CCMORPH_DIR": str(state), "_CCMORPH_PROFILE_DIRS": str(marker.parent.parent)}
-    core = str(ROOT / "libexec/ccmorph-core")
+    core = str(ROOT / "bin/ccmorph")
 
-    env_keys = subprocess.run([core, "cli", "main", "_env_keys", "backend"], env=env,
+    env_keys = subprocess.run([core, "--internal", "cli", "main", "_env_keys", "backend"], env=env,
                               capture_output=True, text=True, timeout=HANG_TIMEOUT)
     assert env_keys.returncode == 1
     assert "unknown command '_env_keys'" in env_keys.stderr
     assert not env_keys.stdout
 
-    removed = subprocess.run([core, "launch", "--remove-profile", "nope"], env=env,
+    removed = subprocess.run([core, "--internal", "launch", "--remove-profile", "nope"], env=env,
                              capture_output=True, text=True, timeout=HANG_TIMEOUT)
     assert removed.returncode == 127, removed.stderr
     assert marker.read_text() == "keep"
@@ -256,11 +256,11 @@ class ConfigurationSaveTest(unittest.TestCase):
         # runs inside the launcher, so a wrapper core records every util verb that
         # still gets its own process, and config-store must not be one of them.
         result = subprocess.run(
-            ['zsh', '-fc', 'source "$1"; mkdir -p "$HOME/core"; '
-             'printf "%s\\n" "#!/bin/sh" "real=\'$_CCMORPH_LIBEXEC_DIR/ccmorph-core\'" '
-             '\'[ "$1" = util ] && printf "%s\\n" "$2" >> "$TEST_CORE_CALLS"\' '
-             '\'exec "$real" "$@"\' > "$HOME/core/ccmorph-core"; chmod +x "$HOME/core/ccmorph-core"; '
-             '_CCMORPH_LIBEXEC_DIR="$HOME/core"; _ccm_launch -a demo --model', '_', str(ROOT / 'tests/harness/ccmorph.sh')],
+            ['zsh', '-fc', 'source "$1"; mkdir -p "$HOME/core/bin" "$HOME/core/libexec"; '
+             'printf "%s\\n" "#!/bin/sh" "real=\'${_CCMORPH_LIBEXEC_DIR:h}/bin/ccmorph\'" '
+             '\'[ "$1" = --internal ] && [ "$2" = util ] && printf "%s\\n" "$3" >> "$TEST_CORE_CALLS"\' '
+             '\'exec "$real" "$@"\' > "$HOME/core/bin/ccmorph"; chmod +x "$HOME/core/bin/ccmorph"; '
+             '_CCMORPH_LIBEXEC_DIR="$HOME/core/libexec"; _ccm_launch -a demo --model', '_', str(ROOT / 'tests/harness/ccmorph.sh')],
             env={**self.env, 'TEST_CORE_CALLS': str(calls)}, text=True,
             capture_output=True, timeout=HANG_TIMEOUT)
         self.assertEqual(result.returncode, 2, result.stderr)
@@ -419,7 +419,7 @@ class ConfigurationSaveTest(unittest.TestCase):
                 # The refusal names the profile's directory, and the two runs sit in
                 # different copies of the home: compare the message with the copy it
                 # names taken out.
-                # The paired run is ccmorph-core (Go), the folded store still imports the
+                # The paired run is ccmorph (Go), the folded store still imports the
                 # Python script until step 4 of #36: the two word a too-deep document's
                 # RecursionError differently, so that one line is left out of the comparison.
                 def words(r, h):
@@ -441,7 +441,7 @@ class ConfigurationSaveTest(unittest.TestCase):
         newline['_CCM_MATERIALIZE'] = '1'
         result = self.project('one', penv=(headers,), env=newline)
         self.assertEqual(result.returncode, 0, result.stderr)
-        # settings-compose is ccmorph-core (Go) now, so only the store's own interpreter counts.
+        # settings-compose is ccmorph (Go) now, so only the store's own interpreter counts.
         self.assertFalse(calls.exists(), 'the projection must start no interpreter')
         # The folded typed call must write the exact same bytes as the paired path.
         pair, _ = self.projection_env('gh433-newline-pair', name='ho\nme')
@@ -483,7 +483,7 @@ class ConfigurationSaveTest(unittest.TestCase):
                 folded = self.project('one', env=one)
                 self.assertEqual(pair.returncode, 3, pair.stderr)
                 self.assertEqual((folded.returncode, folded.stdout), (3, ''))
-                # The paired run is ccmorph-core (Go), the folded store still imports the
+                # The paired run is ccmorph (Go), the folded store still imports the
                 # Python script until step 4 of #36: the two word a too-deep document's
                 # RecursionError differently, so that one line is left out of the comparison.
                 def words(r, h):

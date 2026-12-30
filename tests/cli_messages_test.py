@@ -56,17 +56,18 @@ def test_adapter_decline_surfaces_actionable_reason():
     with tempfile.TemporaryDirectory() as tmp:
         lib = Path(tmp) / 'lib'
         lib.mkdir()
+        (lib.parent / 'bin').mkdir()
         (lib.parent / 'libexec').mkdir()
         for f in (ROOT / 'lib').glob('ccmorph-*.zsh'):
             (lib / f.name).write_bytes(f.read_bytes())
-        fake = lib.parent / 'libexec/ccmorph-core'
+        fake = lib.parent / 'bin/ccmorph'
         fake.write_text('#!/bin/sh\n' + CORE_DISPATCH + 'printf "EXIT=set a model and retry\\n"\n')
         fake.chmod(0o755)
         env = {**os.environ, 'HOME': tmp, 'TMPDIR': tmp,
                'CCMORPH_LIB_DIR': str(lib)}
         result = subprocess.run(['zsh', '-c', 'source "$1"; _ccm_core_env; '
-                                 'exec env "${reply[@]}" "$2" launch --adapter-start demo',
-                                 'test', str(ROOT / 'tests/harness/ccmorph.sh'), str(ROOT / 'libexec/ccmorph-test-core')], env=env,
+                                 'exec env "${reply[@]}" "$2" --internal launch --adapter-start demo',
+                                 'test', str(ROOT / 'tests/harness/ccmorph.sh'), str(ROOT / 'libexec/ccmorph-test')], env=env,
                                 capture_output=True, text=True, timeout=HANG_TIMEOUT)
         assert result.returncode != 0
         assert 'set a model and retry' in result.stderr
@@ -76,16 +77,17 @@ def test_adapter_failure_reports_observation_not_guessed_cause():
     with tempfile.TemporaryDirectory() as tmp:
         lib = Path(tmp) / 'lib'
         lib.mkdir()
+        (lib.parent / 'bin').mkdir()
         (lib.parent / 'libexec').mkdir()
         for f in (ROOT / 'lib').glob('ccmorph-*.zsh'):
             (lib / f.name).write_bytes(f.read_bytes())
-        fake = lib.parent / 'libexec/ccmorph-core'
+        fake = lib.parent / 'bin/ccmorph'
         fake.write_text('#!/bin/sh\n' + CORE_DISPATCH + 'exit 1\n')
         fake.chmod(0o755)
         env = {**os.environ, 'HOME': tmp, 'CCMORPH_LIB_DIR': str(lib)}
         result = subprocess.run(['zsh', '-c', 'source "$1"; _ccm_core_env; '
-                                 'exec env "${reply[@]}" "$2" launch --adapter-start demo known',
-                                 'test', str(ROOT / 'tests/harness/ccmorph.sh'), str(ROOT / 'libexec/ccmorph-test-core')], env=env,
+                                 'exec env "${reply[@]}" "$2" --internal launch --adapter-start demo known',
+                                 'test', str(ROOT / 'tests/harness/ccmorph.sh'), str(ROOT / 'libexec/ccmorph-test')], env=env,
                                 capture_output=True, text=True, timeout=HANG_TIMEOUT)
         assert result.returncode != 0
         assert 'adapter exited before readiness' in result.stderr
@@ -336,8 +338,9 @@ def _keg(tmp_path, rel):
     lib/, the core beside it. Returns the install root, the dir lib/'s parent."""
     root = tmp_path / rel
     (root / 'lib').mkdir(parents=True)
+    (root / 'bin').mkdir()
     (root / 'libexec').mkdir()
-    shutil.copy2(ROOT / 'libexec/ccmorph-core', root / 'libexec/ccmorph-core')
+    shutil.copy2(ROOT / 'bin/ccmorph', root / 'bin/ccmorph')
     return root
 
 
@@ -382,7 +385,7 @@ def test_update_and_uninstall_help_name_the_homebrew_case_and_print_its_brew_com
         assert all(p == pages[verb][0] for p in pages[verb][1:]), \
             f'help {verb}: a form or a layout printed a different page'
     update_page = ' '.join(pages['update'][0].split())
-    assert 'git pull and make shim' in update_page
+    assert 'git pull and make build' in update_page
     assert 'without running it' in update_page
     uninstall_page = ' '.join(pages['uninstall'][0].split())
     assert 'Profiles and credentials stay' in uninstall_page
@@ -393,7 +396,7 @@ def test_update_and_uninstall_help_name_the_homebrew_case_and_print_its_brew_com
 @pytest.mark.parametrize(('layout', 'verb', 'command'), [
     ('opt', 'update', 'brew upgrade ccmorph'),
     ('opt', 'uninstall', 'brew uninstall ccmorph'),
-    ('checkout', 'update', 'git -C {root} pull && make -C {root} shim'),
+    ('checkout', 'update', 'git -C {root} pull && make -C {root} build'),
     ('checkout', 'uninstall', 'from PATH to stop using this source checkout'),
 ])
 def test_package_instructions_do_not_change_local_state(tmp_path, layout, verb, command):

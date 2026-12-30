@@ -75,7 +75,7 @@ func splitLogicalFile(path string) (parent, base string, ok bool) {
 
 // ResolveCorePath anchors the executable and follows only final-component
 // symlinks, preserving logical ancestor symlinks such as Homebrew's opt/ccmorph.
-// This makes child invocations dispatch as ccmorph-core, not as the RC command.
+// This makes child invocations dispatch via ccmorph, not as the RC command.
 func ResolveCorePath(executable string) (string, error) {
 	if executable == "" {
 		return "", errors.New("rc: empty executable path")

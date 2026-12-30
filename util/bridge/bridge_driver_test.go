@@ -52,11 +52,11 @@ func TestBridgeDriverMissingScratch1550(t *testing.T) {
 	t.Cleanup(func() { probeAgyCore, selfCoreID = oldProbe, oldID })
 	selfCoreID = func(string) string { return "same" }
 	probeAgyCore = func(string) (string, bool) { return selfCoreID(""), true }
-	d := driverForArgvIn("", []string{"ccmorph-core", agyServe})
-	if !d.lifecycle.stale([]string{"ccmorph-core", agyServe, "--tmp", tmp}, "", tmp, "", "", "", false, false) {
+	d := driverForArgvIn("", []string{"ccmorph", agyServe})
+	if !d.lifecycle.stale([]string{"ccmorph", agyServe, "--tmp", tmp}, "", tmp, "", "", "", false, false) {
 		t.Fatal("an idle bridge with a vanished scratch directory must trigger replacement")
 	}
-	if d.lifecycle.stale([]string{"ccmorph-core", agyServe, "--tmp", tmp}, "", tmp, "", "", "", false, true) {
+	if d.lifecycle.stale([]string{"ccmorph", agyServe, "--tmp", tmp}, "", tmp, "", "", "", false, true) {
 		t.Fatal("a held bridge with a vanished scratch directory must not be superseded under active sessions")
 	}
 }
@@ -81,7 +81,7 @@ func TestAcquireBridgeKeepsHeldAgyBridgeWithMissingScratch(t *testing.T) {
 	t.Cleanup(func() { argvOfPID, probeAgyCore, selfCoreID = oldArgv, oldProbe, oldID })
 	argvOfPID = func(pid int) ([]string, bool) {
 		if pid == oldCmd.Process.Pid {
-			return []string{"/opt/bin/ccmorph-core", agyServe, "--tmp", goneTmp}, true
+			return []string{"/opt/bin/ccmorph", agyServe, "--tmp", goneTmp}, true
 		}
 		return oldArgv(pid)
 	}

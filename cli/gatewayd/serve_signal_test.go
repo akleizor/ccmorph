@@ -45,8 +45,8 @@ func runServeSignalTestHelper(mode string) int {
 		return RunDaemon([]string{"--state-dir", state, "--profile-dirs", profiles}, testCoreVersion)
 	case "bridge-start":
 		for i, arg := range os.Args {
-			if arg == "--" && i+3 < len(os.Args) && os.Args[i+1] == "util" && os.Args[i+2] == "bridge-start" {
-				return bridge.NewBridgeStartVerb(bridge.GatewayHooks{})(os.Args[i+3:], os.Stdin, os.Stdout, os.Stderr)
+			if arg == "--" && i+4 < len(os.Args) && os.Args[i+1] == "--internal" && os.Args[i+2] == "util" && os.Args[i+3] == "bridge-start" {
+				return bridge.NewBridgeStartVerb(bridge.GatewayHooks{})(os.Args[i+4:], os.Stdin, os.Stdout, os.Stderr)
 			}
 		}
 	}
@@ -84,7 +84,7 @@ func writeServeFile(t *testing.T, path, body string, mode os.FileMode) {
 
 func signalDriverFixture(t *testing.T, state, mode string) (core, tmp, pidFile string) {
 	t.Helper()
-	core, tmp, pidFile = filepath.Join(state, "ccmorph-core"), filepath.Join(state, "tmp"), filepath.Join(state, "bridge.pid")
+	core, tmp, pidFile = filepath.Join(state, "ccmorph"), filepath.Join(state, "tmp"), filepath.Join(state, "bridge.pid")
 	driver := filepath.Join(state, "driver")
 	for _, dir := range []string{tmp, filepath.Join(state, "drivers"), filepath.Join(state, "auth", "sigprov")} {
 		testNoError(t, os.MkdirAll(dir, 0o700))

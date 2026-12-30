@@ -54,6 +54,9 @@ func TestLeaseEdgeHelper(t *testing.T) {
 		return
 	}
 	args := os.Args[i+1:]
+	if len(args) > 0 && args[0] == "--internal" {
+		args = args[1:]
+	}
 	if len(args) == 0 || args[0] != "edge-proxy" {
 		os.Exit(2)
 	}

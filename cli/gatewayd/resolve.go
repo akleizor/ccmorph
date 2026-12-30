@@ -204,7 +204,7 @@ func AcquireBridge(ctx context.Context, dir, core, coreVersion, logPath, name st
 	root := filepath.Join(dir, "auth")
 	auth := filepath.Join(root, name)
 	start := func() (pid, port, key, tmp string, ok bool) {
-		cmd := exec.CommandContext(ctx, core, "util", "bridge-start", name, bin, auth, logPath)
+		cmd := exec.CommandContext(ctx, core, "--internal", "util", "bridge-start", name, bin, auth, logPath)
 		cmd.Stderr = errw
 		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 		cmd.WaitDelay = bridge.StopWaitBudget

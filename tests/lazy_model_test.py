@@ -1,6 +1,6 @@
 """On-selection preparation is bounded and never replays an inference request.
 
-Black-box: the compiled `ccmorph-core adapter` runs its in-process translator
+Black-box: the compiled `ccmorph --internal adapter` runs its in-process translator
 and shim against a fake loopback gateway, so the HTTP requests reaching the
 gateway (and the client responses) are the whole observation.
 """
@@ -63,7 +63,7 @@ class Gateway(BaseHTTPRequestHandler):
 
 
 class Rig:
-    """One in-process `ccmorph-core adapter` fronting one fake gateway."""
+    """One in-process `ccmorph --internal adapter` fronting one fake gateway."""
 
     def __init__(self, tmp, models=(), model_map=None, advertised=()):
         self.home = Path(tmp) / f"home-{id(self)}"

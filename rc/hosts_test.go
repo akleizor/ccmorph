@@ -26,6 +26,7 @@ func TestHostsLifecycle(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("CCMORPH_NATIVE_TEST_BIN", rt.CorePath)
 	rt.CorePath = writeAdapterTestCore(t, `
+if [ "$1" = --internal ]; then shift; fi
 if [ "$1" = cli ]; then printf '{"tiers":{}}\n'; exit 0; fi
 exec "$CCMORPH_NATIVE_TEST_BIN" -test.run '^TestNativeHostsChild$' -- "$@"
 `)
@@ -55,12 +56,12 @@ exec "$CCMORPH_NATIVE_TEST_BIN" -test.run '^TestNativeHostsChild$' -- "$@"
 	sharedUnavailable := false
 	s.reload.Env.Runner = func(_ context.Context, _, _ string, args []string, _ []string) (CoreResult, error) {
 		switch {
-		case slices.Equal(args, []string{"cli", "get", "unread", "--json"}):
+		case slices.Equal(args, []string{"--internal", "cli", "get", "unread", "--json"}):
 			brokenReads++
 			if brokenUnavailable {
 				return CoreResult{ExitCode: 1}, nil
 			}
-		case slices.Equal(args, []string{"cli", "get", "shared", "--json"}):
+		case slices.Equal(args, []string{"--internal", "cli", "get", "shared", "--json"}):
 			if sharedUnavailable {
 				return CoreResult{ExitCode: 1}, nil
 			}
@@ -241,7 +242,7 @@ func TestHostsKeepsAdoptedEdgeWhenInitialProfileReadFails(t *testing.T) {
 	s.reload.Now = func() time.Time { return now }
 	unavailable := true
 	s.reload.Env.Runner = func(_ context.Context, _, _ string, args []string, _ []string) (CoreResult, error) {
-		if !slices.Equal(args, []string{"cli", "get", "unread", "--json"}) {
+		if !slices.Equal(args, []string{"--internal", "cli", "get", "unread", "--json"}) {
 			t.Fatalf("unexpected profile read: %v", args)
 		}
 		if unavailable {
@@ -303,7 +304,7 @@ func TestHostsRehandsSessionInferenceAfterEdgeRestart(t *testing.T) {
 		t.Fatal(s.move.proc.err)
 	}
 	got, err := os.ReadFile(s.move.proc.log)
-	if want := "rc\nstale\n--switch\n--rehand\n"; err != nil || string(got) != want {
+	if want := "--internal\nrc\nstale\n--switch\n--rehand\n"; err != nil || string(got) != want {
 		t.Fatalf("switch child args = %q, %v; want %q", got, err, want)
 	}
 }
@@ -329,8 +330,8 @@ func TestHostsRehandsLiveSessionAfterSwitchFailure(t *testing.T) {
 		name, config, failedArgs string
 		staleSession             bool
 	}{
-		{"audit-31-defect-1-max-backoff", "", "rc stale --switch --rehand", true},
-		{"audit-30-defect-1", "inference=broken\n", "rc broken --switch", false},
+		{"audit-31-defect-1-max-backoff", "", "--internal rc stale --switch --rehand", true},
+		{"audit-30-defect-1", "inference=broken\n", "--internal rc broken --switch", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			testHostsRehandAfterFailure(t, tc.config, tc.failedArgs, tc.staleSession)
@@ -356,7 +357,7 @@ func testHostsRehandAfterFailure(t *testing.T, config, failedArgs string, staleS
 	x.rt.CorePath = writeAdapterTestCore(t, `
 case "$*" in
   "$TEST_FAILED_SWITCH") exit 1 ;;
-  'rc live --switch --rehand') exec mv "$TEST_HELD_PATH.pending" "$TEST_HELD_PATH" ;;
+  '--internal rc live --switch --rehand') exec mv "$TEST_HELD_PATH.pending" "$TEST_HELD_PATH" ;;
   *) exit 2 ;;
 esac
 `)
@@ -457,7 +458,7 @@ func TestHostsInferenceReloadAfterSignaledSwitchLands(t *testing.T) {
 	x := launcherTestSession(t)
 	t.Setenv("TEST_XPROF_LANDS_ON_TERM", "1")
 	t.Setenv("CCMORPH_NATIVE_TEST_BIN", x.rt.CorePath)
-	x.rt.CorePath = writeAdapterTestCore(t, `exec "$CCMORPH_NATIVE_TEST_BIN" -test.run '^TestNativeHostsChild$' -- "$@"`)
+	x.rt.CorePath = writeAdapterTestCore(t, `if [ "$1" = --internal ]; then shift; fi; exec "$CCMORPH_NATIVE_TEST_BIN" -test.run '^TestNativeHostsChild$' -- "$@"`)
 	config := x.rt.ConfigPath()
 	now := time.Now()
 	writeFileWithMtime(t, config, []byte("inference=xprof\n"), now)
@@ -502,7 +503,7 @@ func TestHostsInferenceStartupWithNoConfiguredTarget(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			x := launcherTestSession(t)
 			t.Setenv("CCMORPH_NATIVE_TEST_BIN", x.rt.CorePath)
-			x.rt.CorePath = writeAdapterTestCore(t, `exec "$CCMORPH_NATIVE_TEST_BIN" -test.run '^TestNativeHostsChild$' -- "$@"`)
+			x.rt.CorePath = writeAdapterTestCore(t, `if [ "$1" = --internal ]; then shift; fi; exec "$CCMORPH_NATIVE_TEST_BIN" -test.run '^TestNativeHostsChild$' -- "$@"`)
 			config := x.rt.ConfigPath()
 			launcherWriteFile(t, config, "# no inference setting\n", PrivateFileMode)
 			word := agentproxy.InferencePath(x.bridge)
@@ -579,10 +580,11 @@ func TestIsOurEdge(t *testing.T) {
 		cmd  []string
 		want bool
 	}{
-		{[]string{"/tmp/ccmorph-core", "rc", "a", "--edge", "--tier", "sonnet=test"}, true},
-		{[]string{"/tmp/ccmorph-core", "rc", "b", "--edge"}, false},
-		{[]string{"/tmp/ccmorph-core", "rc", "a", "--", "--edge"}, false},
-		{[]string{"/tmp/other", "rc", "a", "--edge"}, false},
+		{[]string{"/tmp/ccmorph", "--internal", "rc", "a", "--edge", "--tier", "sonnet=test"}, true},
+		{[]string{"/tmp/ccmorph", "--internal", "rc", "b", "--edge"}, false},
+		{[]string{"/tmp/ccmorph", "--internal", "rc", "a", "--", "--edge"}, false},
+		{[]string{"/tmp/ccmorph", "rc", "a", "--edge"}, false},
+		{[]string{"/tmp/other", "--internal", "rc", "a", "--edge"}, false},
 	} {
 		if got := IsOurEdge(tc.cmd, "a"); got != tc.want {
 			t.Errorf("match %q = %t, want %t", tc.cmd, got, tc.want)
@@ -640,8 +642,8 @@ func awaitManaged(t *testing.T, m *managedRC) {
 // Keep the real launcher argv visible to the kernel for edge adoption, while
 // routing the copied test binary to the existing child fixture in Go.
 func init() {
-	if filepath.Base(os.Args[0]) == "ccmorph-core" && len(os.Args) > 1 && os.Args[1] == "rc" {
-		os.Args = append([]string{os.Args[0], "-test.run=^TestNativeHostsChild$", "--"}, os.Args[1:]...)
+	if filepath.Base(os.Args[0]) == "ccmorph" && len(os.Args) > 2 && os.Args[1] == "--internal" && os.Args[2] == "rc" {
+		os.Args = append([]string{os.Args[0], "-test.run=^TestNativeHostsChild$", "--"}, os.Args[2:]...)
 	}
 }
 

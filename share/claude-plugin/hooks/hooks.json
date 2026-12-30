@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"$CLAUDE_PLUGIN_ROOT/../../libexec/ccmorph-core\" cli router hook pre",
+            "command": "\"$CLAUDE_PLUGIN_ROOT/../../bin/ccmorph\" --internal cli router hook pre",
             "timeout": 20
           }
         ]
@@ -27,7 +27,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"$CLAUDE_PLUGIN_ROOT/../../libexec/ccmorph-core\" cli _slash_prompt"
+            "command": "\"$CLAUDE_PLUGIN_ROOT/../../bin/ccmorph\" --internal cli _slash_prompt"
           }
         ]
       }

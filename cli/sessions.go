@@ -176,7 +176,7 @@ func readClaudeSessionFile(configDir string, pid int) (claudeSessionFile, bool) 
 
 func (flow *liveSessions) currentCorePath() string {
 	if flow.env.libexec != "" {
-		core := filepath.Join(flow.env.libexec, "ccmorph-core")
+		core := coreBin(flow.env.libexec)
 		if _, err := os.Stat(core); err == nil {
 			if real, err := filepath.EvalSymlinks(core); err == nil {
 				return real

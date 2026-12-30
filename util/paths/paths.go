@@ -345,9 +345,8 @@ func LibDir() string {
 	return filepath.Join(filepath.Dir(filepath.Dir(exe)), "lib")
 }
 
-// Core is the install's ccmorph-core: libexec/ beside LibDir. Run under the
-// name "ccmorph" (argv[0]) it is the `ccmorph` command itself.
-func Core() string { return filepath.Join(filepath.Dir(LibDir()), "libexec", "ccmorph-core") }
+// Core is the install's ccmorph binary: bin/ccmorph beside LibDir.
+func Core() string { return filepath.Join(filepath.Dir(LibDir()), "bin", "ccmorph") }
 
 // Ccmorph is the `ccmorph` command as a child: the install's core under that
 // name, so it reads the host's local.sh exactly as the command does.

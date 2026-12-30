@@ -443,7 +443,7 @@ def test_doctor_rejects_invalid_profile_settings_json(tmp_path):
 
 # The process shapes of a live session on today's architecture: the shim is
 # served inside the adapter process (GH-49, PR #40), so the supervisor has no
-# shim child. A translator route adds a `ccmorph-core translator` child.
+# shim child. A translator route adds a `ccmorph --internal translator` child.
 # The decoy process is the one a substring match would mistake for the adapter.
 _ADAPTER_SHAPE_CHILDREN = {
     "translator-route": ("translator",),
@@ -453,7 +453,7 @@ _ADAPTER_SHAPE_CHILDREN = {
 
 def _adapter_tree(tmp_path, profile, shape):
     """A live session on profile, as real processes with the argv a launch
-    itself runs: `ccmorph-core adapter <profile> --auto --parent-pid 400` —
+    itself runs: `ccmorph --internal adapter <profile> --auto --parent-pid 400` —
     the parent a session keeps naming once adapter-start has exited — the
     children behind the adapter, and a decoy whose
     joined command line names an adapter it is not. A process table's rows are
@@ -476,7 +476,7 @@ def _adapter_tree(tmp_path, profile, shape):
                "open(os.path.join(os.environ['FAKE_READY_DIR'], str(os.getpid())), 'w').close()\n"
                "time.sleep(600)\n")
     host = ("import json, os, subprocess, sys, time\n"
-            "if len(sys.argv) > 1 and sys.argv[1] == 'translator':\n"
+            "if len(sys.argv) > 2 and sys.argv[1] == '--internal' and sys.argv[2] == 'translator':\n"
             "    open(os.path.join(os.environ['FAKE_READY_DIR'], str(os.getpid())), 'w').close()\n"
             "    time.sleep(600)\n"
             "kids = {}\n"
@@ -488,11 +488,11 @@ def _adapter_tree(tmp_path, profile, shape):
             "    json.dump(kids, f)\n"
             "os.replace(tmp, os.environ['FAKE_PIDS'])\n"
             "time.sleep(600)\n")
-    for name, body in (("ccmorph-core", host), ("decoy", sleeper)):
+    for name, body in (("ccmorph", host), ("decoy", sleeper)):
         (fake / name).write_text(f"#!{sys.executable}\n" + body)
         (fake / name).chmod(0o755)
     children = {
-        "translator": [str(fake / "ccmorph-core"), "translator", "-config", "/tmp/config.json"],
+        "translator": [str(fake / "ccmorph"), "--internal", "translator", "-config", "/tmp/config.json"],
     }
     wanted = list(_ADAPTER_SHAPE_CHILDREN[shape])
     pids_path = tmp_path / "adapter-pids.json"
@@ -520,11 +520,11 @@ def _adapter_tree(tmp_path, profile, shape):
 
     try:
         started["adapter"] = subprocess.Popen(
-            [str(fake / "ccmorph-core"), "adapter", profile, "--auto", "--parent-pid", "400"],
+            [str(fake / "ccmorph"), "--internal", "adapter", profile, "--auto", "--parent-pid", "400"],
             start_new_session=True,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
         started["decoy"] = subprocess.Popen(
-            [str(fake / "decoy"), "ccmorph-core", "adapter", profile],
+            [str(fake / "decoy"), "ccmorph", "--internal", "adapter", profile],
             start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
         adapter, decoy = started["adapter"], started["decoy"]
         kids = {}
@@ -546,12 +546,12 @@ def _adapter_tree(tmp_path, profile, shape):
         raise
     if shape == "native-route":
         listeners = (("in-process shim", adapter.pid),)
-        ports = {str(adapter.pid): ("ccmorph-core", "127.0.0.1:4568")}
+        ports = {str(adapter.pid): ("ccmorph", "127.0.0.1:4568")}
     else:
         listeners = (("translator child", kids["translator"]),
                      ("in-process shim", adapter.pid))
-        ports = {str(kids["translator"]): ("ccmorph-core", "127.0.0.1:4567"),
-                 str(adapter.pid): ("ccmorph-core", "127.0.0.1:4568")}
+        ports = {str(kids["translator"]): ("ccmorph", "127.0.0.1:4567"),
+                 str(adapter.pid): ("ccmorph", "127.0.0.1:4568")}
     return decoy.pid, listeners, ports, stop
 
 
@@ -559,7 +559,7 @@ def test_adapter_tree_runs_real_python_scripts_without_spoofing_argv0(tmp_path):
     profile = "demo" + str(os.getpid())
     _, _, _, stop = _adapter_tree(tmp_path, profile, "translator-route")
     try:
-        for name in ("ccmorph-core", "decoy"):
+        for name in ("ccmorph", "decoy"):
             script = tmp_path / "fakebin" / name
             assert script.is_file() and not script.is_symlink(), script
             assert os.access(script, os.X_OK), script
@@ -615,7 +615,7 @@ def assert_adapter_report(out, decoy, listeners):
 
 
 # The adapter line's answers (GH-272). The translator is built into
-# ccmorph-core, so there is no external dependency check on apikey routes.
+# ccmorph, so there is no external dependency check on apikey routes.
 TRANSLATOR_NOW = ("OK adapter: this profile needs a translator now: "
                   "an open session on it is running the built-in translator")
 NO_TRANSLATOR_NOW = ("OK adapter: this profile needs no translator now: "
@@ -673,7 +673,7 @@ def test_doctor_reports_existing_adapter_without_starting_it(tmp_path, shape, sl
         # on. Nothing is classified and no model is set, so the answer is what
         # the open session shows; with no session readable, that none starts
         # until a model is chosen. A running adapter alone is not a
-        # translator: only a `ccmorph-core translator` child is.
+        # translator: only a `ccmorph --internal translator` child is.
         assert len(adapters) == 1, verbose.stdout
         result, _, _ = run_doctor(tmp_path, conf, curl, profile=profile)
         assert result.returncode == 0, result.stderr
@@ -1262,10 +1262,10 @@ def rc_start_mark(pid):
     so a fixture builds the same record on the tree before #926, where rc-hosts
     does not re-export it -- the regression must fail on what doctor prints, never
     on a fixture that could not build its case."""
-    core = ROOT / "libexec" / "ccmorph-core"
+    core = ROOT / "bin" / "ccmorph"
     if not core.exists():
-        pytest.skip(f"{core} is not built: run `make shim` first")
-    done = subprocess.run([str(core), "util", "rc-proc-started", str(pid)],
+        pytest.skip(f"{core} is not built: run `make build` first")
+    done = subprocess.run([str(core), "--internal", "util", "rc-proc-started", str(pid)],
                           capture_output=True, text=True, timeout=HANG_TIMEOUT)
     return done.stdout.rstrip("\n") if done.returncode == 0 else None
 
@@ -1950,7 +1950,7 @@ def test_doctor_with_profiles_but_no_default_names_them(tmp_path):
 
 
 def test_doctor_does_not_require_python_for_remote_control(tmp_path):
-    # Remote Control is the compiled ccmorph-core now, so a configured
+    # Remote Control is the compiled ccmorph binary now, so a configured
     # rc-hosts file must not fail doctor when no interpreter is on PATH.
     result, state = run_bare_doctor(tmp_path, rc_hosts=True)
     assert result.returncode == 0, result.stdout + result.stderr

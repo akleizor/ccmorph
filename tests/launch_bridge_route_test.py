@@ -1,7 +1,7 @@
 """Managed launch route selection across reach probe, adapter, shim, and bridge.
 
 Only Claude Code, the profile's HTTP bridge, and the upstream gateway behind it
-are test fixtures. Each case copies the shipped CLI and compiled ccmorph-core
+are test fixtures. Each case copies the shipped ccmorph binary
 into a private HOME and invokes the real `ccmorph run` entry point with real
 curl, the real adapter, and the real gateway shim:
 - When a profile names an explicit `env.CCMORPH_UPSTREAM_PROXY` bridge and the
@@ -39,7 +39,7 @@ MODEL = "claude-sonnet-5-5"
 API_KEY = "fixture-reviewer-key"
 PROMPT = "review the change"
 LIB_FILES = (
-    "bin/ccmorph", "libexec/ccmorph-core",
+    "bin/ccmorph",
     "share/window-sources.json", "share/model-catalogue.json",
 )
 
@@ -111,7 +111,7 @@ def _relay(src, dst):
 @pytest.fixture
 def managed_env(tmp_path):
     """Own one loopback upstream gateway, one loopback HTTP/CONNECT bridge,
-    and one isolated HOME carrying the real CLI and ccmorph-core binary."""
+    and one isolated HOME carrying the real ccmorph binary."""
     lock = threading.Lock()
     upstream_hits = []
     bridge_hits = []
@@ -257,6 +257,7 @@ def managed_env(tmp_path):
     bin_dir.mkdir()
     temp_dir = tmp_path / "tmp"
     temp_dir.mkdir()
+    (state / "libexec").mkdir(exist_ok=True)
     for name in LIB_FILES:
         (state / name).parent.mkdir(exist_ok=True)
         shutil.copy2(ROOT / name, state / name)

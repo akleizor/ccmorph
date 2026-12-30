@@ -5,7 +5,7 @@ This is the maintained source for driving the CLI: read the index, then the feat
 
 ## Baseline preconditions
 
-- Your own worktree off main. `make shim` has run (the Go core at `libexec/ccmorph-core`).
+- Your own worktree off main. `make build` has run (the Go binary at `bin/ccmorph`).
 - Driver: `.agents/skills/verify-ccmorph/bin/verify-ccmorph <feature>|all|--changed PATH...`.
 - Which source paths each feature proves, and whether the gate drives it: [`../features.json`](../features.json),
   the one routing table. `verify-ccmorph --route PATH` answers for one path.

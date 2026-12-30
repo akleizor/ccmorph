@@ -53,14 +53,14 @@ func isRouteEnvKey(key string) bool {
 	return slices.Contains(RouteEnvKeys(), key)
 }
 
-// CoreResult holds the captured output of one ccmorph-core invocation.
+// CoreResult holds the captured output of one ccmorph invocation.
 type CoreResult struct {
 	Stdout   string
 	Stderr   string
 	ExitCode int
 }
 
-// CoreRunner executes ccmorph-core (or a test double) with the given argv0,
+// CoreRunner executes ccmorph (or a test double) with the given argv0,
 // arguments, and environment. A non-zero exit code is returned in CoreResult
 // with a nil error; execution failures (missing binary, timeout) return err.
 type CoreRunner func(ctx context.Context, corePath, argv0 string, args []string, env []string) (CoreResult, error)
@@ -217,16 +217,16 @@ func BuildAdapterEnv(base map[string]string) map[string]string {
 	return out
 }
 
-// PluginDirs queries `ccmorph-core cli _plugin_dirs` with env to obtain the
+// PluginDirs queries `ccmorph --internal cli _plugin_dirs` with env to obtain the
 // session's plugin path, matching `ccmorph run`.
 func (s *EnvSession) PluginDirs(ctx context.Context, env map[string]string) (string, error) {
 	var envSlice []string
 	if env != nil {
 		envSlice = envMapToSlice(env)
 	}
-	res, err := s.runCore(ctx, 90*time.Second, s.CorePath, []string{"cli", "_plugin_dirs"}, envSlice)
+	res, err := s.runCore(ctx, 90*time.Second, s.CorePath, []string{"--internal", "cli", "_plugin_dirs"}, envSlice)
 	if err != nil {
-		return "", fmt.Errorf("ccmorph-core cli _plugin_dirs failed: %w", err)
+		return "", fmt.Errorf("ccmorph --internal cli _plugin_dirs failed: %w", err)
 	}
 	trimmed := strings.TrimSpace(res.Stdout)
 	if res.ExitCode != 0 || trimmed == "" {
@@ -234,7 +234,7 @@ func (s *EnvSession) PluginDirs(ctx context.Context, env map[string]string) (str
 		if detail == "" {
 			detail = fmt.Sprintf("%d", res.ExitCode)
 		}
-		return "", fmt.Errorf("ccmorph-core cli _plugin_dirs failed: %s", detail)
+		return "", fmt.Errorf("ccmorph --internal cli _plugin_dirs failed: %s", detail)
 	}
 	return trimmed, nil
 }

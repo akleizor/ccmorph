@@ -15,7 +15,7 @@ import (
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
-// make shim and make dist inject the release from cli/version.go without linking cli.
+// make build and make dist inject the release from cli/version.go without linking cli.
 var version = bridge.DevelopmentVersion
 
 func main() {

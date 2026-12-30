@@ -2,7 +2,7 @@ feature_name: shared-infra
 purpose: Provide core command dispatch and shared runtime, network, and wire primitives.
 user_flow: Every ccmorph command enters through the compiled core or uses these primitives through its runtime.
 entry_points:
-  - cmd/ccmorph-core/main.go
+  - cmd/ccmorph/main.go
   - util/main.go
   - util/paths/layout.go
   - netroute/netroute.go
@@ -16,7 +16,7 @@ packages:
   - util/argparse
   - netroute
   - ordjson
-  - cmd/ccmorph-core
+  - cmd/ccmorph
 related_features:
   - profiles
   - session-launch

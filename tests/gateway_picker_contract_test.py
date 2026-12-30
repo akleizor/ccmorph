@@ -41,15 +41,16 @@ def copied_lib(tmp_path):
         dst = inst / os.fsdecode(rel)
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
-    # libexec holds only build output (`make shim`; gitignored) and the stub
-    # below renames the built core, so the copy needs it too.
-    for built in (ROOT / 'libexec').iterdir():
-        # Dotfiles are the directory's own markers and the build lock, not
-        # install content.
-        if built.is_file() and not built.name.startswith('.'):
-            dst = inst / 'libexec' / built.name
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(built, dst)
+    # bin and libexec hold gitignored build output (`make build`), so the copy
+    # needs both.
+    for sub in ('bin', 'libexec'):
+        for built in (ROOT / sub).iterdir():
+            # Dotfiles are the directory's own markers and the build lock, not
+            # install content.
+            if built.is_file() and not built.name.startswith('.'):
+                dst = inst / sub / built.name
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(built, dst)
     return inst / 'lib'
 
 
@@ -61,31 +62,31 @@ BUILD_TIMEOUT = HANG_TIMEOUT * 5
 
 
 def ensure_compiled_core(root=ROOT, build_timeout=BUILD_TIMEOUT):
-    """Build `root`'s libexec/ccmorph-core when a fresh checkout has none.
+    """Build `root`'s bin/ccmorph when a fresh checkout has none.
 
-    libexec holds only gitignored build output, so a checkout starts without the
-    core (only `make shim` makes it). Five tests here drive the real CLI or copy
-    the install root; without the core they fail with a FileNotFoundError on the
-    copied file (#714).
+    bin holds gitignored build output, so a checkout starts without the binary
+    (only `make build` makes it). Five tests here drive the real CLI or copy
+    the install root; without the binary they fail with a FileNotFoundError on
+    the copied file (#714).
 
-    Callers take the lock before looking at the core and hold it across the
-    whole build, so one worker builds and the rest wait for it. `make shim`
-    publishes the core only once it is built and signed; this helper holds the
+    Callers take the lock before looking at the binary and hold it across the
+    whole build, so one worker builds and the rest wait for it. `make build`
+    publishes the binary only once it is built and signed; this helper holds the
     same line for a recipe that does not: a nonzero exit or a timeout removes
     whatever the recipe left, and a timeout first kills every process the build
-    started, so none of them can write the core after the lock is released."""
-    libexec = root / 'libexec'
-    core = libexec / 'ccmorph-core'
-    libexec.mkdir(parents=True, exist_ok=True)
-    with open(libexec / '.ccmorph-core-build.lock', 'a') as lock:
+    started, so none of them can write the binary after the lock is released."""
+    bindir = root / 'bin'
+    core = bindir / 'ccmorph'
+    bindir.mkdir(parents=True, exist_ok=True)
+    with open(bindir / '.ccmorph-build.lock', 'a') as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         if core.is_file():
             return core
         # Its own session, so the build's processes share one group: a timeout
         # in subprocess.run killed make alone, and the go build under it went on
-        # to write the core after this lock was released (#714).
+        # to write the binary after this lock was released (#714).
         build = subprocess.Popen(
-            ['make', '-C', str(root), 'shim'], stdout=subprocess.PIPE,
+            ['make', '-C', str(root), 'build'], stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, start_new_session=True)
         try:
             out, _ = build.communicate(timeout=build_timeout)
@@ -102,16 +103,16 @@ def ensure_compiled_core(root=ROOT, build_timeout=BUILD_TIMEOUT):
         if build.returncode != 0:
             core.unlink(missing_ok=True)
             raise RuntimeError(
-                f'`make shim` failed (exit {build.returncode}), so {core} is '
+                f'`make build` failed (exit {build.returncode}), so {core} is '
                 f'not usable:\n{out}')
         if not core.is_file():
             raise RuntimeError(
-                f'`make shim` exited 0 but wrote no {core}:\n{out}')
+                f'`make build` exited 0 but wrote no {core}:\n{out}')
     return core
 
 
 # Build once, at collection. A session fixture would run inside the first
-# test's setup, on pytest.ini's 60 s clock, and a cold `make shim` outlasts it:
+# test's setup, on pytest.ini's 60 s clock, and a cold `make build` outlasts it:
 # the first parallel run on a cold Go cache timed out every waiting worker. The
 # collection phase is not on that clock, so the workers block there until the
 # build finishes and every test runs against a completed core.
@@ -292,38 +293,38 @@ def test_probe_model_interactive_honours_exclusions(tmp_path):
 
 
 def test_a_fresh_checkout_builds_the_core_the_tests_drive(tmp_path):
-    """A checkout has no libexec/ccmorph-core until `make shim` builds it, and
-    five tests here used to fail with FileNotFoundError on the copied core when
+    """A checkout has no bin/ccmorph until `make build` builds it, and
+    five tests here used to fail with FileNotFoundError on the copied binary when
     it was absent (#714). `ensure_compiled_core` builds it once; a checkout that
     already has one builds nothing."""
     checkout = tmp_path / 'checkout'
-    (checkout / 'libexec').mkdir(parents=True)
+    (checkout / 'bin').mkdir(parents=True)
     (checkout / 'Makefile').write_text(
-        'shim:\n'
+        'build:\n'
         '\t@printf "built\\n" >> calls\n'
-        '\t@printf core > libexec/ccmorph-core\n')
+        '\t@printf core > bin/ccmorph\n')
     ensure_compiled_core(checkout)
-    assert (checkout / 'libexec/ccmorph-core').read_text() == 'core'
+    assert (checkout / 'bin/ccmorph').read_text() == 'core'
     ensure_compiled_core(checkout)
     assert (checkout / 'calls').read_text() == 'built\n'
 
 
 def test_a_failed_core_build_is_never_used_as_the_core(tmp_path):
-    """A recipe that writes the core and then fails (this fake one, or the
-    `make shim` before #714, which signed the binary in place) leaves a file on
-    disk. That file is not a core: the failure is raised, the file is removed,
+    """A recipe that writes the binary and then fails (this fake one, or the
+    build before #714, which signed the binary in place) leaves a file on
+    disk. That file is not usable: the failure is raised, the file is removed,
     and the next caller builds again instead of trusting it (#714)."""
     checkout = tmp_path / 'checkout'
-    (checkout / 'libexec').mkdir(parents=True)
+    (checkout / 'bin').mkdir(parents=True)
     (checkout / 'Makefile').write_text(
-        'shim:\n'
+        'build:\n'
         '\t@printf "build\\n" >> calls\n'
-        '\t@printf partial > libexec/ccmorph-core\n'
+        '\t@printf partial > bin/ccmorph\n'
         '\t@exit 1\n')
     for _ in range(2):
-        with pytest.raises(RuntimeError, match='make shim'):
+        with pytest.raises(RuntimeError, match='make build'):
             ensure_compiled_core(checkout)
-        assert not (checkout / 'libexec/ccmorph-core').exists()
+        assert not (checkout / 'bin/ccmorph').exists()
     assert (checkout / 'calls').read_text() == 'build\nbuild\n'
 
 
@@ -341,15 +342,15 @@ def builder_is_gone(pid):
 
 def test_a_timed_out_core_build_leaves_no_process_to_write_the_core(tmp_path):
     """A timeout used to kill make alone: the build under it kept running,
-    wrote the core after the lock was released, and the next caller took that
+    wrote the binary after the lock was released, and the next caller took that
     unsigned file (#714). The whole build is killed, and gone, before the
     helper returns."""
     checkout = tmp_path / 'checkout'
-    (checkout / 'libexec').mkdir(parents=True)
+    (checkout / 'bin').mkdir(parents=True)
     (checkout / 'Makefile').write_text(
-        'shim:\n'
+        'build:\n'
         '\t@echo $$$$ > builder.pid; while [ ! -e go-on ]; do sleep 0.05; done; '
-        'printf late > libexec/ccmorph-core\n')
+        'printf late > bin/ccmorph\n')
     try:
         with pytest.raises(subprocess.TimeoutExpired):
             ensure_compiled_core(checkout, build_timeout=HANG_TIMEOUT / 24)
@@ -358,7 +359,7 @@ def test_a_timed_out_core_build_leaves_no_process_to_write_the_core(tmp_path):
             f'builder {pid} still running'
     finally:
         (checkout / 'go-on').touch()
-    assert not (checkout / 'libexec/ccmorph-core').exists()
+    assert not (checkout / 'bin/ccmorph').exists()
 
 
 def shim_checkout(tmp_path, go_body, codesign_body):
@@ -366,6 +367,7 @@ def shim_checkout(tmp_path, go_body, codesign_body):
     and `codesign` on PATH: `go` runs `go_body` with $out set to its -o path,
     `codesign` runs `codesign_body` with $last set to the file it signs."""
     checkout = tmp_path / 'checkout'
+    (checkout / 'bin').mkdir(parents=True)
     (checkout / 'libexec').mkdir(parents=True)
     (checkout / 'cli').mkdir()
     (checkout / 'cli/version.go').write_text('package cli\n\nconst Version = "0.0.0"\n')
@@ -381,36 +383,38 @@ def shim_checkout(tmp_path, go_body, codesign_body):
     return checkout, env
 
 
-def make_shim(checkout, env):
-    return subprocess.run(['make', '-C', str(checkout), 'shim',
+def run_make_build(checkout, env):
+    return subprocess.run(['make', '-C', str(checkout), 'build',
                            'CCMORPH_CODESIGN_IDENTITY=test-identity'],
                           env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT)
 
 
 def test_make_shim_publishes_the_core_only_after_signing_it(tmp_path):
-    """`make shim` wrote libexec/ccmorph-core and signed it in place, so a
-    reader could take the file between the two steps (#714). It signs a
-    private copy and publishes it after, and leaves no build directory."""
+    """The build used to write the binary and sign it in place, so a
+    reader could take the file between the two steps (#714). `make build` signs
+    a private copy and publishes it after, and leaves no build directory."""
     checkout, env = shim_checkout(
         tmp_path, 'printf core > "$out"\n',
-        'if [ -e libexec/ccmorph-core ]; then w=published; else w=unpublished; fi\n'
+        'if [ -e bin/ccmorph ]; then w=published; else w=unpublished; fi\n'
         'printf \'%s %s\\n\' "$(basename "$last")" "$w" > signed\n')
-    r = make_shim(checkout, env)
+    r = run_make_build(checkout, env)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert (checkout / 'signed').read_text() == 'ccmorph-core unpublished\n'
-    assert (checkout / 'libexec/ccmorph-core').read_text() == 'core'
-    assert sorted(p.name for p in (checkout / 'libexec').iterdir()) == ['ccmorph-core', 'ccmorph-driver-agy']
+    assert (checkout / 'signed').read_text() == 'ccmorph unpublished\n'
+    assert (checkout / 'bin/ccmorph').read_text() == 'core'
+    assert sorted(p.name for p in (checkout / 'bin').iterdir()) == ['ccmorph']
+    assert sorted(p.name for p in (checkout / 'libexec').iterdir()) == ['ccmorph-driver-agy']
 
 
 def test_a_failed_make_shim_leaves_the_published_core_as_it_was(tmp_path):
-    """A signing failure used to leave the new, unsigned binary as the core.
-    The published core stays the one that was there (#714)."""
+    """A signing failure used to leave the new, unsigned binary published.
+    The published binary stays the one that was there (#714)."""
     checkout, env = shim_checkout(tmp_path, 'printf partial > "$out"\n', 'exit 1\n')
-    (checkout / 'libexec/ccmorph-core').write_text('old')
-    r = make_shim(checkout, env)
+    (checkout / 'bin/ccmorph').write_text('old')
+    r = run_make_build(checkout, env)
     assert r.returncode != 0
-    assert (checkout / 'libexec/ccmorph-core').read_text() == 'old'
-    assert sorted(p.name for p in (checkout / 'libexec').iterdir()) == ['ccmorph-core']
+    assert (checkout / 'bin/ccmorph').read_text() == 'old'
+    assert sorted(p.name for p in (checkout / 'bin').iterdir()) == ['ccmorph']
+    assert sorted(p.name for p in (checkout / 'libexec').iterdir()) == []
 
 
 # The landing gate's runner refuses every new name inside the checkout; only
@@ -420,7 +424,7 @@ def test_a_failed_make_shim_leaves_the_published_core_as_it_was(tmp_path):
 REFUSING_MKDIR = (
     '#!/bin/sh\n'
     'case "$2" in\n'
-    '  libexec/.shim-build.*|libexec/shim-build.*|.shim-build.*|shim-build.*)\n'
+    '  bin/.build.*|bin/build.*|libexec/.build.*|libexec/build.*|.build.*|build.*)\n'
     '    echo "mkdir: $2: Operation not permitted" >&2; exit 1;;\n'
     'esac\n'
     'exec /bin/mkdir "$@"\n')
@@ -434,8 +438,8 @@ def refusing_checkout(tmp_path, mkdir_stub=REFUSING_MKDIR, go_body='printf new-c
     """A checkout that refuses the checkout's staging names, as the gate
     runner's sandbox does, with an empty operator ${TMPDIR} beside it."""
     checkout, env = shim_checkout(tmp_path, go_body, 'exit 0\n')
-    (checkout / 'libexec/ccmorph-core').write_text('old')
-    (checkout / 'ccmorph-core').mkdir()  # the root file candidate cannot be made
+    (checkout / 'bin/ccmorph').write_text('old')
+    (checkout / 'ccmorph').mkdir()  # the root file candidate cannot be made
     stubs = Path(env['PATH'].split(os.pathsep)[0])
     (stubs / 'mkdir').write_text(mkdir_stub)
     (stubs / 'mkdir').chmod(0o755)
@@ -453,8 +457,8 @@ def test_make_shim_staged_under_tmpdir_removes_only_what_it_made_issue_840(tmp_p
     directory, which `rmdir "$(dirname "$stage")"` removed."""
     go_body = 'printf new-core > "$out"\n' if build == 'published' else 'exit 1\n'
     checkout, env, operator_tmp = refusing_checkout(tmp_path, go_body=go_body)
-    r = make_shim(checkout, env)
-    core = (checkout / 'libexec/ccmorph-core').read_text()
+    r = run_make_build(checkout, env)
+    core = (checkout / 'bin/ccmorph').read_text()
     if build == 'published':
         assert r.returncode == 0, r.stdout + r.stderr
         assert core == 'new-core'
@@ -469,24 +473,24 @@ def test_make_shim_staged_under_tmpdir_removes_only_what_it_made_issue_840(tmp_p
 def test_make_shim_refuses_an_occupied_staging_name_without_opening_it_issue_840(tmp_path, occupied):
     """GH-840 gate: a staging name is reserved with `mkdir` only, which refuses
     an entry already there without opening it. A fixed-name fallback opened
-    $TMPDIR/ccmorph-core with a redirection, and a FIFO planted there (a shared
-    temporary directory is not the build's) made `make shim` wait forever for a
+    $TMPDIR/ccmorph with a redirection, and a FIFO planted there (a shared
+    temporary directory is not the build's) made `make build` wait forever for a
     reader — the REVIEW.md failure kind "a trust boundary crossed on a
     predictable path in a shared temporary directory". The build must fail
-    promptly, leave the entry exactly as it was, and leave the core alone."""
+    promptly, leave the entry exactly as it was, and leave the binary alone."""
     checkout, env, operator_tmp = refusing_checkout(tmp_path, mkdir_stub=NO_MKDIR)
-    theirs = operator_tmp / 'ccmorph-core'
+    theirs = operator_tmp / 'ccmorph'
     if occupied == 'file':
         theirs.write_text('theirs')
     else:
         os.mkfifo(theirs)
-    r = subprocess.run(['make', '-C', str(checkout), 'shim', 'CCMORPH_CODESIGN_IDENTITY=test-identity'],
+    r = subprocess.run(['make', '-C', str(checkout), 'build', 'CCMORPH_CODESIGN_IDENTITY=test-identity'],
                        env=env, capture_output=True, text=True,
                        timeout=HANG_TIMEOUT)  # the suite's bound: an opened FIFO never returns
     assert r.returncode != 0, r.stdout + r.stderr
     assert 'no staging name' in r.stderr, r.stderr
     assert (theirs.is_fifo() if occupied == 'fifo' else theirs.read_text() == 'theirs')
-    assert (checkout / 'libexec/ccmorph-core').read_text() == 'old'
+    assert (checkout / 'bin/ccmorph').read_text() == 'old'
 
 
 def test_copied_lib_copies_source_not_the_checkouts_incidental_contents_issue_220(tmp_path, monkeypatch):

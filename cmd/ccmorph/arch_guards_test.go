@@ -1002,7 +1002,7 @@ func walkGuardSource(t *testing.T, fn func(string, *ast.File, *token.FileSet)) {
 func TestNoTestOnly(t *testing.T) {
 	t.Parallel()
 	walkGuardSource(t, func(file string, f *ast.File, fs *token.FileSet) {
-		core := file == "cmd/ccmorph-core/main.go"
+		core := file == "cmd/ccmorph/main.go"
 		if !core && (!strings.HasPrefix(file, "cli/") || slices.ContainsFunc(f.Comments, func(g *ast.CommentGroup) bool {
 			return slices.ContainsFunc(g.List, func(c *ast.Comment) bool { return c.Text == "//go:build ccmorph_test_harness" })
 		})) {

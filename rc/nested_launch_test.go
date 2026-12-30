@@ -42,10 +42,13 @@ func TestNestedBridgeLaunch(t *testing.T) {
 		t.Fatal(err)
 	}
 	install := t.TempDir()
-	core := filepath.Join(install, "libexec", "ccmorph-core")
+	core := filepath.Join(install, "bin", "ccmorph")
+	if err := os.MkdirAll(filepath.Join(install, "libexec"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	binary := filepath.Join(install, "ccmorph")
 	ctx := nestedContext(t)
-	build := exec.CommandContext(ctx, "go", "build", "-o", core, "./cmd/ccmorph-core")
+	build := exec.CommandContext(ctx, "go", "build", "-o", core, "./cmd/ccmorph")
 	build.Dir = root
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build ccmorph: %v\n%s", err, out)
@@ -126,7 +129,7 @@ func TestNestedBridgeLaunch(t *testing.T) {
 			if tc.prepare != nil {
 				tc.prepare(t, state, env)
 			}
-			cmd := exec.CommandContext(ctx, core, "launch", "-p", tc.prompt)
+			cmd := exec.CommandContext(ctx, core, "--internal", "launch", "-p", tc.prompt)
 			if tc.profile != "" {
 				cmd = exec.CommandContext(ctx, binary, "run", tc.profile, "--", "-p", tc.prompt)
 			}
@@ -271,13 +274,18 @@ fake_daemon.daemon_socket_path = lambda _state: sock
 raise SystemExit(fake_daemon.main())
 `
 	stub := fmt.Sprintf(`#!/bin/sh
-case "$1" in
-  adapter) echo PORT=1; exec /bin/cat %s ;;
-  daemon) shift; exec python3 -I -B -c %s %s %s "$0" %s "$@" ;;
-  *) exec %s "$@" ;;
-esac
+if [ "$1" = --internal ]; then
+  case "$2" in
+    adapter) echo PORT=1; exec /bin/cat %s ;;
+    daemon) shift 2; exec python3 -I -B -c %s %s %s "$0" %s "$@" ;;
+  esac
+fi
+exec %s "$@"
 `, quote(hold), quote(daemonStub), quote(filepath.Join(root, "tests")), quote(sock), quote(core), quote(core))
-	nestedWrite(t, filepath.Join(libexec, "ccmorph-core"), stub, 0o700)
+	if err := os.MkdirAll(filepath.Join(install, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nestedWrite(t, filepath.Join(install, "bin", "ccmorph"), stub, 0o700)
 	t.Cleanup(func() { _ = daemonclient.SendDaemonDrain(sock) })
 	return filepath.Join(install, "lib")
 }

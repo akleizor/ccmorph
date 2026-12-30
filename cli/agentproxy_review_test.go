@@ -151,15 +151,23 @@ func TestGatewayPicksShareOneTargetPerProfile(t *testing.T) {
 	if err := os.WriteFile(conf, []byte("type=apikey\nbase_url=https://gw.test\napi_"+"key=k\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	bin := t.TempDir()
-	core := filepath.Join(bin, "ccmorph-core")
+	install := t.TempDir()
+	libexec := filepath.Join(install, "libexec")
+	bin := filepath.Join(install, "bin")
+	if err := os.MkdirAll(libexec, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	core := filepath.Join(bin, "ccmorph")
 	script := "#!/bin/sh\n" + fakeDaemonExec(t, state) +
-		"if [ \"$1\" = util ]; then export CCMORPH_TEST_HOLD_USERS=1; exec " + paths.ShellSingleQuote(coreCopy(t)) + " \"$@\"; fi\n" +
+		"if [ \"$1\" = --internal ] && [ \"$2\" = util ]; then export CCMORPH_TEST_HOLD_USERS=1; exec " + paths.ShellSingleQuote(coreCopy(t)) + " \"$@\"; fi\n" +
 		"trap 'kill $!; exit 0' TERM; echo PORT=$$; sleep 60 & wait\n"
 	if err := os.WriteFile(core, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	l := &launcher{dir: state, profileDirs: profiles, libexec: bin}
+	l := &launcher{dir: state, profileDirs: profiles, libexec: libexec}
 	h := &agentHop{}
 	defer h.stop()
 	resolve := h.resolver(l.runtimeEnv())

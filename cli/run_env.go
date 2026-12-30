@@ -89,52 +89,57 @@ func (r routeInspector) currentUsageHook(name string) string {
 // against the sessions that still run.
 var brewCellarRE = regexp.MustCompile(`^(.+)/Cellar/ccmorph/[^/]+(/.*)?$`)
 
-// installedCore is the ccmorph-core of this machine's install — the tree whose
-// path outlives any one build. Candidates, first core found wins: brew's
-// stable <prefix>/opt/ccmorph keg (its formula layout, libexec/libexec) found
+// coreBin returns the ccmorph binary beside a given libexec directory (<root>/bin/ccmorph).
+func coreBin(libexec string) string {
+	return filepath.Join(filepath.Dir(libexec), "bin", "ccmorph")
+}
+
+// installedCore is the ccmorph binary of this machine's install — the tree whose
+// path outlives any one build. Candidates, first binary found wins: brew's
+// stable <prefix>/opt/ccmorph keg (its formula layout, libexec/bin/ccmorph) found
 // through $HOMEBREW_PREFIX, which brew's own shellenv exports in every shell
 // of a brew machine — the prefix is deliberately never hardcoded, so an
 // isolated test home answers for itself and not for some install elsewhere on
 // the host, exactly as the suite isolates HOME and XDG_CONFIG_HOME. Then
-// install.sh's config-dir libexec, under paths.InstallerSpelling — not
+// the config-dir bin/ccmorph, under paths.InstallerSpelling — not
 // ProfileRoot, because CCMORPH_STATE_DIR moves profiles but never an install.
 // "" when this machine holds no install at all.
 func installedCore() string {
 	if hp := os.Getenv("HOMEBREW_PREFIX"); hp != "" {
-		core := filepath.Join(hp, "opt", "ccmorph", "libexec", "libexec", "ccmorph-core")
+		core := filepath.Join(hp, "opt", "ccmorph", "libexec", "bin", "ccmorph")
 		if paths.IsFile(core) {
 			return core
 		}
 	}
-	if core := paths.InstallerSpelling("libexec/ccmorph-core"); core != "" && paths.IsFile(core) {
+	if core := paths.InstallerSpelling("bin/ccmorph"); core != "" && paths.IsFile(core) {
 		return core
 	}
 	return ""
 }
 
-// stableCore is the ccmorph-core a usage hook names, under Homebrew the stable
+// stableCore is the ccmorph binary a usage hook names, under Homebrew the stable
 // <prefix>/opt/ccmorph path brew re-points at every upgrade, so the hook
 // survives `brew upgrade` and `brew cleanup` (#287); the opt path is taken
-// only when a core sits behind it, since a Cellar-shaped path without brew's
+// only when a binary sits behind it, since a Cellar-shaped path without brew's
 // link is not a brew install. Anywhere else the launch's own path counts only
 // when it is the install's: a build outside it — a worktree, a scratch
 // `go build` — must never freeze its own location into a live profile,
 // because removing that build leaves every hook in the profile running a
-// missing file (#987). Such a launch names the installed core instead. ""
+// missing file (#987). Such a launch names the installed binary instead. ""
 // means this machine holds no install for the hook to name, and the caller
 // decides what that leaves (#987, usageHookFor).
 func stableCore(libexec string) string {
-	core := filepath.Join(libexec, "ccmorph-core")
-	if m := brewCellarRE.FindStringSubmatch(libexec); m != nil {
+	core := coreBin(libexec)
+	if m := brewCellarRE.FindStringSubmatch(core); m != nil {
 		stable := filepath.Clean(m[1] + "/opt/ccmorph" + m[2])
-		if !paths.IsFile(filepath.Join(stable, "ccmorph-core")) {
+		if !paths.IsFile(stable) {
 			return core
 		}
-		return filepath.Join(stable, "ccmorph-core")
+		return stable
 	}
-	if r, err := filepath.EvalSymlinks(libexec); err == nil {
+	if r, err := filepath.EvalSymlinks(core); err == nil {
 		if m := brewCellarRE.FindStringSubmatch(r); m != nil {
-			stableCorePath := filepath.Join(filepath.Clean(m[1]+"/opt/ccmorph"+m[2]), "ccmorph-core")
+			stableCorePath := filepath.Clean(m[1] + "/opt/ccmorph" + m[2])
 			if paths.IsFile(stableCorePath) {
 				if paths.SameFile(stableCorePath, core) {
 					return core
@@ -249,17 +254,17 @@ func (flow *sessionState) validateFallbackModels(name string, penv, fallbacks []
 	return true
 }
 
-// daemonCore returns the ccmorph-core path used to auto-spawn a daemon if no
+// daemonCore returns the ccmorph binary path used to auto-spawn a daemon if no
 // supervised serve is listening. Under a Homebrew Cellar path, prefer the
 // stable <prefix>/opt/ccmorph link when present so a long-lived session whose
 // launch Cellar version was cleaned up after `brew upgrade` still finds the
-// upgraded binary. Elsewhere keep libexec's own path so isolated test builds
-// never fall back to a host install.
+// upgraded binary. Elsewhere keep libexec's sibling bin/ccmorph so isolated test
+// builds never fall back to a host install.
 func daemonCore(libexec string) string {
-	core := filepath.Join(libexec, "ccmorph-core")
-	for _, candidate := range []string{libexec, func() string { r, _ := filepath.EvalSymlinks(libexec); return r }()} {
+	core := coreBin(libexec)
+	for _, candidate := range []string{core, func() string { r, _ := filepath.EvalSymlinks(core); return r }()} {
 		if m := brewCellarRE.FindStringSubmatch(candidate); m != nil {
-			stable := filepath.Join(filepath.Clean(m[1]+"/opt/ccmorph"+m[2]), "ccmorph-core")
+			stable := filepath.Clean(m[1] + "/opt/ccmorph" + m[2])
 			if paths.IsExecutable(stable) {
 				return stable
 			}
@@ -357,10 +362,10 @@ func (flow *sessionState) runClaude(env, args []string) int {
 		return 1
 	}
 	defer os.Remove(envFile) // the helper removes it on read; this is the backstop
-	argv := append([]string{"util", "claude-session", strings.Join(flow.env.env.tuning, " "), strings.Join(flow.env.env.profileEnv, " "),
+	argv := append([]string{"--internal", "util", "claude-session", strings.Join(flow.env.env.tuning, " "), strings.Join(flow.env.env.profileEnv, " "),
 		strings.Join(flow.env.env.launchEnv, " "), strings.Join(flow.env.env.backend, " "), envFile}, "--")
 	argv = append(argv, args...)
-	cmd := exec.Command(filepath.Join(flow.env.libexec, "ccmorph-core"), argv...)
+	cmd := exec.Command(coreBin(flow.env.libexec), argv...)
 	// The helper's own key names the run/ root the env file above already used; the
 	// private view falls back there when TMPDIR cannot be written (#140). The helper
 	// unsets it, so neither claude nor its children ever see it.

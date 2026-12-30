@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Gemini thought-signature round trip through a gateway route (#646) — not auto-run by pytest.
 
-Runs the real Claude Code binary against `ccmorph-core adapter`, which starts the
-built-in translator (`ccmorph-core translator`) and the stock shim in front of a
+Runs the real Claude Code binary against `ccmorph --internal adapter`, which starts the
+built-in translator (`ccmorph --internal translator`) and the stock shim in front of a
 fake OpenAI chat-completions gateway on loopback (no network, no spend). The fake
 gateway answers like Gemini behind Vertex: the first reply is one Bash tool call
 whose thought signature rides in `delta.reasoning_details`, and any later request
@@ -14,7 +14,7 @@ sidecar, the shim does not resend without thinking (resendWithoutThinking), and
 the translator replays it on the next request.
 
 Usage:
-    make shim
+    make build
     python3 tests/native_gemini_signature_smoke.py [--claude-bin PATH] [--timeout 180]
 """
 import argparse
@@ -187,7 +187,7 @@ def run(claude_bin, core, timeout):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--claude-bin")
-    ap.add_argument("--core", help="ccmorph-core binary (default: libexec/ccmorph-core from make shim)")
+    ap.add_argument("--core", help="ccmorph binary (default: bin/ccmorph from make build)")
     ap.add_argument("--timeout", type=int, default=180)
     args = ap.parse_args()
 
@@ -197,7 +197,7 @@ def main():
         return 1
     core = Path(args.core) if args.core else CORE
     if not core.exists():
-        print(f"LIMIT: {core} is missing; run make shim first.")
+        print(f"LIMIT: {core} is missing; run make build first.")
         return 1
     claude_version = subprocess.run([str(claude_bin), "--version"], capture_output=True,
                                     text=True).stdout.strip()

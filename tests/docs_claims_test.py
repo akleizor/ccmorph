@@ -437,7 +437,7 @@ def test_docs_name_supported_install_paths():
     for doc in (ROOT / "README.md", GUIDE):
         text = doc.read_text(encoding="utf-8")
         for command in ("brew install akleizor/tap/ccmorph", "brew upgrade ccmorph",
-                        "brew uninstall ccmorph", "make shim"):
+                        "brew uninstall ccmorph", "make build"):
             assert command in text, (doc, command)
 
 

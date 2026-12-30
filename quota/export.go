@@ -22,7 +22,7 @@ import (
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
-// The metadata-only ccusage export: `ccmorph-core usage-export`, which
+// The metadata-only ccusage export: `ccmorph --internal usage-export`, which
 // share/usage-export runs. It reads the receipt store through shim's reader,
 // the one quota's month read and the report use, and counts a response by
 // wire.ResponseKey and prices it by priceOf, the rules quota counts with, so a
@@ -422,7 +422,7 @@ func parseExportArgs(argv []string) (o exportOptions, help bool, usageMsg string
 	return o, false, ""
 }
 
-// ExportMain is `ccmorph-core usage-export --output ROOT [--source ROOT]
+// ExportMain is `ccmorph --internal usage-export --output ROOT [--source ROOT]
 // [--since YYYYMMDD]`; share/usage-export execs it.
 func ExportMain(argv []string, stdout, stderr io.Writer) int {
 	defaultSource := exportDefaultSource()

@@ -18,8 +18,9 @@ func TestHopProcessTableAndLauncherComm(t *testing.T) {
 		base string
 		ok   bool
 	}{
-		{"ccmorph-core", true},
+		{"ccmorph-test", true},
 		{"ccmorph", true},
+		{"ccmorph-other", false},
 		{"claude", false},
 		{"zsh", false},
 	} {
@@ -74,8 +75,8 @@ func TestProcessTableReadsPastACallerWidthLimit(t *testing.T) {
 	sysctlTable = func() (map[int]psRow, bool) { return nil, false }
 	t.Cleanup(func() { sysctlTable = orig })
 	profile := "rw" + strconv.Itoa(os.Getpid())
-	long := filepath.Join(t.TempDir(), strings.Repeat("d", 70), "ccmorph-core")
-	cmd := holdProc(t, os.Args[0], filepath.Join(t.TempDir(), ".p.bridge.users"), long, "adapter", profile)
+	long := filepath.Join(t.TempDir(), strings.Repeat("d", 70), "ccmorph")
+	cmd := holdProc(t, os.Args[0], filepath.Join(t.TempDir(), ".p.bridge.users"), long, "--internal", "adapter", profile)
 	table := processTableWithin(context.Background())
 	got := table[cmd.Process.Pid].args
 	if !strings.Contains(got, profile) {

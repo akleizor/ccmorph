@@ -85,7 +85,7 @@ components:
   cli:
     in: cli
   cmd:
-    in: cmd/ccmorph-core
+    in: cmd/ccmorph
   cmd-testdata:
     in: cmd/testdata/**
   cmd-driver-agy:

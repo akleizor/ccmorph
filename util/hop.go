@@ -174,12 +174,12 @@ func psProcessTable(ctx context.Context, needStart bool) map[int]psRow {
 	return rows
 }
 
-// launcherComm is the core binary's name in libexec/; isLauncherComm matches
-// both the public `ccmorph` command name and `ccmorph-core`.
-const launcherComm = "ccmorph-core"
+// launcherComm is the ccmorph binary's name in bin/; isLauncherComm also
+// matches the test harness binary `ccmorph-test`.
+const launcherComm = "ccmorph"
 
 func isLauncherComm(base string) bool {
-	return base == launcherComm || base == "ccmorph"
+	return base == launcherComm || base == "ccmorph-test"
 }
 
 // IsLauncherComm reports whether base names the core launcher binary.

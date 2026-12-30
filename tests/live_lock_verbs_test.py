@@ -317,9 +317,9 @@ def test_two_rm_runs_and_a_launch_never_detach_the_live_lock(tmp_path):
     import pytest
     if not shutil.which("strace") or not shutil.which("go"):
         pytest.skip("needs strace and go to force the interleaving")
-    core = ROOT / "libexec" / "ccmorph-core"
+    core = ROOT / "bin" / "ccmorph"
     if not core.exists():
-        pytest.skip("needs the built core: make shim")
+        pytest.skip("needs the built binary: make build")
     holder = tmp_path / "hold"
     (tmp_path / "hold.go").write_text(HOLDER_GO)
     subprocess.run(["go", "build", "-o", str(holder), str(tmp_path / "hold.go")],
@@ -335,8 +335,8 @@ def test_two_rm_runs_and_a_launch_never_detach_the_live_lock(tmp_path):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("CCMORPH_", "_CCMORPH_", "CLAUDE_", "ANTHROPIC_"))}
     env.update(HOME=str(tmp_path), CCMORPH_STATE_DIR=str(state),
-               _CCMORPH_LIBEXEC_DIR=str(core.parent))
-    rm = [str(core), "cli", "rm", "p"]
+               _CCMORPH_LIBEXEC_DIR=str(ROOT / "libexec"))
+    rm = [str(core), "--internal", "cli", "rm", "p"]
     trace = ["strace", "-f", "-qq", "-P", str(lock), "-e", "trace=%file",
              "-e", "inject=unlinkat:delay_enter=1s"]
     with subprocess.Popen(trace + rm, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,

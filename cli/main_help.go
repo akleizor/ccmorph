@@ -499,7 +499,7 @@ The launcher stops its helpers and execs the installed ccmorph binary with
 Private sessions and sessions started by an older ccmorph build are refused.`},
 	"update": {"ccmorph update", `Print the update command without running it. For Homebrew, run:
   brew upgrade ccmorph
-For a source checkout, run git pull and make shim from the checkout root.`},
+For a source checkout, run git pull and make build from the checkout root.`},
 	"uninstall": {"ccmorph uninstall", `Print removal instructions without changing files. For Homebrew, run:
   brew uninstall ccmorph
 For a source checkout, remove its bin directory from PATH if you added it.

@@ -72,13 +72,14 @@ class ModelSelection(unittest.TestCase):
         for name in LIB_FILES:
             (self.state / name).parent.mkdir(exist_ok=True)
             shutil.copy(ROOT / name, self.state / name)
+        (self.state / 'bin').mkdir(exist_ok=True)
         (self.state / 'libexec').mkdir(exist_ok=True)
-        (self.state / 'libexec/ccmorph-core').write_text(ADAPTER)
-        (self.state / 'libexec/ccmorph-core').chmod(0o755)
+        (self.state / 'bin/ccmorph').write_text(ADAPTER)
+        (self.state / 'bin/ccmorph').chmod(0o755)
         # A launch leaves the stub detached, and `--parent-pid` only reaches it
         # while the launcher's number stays dead (#347). Registered after
         # tmp.cleanup, so this LIFO cleanup kills the stub's recorded pid first.
-        self.addCleanup(fake_adapter.reap, self.state / 'libexec/ccmorph-core')
+        self.addCleanup(fake_adapter.reap, self.state / 'bin/ccmorph')
         path = f'{self.home}/bin:/usr/bin:/bin:{Path(shutil.which("zsh")).parent}'
         self.env = {'HOME': str(self.home), 'PATH': path, 'LANG': 'C.UTF-8',
                     'XDG_CONFIG_HOME': str(self.home / '.config'),
@@ -96,7 +97,7 @@ class ModelSelection(unittest.TestCase):
             'context_window.pinned-x=424242\n')
 
     def cli(self, *args, tool='bin/ccmorph', stdin=subprocess.DEVNULL):
-        cmd = [str(CORE)] if tool == 'libexec/ccmorph-core' else [str(ROOT / tool)]
+        cmd = [str(CORE)] if tool == 'bin/ccmorph' else [str(ROOT / tool)]
         return subprocess.run([*cmd, *args], env=self.env, stdin=stdin,
                               capture_output=True, text=True, timeout=HANG_TIMEOUT)
 
@@ -111,7 +112,7 @@ class ModelSelection(unittest.TestCase):
         return rows[0]
 
     def window(self, profile, model):
-        result = self.cli('launch', '--model-window', profile, model, tool='libexec/ccmorph-test-core')
+        result = self.cli('--internal', 'launch', '--model-window', profile, model, tool='libexec/ccmorph-test')
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 

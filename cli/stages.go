@@ -224,7 +224,7 @@ func stageShort(args []string) (string, bool) {
 	if len(args)-1 >= op.min {
 		return "", false
 	}
-	return strings.TrimSpace("usage: ccmorph-core launch " + args[0] + " " + op.usage), true
+	return strings.TrimSpace("usage: ccmorph --internal launch " + args[0] + " " + op.usage), true
 }
 
 func dispatchLaunchStage(l *launchController, args []string, ticket *budget.TicketBudget) (int, bool) {

@@ -131,9 +131,9 @@ class Box:
     """An isolated HOME and state dir holding one ccmorph install's files.
 
     The install sits where install.sh puts it — $XDG_CONFIG_HOME/ccmorph, the
-    core at libexec/ccmorph-core — while the launcher under test runs from the
+    binary at bin/ccmorph — while the launcher under test runs from the
     checkout in ROOT, a build outside the install (#987). Every hook the
-    launcher writes names the install's core, and that core writes the rows.
+    launcher writes names the install's binary, and that binary writes the rows.
     """
 
     def __init__(self, home, *, install=True):
@@ -141,11 +141,11 @@ class Box:
         self.state = home / ".config/ccmorph"
         self.core = None
         if install:
-            self.core = self.state / "libexec/ccmorph-core"
+            self.core = self.state / "bin/ccmorph"
             self.core.parent.mkdir(parents=True)
             # A copy, never a link: the launch must name the install's own
             # file, and a link back to the checkout would make the two one.
-            shutil.copy2(ROOT / "libexec/ccmorph-core", self.core)
+            shutil.copy2(ROOT / "bin/ccmorph", self.core)
             self.core.chmod(0o755)
         (self.state / "profiles").mkdir(parents=True)
         (self.state / "auth/codex").mkdir(parents=True)
@@ -267,7 +267,7 @@ def test_one_turn_writes_one_row_with_profile_model_tokens_and_cost(tmp_path, pr
     text = files[0].read_text()
     assert "oauth-token-xyz" not in text and "Bearer" not in text
     hooks = box.hooks()
-    assert len(hooks) == 1 and hooks[0].startswith(str(box.core) + " usage-row "), hooks
+    assert len(hooks) == 1 and hooks[0].startswith(str(box.core) + " --internal usage-row "), hooks
     assert "--profile " + profile in hooks[0] and "--pricing " + pricing in hooks[0]
 
 
@@ -387,22 +387,23 @@ def test_a_launch_repoints_a_stale_cellar_hook_onto_the_stable_path(tmp_path):
     tree = brew / "Cellar/ccmorph/0.5.7/libexec"
     tree.mkdir(parents=True)
     (tree / "lib").symlink_to(ROOT / "lib")
+    (tree / "bin").symlink_to(ROOT / "bin")
     (tree / "libexec").symlink_to(ROOT / "libexec")
     opt = brew / "opt/ccmorph"
     opt.parent.mkdir(parents=True)
     opt.symlink_to(brew / "Cellar/ccmorph/0.5.7")
     # The settings an older ccmorph wrote: its hook names that version's Cellar
     # dir, deleted by the cleanup after the upgrade.
-    stale = brew / "Cellar/ccmorph/0.5.5/libexec/libexec/ccmorph-core"
+    stale = brew / "Cellar/ccmorph/0.5.5/libexec/bin/ccmorph"
     profile = box.state / "profiles/sub"
     profile.mkdir(parents=True)
     (profile / "settings.json").write_text(json.dumps({"hooks": {"Stop": [
         {"hooks": [{"type": "command", "command": str(stale) +
-                    " usage-row --profile sub --pricing anthropic"}]}]}}))
+                    " --internal usage-row --profile sub --pricing anthropic"}]}]}}))
     out = box.run("sub", {"CCMORPH_LIB_DIR": str(tree / "lib")})
     assert out.returncode == 0, out.stderr
-    stable = str(opt / "libexec/libexec/ccmorph-core") + \
-        " usage-row --profile sub --pricing anthropic"
+    stable = str(opt / "libexec/bin/ccmorph") + \
+        " --internal usage-row --profile sub --pricing anthropic"
     assert box.hooks() == [stable], (box.hooks(), box.log())
     assert len(box.wait_rows(1)) == 1, "the re-pointed hook must run and write the turn's row"
 
@@ -424,10 +425,10 @@ def test_a_build_with_no_install_anywhere_never_names_its_own_core(tmp_path):
              for event in ("SessionStart", "Stop", "SessionEnd")
              for entry in settings.get("hooks", {}).get(event, [])
              for h in entry.get("hooks", [])
-             if "ccmorph-core" in h.get("command", "")]
+             if "--internal usage-row" in h.get("command", "")]
     assert named == [], named
 
-    keep = "/gone/build/libexec/ccmorph-core usage-row --profile sub --pricing anthropic"
+    keep = "/gone/build/bin/ccmorph --internal usage-row --profile sub --pricing anthropic"
     (box.state / "profiles/sub/settings.json").write_text(json.dumps({"hooks": {"Stop": [
         {"hooks": [{"type": "command", "command": keep}]}]}}))
     out = box.run("sub")
@@ -441,7 +442,7 @@ HOOK_EVENTS = ("SessionStart", "Stop", "SessionEnd")
 def usage_hooks(state):
     """Every usage-row command the profiles under state carry, by (profile,
     event) — the hooks the harness doctor's hook-live probe reads, and the
-    first word of each is the ccmorph-core a session will run."""
+    first word of each is the ccmorph binary a session will run."""
     found = {}
     for profile in sorted((Path(state) / "profiles").iterdir()):
         if not profile.is_dir():
@@ -453,7 +454,7 @@ def usage_hooks(state):
         for event in HOOK_EVENTS:
             for entry in settings.get("hooks", {}).get(event, []):
                 for h in entry.get("hooks", []):
-                    if " usage-row " in h.get("command", ""):
+                    if " --internal usage-row " in h.get("command", ""):
                         found[(profile.name, event)] = h["command"]
     return found
 
@@ -461,23 +462,24 @@ def usage_hooks(state):
 def test_every_profiles_hooks_outlive_the_build_that_wrote_them(tmp_path):
     """#987's acceptance, as the harness doctor measures it: hook-live passes
     for every profile after the worktree is removed. A worktree-shaped build —
-    its own lib and libexec — launches each profile; the build is deleted like
+    its own lib and bin — launches each profile; the build is deleted like
     a removed worktree; every profile's SessionStart, Stop and SessionEnd
     usage hook must still name a file that exists. Before the fix each hook
     named the deleted build, exactly the doctor's report."""
     box = Box(tmp_path / "home")
-    build = tmp_path / "worktree" / "libexec"
-    build.mkdir(parents=True)
-    (build.parent / "lib").symlink_to(ROOT / "lib")
-    built = build / "ccmorph-core"
-    shutil.copy2(ROOT / "libexec/ccmorph-core", built)
+    build_root = tmp_path / "worktree"
+    (build_root / "libexec").mkdir(parents=True)
+    (build_root / "bin").mkdir(parents=True)
+    (build_root / "lib").symlink_to(ROOT / "lib")
+    built = build_root / "bin" / "ccmorph"
+    shutil.copy2(ROOT / "bin/ccmorph", built)
     built.chmod(0o755)
     for profile, conf in (
         ("sub", "type=sub\nemail=me@example.invalid\n"),
         ("token", "type=token\ntoken=oauth-token-xyz\n"),
     ):
         box.conf(profile, conf)
-        out = box.run(profile, {"CCMORPH_LIB_DIR": str(build.parent / "lib")})
+        out = box.run(profile, {"CCMORPH_LIB_DIR": str(build_root / "lib")})
         assert out.returncode == 0, out.stderr
     assert set(usage_hooks(box.state)) == {(p, e) for p in ("sub", "token") for e in HOOK_EVENTS}
     shutil.rmtree(tmp_path / "worktree")

@@ -65,7 +65,9 @@ profiles/
 # Release tarballs from `make release`. Built by `git archive` at a tag, so they
 # are reproducible from history and never worth keeping.
 dist/
-# libexec/ holds only build output (`make shim`, `make dist`); a stray binary here once shipped in v0.4.0.
+# bin/ and libexec/ hold only build output (`make build`, `make test-harness`, `make dist`); a stray binary here once shipped in v0.4.0.
+/bin/*
+!/bin/.gitkeep
 /libexec/*
 !/libexec/.gitkeep
 # verify-ccmorph's evidence (`make verify`, the merge gate): one dir per run, cited, never shipped.

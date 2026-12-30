@@ -369,7 +369,7 @@ func TestAProfileLayerNeverOverridesTheBaseCleanupPeriod(t *testing.T) {
 
 // --- the launch's usage hook ---------------------------------------------------------
 
-const usageHook = "/libexec/ccmorph-core usage-row --profile 'work' --pricing 'anthropic'"
+const usageHook = "/libexec/ccmorph --internal usage-row --profile 'work' --pricing 'anthropic'"
 
 func (f fixture) materialize(t *testing.T, hook string) {
 	t.Helper()
@@ -458,7 +458,7 @@ func TestUsageHookCoversSessionEndAndLeavesWithIt(t *testing.T) {
 // a launch with no hook must remove it.
 func TestAQuotedCorePathIsStillTheLaunchsHook(t *testing.T) {
 	t.Parallel()
-	quoted := "'/Users/a b/libexec/ccmorph-core' usage-row --profile 'work' --pricing 'anthropic'"
+	quoted := "'/Users/a b/libexec/ccmorph' --internal usage-row --profile 'work' --pricing 'anthropic'"
 	for _, hook := range []string{usageHook, quoted} {
 		t.Run(hook, func(t *testing.T) {
 			f := newFixture(t)
@@ -491,14 +491,14 @@ func TestAQuotedCorePathIsStillTheLaunchsHook(t *testing.T) {
 func TestIsUsageCommandMatchesOnlyTheLaunchersCommand(t *testing.T) {
 	t.Parallel()
 	core := func(path string) string {
-		return path + " usage-row --profile work --pricing anthropic"
+		return path + " --internal usage-row --profile work --pricing anthropic"
 	}
 	ours := []string{
 		usageHook,
-		"'/Users/a b/libexec/ccmorph-core' usage-row --profile 'work' --pricing 'anthropic'",
-		"/opt/cc/libexec/ccmorph-core usage-row --profile sub --pricing any",
-		"'/Users/o'\\''n/libexec/ccmorph-core' usage-row --profile work --pricing anthropic",
-		"$HOME/.config/ccmorph/libexec/ccmorph-core usage-row --profile gw --pricing anthropic",
+		"'/Users/a b/libexec/ccmorph' --internal usage-row --profile 'work' --pricing 'anthropic'",
+		"/opt/cc/libexec/ccmorph --internal usage-row --profile sub --pricing any",
+		"'/Users/o'\\''n/libexec/ccmorph' --internal usage-row --profile work --pricing anthropic",
+		"$HOME/.config/ccmorph/libexec/ccmorph --internal usage-row --profile gw --pricing anthropic",
 	}
 	for _, c := range ours {
 		if !isUsageCommand(c) {
@@ -506,12 +506,12 @@ func TestIsUsageCommandMatchesOnlyTheLaunchersCommand(t *testing.T) {
 		}
 	}
 	theirs := []string{
-		"sh -c 'ccmorph-core usage-row --profile work >> ~/usage.log'",
-		"ccmorph-core usage-row --profile work >> ~/usage.log",
-		core("echo /x/ccmorph-core"),
-		core("/x/ccmorph-core") + "; say hi",
-		core("/x/not-ccmorph-core"),
-		"ccmorph-core usage-row --profile work",
+		"sh -c 'ccmorph --internal usage-row --profile work >> ~/usage.log'",
+		"ccmorph --internal usage-row --profile work >> ~/usage.log",
+		core("echo /x/ccmorph"),
+		core("/x/ccmorph") + "; say hi",
+		core("/x/not-ccmorph"),
+		"ccmorph usage-row --profile work",
 	}
 	for _, c := range theirs {
 		if isUsageCommand(c) {
@@ -527,12 +527,12 @@ func TestIsUsageCommandMatchesOnlyTheLaunchersCommand(t *testing.T) {
 func TestUsageHookCommandRoundTripsThroughTheMatcher(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct{ core, profile, pricing string }{
-		{"/opt/cc/libexec/ccmorph-core", "work", "anthropic"},
-		{"/opt/cc/libexec/ccmorph-core", "work", "any"},
-		{"/Users/a b/libexec/ccmorph-core", "work", "anthropic"},
-		{"/Users/o'brien/libexec/ccmorph-core", "work", "any"},
-		{"$HOME/bin/ccmorph-core", "sub", "provider slice"},
-		{"~/bin/ccmorph-core", "sub", "o'brien"},
+		{"/opt/cc/bin/ccmorph", "work", "anthropic"},
+		{"/opt/cc/bin/ccmorph", "work", "any"},
+		{"/Users/a b/bin/ccmorph", "work", "anthropic"},
+		{"/Users/o'brien/bin/ccmorph", "work", "any"},
+		{"$HOME/bin/ccmorph", "sub", "provider slice"},
+		{"~/bin/ccmorph", "sub", "o'brien"},
 	} {
 		command := UsageHookCommand(c.core, c.profile, c.pricing)
 		if !isUsageCommand(command) {
@@ -548,7 +548,7 @@ func TestUsageHookCommandRoundTripsThroughTheMatcher(t *testing.T) {
 // unparseable document included, is never handed back as ccmorph's.
 func TestLiveUsageHookReadsBackWhatTheBuilderWrote(t *testing.T) {
 	t.Parallel()
-	command := UsageHookCommand("/opt/ccmorph/libexec/ccmorph-core", "sub", "anthropic")
+	command := UsageHookCommand("/opt/ccmorph/bin/ccmorph", "sub", "anthropic")
 	settings := `{"model":"x","hooks":{"Stop":[{"hooks":[{"type":"command",` +
 		`"command":"echo mine"}]},{"hooks":[{"type":"command","command":"` + command + `"}]}]}}`
 	if got := LiveUsageHook([]byte(settings)); got != command {
@@ -572,13 +572,13 @@ func TestLiveUsageHookReadsBackWhatTheBuilderWrote(t *testing.T) {
 func TestAUsersHookEmbeddingTheUsageVerbSurvives(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
-	const wrapper = `sh -c 'ccmorph-core usage-row --profile work >> ~/usage.log'`
+	const wrapper = `sh -c 'ccmorph --internal usage-row --profile work >> ~/usage.log'`
 	write(t, f.canonical, `{}`)
 	// A settings.json that predates ccmorph: the first launch captures its hooks
 	// as the user's layer.
 	write(t, filepath.Join(f.profile, "settings.json"),
 		`{"hooks":{"Stop":[{"hooks":[{"type":"command","command":`+
-			`"sh -c 'ccmorph-core usage-row --profile work >> ~/usage.log'"}]}]}}`)
+			`"sh -c 'ccmorph --internal usage-row --profile work >> ~/usage.log'"}]}]}}`)
 	f.materialize(t, usageHook)
 	got := stopCommands(t, f)
 	if len(got) != 2 || got[0] != wrapper || got[1] != usageHook {

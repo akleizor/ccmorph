@@ -231,7 +231,7 @@ func watchChild(exe string, pid int, state string) error {
 		if err != nil {
 			return err
 		}
-		cmd := exec.Command(exe, "tether", strconv.Itoa(os.Getpid()), state)
+		cmd := exec.Command(exe, "--internal", "tether", strconv.Itoa(os.Getpid()), state)
 		cmd.Stdin = r
 		// Its own session, so the hangup that ends a tmux session cannot take the
 		// tether down before the adapter's SIGHUP handler has stopped the child.
@@ -323,7 +323,7 @@ func (c trackedChild) alive() bool {
 	return pidstate.ParentAlive(c.pid, c.started, pidstate.StartToken)
 }
 
-// Tether is the `ccmorph-core tether <adapter-pid> <state-dir>` body. Stdin
+// Tether is the `ccmorph --internal tether <adapter-pid> <state-dir>` body. Stdin
 // carries each child's PID and, when available, its start token, one per line.
 func Tether(args []string) int {
 	return tetherFrom(args, os.Stdin)

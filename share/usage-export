@@ -1,7 +1,7 @@
 #!/bin/sh
 # Export metadata-only ccmorph receipts for ccusage: usage-export --output ROOT
-# [--source ROOT] [--since YYYYMMDD]. The work is `ccmorph-core usage-export`;
-# this script only finds the core beside it, so the install's share/usage-export,
+# [--source ROOT] [--since YYYYMMDD]. The work is `ccmorph --internal usage-export`;
+# this script only finds the binary beside it, so the install's share/usage-export,
 # a link to it and a checkout's share/usage-export all run the same one. It uses
 # shell builtins alone (readlink only to follow a link), so it runs on any PATH.
 self="$0"
@@ -18,9 +18,9 @@ case "$self" in
   */*) here="${self%/*}" ;;
   *) here=. ;;
 esac
-core="$here/../libexec/ccmorph-core"
+core="$here/../bin/ccmorph"
 if [ ! -x "$core" ]; then
-  echo "usage-export: no ccmorph-core at $core; run make shim in a checkout, or reinstall ccmorph" >&2
+  echo "usage-export: no ccmorph binary at $core; run make build in a checkout, or reinstall ccmorph" >&2
   exit 1
 fi
-exec "$core" usage-export "$@"
+exec "$core" --internal usage-export "$@"

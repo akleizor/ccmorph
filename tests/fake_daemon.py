@@ -261,7 +261,7 @@ def main() -> int:
                 launcher_pid = int(req.get("launcher_pid") or 0)
                 session_key = str(launcher_pid) if (role == "session" and launcher_pid > 0) else ""
 
-                cmd = [fake_core, "adapter", profile, "--auto"]
+                cmd = [fake_core, "--internal", "adapter", profile, "--auto"]
                 if model:
                     cmd.extend(["--model", model])
                 cmd.extend(["--parent-pid", str(os.getpid())])

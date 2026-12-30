@@ -76,7 +76,7 @@ func TestRmClearsTheDefaultItRemoved(t *testing.T) {
 	if err := os.WriteFile(active, []byte(name+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// The lock re-exec would start ccmorph-core; being already the locked
+	// The lock re-exec would start ccmorph; being already the locked
 	// child is what a test of the removal itself needs.
 	t.Setenv("CCMORPH_CONTEXT_LOCKED", name)
 	answerRmPrompt(t, "y\n")
@@ -235,7 +235,7 @@ func TestRmRefusesACaseTwin(t *testing.T) {
 		t.Fatal(err)
 	}
 	asked := "TEAM"
-	// The lock re-exec would start ccmorph-core; being already the locked
+	// The lock re-exec would start ccmorph; being already the locked
 	// child is what a test of the refusal itself needs.
 	t.Setenv("CCMORPH_CONTEXT_LOCKED", asked)
 	// The answer is held for the name gate too: with no stdin the prompt's
@@ -340,7 +340,7 @@ func TestRmLeavesAnotherProfilesDefaultAlone(t *testing.T) {
 	if err := os.WriteFile(active, []byte("work\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// The lock re-exec would start ccmorph-core; being already the locked
+	// The lock re-exec would start ccmorph; being already the locked
 	// child is what a test of the removal itself needs.
 	t.Setenv("CCMORPH_CONTEXT_LOCKED", name)
 	answerRmPrompt(t, "y\n")
@@ -452,10 +452,14 @@ func TestRmNamesTheWayOnWhenTheLastProfileGoes(t *testing.T) {
 }
 
 func TestAcquireLockRunsSetMvRmInProcessWithoutSpawningCore(t *testing.T) {
-	dir := t.TempDir()
-	logPath := filepath.Join(dir, "argv.log")
+	root := t.TempDir()
+	dir := filepath.Join(root, "libexec")
+	if err := os.MkdirAll(filepath.Join(root, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(root, "argv.log")
 	body := "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '" + logPath + "'\nexit 99\n"
-	if err := os.WriteFile(filepath.Join(dir, "ccmorph-core"), []byte(body), 0o755); err != nil {
+	if err := os.WriteFile(coreBin(dir), []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	l := storeTestLauncher(t, "alpha",
@@ -481,6 +485,6 @@ func TestAcquireLockRunsSetMvRmInProcessWithoutSpawningCore(t *testing.T) {
 	}
 	if _, err := os.Stat(logPath); !os.IsNotExist(err) {
 		got, _ := os.ReadFile(logPath)
-		t.Fatalf("set/mv/rm spawned ccmorph-core unexpectedly: %q", got)
+		t.Fatalf("set/mv/rm spawned ccmorph unexpectedly: %q", got)
 	}
 }

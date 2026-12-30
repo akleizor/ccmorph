@@ -47,16 +47,16 @@ CLAIM = Path(__file__).with_name('fake_adapter_claim.sh').read_text()
 LOOP = 'while :; do'
 
 
-# When the fake stands in for ccmorph-core, every subcommand but `adapter` and
+# When the fake stands in for ccmorph, every internal subcommand but `adapter` and
 # `daemon` is the real one: the launcher also runs model-window and
 # settings-compose through it, while `daemon` runs the test-only Unix-socket
 # fake daemon so shell-script fakes exercise the real daemon.sock protocol.
-_REAL_CORE = str(Path(__file__).resolve().parents[1] / 'libexec/ccmorph-core')
+_REAL_CORE = str(Path(__file__).resolve().parents[1] / 'bin/ccmorph')
 _FAKE_DAEMON = str(Path(__file__).resolve().with_name('fake_daemon.py'))
 CORE_DISPATCH = (
-    'case "$1" in '
-    'adapter) shift ;; '
-    f'daemon) shift; exec "{sys.executable}" "{_FAKE_DAEMON}" "$0" "{_REAL_CORE}" "$@" ;; '
+    'case "$1:$2" in '
+    '--internal:adapter) shift 2 ;; '
+    f'--internal:daemon) shift 2; exec "{sys.executable}" "{_FAKE_DAEMON}" "$0" "{_REAL_CORE}" "$@" ;; '
     f'*) exec "{_REAL_CORE}" "$@" ;; '
     'esac\n'
 )

@@ -2,7 +2,6 @@ package cli
 
 import (
 	"os"
-	"path/filepath"
 
 	"github.com/akleizor/ccmorph/cli/gatewayd"
 	"github.com/akleizor/ccmorph/util/bridge"
@@ -11,7 +10,7 @@ import (
 
 // serve is `ccmorph serve`: delegates to gatewayd.ServeIO.
 func (flow *verbCLI) serve(args []string) int {
-	return gatewayd.ServeIO(flow.env.dir, flow.env.profileDirs, filepath.Join(flow.env.libexec, "ccmorph-core"), Version, args, os.Stdout, os.Stderr, nil)
+	return gatewayd.ServeIO(flow.env.dir, flow.env.profileDirs, coreBin(flow.env.libexec), Version, args, os.Stdout, os.Stderr, nil)
 }
 
 // probeDaemon is the daemon /health probe seam (daemonclient.ProbeDaemonHealth over

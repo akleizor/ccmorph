@@ -331,7 +331,7 @@ func startTestGateway(t *testing.T, state, profiles string) (string, *bytes.Buff
 	stopCh := make(chan struct{})
 	done := make(chan int, 1)
 	go func() {
-		done <- ServeIO(state, profiles, filepath.Join(t.TempDir(), "ccmorph-core"), testCoreVersion, []string{"--listen", "127.0.0.1:0", "--token-file", tokFile}, pw, &stderr, stopCh)
+		done <- ServeIO(state, profiles, filepath.Join(t.TempDir(), "ccmorph"), testCoreVersion, []string{"--listen", "127.0.0.1:0", "--token-file", tokFile}, pw, &stderr, stopCh)
 		pw.Close()
 	}()
 	stop := func() { close(stopCh); <-done; _ = pr.Close() }
@@ -1153,13 +1153,13 @@ func runDaemonTestHelper() int {
 			break
 		}
 	}
-	if len(args) == 0 || args[0] != "daemon" {
+	if len(args) < 2 || args[0] != "--internal" || args[1] != "daemon" {
 		return 2
 	}
 	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
 	stateDir := fs.String("state-dir", "", "")
 	profileDirs := fs.String("profile-dirs", "", "")
-	_ = fs.Parse(args[1:])
+	_ = fs.Parse(args[2:])
 
 	ds := NewServer(ServerConfig{StateDir: *stateDir, ProfileDirs: *profileDirs, StartInst: testAdapterOnPort(44302)})
 	if id := os.Getenv("CCMORPH_TEST_DAEMON_BIN_ID"); id != "" {
@@ -1317,7 +1317,7 @@ func TestConcurrentAcquireVsIdleExpire(t *testing.T) {
 		state, profiles := testGatewayDirs(t)
 		writeGatewayConf(t, state, "gw", "type=apikey\nbase_url=https://gw.test\napi_"+"key=k\n")
 
-		helperCore := filepath.Join(t.TempDir(), "ccmorph-core-helper")
+		helperCore := filepath.Join(t.TempDir(), "ccmorph-helper")
 		wrapper := "#!/bin/sh\nexec '" + os.Args[0] + "' -- \"$@\"\n"
 		testNoError(t, os.WriteFile(helperCore, []byte(wrapper), 0o700))
 		binID := bridge.BinaryIdentity(helperCore, testCoreVersion)
@@ -2012,8 +2012,8 @@ func TestResolveHelpersAndNonGatewayPaths(t *testing.T) {
 		_ = sleeper.Process.Kill()
 		_ = sleeper.Wait()
 	})
-	core := filepath.Join(libexec, "ccmorph-core")
-	coreScript := "#!/bin/sh\n[ \"$2\" = bridge-start ] || exit 1\n" +
+	core := filepath.Join(libexec, "ccmorph")
+	coreScript := "#!/bin/sh\n[ \"$1\" = --internal ] && [ \"$2\" = util ] && [ \"$3\" = bridge-start ] || exit 1\n" +
 		"printf 'PID=%s\\nPORT=4242\\nKEY=k-bridge\\nTMPDIR=%s\\n' '" + strconv.Itoa(sleeper.Process.Pid) + "' '" + libexec + "/ccmorph-bridge-x'\n"
 	testNoError(t, os.WriteFile(core, []byte(coreScript), 0o755))
 	testNoError(t, os.WriteFile(filepath.Join(bin, "cliproxyapi"), []byte("#!/bin/sh\n"), 0o755))

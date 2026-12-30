@@ -1,4 +1,4 @@
-// Package gatewayd owns ccmorph's single in-process gateway daemon (`ccmorph-core daemon`)
+// Package gatewayd owns ccmorph's single in-process gateway daemon (`ccmorph --internal daemon`)
 // and multi-profile HTTP gateway server (`ccmorph serve`).
 package gatewayd
 
@@ -875,7 +875,7 @@ func (d *Server) Drain() {
 	}
 }
 
-// RunDaemon is the `ccmorph-core daemon` entrypoint auto-spawned by `ccmorph run`
+// RunDaemon is the `ccmorph --internal daemon` entrypoint auto-spawned by `ccmorph run`
 // when no supervised `ccmorph serve` is listening on daemon.sock.
 func RunDaemon(args []string, coreVersion string) int {
 	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)

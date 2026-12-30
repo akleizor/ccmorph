@@ -34,9 +34,9 @@ while :; do
     esac
 done
 [ -n "$lib_dir" ] || lib_dir="$(cd -L "$here/../.." && pwd -L)/lib"
-core="$(dirname "$lib_dir")/libexec/ccmorph-core"
+core="$(dirname "$lib_dir")/bin/ccmorph"
 if [ ! -x "$core" ]; then
     printf '%s: %s not found\n' 'ccmorph-rc-hosts' "$core" >&2
     exit 1
 fi
-exec "$core" rc-hosts "$@"
+exec "$core" --internal rc-hosts "$@"

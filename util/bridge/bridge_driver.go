@@ -241,7 +241,7 @@ func staleDriver(argv []string, argvOK bool, port, tmp, confPath, coreID, coreVe
 // transient probe blip never marks a healthy bridge stale.
 var probeAgyCore = probeHealth
 
-// selfCoreID returns this ccmorph-core binary's identity; a test swaps it to
+// selfCoreID returns this ccmorph binary's identity; a test swaps it to
 // model a binary upgrade without replacing the test binary on disk.
 var selfCoreID = CurrentCoreIdentity
 

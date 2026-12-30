@@ -58,7 +58,7 @@ func (obs spendReader) main(argv []string, stdin io.Reader, stdout, stderr io.Wr
 		case "--color":
 			color = true
 		default:
-			fmt.Fprintln(stderr, "usage: ccmorph-core quota [--json] [--color] < profiles")
+			fmt.Fprintln(stderr, "usage: ccmorph --internal quota [--json] [--color] < profiles")
 			return 2
 		}
 	}
@@ -77,7 +77,7 @@ func (obs spendReader) main(argv []string, stdin io.Reader, stdout, stderr io.Wr
 		if err := enc.Encode(struct {
 			Profiles []Entry `json:"profiles"`
 		}{entries}); err != nil {
-			fmt.Fprintln(stderr, "ccmorph-core quota:", err)
+			fmt.Fprintln(stderr, "ccmorph --internal quota:", err)
 			return 1
 		}
 		if unread {

@@ -167,12 +167,12 @@ def test_two_simultaneous_launches_keep_credentials_and_settings_isolated(tmp_pa
         OUT_DIR=str(out_dir),
     )
 
-    core = str(ROOT / 'libexec/ccmorph-core')
+    core = str(ROOT / 'bin/ccmorph')
     p_alpha = subprocess.Popen(
-        [core, 'ccmorph', 'run', 'alpha', '-p', 'hi'],
+        [core, 'run', 'alpha', '-p', 'hi'],
         env=base_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     p_beta = subprocess.Popen(
-        [core, 'ccmorph', 'run', 'beta', '-p', 'hi'],
+        [core, 'run', 'beta', '-p', 'hi'],
         env=base_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
     a_out, a_err = p_alpha.communicate(timeout=HANG_TIMEOUT)

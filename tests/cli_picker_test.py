@@ -293,23 +293,18 @@ def run_pty(command, env, exchanges=(), size=(24, 100), library=CCMORPH):
 # real core.
 FAKE_DAEMON = ROOT / 'tests/fake_daemon.py'
 ADAPTER_BOUNDARY = (
-    r'''mkdir -p "$HOME/core"
-real="$_CCMORPH_LIBEXEC_DIR/ccmorph-core"
+    r'''mkdir -p "$HOME/core/bin" "$HOME/core/libexec"
+real="${_CCMORPH_LIBEXEC_DIR:h}/bin/ccmorph"
 printf '%s\n' '#!/bin/sh' "real='$real'" \
-  'if [ "$1" = daemon ]; then shift; exec "'''
+  'if [ "$1" = --internal ] && [ "$2" = daemon ]; then shift 2; exec "'''
     + sys.executable
     + '" "'
     + str(FAKE_DAEMON)
     + r'''" "$0" "$real" "$@"; fi' \
-  'if [ "$1" = adapter ]; then m=; p=; for a in "$@"; do [ "$p" = --model ] && m=$a; p=$a; done; printf "EXIT=SELECTED=<%s>\n" "$m"; exit 1; fi' \
-  'exec "$real" "$@"' > "$HOME/core/ccmorph-core"
-chmod +x "$HOME/core/ccmorph-core"
-mkdir -p "$HOME/bin"
-# The command is bin/ccmorph beside libexec, as every install has it: under
-# that name the core reads local.sh and dispatches; the wrapper above serves
-# only the launches it makes itself.
-ln -sfn "$real" "$HOME/bin/ccmorph"
-_CCMORPH_LIBEXEC_DIR="$HOME/core"
+  'if [ "$1" = --internal ] && [ "$2" = adapter ]; then shift 2; m=; p=; for a in "$@"; do [ "$p" = --model ] && m=$a; p=$a; done; printf "EXIT=SELECTED=<%s>\n" "$m"; exit 1; fi' \
+  'exec "$real" "$@"' > "$HOME/core/bin/ccmorph"
+chmod +x "$HOME/core/bin/ccmorph"
+_CCMORPH_LIBEXEC_DIR="$HOME/core/libexec"
 '''
 )
 

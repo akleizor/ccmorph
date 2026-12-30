@@ -104,7 +104,7 @@ source. `ccmorph models context` sets or removes an exact manual override in
 the profile `.conf`. `ccmorph models probe` saves discovered sizes in
 `profiles/<name>/models.json`, keyed by the route fingerprint. A tier alias (`opus`, `fable`) resolves
 through the profile's own `ANTHROPIC_DEFAULT_<TIER>_MODEL` to the model that
-actually answers. No schema bound, budget or window lives in `ccmorph-core`
+actually answers. No schema bound, budget or window lives in `bin/ccmorph`
 either — a value outside Claude Code's own bounds on the setting
 (`.int().min(1e5).max(1e6)`) is dropped silently, so a clamped constant would
 only pretend to guard it.

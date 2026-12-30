@@ -88,7 +88,7 @@ func repoCore(t *testing.T) string {
 	if err := os.Symlink(realRoot, root); err != nil {
 		t.Fatalf("symlink %s: %v", root, err)
 	}
-	core := filepath.Join(root, "libexec", "ccmorph-core")
+	core := filepath.Join(root, "bin", "ccmorph")
 	writeTestFile(t, core, "#!/bin/sh\nexit 0\n")
 	return core
 }
@@ -113,7 +113,7 @@ func TestInstallRootCloneLayout(t *testing.T) {
 func TestInstallRootHomebrewOptSymlink(t *testing.T) {
 	prefix := t.TempDir()
 	cellarVersion := filepath.Join(prefix, "Cellar", "ccmorph", "1.2.3")
-	realCore := filepath.Join(cellarVersion, "libexec", "libexec", "ccmorph-core")
+	realCore := filepath.Join(cellarVersion, "libexec", "bin", "ccmorph")
 	writeTestFile(t, realCore, "#!/bin/sh\nexit 0\n")
 
 	opt := filepath.Join(prefix, "opt", "ccmorph")
@@ -124,7 +124,7 @@ func TestInstallRootHomebrewOptSymlink(t *testing.T) {
 		t.Fatalf("symlink opt: %v", err)
 	}
 
-	wantCore := filepath.Join(opt, "libexec", "libexec", "ccmorph-core")
+	wantCore := filepath.Join(opt, "libexec", "bin", "ccmorph")
 	corePath, err := ResolveCorePath(wantCore)
 	if err != nil {
 		t.Fatalf("ResolveCorePath: %v", err)
@@ -142,8 +142,8 @@ func TestInstallRootHomebrewOptSymlink(t *testing.T) {
 		t.Errorf("CoreStamp = %q, want %q", got, want)
 	}
 
-	// A direct argv0 symlink (ccmorph-rc-hosts -> opt/ccmorph/.../ccmorph-core)
-	// must follow only the final symlink so child core calls invoke ccmorph-core
+	// A direct argv0 symlink (ccmorph-rc-hosts -> opt/ccmorph/.../ccmorph)
+	// must follow only the final symlink so child core calls invoke ccmorph
 	// instead of re-entering rc-hosts, while keeping Homebrew's opt/ prefix.
 	binDir := filepath.Join(prefix, "bin")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
@@ -195,8 +195,8 @@ func TestInstallRootCoreStampInvalidation(t *testing.T) {
 	prefix := t.TempDir()
 	v1 := filepath.Join(prefix, "Cellar", "ccmorph", "1.0.0")
 	v2 := filepath.Join(prefix, "Cellar", "ccmorph", "2.0.0")
-	coreV1 := filepath.Join(v1, "libexec", "libexec", "ccmorph-core")
-	coreV2 := filepath.Join(v2, "libexec", "libexec", "ccmorph-core")
+	coreV1 := filepath.Join(v1, "libexec", "bin", "ccmorph")
+	coreV2 := filepath.Join(v2, "libexec", "bin", "ccmorph")
 	writeTestFile(t, coreV1, "v1\n")
 	writeTestFile(t, coreV2, "v2-longer\n")
 	t0 := time.Unix(1_700_000_000, 0)
@@ -210,7 +210,7 @@ func TestInstallRootCoreStampInvalidation(t *testing.T) {
 	if err := os.Symlink(v1, opt); err != nil {
 		t.Fatalf("symlink opt v1: %v", err)
 	}
-	core := filepath.Join(opt, "libexec", "libexec", "ccmorph-core")
+	core := filepath.Join(opt, "libexec", "bin", "ccmorph")
 	corePath, err := ResolveCorePath(core)
 	if err != nil {
 		t.Fatalf("ResolveCorePath v1: %v", err)
@@ -249,7 +249,7 @@ func TestInstallRootCoreStampInvalidation(t *testing.T) {
 }
 
 func TestInstallRootMissingCoreStamp(t *testing.T) {
-	core := filepath.Join(t.TempDir(), "libexec", "ccmorph-core")
+	core := filepath.Join(t.TempDir(), "bin", "ccmorph")
 	corePath, err := ResolveCorePath(core)
 	if err != nil {
 		t.Fatalf("ResolveCorePath: %v", err)

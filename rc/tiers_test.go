@@ -134,7 +134,7 @@ func TestTierGetProfileJSONScopedCacheAndHelpers(t *testing.T) {
 		CorePath: "/core",
 		Runner: func(_ context.Context, _ string, _ string, args []string, _ []string) (CoreResult, error) {
 			calls++
-			switch args[2] {
+			switch args[3] {
 			case "gw":
 				return CoreResult{
 					Stdout: `{"type":"apikey","tiers":{"opus":"gw/opus[1m]","haiku":42,"sonnet":""},"model_map":{"m1":"m2[1m]","bad":null}}`,
@@ -207,7 +207,7 @@ func TestTierMapAndRouteTiersNativeVsProvider(t *testing.T) {
 			if failNext {
 				return CoreResult{ExitCode: 1}, nil
 			}
-			switch args[2] {
+			switch args[3] {
 			case "prov":
 				return CoreResult{
 					Stdout: `{"type":"provider","tiers":{"opus":"settings-fallback"},"tiers_route":{"opus":"claude-opus-5-5","haiku":"prov-haiku","extra":"ignored"},"model_map":{"claude-opus-5-5":"prov/opus[1m]"}}`,

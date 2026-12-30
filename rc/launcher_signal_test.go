@@ -55,7 +55,7 @@ func TestResolveRouteCleansUpChildProcessGroupOnSignals(t *testing.T) {
 			}
 			gctx, gcancel := context.WithTimeout(context.Background(), proxyStopGrace)
 			defer gcancel()
-			for label, pid := range map[string]int{"fake ccmorph-core": corePID, "fake bridge child": childPID} {
+			for label, pid := range map[string]int{"fake ccmorph": corePID, "fake bridge child": childPID} {
 				if err := pollUntil(gctx, nil, func() (bool, error) { return proc.Probe(pid) == proc.Gone, nil }); err != nil {
 					_ = syscall.Kill(pid, syscall.SIGKILL)
 					t.Errorf("%s pid %d still alive after %v", label, pid, sig)

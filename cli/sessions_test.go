@@ -72,7 +72,7 @@ func TestIsSessionOutdated(t *testing.T) {
 	// Hardlinked binaries (same inode, different path) are the same build.
 	tmp := t.TempDir()
 	binA := filepath.Join(tmp, "ccmorph")
-	binB := filepath.Join(tmp, "ccmorph-core")
+	binB := filepath.Join(tmp, "ccmorph-hardlink")
 	if err := os.WriteFile(binA, []byte("x"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -80,14 +80,18 @@ func TestIsSessionOutdated(t *testing.T) {
 		t.Fatal(err)
 	}
 	if isSessionOutdated("0.6.64", binA, "0.6.64", binB) {
-		t.Error("hardlinked ccmorph and ccmorph-core should not be outdated")
+		t.Error("hardlinked ccmorph binaries should not be outdated")
 	}
 }
 
 func TestCurrentCorePathPrefersLibexecCore(t *testing.T) {
 	t.Parallel()
-	libexec := t.TempDir()
-	core := filepath.Join(libexec, "ccmorph-core")
+	root := t.TempDir()
+	libexec := filepath.Join(root, "libexec")
+	core := coreBin(libexec)
+	if err := os.MkdirAll(filepath.Dir(core), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(core, []byte("x"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +150,7 @@ func TestSessionsListsLiveAndEnrichesClaudeState(t *testing.T) {
 		RelayPID:  os.Getpid(),
 		ClaudePID: childPID,
 		Version:   "0.6.63",
-		Binary:    "/opt/homebrew/Cellar/ccmorph/0.6.63/libexec/ccmorph-core",
+		Binary:    "/opt/homebrew/Cellar/ccmorph/0.6.63/libexec/bin/ccmorph",
 		Profile:   "work",
 		ConfigDir: cfgDir,
 		Flags:     []string{"--dangerously-skip-permissions"},

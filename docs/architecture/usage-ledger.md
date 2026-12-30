@@ -36,7 +36,7 @@ preserving inode identity. A quota call compacts at most one closed
 day, held to a statusline's budget: a day folder over 2000 entries or 2 MiB of
 receipts, or an archive and index over 2 MiB, is left whole after reading at
 most that much, and no step starts after half a second.
-`ccmorph-core usage-compact` drains the backlog and those larger days. No daemon is added.
+`ccmorph --internal usage-compact` drains the backlog and those larger days. No daemon is added.
 Every store read opens a receipt or archive without waiting on the open and
 refuses anything but a regular file, so a FIFO or device left under a
 receipt's name is named, never waited on. A receipt still there that a run
@@ -183,7 +183,7 @@ whose id never reaches the client cannot be attributed: the shim's own
 unexpected-EOF retry consumes an upstream 500 whose body carries no id, so that
 call produces no row at all. Capture is off unless the adapter passed the route
 spec, so a hand-launched shim writes nothing. Every session that runs through
-`ccmorph-core adapter` carries the shim — it is the stable request shim, served inside the adapter's own process (one helper per gateway session; only a translator route adds the `ccmorph-core translator` child, and one tether per adapter watches every child it spawns), interposed
+`ccmorph --internal adapter` carries the shim — it is the stable request shim, served inside the adapter's own process (one helper per gateway session; only a translator route adds the `ccmorph --internal translator` child, and one tether per adapter watches every child it spawns), interposed
 with `--preserve-tool-ids` where the upstream does not recycle ids. A profile
 with a `sub`, `token` or `provider` type writes them through its own usage hook
 instead (below); `usage_route=direct` and an `apikey` profile on Anthropic's own
@@ -198,9 +198,9 @@ a model the client did not ask for and bills its own price, so the model a trans
 is not the model that answered and a list price is not what was paid. The receipts above are
 the record of what each turn cost. Quota and usage export read these receipts.
 
-**The export.** `ccmorph-core usage-export` (`quota/export.go`) turns the receipts into a ccusage config dir, so the
+**The export.** `ccmorph --internal usage-export` (`quota/export.go`) turns the receipts into a ccusage config dir, so the
 ledger is ccusage and not a report tool of our own. It lives in `share/`, the one tree
-both Homebrew and source checkouts ship (#261); `share/usage-export` is a short sh script that finds `libexec/ccmorph-core` beside it and execs the verb, and a checkout's `scripts/usage-export` only forwards to it. Run it as `share/usage-export --output ROOT [--since YYYYMMDD]`;
+both Homebrew and source checkouts ship (#261); `share/usage-export` is a short sh script that finds `bin/ccmorph` beside it and execs the verb, and a checkout's `scripts/usage-export` only forwards to it. Run it as `share/usage-export --output ROOT [--since YYYYMMDD]`;
 `--source` defaults to the state root's `usage/`, every `*.json` in it is parsed — the day
 folders at or after the range's first day beside the flat rows, every folder when no range
 is given — and it writes one project per profile, named with the profile alone so a
@@ -262,7 +262,7 @@ handed that transcript's path. The settings composed for the session carry one
 extra owned entry in `hooks.Stop`:
 
 ```
-<libexec>/ccmorph-core usage-row --profile NAME --pricing anthropic|any
+<root>/bin/ccmorph --internal usage-row --profile NAME --pricing anthropic|any
 ```
 
 It runs at the end of every turn with the hook JSON (`transcript_path`,

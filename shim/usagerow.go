@@ -39,7 +39,7 @@ import (
 // The cost is the same models.dev list price the shim uses, marked
 // estimated_cost because a subscription bills nothing per token.
 
-// UsageRowMain is `ccmorph-core usage-row --profile NAME --pricing ID`: the Stop
+// UsageRowMain is `ccmorph --internal usage-row --profile NAME --pricing ID`: the Stop
 // hook. It reads Claude Code's hook JSON on stdin and never fails the session:
 // anything unreadable is no rows and exit 0.
 func UsageRowMain(args []string, stdin io.Reader) int {

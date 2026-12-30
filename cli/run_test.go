@@ -102,7 +102,7 @@ func TestStableCoreResolvesHomebrewOptSymlinkWithoutHomebrewPrefix(t *testing.T)
 	}
 	// Seed a stale legacy installer copy alongside a Homebrew opt->Cellar keg.
 	home := filepath.Join(root, "home")
-	legacy := filepath.Join(home, ".config", "ccmorph", "libexec", "ccmorph-core")
+	legacy := filepath.Join(home, ".config", "ccmorph", "bin", "ccmorph")
 	if err := os.MkdirAll(filepath.Dir(legacy), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -113,11 +113,16 @@ func TestStableCoreResolvesHomebrewOptSymlinkWithoutHomebrewPrefix(t *testing.T)
 	t.Setenv("XDG_CONFIG_HOME", "")
 	t.Setenv("HOMEBREW_PREFIX", "")
 
-	cellarLibexec := filepath.Join(root, "brew", "Cellar", "ccmorph", "0.6.6", "libexec", "libexec")
+	cellarRoot := filepath.Join(root, "brew", "Cellar", "ccmorph", "0.6.6", "libexec")
+	cellarLibexec := filepath.Join(cellarRoot, "libexec")
+	cellarBin := filepath.Join(cellarRoot, "bin")
 	if err := os.MkdirAll(cellarLibexec, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(cellarLibexec, "ccmorph-core"), []byte("new"), 0o755); err != nil {
+	if err := os.MkdirAll(cellarBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cellarBin, "ccmorph"), []byte("new"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	optDir := filepath.Join(root, "brew", "opt")
@@ -128,7 +133,7 @@ func TestStableCoreResolvesHomebrewOptSymlinkWithoutHomebrewPrefix(t *testing.T)
 		t.Fatal(err)
 	}
 	optLibexec := filepath.Join(optDir, "ccmorph", "libexec", "libexec")
-	want := filepath.Join(optLibexec, "ccmorph-core")
+	want := filepath.Join(optDir, "ccmorph", "libexec", "bin", "ccmorph")
 	if got := stableCore(optLibexec); got != want {
 		t.Fatalf("stableCore(opt symlink) = %q, want %q (must not fall back to legacy %q)", got, want, legacy)
 	}

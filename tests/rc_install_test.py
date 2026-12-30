@@ -135,7 +135,7 @@ def test_wrapper_execs_core_via_logical_opt_path_without_python(tmp_path, shell_
     addons = cellar / "libexec" / "addons" / "remote-control"
     addons.mkdir(parents=True)
     shutil.copy(wrapper, addons / cmd)
-    core = cellar / "libexec" / "libexec" / "ccmorph-core"
+    core = cellar / "libexec" / "bin" / "ccmorph"
     core.parent.mkdir()
     core.write_text('#!/bin/sh\nprintf "<%s>\\n" "$0" "$@"\n')
     core.chmod(0o755)
@@ -149,7 +149,7 @@ def test_wrapper_execs_core_via_logical_opt_path_without_python(tmp_path, shell_
                           capture_output=True, text=True, timeout=HANG_TIMEOUT)
     assert done.returncode == 0, done.stderr
     assert done.stdout.splitlines() == [f"<{opt / core.relative_to(cellar)}>",
-                                        f"<{verb}>", "<two words>", "<>"]
+                                        "<--internal>", f"<{verb}>", "<two words>", "<>"]
     assert wrapper.read_bytes().splitlines()[0] == b"#!/bin/sh"
     syntax = subprocess.run(["/bin/sh", "-n", str(wrapper)], env=shell_env,
                             capture_output=True, text=True, timeout=HANG_TIMEOUT)
@@ -233,9 +233,9 @@ def test_install_and_wrappers_trim_padded_root_env_vars(tmp_path, shell_env):
 
     inst = tmp_path / "inst"
     (inst / "lib").mkdir(parents=True)
-    core = inst / "libexec" / "ccmorph-core"
+    core = inst / "bin" / "ccmorph"
     core.parent.mkdir(parents=True)
-    core.write_text("#!/bin/sh\nprintf 'CORE:%s\\n' \"$1\"\n")
+    core.write_text("#!/bin/sh\nprintf 'CORE:%s:%s\\n' \"$1\" \"$2\"\n")
     core.chmod(0o755)
     for wrapper, verb in (("ccmorph-rc", "rc"), ("ccmorph-rc-hosts", "rc-hosts")):
         env = dict(shell_env, CCMORPH_LIB_DIR=f"  {inst / 'lib'}  ")
@@ -244,4 +244,4 @@ def test_install_and_wrappers_trim_padded_root_env_vars(tmp_path, shell_env):
             env=env, text=True, capture_output=True, timeout=HANG_TIMEOUT,
         )
         assert done.returncode == 0, done.stderr
-        assert done.stdout.strip() == f"CORE:{verb}"
+        assert done.stdout.strip() == f"CORE:--internal:{verb}"

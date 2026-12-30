@@ -11,7 +11,7 @@ import (
 )
 
 // TestModelWindowResolvesInProcessWithoutCoreBinary proves modelWindow
-// resolves model context windows in-process without spawning ccmorph-core and
+// resolves model context windows in-process without spawning ccmorph and
 // drops any ambient CLAUDE_CODE_MAX_CONTEXT_TOKENS pin.
 func TestModelWindowResolvesInProcessWithoutCoreBinary(t *testing.T) {
 	t.Setenv("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "50000")
@@ -23,7 +23,7 @@ func TestModelWindowResolvesInProcessWithoutCoreBinary(t *testing.T) {
 	}
 	l := &launcher{
 		dir:         dir,
-		libexec:     t.TempDir(), // no ccmorph-core binary present
+		libexec:     t.TempDir(), // no ccmorph binary present
 		profileDirs: t.TempDir(),
 	}
 	got := l.runner().modelWindow("gw", "claude-sonnet-5-5")

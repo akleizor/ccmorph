@@ -172,7 +172,7 @@ func TestVerifyFeatureRoutingPathsExist(t *testing.T) {
 	for _, feature := range config.Features {
 		for _, route := range feature.Paths {
 			name := strings.TrimSuffix(route, "/")
-			// The checked-in bin/ccmorph symlink is valid before its target is built.
+			// Lstat accepts checked-in symlinks even before their target exists.
 			info, err := fs.Lstat(tree, name)
 			if err != nil || (strings.HasSuffix(route, "/") && !info.IsDir()) || (info.IsDir() && !trackedDirs[name]) {
 				t.Errorf("%s: %s path %q must be a file or a directory containing a tracked file", table, feature.Name, route)

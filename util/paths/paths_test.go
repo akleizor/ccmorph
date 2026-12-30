@@ -15,8 +15,8 @@ func TestLibDirDefaults(t *testing.T) { // moved from adapter: the CCMORPH path 
 	if got := LibDir(); got != "/somewhere/lib" {
 		t.Errorf("override ignored: %s", got)
 	}
-	if got := Core(); got != "/somewhere/libexec/ccmorph-core" {
-		t.Errorf("core %s, want /somewhere/libexec/ccmorph-core", got)
+	if got := Core(); got != "/somewhere/bin/ccmorph" {
+		t.Errorf("core %s, want /somewhere/bin/ccmorph", got)
 	}
 	t.Setenv("CCMORPH_LIB_DIR", "")
 	exe, _ := os.Executable()
@@ -275,7 +275,7 @@ func TestSpelledFromHome(t *testing.T) { // #731: one ~/ spelling for the help p
 func TestCcmorphRunsTheCoreAsTheCommand(t *testing.T) {
 	t.Setenv("CCMORPH_LIB_DIR", "/somewhere/lib")
 	cmd := Ccmorph(context.Background(), "_env", "p; nope")
-	if cmd.Path != "/somewhere/libexec/ccmorph-core" || !slices.Equal(cmd.Args, []string{"ccmorph", "_env", "p; nope"}) {
+	if cmd.Path != "/somewhere/bin/ccmorph" || !slices.Equal(cmd.Args, []string{"ccmorph", "_env", "p; nope"}) {
 		t.Fatalf("path %q args %q", cmd.Path, cmd.Args)
 	}
 }

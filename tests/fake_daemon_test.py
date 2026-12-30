@@ -10,7 +10,7 @@ from support import HANG_TIMEOUT, UnixHTTPConnection, wait_until, write_fake_cor
 
 ROOT = Path(__file__).resolve().parents[1]
 FAKE_DAEMON = ROOT / "tests/fake_daemon.py"
-REAL_CORE = ROOT / "libexec/ccmorph-core"
+REAL_CORE = ROOT / "bin/ccmorph"
 
 
 def _health_ready(sock_path: Path) -> bool:

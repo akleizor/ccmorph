@@ -11,7 +11,7 @@ Run the full verification gate in parallel:
 make test
 ```
 
-`make test` runs `make gate`, which builds `ccmorph-core` and `ccmorph-driver-agy` once,
+`make test` runs `make gate`, which builds `bin/ccmorph` and `libexec/ccmorph-driver-agy` once,
 checks `TestPsGraceIsDecidedOnlyInPsOutput`, and then runs the independent suites concurrently in disjoint
 scratch homes (`boundaries`, `deadcode`, `check-coverage`, `gate-launch`,
 `gate-configure`, `gate-py`, `test-go`). CI and local checks run
@@ -54,7 +54,7 @@ To inspect where wall time goes on your machine without external instrumentation
 
 ## Why wall time varies across hosts
 
-Most black-box tests in `tests/` spawn real `ccmorph-core`, `zsh`, and `git` processes in
+Most black-box tests in `tests/` spawn real `bin/ccmorph`, `zsh`, and `git` processes in
 isolated temporary homes. Under heavy host CPU contention, process-spawn overhead scales
 sharply even when per-process CPU time stays constant. Compare changes using either
 quiet-host back-to-back runs on the same checkout or per-test `--durations` output rather

@@ -17,11 +17,12 @@ def _adapter_start_run(home, selected, delay):
     """Start a fake adapter through the real shell helper; build state, never assert."""
     lib = Path(home) / 'lib'
     lib.mkdir()
+    (lib.parent / 'bin').mkdir()
     (lib.parent / 'libexec').mkdir()
     for f in (ROOT / 'lib').glob('ccmorph-*.zsh'):
         (lib / f.name).write_bytes(f.read_bytes())
     log = Path(home) / 'args'
-    adapter = lib.parent / 'libexec/ccmorph-core'
+    adapter = lib.parent / 'bin/ccmorph'
     adapter.write_text('#!/bin/sh\n' + CORE_DISPATCH + 'printf "%s\\n" "$@" > "$ARG_LOG"\n'
                        f'sleep {delay}\nprintf "PORT=12345\\n"\n')
     adapter.chmod(0o755)
@@ -112,7 +113,7 @@ def test_native_session_launch_process_count_and_startup_budget(tmp_path):
 
     t0 = time.monotonic()
     res = subprocess.run(
-        [str(ROOT / 'libexec/ccmorph-core'), 'ccmorph', 'run', 'solo', '-p', 'ping'],
+        [str(ROOT / 'bin/ccmorph'), 'run', 'solo', '-p', 'ping'],
         env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT)
     elapsed = time.monotonic() - t0
     assert res.returncode == 0, res.stderr

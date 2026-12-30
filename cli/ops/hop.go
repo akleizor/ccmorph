@@ -98,7 +98,7 @@ func underClaude(t map[int]psRow, pid int) bool {
 	return false
 }
 
-var adapterArgv = regexp.MustCompile(`ccmorph-(?:core )?adapter\s+(\S+)`)
+var adapterArgv = regexp.MustCompile(`(?:ccmorph(?:-test)? --internal |ccmorph-)adapter\s+(\S+)`)
 
 // SessionAdapter is the profile of the private/guarded adapter <launcher>
 // started, read from its argv in t; "" when there is none.
@@ -115,19 +115,16 @@ func SessionAdapter(t ProcTable, launcher int) string {
 	return ""
 }
 
-// adapterProfile is the profile an adapter's argv names: the core runs
-// `ccmorph-core adapter <profile>`, the older build `ccmorph-adapter <profile>`,
+// adapterProfile is the profile an adapter's argv names: the binary runs
+// `ccmorph --internal adapter <profile>`, the older build `ccmorph-adapter <profile>`,
 // either possibly behind the interpreter a shebang script runs through.
 func adapterProfile(a []string) (string, bool) {
 	i := execIndex(a)
 	if i < 0 || i+1 >= len(a) {
 		return "", false
 	}
-	if filepath.Base(a[i]) == "ccmorph-core" && a[i+1] == "adapter" {
-		if i+2 < len(a) {
-			return a[i+2], true
-		}
-		return "", false
+	if util.IsLauncherComm(filepath.Base(a[i])) && i+3 < len(a) && a[i+1] == "--internal" && a[i+2] == "adapter" {
+		return a[i+3], true
 	}
 	if filepath.Base(a[i]) == "ccmorph-adapter" {
 		return a[i+1], true
