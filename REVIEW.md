@@ -152,6 +152,9 @@ moving paragraphs by hand.
 **72. A macOS CI scheduling change passes a PR gate that never exercises the affected runner** (2026-12-27) — #1953 ran two groups of sharded zsh suites at once on one hosted macOS VM. The Linux PR gate and workflow shape tests stayed green while terminal timing tests failed under contention on the main-only runner. For changes to macOS suite concurrency or worker counts, require a successful run of the changed suites together at the proposed concurrency on the same runner class before landing; a skipped job, a Linux run, or separate suite runs do not show that the runner can sustain the combined load — `example: 1b6cc58d revert(ci): roll back concurrent zsh suites in test-macos`.
   Seen 1× (2026-12-27).
 
+**71. A macOS CI scheduling change passes a PR gate that never exercises the affected runner** (2026-12-27) — #1953 ran two groups of sharded zsh suites at once on one hosted macOS VM. The Linux PR gate and workflow shape tests stayed green while terminal timing tests failed under contention on the main-only runner. For changes to macOS suite concurrency or worker counts, require a successful run of the changed suites together at the proposed concurrency on the same runner class before landing; a skipped job, a Linux run, or separate suite runs do not show that the runner can sustain the combined load — `example: 1b6cc58d revert(ci): roll back concurrent zsh suites in test-macos`.
+  Seen 1× (2026-12-27).
+
 ## Caught by checks
 
 A kind a check in this repo refuses on every commit stops living in the list
