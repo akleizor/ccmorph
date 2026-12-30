@@ -144,6 +144,9 @@ func (u *usageTapReader) scan(chunk []byte) {
 }
 
 func (u *usageTapReader) event(data []byte) {
+	if len(data) == 0 {
+		return // empty-data SSE keepalive, not a malformed event
+	}
 	if bytes.Equal(data, []byte("[DONE]")) {
 		u.report(true)
 		return
