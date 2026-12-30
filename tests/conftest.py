@@ -49,10 +49,16 @@ def fixed_identity(monkeypatch):
 @pytest.hookimpl(tryfirst=True)
 def pytest_cmdline_main(config):
     # Every core by default when pytest-xdist is installed; `-n0` or a plain
-    # environment without xdist runs serially, as before.
+    # environment without xdist runs serially, as before. `make gate` overlaps
+    # this suite with test-go, so CCMORPH_PYTEST_WORKERS caps pytest's xdist
+    # workers to its share of the host cores; `-n` on the command line still wins.
     if (config.pluginmanager.hasplugin("xdist") and not hasattr(config, "workerinput")
             and config.option.numprocesses is None):
-        config.option.numprocesses = "auto"
+        cap = os.environ.get("CCMORPH_PYTEST_WORKERS", "").strip()
+        if cap and (not cap.isdigit() or int(cap) < 1):
+            raise pytest.UsageError(
+                f"CCMORPH_PYTEST_WORKERS must be a positive integer, got {cap!r}")
+        config.option.numprocesses = int(cap) if cap else "auto"
         config.option.dist = "worksteal"
 
 

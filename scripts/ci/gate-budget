@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Compute host-bounded worker budgets for `make gate` and `make test-go` (#2257).
+
+`make gate` runs pytest and the six Go variant passes at the same time.  Each
+Go variant runs `scripts/ci/test-go-variant` with a job pool and `go test -p`;
+left alone those multiply (variants x workers x -p) and oversubscribe the host.
+This module is the one place the split is calculated, so the Makefile, the
+variant runner and the dry-run tests agree on the same numbers.
+
+A Go variant's worst-case concurrency is `workers - 1 + p`: one of the workers
+may be the `go test -p p` "other packages" job, which runs p package processes
+while occupying one pool slot, and while compiling `go test -c -p p` its build
+uses p compiler workers.  Six variants at `variants` in parallel therefore fit
+inside `variants * (workers - 1 + p)`.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+
+TEST_GO_VARIANTS = 6
+
+
+def host_cpus() -> int:
+    """The host's usable core count; CCMORPH_GATE_CPUS overrides it for tests."""
+    raw = os.environ.get("CCMORPH_GATE_CPUS", "").strip()
+    if raw:
+        try:
+            n = int(raw)
+        except ValueError:
+            raise SystemExit(f"gate-budget: invalid CCMORPH_GATE_CPUS={raw!r}") from None
+        if n < 1:
+            raise SystemExit(f"gate-budget: CCMORPH_GATE_CPUS must be >= 1, got {raw!r}")
+        return n
+    try:
+        n = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        n = os.cpu_count() or 4
+    return max(1, n)
+
+
+def gate_budget(cpus: int) -> tuple[int, int]:
+    """(pytest xdist workers, Go test/compile workers) for one `make gate`."""
+    cpus = max(1, int(cpus))
+    py = max(1, cpus // 3)
+    go = max(1, cpus - py)
+    return py, go
+
+
+def test_go_budget(budget: int) -> tuple[int, int, int]:
+    """(variant parallelism, per-variant worker pool, go test -p) from a Go budget."""
+    budget = max(1, int(budget))
+    variants = min(TEST_GO_VARIANTS, budget)
+    per_variant = max(1, budget // variants)
+    p = max(1, min(8, (per_variant + 1) // 2))
+    workers = max(1, per_variant - p + 1)
+    return variants, workers, p
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="gate-budget")
+    ap.add_argument("--cpus", action="store_true", help="print the detected host core count")
+    ap.add_argument("--mode", choices=("gate",), help="gate split mode")
+    ap.add_argument("--budget", type=int, help="Go test/compile worker budget")
+    ap.add_argument("--cpus-count", type=int, help="host core count (for tests; default detected)")
+    ap.add_argument("--get", choices=("py", "go", "variants", "workers", "p"))
+    args = ap.parse_args(argv)
+    cpus = args.cpus_count if args.cpus_count is not None else host_cpus()
+    if args.cpus:
+        print(cpus)
+        return 0
+    if args.mode == "gate":
+        py, go = gate_budget(cpus)
+        if args.get in ("py", "go"):
+            print(py if args.get == "py" else go)
+            return 0
+    if args.budget is not None:
+        variants, workers, p = test_go_budget(args.budget)
+        values = {"variants": variants, "workers": workers, "p": p}
+        if args.get in values:
+            print(values[args.get])
+            return 0
+    ap.error("select --cpus, --mode gate --get py|go, or --budget N --get variants|workers|p")
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
