@@ -99,7 +99,7 @@ func TestFallbackDialectCacheExpiresAfterTTLWhileAnthropicPersists(t *testing.T)
 
 	// At TTL: chat and chat-noreason (including legacy rows without ProbedAt) are
 	// marked staleFallback (still kept in cachedRows for offline fallback and
-	// other-model ensureConfig, while cachedSelection returns nil so selecting
+	// other-model ensureModel, while cachedSelection returns nil so selecting
 	// them triggers a re-probe).
 	swap(t, &nowFn, func() time.Time { return t0.Add(fallbackTTL) })
 	got := cachedRows(base, cache)
@@ -191,22 +191,14 @@ func TestStaleFallbackSurvivesOtherModelClassifyAndOfflineOutage(t *testing.T) {
 }
 
 func TestMergeActiveRowsPreservesProvisionalModelAcrossEnsureConfig(t *testing.T) {
-	conf := filepath.Join(t.TempDir(), "config.json")
-	initial := []Row{{Model: "m1-prov", Dialect: "chat", Status: 0, origin: provisionalProbe}}
-	if err := writeActiveRows(conf, initial); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := os.ReadFile(activeRowsFile(conf))
-	if err != nil {
-		t.Fatal(err)
-	}
+	active := []Row{{Model: "m1-prov", Dialect: "chat", Status: 0, origin: provisionalProbe}}
 	fresh := []Row{
 		{Model: "m1-prov", Dialect: "anthropic", Status: 200},
 		{Model: "m2-new", Dialect: "anthropic", Status: 200},
 	}
 	// Preparing m2-new must keep m1-prov on its live chat dialect (never flip
 	// another active model's dialect mid-session).
-	merged := mergeActiveRows(fresh, parseActiveRows(raw), "m2-new")
+	merged := mergeActiveRows(fresh, active, "m2-new")
 	if len(merged) != 2 {
 		t.Fatalf("expected provisional m1-prov preserved alongside m2-new, got %+v", merged)
 	}
@@ -216,12 +208,12 @@ func TestMergeActiveRowsPreservesProvisionalModelAcrossEnsureConfig(t *testing.T
 		}
 	}
 	// When m1-prov itself is the required model, the fresh classification wins.
-	upgraded := mergeActiveRows([]Row{{Model: "m1-prov", Dialect: "anthropic", Status: 200}}, parseActiveRows(raw), "m1-prov")
+	upgraded := mergeActiveRows([]Row{{Model: "m1-prov", Dialect: "anthropic", Status: 200}}, active, "m1-prov")
 	if len(upgraded) != 1 || upgraded[0].Dialect != "anthropic" {
-		t.Fatalf("fresh classification must override active sidecar row for required model: %+v", upgraded)
+		t.Fatalf("fresh classification must override active row for required model: %+v", upgraded)
 	}
 	for _, failed := range []Row{{Model: "m1-prov", Dialect: "unusable", Status: 404}, {Model: "m1-prov", Dialect: "responses", origin: provisionalProbe}} {
-		kept := mergeActiveRows([]Row{failed}, parseActiveRows(raw), failed.Model)
+		kept := mergeActiveRows([]Row{failed}, active, failed.Model)
 		if len(kept) != 1 || kept[0].Dialect != "chat" {
 			t.Errorf("failed refresh %+v replaced the active model: %+v", failed, kept)
 		}

@@ -742,9 +742,17 @@ The built-in translator's inbound `api_key` is instance-wide (just as
 `cliproxyapi`'s inbound `api-keys` is for provider bridges), so an instance
 shared across credential domains lets one profile spend another's credential. A
 profile holding a credential therefore gets its own instance, with its own key
-as the inbound key — nothing new is minted and no second credential exists on
-disk beyond the rendered config. This is the mechanism behind the boundary rule
-above; it is not an argument for one process per profile.
+as the inbound key — nothing new is minted and no second credential is written
+to disk. This is the mechanism behind the boundary rule above; it is not an
+argument for one process per profile.
+
+Both daemon instances and standalone `ccmorph-core adapter` launches serve the
+translator in-process. Mid-session model preparation updates its handler directly;
+there is no external translator override, temporary config, or `--ensure-config`
+subprocess. `--print-config` renders the same redacted diagnostic configuration
+without creating a file or starting a translator. The separate
+`ccmorph-core translator -bridge` entry point and its tether remain necessary to
+supervise provider bridge children such as `cliproxyapi`.
 
 ### Supervision details that were each a bug once
 

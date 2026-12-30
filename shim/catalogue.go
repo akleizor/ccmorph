@@ -9,21 +9,16 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/util/modelid"
-	"github.com/akleizor/ccmorph/util/paths"
-	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // --- model identity -----------------------------------------------------------
@@ -283,21 +278,15 @@ func (c *Catalogue) declared(model string) []string {
 
 // routeSpec is CCMORPH_MODEL_ROUTE, handed over by the adapter.
 type routeSpec struct {
-	Adapter string `json:"adapter"`
-	// AdapterArgs lead the --ensure-config arguments: the Go adapter is a
-	// subcommand of ccmorph-core, so its command is "<exe> adapter ...".
-	AdapterArgs []string           `json:"adapter_args"`
-	Profile     string             `json:"profile"`
-	Config      string             `json:"config"`
-	Guarded     bool               `json:"guarded"`
-	Port        any                `json:"port"`
-	Identity    string             `json:"identity"`
-	Models      []string           `json:"models"`
-	ModelMap    map[string]*string `json:"model_map"`
-	Upstream    string             `json:"upstream"`
-	ModelsURL   string             `json:"models_url"`
-	Key         string             `json:"key_sha256"`
-	Timeout     any                `json:"timeout"`
+	Profile   string             `json:"profile"`
+	Guarded   bool               `json:"guarded"`
+	Identity  string             `json:"identity"`
+	Models    []string           `json:"models"`
+	ModelMap  map[string]*string `json:"model_map"`
+	Upstream  string             `json:"upstream"`
+	ModelsURL string             `json:"models_url"`
+	Key       string             `json:"key_sha256"`
+	Timeout   any                `json:"timeout"`
 }
 
 type ensureLifecycle struct {
@@ -307,25 +296,21 @@ type ensureLifecycle struct {
 }
 
 // ModelRoutes prepares a selected model before sending its first request, never
-// replays it. A spec without "config" fronts the gateway directly (no
-// translator). Declared non-Messages mapped targets are rejected before
+// replays it. Without an EnsureModel callback the route fronts the gateway
+// directly. Declared non-Messages mapped targets are rejected before
 // incompatible forwarding.
 type ModelRoutes struct {
-	command         []string
-	ensureFn        func(ctx context.Context, model string) error
-	guarded         bool
-	adapter         string
-	adapterResolved string
-	adapterInfo     os.FileInfo
-	known           map[string]bool
-	modelMap        map[string]*string
-	catalogue       *Catalogue
-	upstream        string
-	keySHA256       string
-	timeout         time.Duration
-	usage           *UsageSidecar
-	knownMu         sync.Mutex
-	life            ensureLifecycle
+	ensureFn  func(ctx context.Context, model string) error
+	guarded   bool
+	known     map[string]bool
+	modelMap  map[string]*string
+	catalogue *Catalogue
+	upstream  string
+	keySHA256 string
+	timeout   time.Duration
+	usage     *UsageSidecar
+	knownMu   sync.Mutex
+	life      ensureLifecycle
 }
 
 func newModelRoutes(raw string, client *http.Client) (*ModelRoutes, error) {
@@ -360,20 +345,6 @@ func newModelRoutes(raw string, client *http.Client) (*ModelRoutes, error) {
 	for _, m := range spec.Models {
 		r.known[m] = true
 	}
-	if spec.Config != "" {
-		port := ""
-		switch p := spec.Port.(type) {
-		case float64:
-			port = strconv.FormatFloat(p, 'f', -1, 64)
-		case string:
-			port = p
-		}
-		r.command = append([]string{spec.Adapter}, spec.AdapterArgs...)
-		r.command = append(r.command, spec.Profile, "--ensure-config", spec.Config,
-			"--ensure-port", port, "--ensure-identity", spec.Identity)
-		r.adapter = spec.Adapter
-		r.adapterResolved, r.adapterInfo = adapterIdentity(spec.Adapter)
-	}
 	// The adapter always names the profile; without one there is no route to
 	// attribute a row to, so the sidecar stays off and the shim writes nothing.
 	if spec.Profile != "" {
@@ -388,46 +359,6 @@ func newModelRoutes(raw string, client *http.Client) (*ModelRoutes, error) {
 	return r, nil
 }
 
-// adapterIdentity records which file an adapter path resolves to: the
-// symlink-free path and the file it stats to now, so a later check can tell
-// when the install underneath the session was replaced.
-func adapterIdentity(path string) (string, os.FileInfo) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return "", nil
-	}
-	resolved, _ := filepath.EvalSymlinks(path)
-	return resolved, info
-}
-
-const (
-	ensureStderrLimit = 2048
-	// ensurePipeGrace bounds how long preparation waits after the adapter
-	// exits or is stopped when a descendant still holds its stderr pipe.
-	ensurePipeGrace = time.Second
-	ensureTermGrace = 2 * time.Second
-)
-
-// boundedStderr keeps the first limit bytes written to it and drains the rest,
-// so a chatty adapter cannot block on a full pipe or grow a refusal without
-// bound.
-type boundedStderr struct {
-	limit int
-	buf   []byte
-}
-
-func (b *boundedStderr) Write(p []byte) (int, error) {
-	if room := b.limit - len(b.buf); room > 0 {
-		if len(p) < room {
-			room = len(p)
-		}
-		b.buf = append(b.buf, p[:room]...)
-	}
-	return len(p), nil
-}
-
-func (b *boundedStderr) String() string { return string(b.buf) }
-
 // mappingTarget is the explicit map target for a request's wire id.
 func (r *ModelRoutes) mappingTarget(model string) (string, bool) {
 	t := r.modelMap[modelid.TrimWindowMarker(model)]
@@ -437,10 +368,10 @@ func (r *ModelRoutes) mappingTarget(model string) (string, bool) {
 	return *t, true
 }
 
-// behindTranslator is whether the upstream is the adapter's translator: its
-// route spec names a translator config. Safe on a nil route (no translator).
+// behindTranslator reports whether the adapter wired in-process translation.
+// Safe on a nil route (no translator).
 func (r *ModelRoutes) behindTranslator() bool {
-	return r != nil && r.command != nil
+	return r != nil && r.ensureFn != nil
 }
 
 // firstParty reports whether the endpoint that ultimately receives the
@@ -522,7 +453,7 @@ func (r *ModelRoutes) ensure(d *doc, key string, requested *string, path string)
 		return ""
 	}
 	model = modelid.TrimWindowMarker(model)
-	if r.command == nil && r.ensureFn == nil {
+	if r.ensureFn == nil {
 		// Same rule as resolve: one key, the wire id. A suffixed key decides
 		// nothing, so this request must not count as mapped either.
 		base := ""
@@ -566,22 +497,19 @@ func (r *ModelRoutes) ensure(d *doc, key string, requested *string, path string)
 	}
 	ctx, cancel := context.WithTimeout(parent, r.timeout)
 	defer cancel()
-	if r.ensureFn != nil {
-		err := r.ensureFn(ctx, model)
-		if ctx.Err() != nil {
-			return deadlineRefusal(model)
-		}
-		if err != nil {
-			return prepareRefusal(model, strings.TrimSpace(err.Error()))
-		}
-		r.markKnown(model)
-		return ""
+	err := r.ensureFn(ctx, model)
+	if ctx.Err() != nil {
+		return deadlineRefusal(model)
 	}
-	return r.runAdapter(ctx, model)
+	if err != nil {
+		return prepareRefusal(model, strings.TrimSpace(err.Error()))
+	}
+	r.markKnown(model)
+	return ""
 }
 
 // Close cancels the route and joins the current preparation.
-// The slot is held until runAdapter has reaped its process group.
+// The slot is held until the in-process preparation has finished cleanup.
 func (r *ModelRoutes) Close() {
 	if r == nil {
 		return
@@ -616,76 +544,6 @@ func prepareRefusal(model, cause string) string {
 			pyRepr(model), cause)
 	}
 	return fmt.Sprintf("Model %s could not be prepared; check gateway availability and adapter compatibility.", pyRepr(model))
-}
-
-// runAdapter prepares model by running this session's adapter command.
-func (r *ModelRoutes) runAdapter(ctx context.Context, model string) string {
-	// The adapter path is named by this session's route spec, so a ccmorph
-	// update that deletes it (the v0.3.0 upgrade removed the pre-Go-port
-	// Python adapter that way, #52) turns every later /model into a refusal
-	// about gateway availability — naming neither the update that caused
-	// it nor the restart that fixes it. Say what actually happened instead.
-	if !paths.Exists(r.adapter) {
-		return fmt.Sprintf("Model %s could not be prepared: the adapter this session "+
-			"started with (%s) is gone from disk — a ccmorph update replaced the "+
-			"install underneath this session. Restart the session to switch models.",
-			pyRepr(model), r.adapter)
-	}
-	// A stable path (a Homebrew symlink, or a binary replaced in place) still
-	// exists after an upgrade but resolves to a different file: starting it would
-	// run the new binary through this session's old route.
-	resolved, info := adapterIdentity(r.adapter)
-	if r.adapterInfo != nil && !(resolved == r.adapterResolved && os.SameFile(r.adapterInfo, info)) {
-		return fmt.Sprintf("Model %s could not be prepared: the adapter this session "+
-			"started with (%s) now resolves to a different binary — a ccmorph update "+
-			"replaced the install underneath this session. Restart the session to "+
-			"switch models.", pyRepr(model), r.adapter)
-	}
-	args := append(slices.Clone(r.command[1:]), "--model", model)
-	var stderr boundedStderr
-	stderr.limit = ensureStderrLimit
-	if ctx.Err() != nil {
-		return deadlineRefusal(model)
-	}
-	cmd := exec.Command(r.command[0], args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Stderr = &stderr
-	cmd.WaitDelay = ensurePipeGrace
-	if err := cmd.Start(); err != nil {
-		return deadlineRefusal(model)
-	}
-	var waitErr error
-	done := make(chan struct{})
-	go func() {
-		waitErr = cmd.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-		proc.DrainGroup(cmd.Process.Pid, 0)
-	case <-ctx.Done():
-		proc.StopGroup(cmd.Process.Pid, done, ensureTermGrace)
-		return deadlineRefusal(model)
-	}
-	err := waitErr
-	// An adapter that exited 0 while a descendant still held its stderr pipe
-	// past the grace made Wait report the pipe, not a failure: it prepared.
-	if err != nil && ctx.Err() == nil && cmd.ProcessState != nil && cmd.ProcessState.Success() {
-		err = nil
-	}
-	if ctx.Err() != nil || (err != nil && !isExit(err)) {
-		return deadlineRefusal(model)
-	}
-	if err != nil {
-		return prepareRefusal(model, strings.TrimSpace(stderr.String()))
-	}
-	r.markKnown(model)
-	return ""
-}
-
-func isExit(err error) bool {
-	_, ok := err.(*exec.ExitError)
-	return ok
 }
 
 // PyRepr is pyRepr for the adapter's messages, which quote ids the same way.

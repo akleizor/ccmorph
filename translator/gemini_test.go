@@ -5,7 +5,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -38,7 +37,7 @@ func TestGeminiRoundTrip(t *testing.T) {
 				fmt.Fprintf(w, `{"candidates":[{"content":{"parts":[%s]},"finishReason":"STOP"}],"usageMetadata":%s}`, parts, usage)
 			}))
 			defer gw.Close()
-			s := &server{path: filepath.Join(t.TempDir(), "config.json")}
+			s := &server{}
 			publish(t, s, Config{Host: "127.0.0.1", APIKey: "test-key", Upstream: gw.URL + "/root/v1beta/", Models: []ModelRoute{{Name: "team/gemini-pro", Dialect: "gemini"}}})
 			got := send(t, s, fmt.Sprintf(`{"model":"team/gemini-pro","stream":%t,"system":"guide","messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"YWJj"}}]}],"max_tokens":32,"top_p":0.8,"temperature":0,"stop_sequences":["stop"],"thinking":{"type":"enabled","budget_tokens":16},"tool_choice":{"type":"tool","name":"first"},"tools":[{"name":"first","input_schema":{"$schema":"unsupported","type":"object","properties":{"n":{"type":"number","additionalProperties":false}}}}]}`, stream))
 			for _, want := range []string{`"thinking":"plan"`, `"text":"answer"`, `"id":"known"`, `"name":"second"`, `"stop_reason":"tool_use"`, `"input_tokens":8`, `"output_tokens":7`, `"cache_read_input_tokens":4`} {

@@ -11,7 +11,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -27,7 +26,6 @@ import (
 	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/shim"
-	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
 	"github.com/akleizor/ccmorph/util/wire"
 )
@@ -55,7 +53,6 @@ type ModelRoute struct {
 
 type snapshot struct {
 	cfg       Config
-	info      os.FileInfo
 	client    *http.Client
 	cache     *sidecar
 	routes    map[string]ModelRoute
@@ -64,7 +61,6 @@ type snapshot struct {
 
 type server struct {
 	bridge *bridgeCatalog
-	path   string
 	active atomic.Pointer[snapshot]
 	mu     sync.Mutex
 }
@@ -77,7 +73,7 @@ type Handler struct {
 // NewHandler builds an in-process translator Handler from cfg without a file on disk.
 func NewHandler(cfg Config) (*Handler, error) {
 	s := &server{}
-	snap, err := buildSnapshot(nil, cfg, false)
+	snap, err := buildSnapshot(nil, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -90,7 +86,7 @@ func NewHandler(cfg Config) (*Handler, error) {
 func (h *Handler) Update(cfg Config) error {
 	h.s.mu.Lock()
 	defer h.s.mu.Unlock()
-	snap, err := buildSnapshot(h.s.active.Load(), cfg, false)
+	snap, err := buildSnapshot(h.s.active.Load(), cfg)
 	if err != nil {
 		return err
 	}
@@ -123,9 +119,9 @@ func snapshotClient(old *snapshot, proxyURL string) *http.Client {
 	return client
 }
 
-func buildSnapshot(old *snapshot, cfg Config, requireLoopback bool) (*snapshot, error) {
-	if cfg.APIKey == "" || (requireLoopback && cfg.Host != "127.0.0.1") {
-		return nil, fmt.Errorf("expected loopback host and a nonempty key")
+func buildSnapshot(old *snapshot, cfg Config) (*snapshot, error) {
+	if cfg.APIKey == "" {
+		return nil, fmt.Errorf("expected a nonempty key")
 	}
 	c := &snapshot{cfg: cfg}
 	if c.cfg.RequestRetry == 0 {
@@ -155,7 +151,6 @@ func buildSnapshot(old *snapshot, cfg Config, requireLoopback bool) (*snapshot, 
 
 func Main(args []string, watch func(int) error) int {
 	flags := flag.NewFlagSet("translator", flag.ContinueOnError)
-	path := flags.String("config", "", "adapter configuration")
 	port := flags.Int("bridge", 0, "published bridge port")
 	internal := flags.Int("internal", 0, "private provider port")
 	provider := flags.String("provider", "", "provider hint")
@@ -165,38 +160,26 @@ func Main(args []string, watch func(int) error) int {
 		}
 		return 2
 	}
-	if *port != 0 {
-		if err := validateBridgeArgs(*port, *internal, flags.Args()); err != nil {
-			fmt.Fprintln(os.Stderr, "translator:", err)
-			return 1
-		}
-		key, err := io.ReadAll(io.LimitReader(os.Stdin, 4096))
-		if err != nil || len(key) == 0 {
-			fmt.Fprintln(os.Stderr, "translator: missing bridge key")
-			return 1
-		}
-		ctx, stop := signal.NotifyContext(context.Background(), proc.TermSignals()...)
-		defer stop()
-		if err := runBridge(ctx, *port, *internal, *provider, string(key), flags.Args(), watch); err != nil {
-			fmt.Fprintln(os.Stderr, "translator:", err)
-			return 1
-		}
-		return 0
+	if *port == 0 {
+		fmt.Fprintln(os.Stderr, "translator: -bridge is required")
+		return 2
 	}
-	s := &server{path: *path}
-	snap, err := s.load()
-	if err == nil {
-		srv := netroute.NewServer(http.Handler(s), 0)
-		srv.Addr = net.JoinHostPort(snap.cfg.Host, strconv.Itoa(snap.cfg.Port))
-		ctx, stop := signal.NotifyContext(context.Background(), proc.TermSignals()...)
-		defer stop()
-		err = runHTTPServer(ctx, srv)
-		if err == nil {
-			return 0
-		}
+	if err := validateBridgeArgs(*port, *internal, flags.Args()); err != nil {
+		fmt.Fprintln(os.Stderr, "translator:", err)
+		return 1
 	}
-	fmt.Fprintln(os.Stderr, "translator:", err)
-	return 1
+	key, err := io.ReadAll(io.LimitReader(os.Stdin, 4096))
+	if err != nil || len(key) == 0 {
+		fmt.Fprintln(os.Stderr, "translator: missing bridge key")
+		return 1
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), proc.TermSignals()...)
+	defer stop()
+	if err := runBridge(ctx, *port, *internal, *provider, string(key), flags.Args(), watch); err != nil {
+		fmt.Fprintln(os.Stderr, "translator:", err)
+		return 1
+	}
+	return 0
 }
 
 // ServerShutdownTimeout bounds how long active HTTP requests have to finish on shutdown.
@@ -218,56 +201,8 @@ func runHTTPServer(ctx context.Context, srv *http.Server) error {
 	}
 }
 
-func sameFile(a, b os.FileInfo) bool {
-	return os.SameFile(a, b) && a.ModTime().Equal(b.ModTime()) && a.Size() == b.Size()
-}
-
 func isSSE(resp *http.Response) bool {
 	return strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
-}
-
-// The adapter publishes by rename. Stat the open descriptor so the identity
-// attached to a snapshot always refers to the bytes we decoded.
-func (s *server) load() (*snapshot, error) {
-	old := s.active.Load()
-	if s.bridge != nil || s.path == "" {
-		return old, nil
-	}
-	if old != nil {
-		st, err := os.Stat(s.path)
-		if err != nil {
-			return nil, err
-		}
-		if sameFile(old.info, st) {
-			return old, nil
-		}
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	old = s.active.Load()
-	f, info, err := paths.OpenRegular(s.path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	if old != nil && sameFile(old.info, info) {
-		return old, nil
-	}
-	raw, err := io.ReadAll(f)
-	if err != nil {
-		return nil, err
-	}
-	var cfg Config
-	if err = json.Unmarshal(raw, &cfg); err != nil {
-		return nil, err
-	}
-	c, err := buildSnapshot(old, cfg, true)
-	if err != nil {
-		return nil, err
-	}
-	c.info = info
-	s.active.Store(c)
-	return c, nil
 }
 
 func sendJSON(w http.ResponseWriter, status int, v any) {
@@ -285,8 +220,8 @@ func failure(status int, msg string) object {
 }
 
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	c, err := s.load()
-	if err != nil {
+	c := s.active.Load()
+	if c == nil {
 		sendJSON(w, 503, failure(503, "configuration unavailable"))
 		return
 	}

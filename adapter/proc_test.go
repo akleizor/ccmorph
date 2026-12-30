@@ -17,6 +17,15 @@ import (
 	pidstate "github.com/akleizor/ccmorph/util/proc"
 )
 
+func start(cmd *exec.Cmd) (*proc, error) {
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	p := &proc{cmd: cmd, done: make(chan struct{})}
+	go func() { cmd.Wait(); close(p.done) }()
+	return p, nil
+}
+
 func TestTrackedChildAliveMatchesIdentity(t *testing.T) {
 	pid := os.Getpid()
 	started, ok := pidstate.StartToken(pid)

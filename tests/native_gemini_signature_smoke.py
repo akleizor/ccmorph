@@ -13,12 +13,9 @@ PASS means the signature round-trips: the built-in translator records it in its
 sidecar, the shim does not resend without thinking (resendWithoutThinking), and
 the translator replays it on the next request.
 
-Translator resolution: built-in `ccmorph-core translator` by default; pass
-`--translator PATH` to override via `CCMORPH_TRANSLATOR`.
-
 Usage:
     make shim
-    python3 tests/native_gemini_signature_smoke.py [--claude-bin PATH] [--translator PATH] [--timeout 180]
+    python3 tests/native_gemini_signature_smoke.py [--claude-bin PATH] [--timeout 180]
 """
 import argparse
 import json
@@ -114,7 +111,7 @@ def replayed_details(body):
     return None
 
 
-def run(claude_bin, translator, core, timeout):
+def run(claude_bin, core, timeout):
     tmp = Path(tempfile.mkdtemp(prefix="ccmorph-646-"))
     gateway = adapter = None
     Gateway.requests = []
@@ -127,7 +124,6 @@ def run(claude_bin, translator, core, timeout):
         env0.update({"no_proxy": "*", "NO_PROXY": "*"})
 
         # An isolated home: a stub ccmorph whose _env names the fake gateway.
-        # When --translator is set, CCMORPH_TRANSLATOR overrides the built-in one.
         home = tmp / "adapter-home"
         (home / "lib").mkdir(parents=True)
         (home / "lib/ccmorph.sh").write_text(
@@ -139,8 +135,6 @@ def run(claude_bin, translator, core, timeout):
         stub_core(home / "lib")
         adapter_env = dict(env0, HOME=str(home), CCMORPH_LIB_DIR=str(home / "lib"),
                            CCMORPH_STATE_DIR=str(home))
-        if translator is not None:
-            adapter_env["CCMORPH_TRANSLATOR"] = str(translator)
         adapter_log = tmp / "adapter.log"
         adapter = subprocess.Popen(
             [str(core), "adapter", "p", "--auto", "--model", MODEL, f"--parent-pid={os.getpid()}"],
@@ -193,7 +187,6 @@ def run(claude_bin, translator, core, timeout):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--claude-bin")
-    ap.add_argument("--translator")
     ap.add_argument("--core", help="ccmorph-core binary (default: libexec/ccmorph-core from make shim)")
     ap.add_argument("--timeout", type=int, default=180)
     args = ap.parse_args()
@@ -202,24 +195,16 @@ def main():
     if not claude_bin or not claude_bin.exists():
         print("LIMIT: no claude binary found (--claude-bin / $CLAUDE_BIN / PATH) — cannot run.")
         return 1
-    translator = Path(args.translator).resolve() if args.translator else None
-    if translator is not None and not translator.exists():
-        print(f"LIMIT: translator {translator} does not exist — cannot run.")
-        return 1
     core = Path(args.core) if args.core else CORE
     if not core.exists():
         print(f"LIMIT: {core} is missing; run make shim first.")
         return 1
-    if translator is None:
-        translator_desc = f"built-in translator ({core} translator)"
-    else:
-        translator_desc = f"translator {translator}"
     claude_version = subprocess.run([str(claude_bin), "--version"], capture_output=True,
                                     text=True).stdout.strip()
-    print(f"claude {claude_version}; {translator_desc}; "
+    print(f"claude {claude_version}; built-in in-process translator ({core}); "
           "fake loopback gateway, no network, no spend")
 
-    r = run(claude_bin, translator, core, args.timeout)
+    r = run(claude_bin, core, args.timeout)
     if "error" in r:
         print(f"FAIL setup: {r['error']}")
         print(r["log"][-1500:])

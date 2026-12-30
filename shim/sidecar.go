@@ -72,7 +72,7 @@ func finiteNumber(raw []byte) (float64, bool) {
 func numbers(b []byte, ms []Member, keys []string) usageRow {
 	var row usageRow
 	for _, k := range keys {
-		if sp, ok := lastMember(ms, k); ok {
+		if sp, ok := FindMember(ms, k); ok {
 			if _, fin := finiteNumber(b[sp.Start:sp.End]); fin {
 				row = append(row, kv{k, append([]byte(nil), b[sp.Start:sp.End]...)})
 			}
@@ -91,12 +91,12 @@ func bucketsOf(b []byte, usage Span, ok bool) usageRow {
 	}
 	ms := Object(b, usage.Start)
 	row := numbers(b, ms, usageBuckets)
-	if sp, ok := lastMember(ms, "cost"); ok {
+	if sp, ok := FindMember(ms, "cost"); ok {
 		if f, fin := finiteNumber(b[sp.Start:sp.End]); fin && f >= 0 && f < costLimit {
 			row = append(row, kv{"cost", append([]byte(nil), b[sp.Start:sp.End]...)})
 		}
 	}
-	if sp, ok := lastMember(ms, "cache_creation"); ok && b[sp.Start] == '{' {
+	if sp, ok := FindMember(ms, "cache_creation"); ok && b[sp.Start] == '{' {
 		cms := Object(b, sp.Start)
 		if nested := numbers(b, cms, creationNames); len(nested) > 0 {
 			row = append(row, kv{"cache_creation", nested.json()})
@@ -149,11 +149,11 @@ func (u usageRow) json() []byte {
 // "invalid" for anything else. The raw input is never kept: a gateway accepts
 // or ignores what it does not know, and a row must not carry a request string.
 func cacheTTL(b []byte, ms []Member) string {
-	sp, ok := lastMember(ms, "ttl")
+	sp, ok := FindMember(ms, "ttl")
 	if !ok {
 		return "5m"
 	}
-	if v, ok := str(b, sp); ok && (v == "5m" || v == "1h") {
+	if v, ok := StringOf(b, sp); ok && (v == "5m" || v == "1h") {
 		return v
 	}
 	return "invalid"
@@ -175,15 +175,15 @@ func cacheable(b []byte, blk Span) bool {
 	case '{':
 		ms := Object(b, blk.Start)
 		typ := ""
-		if sp, ok := lastMember(ms, "type"); ok {
-			typ, _ = str(b, sp)
+		if sp, ok := FindMember(ms, "type"); ok {
+			typ, _ = StringOf(b, sp)
 		}
 		switch typ {
 		case "thinking", "redacted_thinking":
 			return false
 		case "text":
-			if sp, ok := lastMember(ms, "text"); ok {
-				if s, isStr := str(b, sp); isStr && s == "" {
+			if sp, ok := FindMember(ms, "text"); ok {
+				if s, isStr := StringOf(b, sp); isStr && s == "" {
 					return false
 				}
 			}
@@ -244,7 +244,7 @@ func lineageOf(body []byte, d *doc) (head, lineage string) {
 			return
 		}
 		bms := Object(body, blk.Start)
-		if cc, ok := lastMember(bms, "cache_control"); ok {
+		if cc, ok := FindMember(bms, "cache_control"); ok {
 			markCC(pos, cc)
 		}
 	}
@@ -252,7 +252,7 @@ func lineageOf(body []byte, d *doc) (head, lineage string) {
 	// breakpoint on the last block it can cache. The walk that feeds the hash
 	// also remembers that block's position and the hash frozen there, so the
 	// entry's name and digest come from one snapshot and cannot disagree.
-	autoCC, autoOK := lastMember(ms, "cache_control")
+	autoCC, autoOK := FindMember(ms, "cache_control")
 	autoOn := autoOK && autoCC.Start < len(body) && body[autoCC.Start] == '{'
 	var autoPos string
 	var autoState []byte
@@ -264,9 +264,9 @@ func lineageOf(body []byte, d *doc) (head, lineage string) {
 			autoPos, autoState = pos, s
 		}
 	}
-	sp, ok := lastMember(ms, "model")
+	sp, ok := FindMember(ms, "model")
 	feed("model", sp, ok)
-	if tsp, ok := lastMember(ms, "tools"); ok && body[tsp.Start] == '[' {
+	if tsp, ok := FindMember(ms, "tools"); ok && body[tsp.Start] == '[' {
 		es := Array(body, tsp.Start)
 		for i, e := range es {
 			feed("tool", e, true)
@@ -277,7 +277,7 @@ func lineageOf(body []byte, d *doc) (head, lineage string) {
 	} else {
 		feed("tools", tsp, ok)
 	}
-	if ssp, ok := lastMember(ms, "system"); ok && body[ssp.Start] == '[' {
+	if ssp, ok := FindMember(ms, "system"); ok && body[ssp.Start] == '[' {
 		es := Array(body, ssp.Start)
 		for i, e := range es {
 			feed("system", e, true)
@@ -296,7 +296,7 @@ func lineageOf(body []byte, d *doc) (head, lineage string) {
 	head = digest()
 	tc := sha256.New()
 	tc.Write([]byte("ccmorph-prompt-head-v1\x00"))
-	if sp, ok := lastMember(ms, "tool_choice"); ok {
+	if sp, ok := FindMember(ms, "tool_choice"); ok {
 		tc.Write([]byte{1})
 		var l [8]byte
 		binary.BigEndian.PutUint64(l[:], uint64(sp.End-sp.Start))
@@ -307,7 +307,7 @@ func lineageOf(body []byte, d *doc) (head, lineage string) {
 	}
 	sum := sha256.Sum256(append(append([]byte("ccmorph-prompt-head-v1\x00"), head...), tc.Sum(nil)...))
 	head = hex.EncodeToString(sum[:])
-	if msp, ok := lastMember(ms, "messages"); ok && body[msp.Start] == '[' {
+	if msp, ok := FindMember(ms, "messages"); ok && body[msp.Start] == '[' {
 		es := Array(body, msp.Start)
 		for i, m := range es {
 			if body[m.Start] != '{' {
@@ -315,9 +315,9 @@ func lineageOf(body []byte, d *doc) (head, lineage string) {
 				continue
 			}
 			mms := Object(body, m.Start)
-			rsp, ok := lastMember(mms, "role")
+			rsp, ok := FindMember(mms, "role")
 			feed("role", rsp, ok)
-			csp, ok := lastMember(mms, "content")
+			csp, ok := FindMember(mms, "content")
 			if !ok {
 				feed("block", csp, false)
 				continue
@@ -736,15 +736,15 @@ func (u *UsageSidecar) observe(d *doc, rec *record, requested *string) *record {
 	case kind == "message_start":
 		if sp, ok := d.last("message"); ok && d.b[sp.Start] == '{' {
 			ms := Object(d.b, sp.Start)
-			if idSpan, ok := lastMember(ms, "id"); ok {
-				if id, isStr := str(d.b, idSpan); isStr {
+			if idSpan, ok := FindMember(ms, "id"); ok {
+				if id, isStr := StringOf(d.b, idSpan); isStr {
 					var model *string
-					if ms2, ok := lastMember(ms, "model"); ok {
-						if m, isStr := str(d.b, ms2); isStr {
+					if ms2, ok := FindMember(ms, "model"); ok {
+						if m, isStr := StringOf(d.b, ms2); isStr {
 							model = &m
 						}
 					}
-					us, hasUsage := lastMember(ms, "usage")
+					us, hasUsage := FindMember(ms, "usage")
 					rec = u.start(id, requested, model, bucketsOf(d.b, us, hasUsage))
 					u.write(rec)
 				}

@@ -3,7 +3,6 @@ package adapter
 import (
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
@@ -25,32 +24,5 @@ func TestClipInstallStep(t *testing.T) {
 	const want = "brew install cliproxyapi (or see https://github.com/router-for-me/CLIProxyAPI)"
 	if got := ClipInstallStep(); got != want {
 		t.Fatalf("without brew on PATH: got %q, want %q", got, want)
-	}
-}
-
-// TestTranslatorRefusalOnMissingOverride: when CCMORPH_TRANSLATOR points at a
-// missing or non-executable binary, serve fails loudly naming that path without
-// asking for cliproxyapi.
-func TestTranslatorRefusalOnMissingOverride(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("TMPDIR", dir)
-	missing := filepath.Join(dir, "missing-translator")
-	t.Setenv("CCMORPH_TRANSLATOR", missing)
-	swap(t, &freePortFn, func() (int, error) { return 45999, nil })
-	stdout := captureStdio(t)
-	code, did := exits(t, func(run *adapterRun) {
-		run.serve(&cliArgs{profile: "demo", reserved: -1}, []Row{row("chat")}, "", "https://gateway", "k", "id", "",
-			map[string]string{}, map[string]string{}, nil)
-	})
-	if code != 1 || !did {
-		t.Fatalf("missing translator: code=%d didExit=%v", code, did)
-	}
-	want := "translator not found or not executable: " + missing
-	got := stdout()
-	if !strings.Contains(got, want) {
-		t.Fatalf("translator refusal %q, want it to contain %q", got, want)
-	}
-	if strings.Contains(got, "cliproxyapi") {
-		t.Fatalf("translator refusal unexpectedly mentioned cliproxyapi: %q", got)
 	}
 }

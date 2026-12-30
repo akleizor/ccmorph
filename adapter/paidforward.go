@@ -12,15 +12,6 @@ import (
 	"github.com/akleizor/ccmorph/util/wire"
 )
 
-func (run *adapterRun) startPaidForwarder(base, proxy, key string, env map[string]string, tb *budget.TicketBudget) (string, error) {
-	addr, stop, err := startPaidForwarderOwned(base, proxy, key, env, tb)
-	if err != nil {
-		return "", err
-	}
-	run.atExit(stop)
-	return addr, nil
-}
-
 func startPaidForwarderOwned(base, proxy, key string, env map[string]string, tb *budget.TicketBudget) (string, func(), error) {
 	stall, err := wire.EnvSeconds(shimGetenv(env), "CCMORPH_STALL_TIMEOUT", 0)
 	if err != nil {

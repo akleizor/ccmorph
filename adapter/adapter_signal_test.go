@@ -5,9 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,7 +18,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/akleizor/ccmorph/shim"
 	pidstate "github.com/akleizor/ccmorph/util/proc"
 )
 
@@ -154,32 +151,6 @@ func mustSig(t *testing.T, p *os.Process, sig syscall.Signal) {
 func TestSignalHelper(t *testing.T) {
 	switch mode := os.Getenv("CCMORPH_TEST_SIG_MODE"); mode {
 	case "":
-	case "early":
-		ctx, stop := watchAdapterSignals()
-		defer stop()
-		run := &adapterRun{exitCh: make(chan int, 1), signalCtx: ctx}
-		defer run.runCleanups()
-		done, row := make(chan int, 1), Row{Model: "m1", Dialect: "openai"}
-		go func() {
-			done <- run.serveExternalTranslator(&cliArgs{profile: "p", reserved: -1}, inProcessSpec{
-				rows: []Row{row}, usable: []Row{row}, upstream: "https://api.example.invalid", key: "test-key", routeIdentity: "id-1",
-			})
-		}()
-		select {
-		case <-done:
-		case <-run.exitCh:
-		}
-	case "ensure":
-		conf, up := os.Getenv("CCMORPH_TEST_ENSURE_CONFIG"), os.Getenv("CCMORPH_TEST_ENSURE_UPSTREAM")
-		port, err := strconv.Atoi(os.Getenv("CCMORPH_TEST_ENSURE_PORT"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		stubProfile(t, map[string]string{"ANTHROPIC_BASE_URL": up, "ANTHROPIC_API_KEY": "k"})
-		swap(t, &profileDirs, filepath.Dir(conf))
-		if rc := Main([]string{"demo", "--model", "m1", "--ensure-config", conf, "--ensure-port", strconv.Itoa(port), "--ensure-identity", hashHex("[" + q(up) + ", " + q("k") + "]")}); rc != 0 {
-			t.Fatalf("ensureConfig exit = %d", rc)
-		}
 	case "sepgroup":
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, syscall.SIGTERM)
@@ -210,7 +181,7 @@ func TestSignalHelper(t *testing.T) {
 		if rc := Main([]string{"demo"}); rc != 0 {
 			t.Fatalf("serving Main exit = %d", rc)
 		}
-	default: // audit18: env, prepare, drain, classify
+	default: // audit18: env, drain, classify
 		swap(t, &parentPoll, 10*time.Millisecond)
 		root := os.Getenv("HOME")
 		swap(t, &profileDirs, root)
@@ -225,93 +196,8 @@ func TestSignalHelper(t *testing.T) {
 			})
 		} else {
 			stubProfile(t, env)
-			if mode == "prepare" {
-				swap(t, &startShimFn, func(o shim.Options, env map[string]string) (*proc, error) {
-					var spec map[string]any
-					if err := json.Unmarshal([]byte(env["CCMORPH_MODEL_ROUTE"]), &spec); err != nil {
-						return nil, err
-					}
-					spec["adapter"], spec["config"] = filepath.Join(root, "ensure"), filepath.Join(root, "route")
-					env["CCMORPH_MODEL_ROUTE"] = mustJSON(spec)
-					return startShim(o, env)
-				})
-			}
 		}
 		os.Exit(Main([]string{"demo", "--auto", "--model", "known"}))
-	}
-}
-
-func TestServeExternalTranslatorCleansUpBeforeShimOnAllFourSignals(t *testing.T) {
-	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT} {
-		t.Run(sig.String(), func(t *testing.T) {
-			root := t.TempDir()
-			tmpRoot, ready, fake := filepath.Join(root, "tmp"), filepath.Join(root, "t.pid"), filepath.Join(root, "fake")
-			if err := os.MkdirAll(tmpRoot, 0o700); err != nil {
-				t.Fatal(err)
-			}
-			writeFile(t, fake, "#!/bin/sh\necho $$ > "+strconv.Quote(ready)+"\nexec sleep 300\n", 0o700)
-			ctx, cancel := context.WithTimeout(t.Context(), ensureSignalTimeout)
-			defer cancel()
-			p, _ := startSigChild(t, sigCmd(t.Context(), "early", "CCMORPH_TRANSLATOR="+fake, "TMPDIR="+tmpRoot), false)
-			childPID := waitPID(t, ctx, ready, p.done)
-			mustSig(t, p.Process, sig)
-			waitCh(t, ctx, p.done, nil, "adapter hung after "+sig.String())
-			entries, err := os.ReadDir(tmpRoot)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, e := range entries {
-				if strings.HasPrefix(e.Name(), "ccmorph-adapter-") {
-					t.Fatalf("temp leaked after %v: %s", sig, e.Name())
-				}
-			}
-			for dl := time.Now().Add(3 * time.Second); time.Now().Before(dl); time.Sleep(25 * time.Millisecond) {
-				if pidstate.Probe(childPID) == pidstate.Gone {
-					return
-				}
-			}
-			_ = syscall.Kill(childPID, syscall.SIGKILL)
-			t.Fatalf("translator pid %d survived %v", childPID, sig)
-		})
-	}
-}
-
-func TestEnsureConfigRestoresPreviousRouteOnSignal(t *testing.T) {
-	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		jsonReply(w, map[string]any{"data": []any{map[string]any{"id": "m1", "supported_endpoints": []any{"/v1/chat/completions"}}}})
-	}))
-	defer gw.Close()
-	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGHUP} {
-		t.Run(sig.String(), func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), ensureSignalTimeout)
-			defer cancel()
-			tr, entered, canceled := cancelSrv(ctx)
-			defer tr.Close()
-			conf := filepath.Join(t.TempDir(), "config.json")
-			want := map[string]string{conf: `{ "port": 1 }`, activeRowsFile(conf): `[{"model":"prev","dialect":"chat","status":200}]`}
-			for path, v := range want {
-				writeFile(t, path, v, 0o600)
-			}
-			p, _ := startSigChild(t, sigCmd(ctx, "ensure", "CCMORPH_TEST_ENSURE_CONFIG="+conf,
-				"CCMORPH_TEST_ENSURE_UPSTREAM="+gw.URL, "CCMORPH_TEST_ENSURE_PORT="+strconv.Itoa(tr.Listener.Addr().(*net.TCPAddr).Port)), false)
-			waitCh(t, ctx, entered, p.done, "helper never entered translator poll")
-			for path, old := range want {
-				if raw, err := os.ReadFile(path); err != nil || string(raw) == old {
-					t.Fatalf("%s not replaced: %s, %v", path, raw, err)
-				}
-			}
-			mustSig(t, p.Process, sig)
-			<-p.done
-			if p.err != nil {
-				t.Errorf("helper after %s: %v\n%s", sig, p.err, &p.out)
-			}
-			for path, old := range want {
-				if raw, err := os.ReadFile(path); err != nil || string(raw) != old {
-					t.Errorf("%s not restored: %s, %v", path, raw, err)
-				}
-			}
-			waitCh(t, ctx, canceled, nil, "signal did not cancel translator request")
-		})
 	}
 }
 
@@ -436,91 +322,70 @@ func TestAdapterAudit18Signals(t *testing.T) {
 		}
 		waitCh(t, ctx, canceled, nil, "SIGTERM did not cancel classify")
 	})
-	for _, mode := range []string{"drain", "prepare"} {
-		t.Run(mode, func(t *testing.T) {
-			root := t.TempDir()
-			ctx, cancel := context.WithTimeout(t.Context(), ensureSignalTimeout+defaultInstanceShutdownTimeout)
-			defer cancel()
-			entered, signalSent := make(chan struct{}, 1), make(chan struct{})
-			gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method == http.MethodGet {
-					jsonReply(w, map[string]any{"data": []any{map[string]any{"id": "known", "supported_endpoints": []string{"/v1/messages"}}}})
-					return
-				}
-				ping(entered)
-				select {
-				case <-signalSent:
-				case <-r.Context().Done():
-					return
-				}
-				time.Sleep(500 * time.Millisecond)
-				jsonReply(w, map[string]any{"id": "msg_drain", "type": "message", "role": "assistant", "model": "known",
-					"content": []any{map[string]any{"type": "text", "text": "complete response"}}, "usage": map[string]any{}})
-			}))
-			defer gw.Close()
-			model := "known"
-			if mode == "prepare" {
-				model = "new"
-				writeFile(t, filepath.Join(root, "ensure"), "#!/bin/sh\ncase \"$*\" in *--ensure-config*) ;; *) exit 42;; esac\ntrap 'wait \"$child\" 2>/dev/null; exit 0' TERM\nsleep 60 &\nchild=$!\nprintf '%s\\n' \"$$\" > \"$HOME/ensure.pid\"\nwait \"$child\"\n", 0o700)
+	t.Run("drain", func(t *testing.T) {
+		root := t.TempDir()
+		ctx, cancel := context.WithTimeout(t.Context(), ensureSignalTimeout+defaultInstanceShutdownTimeout)
+		defer cancel()
+		entered, signalSent := make(chan struct{}, 1), make(chan struct{})
+		gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet {
+				jsonReply(w, map[string]any{"data": []any{map[string]any{"id": "known", "supported_endpoints": []string{"/v1/messages"}}}})
+				return
 			}
-			p, base := startSigChild(t, auditCmd(ctx, root, gw.URL, mode), true)
-			body := make(chan string, 1)
-			go func() {
-				req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v1/messages", strings.NewReader(`{"model":"`+model+`","max_tokens":8,"messages":[{"role":"user","content":"hello"}]}`))
-				if err != nil {
-					body <- err.Error()
-					return
-				}
-				req.Header.Set("Content-Type", "application/json")
-				req.Header.Set("x-api-key", "k")
-				resp, err := loopback.Do(req)
-				if err != nil {
-					body <- err.Error()
-					return
-				}
-				defer resp.Body.Close()
-				raw, err := io.ReadAll(resp.Body)
-				if err != nil {
-					body <- err.Error()
-					return
-				}
-				body <- string(raw)
-			}()
-			if mode == "prepare" {
-				pid := waitPID(t, ctx, filepath.Join(root, "ensure.pid"), p.done)
-				t.Cleanup(func() {
-					if t.Failed() {
-						_ = syscall.Kill(-pid, syscall.SIGKILL)
-					}
-				})
-				mustSig(t, p.Process, syscall.SIGTERM)
-				<-p.done
-				if e1, e2 := syscall.Kill(pid, 0), syscall.Kill(-pid, 0); !errors.Is(e1, syscall.ESRCH) || !errors.Is(e2, syscall.ESRCH) {
-					t.Fatalf("ensure %d not reaped: pid=%v group=%v", pid, e1, e2)
-				}
-			} else {
-				select {
-				case <-entered:
-				case got := <-body:
-					t.Fatalf("request ended before TERM: %s", got)
-				case <-ctx.Done():
-					t.Fatal("request never reached upstream")
-				}
-				mustSig(t, p.Process, syscall.SIGTERM)
-				close(signalSent)
-				select {
-				case got := <-body:
-					if !json.Valid([]byte(got)) || !strings.Contains(got, "complete response") {
-						t.Fatalf("incomplete response: %s", got)
-					}
-				case <-ctx.Done():
-					t.Fatal("request did not drain")
-				}
-				<-p.done
+			ping(entered)
+			select {
+			case <-signalSent:
+			case <-r.Context().Done():
+				return
 			}
-			if p.err != nil || strings.Contains(p.out.String(), "shim exited") {
-				t.Fatalf("adapter exit: %v\n%s", p.err, &p.out)
+			time.Sleep(500 * time.Millisecond)
+			jsonReply(w, map[string]any{"id": "msg_drain", "type": "message", "role": "assistant", "model": "known",
+				"content": []any{map[string]any{"type": "text", "text": "complete response"}}, "usage": map[string]any{}})
+		}))
+		defer gw.Close()
+		p, base := startSigChild(t, auditCmd(ctx, root, gw.URL, "drain"), true)
+		body := make(chan string, 1)
+		go func() {
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v1/messages", strings.NewReader(`{"model":"known","max_tokens":8,"messages":[{"role":"user","content":"hello"}]}`))
+			if err != nil {
+				body <- err.Error()
+				return
 			}
-		})
-	}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("x-api-key", "k")
+			resp, err := loopback.Do(req)
+			if err != nil {
+				body <- err.Error()
+				return
+			}
+			defer resp.Body.Close()
+			raw, err := io.ReadAll(resp.Body)
+			if err != nil {
+				body <- err.Error()
+				return
+			}
+			body <- string(raw)
+		}()
+		select {
+		case <-entered:
+		case got := <-body:
+			t.Fatalf("request ended before TERM: %s", got)
+		case <-ctx.Done():
+			t.Fatal("request never reached upstream")
+		}
+		mustSig(t, p.Process, syscall.SIGTERM)
+		close(signalSent)
+		select {
+		case got := <-body:
+			if !json.Valid([]byte(got)) || !strings.Contains(got, "complete response") {
+				t.Fatalf("incomplete response: %s", got)
+			}
+		case <-ctx.Done():
+			t.Fatal("request did not drain")
+		}
+		<-p.done
+		if p.err != nil || strings.Contains(p.out.String(), "shim exited") {
+			t.Fatalf("adapter exit: %v\n%s", p.err, &p.out)
+		}
+	})
 }

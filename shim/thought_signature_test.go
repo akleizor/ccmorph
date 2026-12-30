@@ -1,6 +1,7 @@
 package shim
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -29,10 +30,11 @@ func TestMixedTranslatorPreservesToolIDsOnlyOnTranslatedReplies(t *testing.T) {
 			defer up.Close()
 			srv := NewServer(up.URL)
 			var err error
-			srv.Routes, err = newModelRoutes(`{"key_sha256":"k","timeout":5,"upstream":"https://gateway.invalid","adapter":"/bin/ccmorph-core","config":"config.json","port":4000}`, nil)
+			srv.Routes, err = newModelRoutes(`{"key_sha256":"k","timeout":5,"upstream":"https://gateway.invalid"}`, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
+			srv.Routes.ensureFn = func(context.Context, string) error { return nil }
 			srv.Routes.keySHA256 = sha256Hex("")
 			status, got := postMessages(t, srv)
 			if status != 200 || strings.Contains(got, "call_a") != translated {
@@ -147,27 +149,19 @@ func TestOnlyTheMissingSignatureRefusalIsRewritten(t *testing.T) {
 	}
 }
 
-// The route spec says whether the shim fronts the translator: only a spec that
-// names a translator config does.
+// Only the adapter's in-process preparation callback marks a translated route.
 func TestBehindTranslatorReadsTheRouteSpec(t *testing.T) {
 	var noRoutes *ModelRoutes
 	if noRoutes.behindTranslator() {
-		t.Fatal("a shim with no route spec is behind no translator")
+		t.Fatal("nil route is translated")
 	}
-	for _, tc := range []struct {
-		spec string
-		want bool
-	}{
-		{`{"key_sha256":"k","timeout":5,"upstream":"https://gw"}`, false},
-		{`{"key_sha256":"k","timeout":5,"upstream":"https://gw","adapter":"/bin/ccmorph-core","adapter_args":["adapter"],"config":"/tmp/config.json","port":4000}`, true},
-	} {
-		r, err := newModelRoutes(tc.spec, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := r.behindTranslator(); got != tc.want {
-			t.Fatalf("%s: behindTranslator %v, want %v", tc.spec, got, tc.want)
-		}
+	r := nativeRoutes(t, "", nil, nil)
+	if r.behindTranslator() {
+		t.Fatal("native route is translated")
+	}
+	r.ensureFn = func(context.Context, string) error { return nil }
+	if !r.behindTranslator() {
+		t.Fatal("in-process route is not translated")
 	}
 }
 

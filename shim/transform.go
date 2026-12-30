@@ -54,7 +54,7 @@ func (w *walker) modelEditIndex(ms []Member, apply bool, typ string) int {
 	if k < 0 {
 		return -1
 	}
-	if m, ok := str(w.b, ms[k].Value); ok && m != w.answerAs {
+	if m, ok := StringOf(w.b, ms[k].Value); ok && m != w.answerAs {
 		return k
 	}
 	return -1
@@ -62,8 +62,8 @@ func (w *walker) modelEditIndex(ms []Member, apply bool, typ string) int {
 
 func (w *walker) planObject(ms []Member, noDrop bool, mode int) (toolUse bool, idIdx, contentIdx, msgIdx, modelIdx int) {
 	typ := ""
-	if sp, ok := lastMember(ms, "type"); ok {
-		typ, _ = str(w.b, sp)
+	if sp, ok := FindMember(ms, "type"); ok {
+		typ, _ = StringOf(w.b, sp)
 	}
 	toolUse = typ == "tool_use"
 	idIdx, contentIdx, msgIdx = -1, -1, -1
@@ -134,11 +134,11 @@ func isTextBlock(b []byte, sp Span) bool {
 		return false
 	}
 	ms := Object(b, sp.Start)
-	t, ok := lastMember(ms, "type")
+	t, ok := FindMember(ms, "type")
 	if !ok {
 		return false
 	}
-	typ, isStr := str(b, t)
+	typ, isStr := StringOf(b, t)
 	return isStr && typ == "text"
 }
 
@@ -149,14 +149,14 @@ func emptyThinking(b []byte, sp Span) bool {
 		return false
 	}
 	ms := Object(b, sp.Start)
-	t, ok := lastMember(ms, "type")
+	t, ok := FindMember(ms, "type")
 	if !ok {
 		return false
 	}
-	if typ, isStr := str(b, t); !isStr || typ != "thinking" {
+	if typ, isStr := StringOf(b, t); !isStr || typ != "thinking" {
 		return false
 	}
-	if th, ok := lastMember(ms, "thinking"); ok && !falsy(b, th) {
+	if th, ok := FindMember(ms, "thinking"); ok && !falsy(b, th) {
 		return false
 	}
 	return true
@@ -169,8 +169,8 @@ func hasSignature(b []byte, sp Span) bool {
 		return false
 	}
 	ms := Object(b, sp.Start)
-	if sg, ok := lastMember(ms, "signature"); ok {
-		if s, isStr := str(b, sg); isStr && s != "" {
+	if sg, ok := FindMember(ms, "signature"); ok {
+		if s, isStr := StringOf(b, sg); isStr && s != "" {
 			return true
 		}
 	}
@@ -419,7 +419,7 @@ func userIDs(d *doc) (inner []byte, user Span, ok bool) {
 		return nil, Span{}, false
 	}
 	ms := Object(d.b, meta.Start)
-	user, found = lastMember(ms, "user_id")
+	user, found = FindMember(ms, "user_id")
 	if !found || d.b[user.Start] != '"' {
 		return nil, Span{}, false
 	}
@@ -443,8 +443,8 @@ func rememberSession(d *doc, session *string) (inner []byte, ms []Member, user S
 		return nil, nil, Span{}, false
 	}
 	ms = Object(inner, skipWS(inner, 0))
-	if sp, found := lastMember(ms, "session_id"); found {
-		if sid, isStr := str(inner, sp); isStr && *session == "" {
+	if sp, found := FindMember(ms, "session_id"); found {
+		if sid, isStr := StringOf(inner, sp); isStr && *session == "" {
 			*session = sid
 		}
 	}
@@ -458,7 +458,7 @@ func (s *Server) swapDevice(d *doc, session *string) (Edit, bool) {
 	if !ok {
 		return Edit{}, false
 	}
-	dev, ok := lastMember(ms, "device_id")
+	dev, ok := FindMember(ms, "device_id")
 	if !ok || inner[dev.Start] != '"' {
 		return Edit{}, false
 	}

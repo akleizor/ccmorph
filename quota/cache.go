@@ -33,14 +33,8 @@ func save(name string, r Reading) {
 	if !validName(name) {
 		return
 	}
-	b, err := json.Marshal(r)
-	if err != nil {
-		return
-	}
 	// A cache write that cannot happen just does not: the next read re-reads.
-	// NoChmod: the cache keeps the temp's own mode, as this write always did; a
-	// chmod it does not need must not be able to refuse the write (#449).
-	_ = paths.AtomicWrite(paths.WriteIn{Path: cachePath(name), Temp: ".quota-*", Data: b, NoChmod: true, Mkdir: 0o700})
+	writeAtomic(cachePath(name), r)
 }
 
 func load(name string) (Reading, bool) {

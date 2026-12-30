@@ -15,6 +15,10 @@ import (
 	"github.com/akleizor/ccmorph/translator"
 )
 
+func render(rows []Row, key string, port int, upstream, proxy string, shimEnv []string) string {
+	return marshalConfig(renderConfig(rows, key, port, upstream, proxy, shimEnv))
+}
+
 func decodeRenderedConfig(t *testing.T, text string) translator.Config {
 	t.Helper()
 	var cfg translator.Config

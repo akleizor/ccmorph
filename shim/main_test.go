@@ -1,21 +1,15 @@
 package shim
 
 import (
-	"bufio"
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -174,120 +168,39 @@ func TestOrphanedShimStopsEvenWithActiveRequest(t *testing.T) {
 	}
 }
 
-const shimTestSignalWait = 5 * time.Second
-
-func TestShimSIGTERMReapsAdapterHelper(t *testing.T) {
-	if os.Getenv("CCMORPH_TEST_SHIM_SIGTERM") != "1" {
-		return
-	}
-	os.Exit(runShim(Hooks{}, []string{"shim", "0", os.Getenv("CCMORPH_TEST_UPSTREAM")}))
-}
-
-func waitForPIDPair(t *testing.T, path string) (int, int) {
-	t.Helper()
-	deadline := time.Now().Add(shimTestSignalWait)
-	for time.Now().Before(deadline) {
-		if raw, err := os.ReadFile(path); err == nil {
-			fields := strings.Fields(string(raw))
-			if len(fields) == 2 {
-				p1, e1 := strconv.Atoi(fields[0])
-				p2, e2 := strconv.Atoi(fields[1])
-				if e1 == nil && e2 == nil && p1 > 0 && p2 > 0 {
-					return p1, p2
-				}
+func TestShimShutdownJoinsPreparation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan struct{})
+		rolledBack := false
+		srv, ln, err := Listen(Hooks{}, Options{Target: "http://127.0.0.1:1", EnsureModel: func(ctx context.Context, _ string) error {
+			close(started)
+			<-ctx.Done()
+			time.Sleep(2 * shimShutdownTimeout)
+			rolledBack = true
+			return ctx.Err()
+		}}, func(key string) string {
+			if key == "CCMORPH_MODEL_ROUTE" {
+				return `{"key_sha256":"k","timeout":30}`
 			}
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for PID pair in %s", path)
-	return 0, 0
-}
-
-func writeSlowRollbackAdapter(t *testing.T, dir, trapDelay string) (string, string, string) {
-	t.Helper()
-	adapter, pids, route := filepath.Join(dir, "ccmorph-core"), filepath.Join(dir, "pids"), filepath.Join(dir, "route")
-	writeExecutableAdapter(t, adapter, "#!/bin/sh\ncd -- \"${0%/*}\" || exit 1\n"+
-		"trap 'sleep "+trapDelay+"; printf previous > route; kill \"$child\" 2>/dev/null; wait \"$child\" 2>/dev/null; exit 0' TERM\n"+
-		"printf replacement > route\n/bin/sleep 60 &\nchild=$!\n"+
-		"printf '%s %s\\n' \"$$\" \"$child\" > pids.tmp && mv pids.tmp pids\nwait \"$child\"\n")
-	return adapter, pids, route
-}
-
-func assertReapedAndRolledBack(t *testing.T, adapterPID, childPID int, routePath string) {
-	t.Helper()
-	if err := syscall.Kill(adapterPID, 0); err != syscall.ESRCH {
-		t.Errorf("adapter %d still alive at exit: %v", adapterPID, err)
-	}
-	if err := syscall.Kill(childPID, 0); err != syscall.ESRCH {
-		t.Errorf("child %d still alive at exit: %v", childPID, err)
-	}
-	if raw, err := os.ReadFile(routePath); err != nil || string(raw) != "previous" {
-		t.Errorf("route at exit = %q, %v; want previous", raw, err)
-	}
-}
-
-func TestShimSIGTERMReapsEnsureAdapterBeforeExit(t *testing.T) {
-	dir := t.TempDir()
-	// Outlast shimShutdownTimeout (500ms) so exit proves the shim joined preparation cleanup.
-	adapter, pidsPath, routePath := writeSlowRollbackAdapter(t, dir, "0.7")
-	spec, err := json.Marshal(map[string]any{
-		"adapter": adapter, "profile": "p", "config": "/c", "port": 1,
-		"identity": "i", "key_sha256": sha256Hex("test-key"), "timeout": 30,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.Command(os.Args[0], "-test.run=^TestShimSIGTERMReapsAdapterHelper$")
-	cmd.Env = append(os.Environ(), "HOME="+dir, "XDG_STATE_HOME="+filepath.Join(dir, "state"),
-		"XDG_CONFIG_HOME="+filepath.Join(dir, "config"), "CCMORPH_STATE_DIR="+filepath.Join(dir, "profiles"),
-		"CCMORPH_TEST_SHIM_SIGTERM=1", "CCMORPH_TEST_UPSTREAM=http://127.0.0.1:1", "CCMORPH_MODEL_ROUTE="+string(spec))
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	waitErr := make(chan error, 1)
-	go func() { waitErr <- cmd.Wait() }()
-	var adapterPID, childPID int
-	t.Cleanup(func() {
-		_ = cmd.Process.Kill()
-		if adapterPID > 0 {
-			_ = syscall.Kill(-adapterPID, syscall.SIGKILL)
-		}
-		if childPID > 0 {
-			_ = syscall.Kill(childPID, syscall.SIGKILL)
-		}
-	})
-	line, err := bufio.NewReader(stdout).ReadString('\n')
-	if err != nil {
-		t.Fatalf("read shim banner: %v (stderr: %s)", err, stderr.String())
-	}
-	go io.Copy(io.Discard, stdout)
-	req, _ := http.NewRequest(http.MethodPost, "http://127.0.0.1:"+strings.TrimPrefix(strings.Fields(line)[1], ":")+"/v1/messages", strings.NewReader(`{"model":"m"}`))
-	req.Header.Set("x-api-key", "test-key")
-	go func() {
-		if resp, err := http.DefaultClient.Do(req); err == nil {
-			io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
-		}
-	}()
-	adapterPID, childPID = waitForPIDPair(t, pidsPath)
-	if err := syscall.Kill(cmd.Process.Pid, syscall.SIGTERM); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case err := <-waitErr:
+			return ""
+		})
 		if err != nil {
-			t.Fatalf("shim exited with %v (stderr: %s)", err, stderr.String())
+			t.Fatal(err)
 		}
-	case <-time.After(shimTestSignalWait):
-		t.Fatalf("shim did not exit after SIGTERM (stderr: %s)", stderr.String())
-	}
-	assertReapedAndRolledBack(t, adapterPID, childPID, routePath)
+		routes := srv.Handler.(*Server).Routes
+		done := make(chan string, 1)
+		go func() { done <- routes.ensure(parseDoc([]byte(`{"model":"m"}`)), "k", nil, pathMessages) }()
+		<-started
+		if err := Shutdown(srv, ln, shimShutdownTimeout); err != nil {
+			t.Fatal(err)
+		}
+		if !rolledBack {
+			t.Fatal("shutdown returned before preparation rolled back")
+		}
+		if got := <-done; got != deadlineRefusal("m") {
+			t.Fatalf("refusal %q", got)
+		}
+	})
 }
 
 func TestParentWatchRejectsReusedPID(t *testing.T) {

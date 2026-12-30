@@ -113,6 +113,31 @@ func Array(b []byte, i int) []Span {
 	return es
 }
 
+// TopObject locates the top-level members of a valid JSON body, if it is an object.
+func TopObject(b []byte) ([]Member, bool) {
+	i := skipWS(b, 0)
+	if i >= len(b) || b[i] != '{' {
+		return nil, false
+	}
+	return Object(b, i), true
+}
+
+// ObjectAt lists an object span's members, or nil for another value type.
+func ObjectAt(b []byte, s Span) []Member {
+	if b[s.Start] != '{' {
+		return nil
+	}
+	return Object(b, s.Start)
+}
+
+// ArrayAt lists an array span's elements, or nil for another value type.
+func ArrayAt(b []byte, s Span) []Span {
+	if b[s.Start] != '[' {
+		return nil
+	}
+	return Array(b, s.Start)
+}
+
 // Unquote decodes the JSON string literal in raw (quotes included). A lone
 // surrogate escape is kept as its 3-byte WTF-8 form, so no input is lost and
 // the caller can tell it from text (see canon). The escape walker itself is
@@ -187,9 +212,10 @@ func reparse(out []byte, held ...*doc) *doc {
 }
 
 // last is the value span of the last member named key (JSON's duplicate rule).
-func (d *doc) last(key string) (Span, bool) { return lastMember(d.ms, key) }
+func (d *doc) last(key string) (Span, bool) { return FindMember(d.ms, key) }
 
-func lastMember(ms []Member, key string) (Span, bool) {
+// FindMember locates the last member named key, following JSON's duplicate rule.
+func FindMember(ms []Member, key string) (Span, bool) {
 	for i := len(ms) - 1; i >= 0; i-- {
 		if ms[i].Key == key {
 			return ms[i].Value, true
@@ -207,8 +233,8 @@ func lastIndex(ms []Member, key string) int {
 	return -1
 }
 
-// str is the unescaped string at span s of b, if it is one.
-func str(b []byte, s Span) (string, bool) {
+// StringOf is the unescaped string at span s of b, if it is one.
+func StringOf(b []byte, s Span) (string, bool) {
 	if b[s.Start] != '"' {
 		return "", false
 	}
@@ -220,7 +246,7 @@ func (d *doc) str(key string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	return str(d.b, s)
+	return StringOf(d.b, s)
 }
 
 // canon re-emits JSON the way Python's json.dumps does, with the edits applied:

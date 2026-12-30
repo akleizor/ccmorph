@@ -66,7 +66,7 @@ func (p price) estimate(u usageRow) (float64, bool) {
 	for _, n := range u {
 		if n.key == "cache_creation" && len(n.raw) > 0 && n.raw[0] == '{' {
 			ms := Object(n.raw, 0)
-			if sp, ok := lastMember(ms, "ephemeral_1h_input_tokens"); ok {
+			if sp, ok := FindMember(ms, "ephemeral_1h_input_tokens"); ok {
 				if f, fin := finiteNumber(n.raw[sp.Start:sp.End]); fin && f > 0 {
 					write1h = f
 				}
@@ -297,8 +297,7 @@ func (b *priceBook) refresh() {
 	}
 	b.set(models)
 	if data, err := jsonv2.Marshal(priceCache{b.host, b.now().Unix(), models}); err == nil {
-		os.MkdirAll(filepath.Dir(b.path), 0o700)
-		paths.AtomicWrite(paths.WriteIn{Path: b.path, Temp: filepath.Base(b.path) + ".*.tmp", Data: data, Mode: 0o600})
+		paths.AtomicWrite(paths.WriteIn{Path: b.path, Temp: filepath.Base(b.path) + ".*.tmp", Data: data, Mode: 0o600, Mkdir: 0o700})
 	}
 }
 

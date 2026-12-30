@@ -531,7 +531,7 @@ type requestTargets struct {
 }
 
 func (t *requestTargets) addString(sp Span, fetched bool) {
-	if s, ok := str(t.b, sp); ok && s != "" {
+	if s, ok := StringOf(t.b, sp); ok && s != "" {
 		t.out = append(t.out, target{sp: sp, s: s, fetched: fetched})
 	}
 }
@@ -544,7 +544,7 @@ func (t *requestTargets) leaves(sp Span, depth int, field string) {
 	}
 	switch t.b[sp.Start] {
 	case '"':
-		if s, ok := str(t.b, sp); ok && s != "" {
+		if s, ok := StringOf(t.b, sp); ok && s != "" {
 			v := strings.TrimSpace(s)
 			skip := field != "" && len(v) == 11 && strings.HasPrefix(v, "1") && digitsRE.MatchString(v) && !phoneFieldName(field)
 			t.out = append(t.out, target{sp: sp, s: s, skipBarePhone: skip})
@@ -584,30 +584,30 @@ func (t *requestTargets) content(sp Span, fetched bool, depth int) {
 func (t *requestTargets) block(sp Span, fetched bool, depth int) {
 	ms := Object(t.b, sp.Start)
 	typ := ""
-	if v, ok := lastMember(ms, "type"); ok {
-		typ, _ = str(t.b, v)
+	if v, ok := FindMember(ms, "type"); ok {
+		typ, _ = StringOf(t.b, v)
 	}
 	switch typ {
 	case "text":
-		if v, ok := lastMember(ms, "text"); ok {
+		if v, ok := FindMember(ms, "text"); ok {
 			t.addString(v, fetched)
 		}
 	case "tool_use", "server_tool_use":
-		if v, ok := lastMember(ms, "input"); ok {
+		if v, ok := FindMember(ms, "input"); ok {
 			t.leaves(v, depth+1, "")
 		}
 	case "tool_result":
-		v, ok := lastMember(ms, "content")
+		v, ok := FindMember(ms, "content")
 		if !ok {
 			return
 		}
 		id := ""
-		if idv, ok := lastMember(ms, "tool_use_id"); ok {
-			id, _ = str(t.b, idv)
+		if idv, ok := FindMember(ms, "tool_use_id"); ok {
+			id, _ = StringOf(t.b, idv)
 		}
 		// a failed fetch prints an error, not a password
 		failed := false
-		if e, ok := lastMember(ms, "is_error"); ok {
+		if e, ok := FindMember(ms, "is_error"); ok {
 			failed = string(t.b[e.Start:e.End]) == "true"
 		}
 		t.content(v, t.fetches[id] && !failed, depth+1)
@@ -617,21 +617,21 @@ func (t *requestTargets) block(sp Span, fetched bool, depth int) {
 // commandOf is a tool_use block's input.command, if it has one.
 func commandOf(b []byte, sp Span) (id, command string) {
 	ms := Object(b, sp.Start)
-	if v, ok := lastMember(ms, "type"); !ok {
+	if v, ok := FindMember(ms, "type"); !ok {
 		return "", ""
-	} else if typ, _ := str(b, v); typ != "tool_use" {
+	} else if typ, _ := StringOf(b, v); typ != "tool_use" {
 		return "", ""
 	}
-	if v, ok := lastMember(ms, "id"); ok {
-		id, _ = str(b, v)
+	if v, ok := FindMember(ms, "id"); ok {
+		id, _ = StringOf(b, v)
 	}
-	in, ok := lastMember(ms, "input")
+	in, ok := FindMember(ms, "input")
 	if !ok || b[in.Start] != '{' {
 		return id, ""
 	}
 	ims := Object(b, in.Start)
-	if v, ok := lastMember(ims, "command"); ok {
-		command, _ = str(b, v)
+	if v, ok := FindMember(ims, "command"); ok {
+		command, _ = StringOf(b, v)
 	}
 	return id, command
 }
@@ -647,7 +647,7 @@ func (t *requestTargets) collectFetches(turns []Span) {
 			continue
 		}
 		tms := Object(body, turn.Start)
-		c, ok := lastMember(tms, "content")
+		c, ok := FindMember(tms, "content")
 		if !ok || body[c.Start] != '[' {
 			continue
 		}
@@ -708,7 +708,7 @@ func (m *masker) maskRequest(d *doc) (out []byte, masked map[string]int, ok bool
 	for _, turn := range turns {
 		if body[turn.Start] == '{' {
 			tms := Object(body, turn.Start)
-			if c, ok := lastMember(tms, "content"); ok {
+			if c, ok := FindMember(tms, "content"); ok {
 				t.content(c, false, 2)
 			}
 		}
@@ -784,7 +784,7 @@ func (m *masker) collectRestoreEdits(b []byte, i, depth int, input bool, edits *
 	switch b[i] {
 	case '"':
 		end := paths.ScanJSONString(b, i)
-		if s, _ := str(b, Span{i, end}); strings.Contains(s, "{{") {
+		if s, _ := StringOf(b, Span{i, end}); strings.Contains(s, "{{") {
 			if ns := m.restore(s, false); ns != s {
 				*edits = append(*edits, Edit{Start: i, End: end, IsText: true, Text: []byte(ns)})
 			}
@@ -802,8 +802,8 @@ func (m *masker) collectRestoreEdits(b []byte, i, depth int, input bool, edits *
 func (m *masker) collectRestoreObjectEdits(b []byte, i, depth int, input bool, edits *[]Edit) {
 	ms := Object(b, i)
 	typ := ""
-	if v, ok := lastMember(ms, "type"); ok {
-		typ, _ = str(b, v)
+	if v, ok := FindMember(ms, "type"); ok {
+		typ, _ = StringOf(b, v)
 	}
 	// Outside tool input a thinking block keeps its placeholders, so a replayed
 	// block still matches its signature. Inside tool input the masking side
@@ -953,8 +953,8 @@ func deltaOf(ev [][]byte) (line int, d *doc, index int, field, text string, ok b
 		}
 		dms := Object(d.b, ds.Start)
 		for _, f := range []string{"text", "partial_json"} {
-			if v, has := lastMember(dms, f); has {
-				if s, isStr := str(d.b, v); isStr {
+			if v, has := FindMember(dms, f); has {
+				if s, isStr := StringOf(d.b, v); isStr {
 					return i, d, index, f, s, true
 				}
 			}
@@ -1029,8 +1029,8 @@ func (u *unmaskStream) emit(ev [][]byte, text, field string, quoted bool, at int
 	}
 	ds, _ := d.last("delta")
 	dms := Object(d.b, ds.Start)
-	sp, _ := lastMember(dms, field)
-	orig, _ := str(d.b, sp)
+	sp, _ := FindMember(dms, field)
+	orig, _ := StringOf(d.b, sp)
 	text = u.m.restore(text, quoted)
 	if text == orig {
 		u.out = append(u.out, ev...)

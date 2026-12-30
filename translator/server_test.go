@@ -21,16 +21,11 @@ import (
 	"time"
 
 	"github.com/akleizor/ccmorph/netroute"
-	"github.com/akleizor/ccmorph/util/paths"
 )
 
 func publish(t *testing.T, s *server, cfg Config) {
 	t.Helper()
-	b, err := json.Marshal(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = paths.AtomicWrite(paths.WriteIn{Path: s.path, Temp: ".route-", Data: b, Mode: 0o600}); err != nil {
+	if err := (&Handler{s: s}).Update(cfg); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -99,7 +94,7 @@ func TestTranslatorShouldRetryAndBalanceHandling(t *testing.T) {
 				io.WriteString(w, tc.body)
 			}))
 			defer gw.Close()
-			s := &server{path: filepath.Join(t.TempDir(), "config.json")}
+			s := &server{}
 			publish(t, s, Config{
 				Host: "127.0.0.1", APIKey: "test-key", Upstream: gw.URL, RequestRetry: 2,
 				Models: []ModelRoute{{Name: "m-anthropic", Dialect: "anthropic"}},
@@ -170,7 +165,7 @@ func TestForwardRetryHonorsRetryAfterAndStopsOnLongLockout(t *testing.T) {
 				io.WriteString(w, `{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}`)
 			}))
 			defer gw.Close()
-			s := &server{path: filepath.Join(t.TempDir(), "config.json")}
+			s := &server{}
 			publish(t, s, Config{
 				Host: "127.0.0.1", APIKey: "test-key", Upstream: gw.URL, RequestRetry: 2,
 				Models: []ModelRoute{{Name: "m-anthropic", Dialect: "anthropic"}},
@@ -207,7 +202,7 @@ func TestForwardRetryHonorsRetryAfterAndStopsOnLongLockout(t *testing.T) {
 			io.WriteString(w, `{"error":"busy"}`)
 		}))
 		defer gw.Close()
-		s := &server{path: filepath.Join(t.TempDir(), "config.json")}
+		s := &server{}
 		publish(t, s, Config{
 			Host: "127.0.0.1", APIKey: "test-key", Upstream: gw.URL, RequestRetry: 3,
 			Models: []ModelRoute{{Name: "m-anthropic", Dialect: "anthropic"}},
@@ -309,7 +304,7 @@ func TestNativePassthroughPreservesRawBytesWhenUnchanged(t *testing.T) {
 				io.WriteString(w, `{"content":[{"type":"text","text":"ok"}]}`)
 			}))
 			defer gw.Close()
-			s := &server{path: filepath.Join(t.TempDir(), "config.json")}
+			s := &server{}
 			publish(t, s, Config{
 				Host: "127.0.0.1", APIKey: "test-key", Upstream: gw.URL, RequestRetry: 1,
 				Models: []ModelRoute{tc.route},
@@ -354,7 +349,7 @@ func TestNativeReloadAuthAndRetry(t *testing.T) {
 		}
 	}))
 	defer gw.Close()
-	s := &server{path: filepath.Join(t.TempDir(), "config.json")}
+	s := &server{}
 	cfg := Config{Host: "127.0.0.1", APIKey: "test-key", Upstream: gw.URL, UserAgent: "test-agent", Models: []ModelRoute{{Name: "m-chat", Dialect: "chat"}}}
 	publish(t, s, cfg)
 	r := httptest.NewRequest("GET", "/v1/models", nil)
@@ -402,7 +397,7 @@ func TestTranslatorForwardsConfiguredAffinityHeader(t *testing.T) {
 				io.WriteString(w, tc.reply)
 			}))
 			defer gw.Close()
-			s := &server{path: filepath.Join(t.TempDir(), "config.json")}
+			s := &server{}
 			cfg := Config{
 				Host:           "127.0.0.1",
 				APIKey:         "test-key",
@@ -444,7 +439,7 @@ func TestTranslatorAnthropicCountTokensPassthrough(t *testing.T) {
 	}))
 	defer gw.Close()
 
-	s := &server{path: filepath.Join(t.TempDir(), "config.json")}
+	s := &server{}
 	cfg := Config{
 		Host:       "127.0.0.1",
 		APIKey:     "test-key",
@@ -546,7 +541,7 @@ data: {"type":"response.completed","response":` + result + `}
 				io.WriteString(w, tc.reply)
 			}))
 			defer gw.Close()
-			s := &server{path: filepath.Join(t.TempDir(), "config.json")}
+			s := &server{}
 			cfg := Config{Host: "127.0.0.1", APIKey: "test-key", Upstream: gw.URL, Models: []ModelRoute{{Name: tc.model, Dialect: tc.dialect, MaxTokens: 16}}}
 			publish(t, s, cfg)
 			prefix := fmt.Sprintf(`{"model":%q,"system":[{"type":"text","text":"rules"}],"stream":%t,"max_tokens":20,"output_config":{"effort":"high"},"tools":[{"name":"a","input_schema":{"type":"object"}}],"tool_choice":{"type":"any"},"messages":`, tc.model, tc.stream)

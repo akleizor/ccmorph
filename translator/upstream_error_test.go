@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -43,7 +42,7 @@ func TestUpstreamConnectFailureNamesUpstreamAndProxyCause(t *testing.T) {
 
 			const upstreamSecret = "upstream-secret-value"
 			const proxySecret = "proxy-secret-value"
-			s := &server{path: filepath.Join(t.TempDir(), "config.json")}
+			s := &server{}
 			publish(t, s, Config{
 				Host:           "127.0.0.1",
 				APIKey:         "test-key",
@@ -115,7 +114,7 @@ func TestNativeGeminiThinkingAndCachePreservedAcrossTransportRetry(t *testing.T)
 	forwardRetrySleep = func(context.Context, time.Duration) bool { slept++; return true }
 	t.Cleanup(func() { forwardRetrySleep = origSleep })
 
-	s := &server{path: filepath.Join(t.TempDir(), "config.json")}
+	s := &server{}
 	publish(t, s, Config{
 		Host:         "127.0.0.1",
 		APIKey:       "test-key",
@@ -187,7 +186,7 @@ func TestTransportRetryRidesOutTransientOutageBeyondHTTPBudget(t *testing.T) {
 		}))
 		defer gw.Close()
 
-		s := &server{path: filepath.Join(t.TempDir(), "config.json")}
+		s := &server{}
 		publish(t, s, Config{
 			Host:         "127.0.0.1",
 			APIKey:       "test-key",
@@ -238,7 +237,7 @@ func TestTransportRetryRidesOutTransientOutageBeyondHTTPBudget(t *testing.T) {
 		}))
 		defer proxy.Close()
 
-		s := &server{path: filepath.Join(t.TempDir(), "config.json")}
+		s := &server{}
 		publish(t, s, Config{
 			Host:         "127.0.0.1",
 			APIKey:       "test-key",
@@ -286,7 +285,7 @@ func TestTransportRetryRidesOutTransientOutageBeyondHTTPBudget(t *testing.T) {
 		}))
 		defer proxy.Close()
 
-		s := &server{path: filepath.Join(t.TempDir(), "config.json")}
+		s := &server{}
 		publish(t, s, Config{
 			Host:     "127.0.0.1",
 			APIKey:   "test-key",

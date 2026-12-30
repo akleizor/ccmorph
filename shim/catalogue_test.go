@@ -7,14 +7,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"reflect"
-	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -362,7 +359,7 @@ func TestHealthyCatalogueTTL(t *testing.T) {
 
 // --- native edge: the map guard --------------------------------------------------------
 
-// nativeRoutes is a route spec with no translator ("config" absent): the shim
+// nativeRoutes is a route without a preparation callback: the shim
 // fronts the gateway directly and may only refuse a map it cannot serve.
 func nativeRoutes(t *testing.T, upstream string, models []string, modelMap map[string]string) *ModelRoutes {
 	spec, _ := json.Marshal(map[string]any{
@@ -472,301 +469,65 @@ func TestNativeRefreshNeverShowsAnEmptyDeclarationSet(t *testing.T) {
 	}
 }
 
-func TestAdapterArgsLeadTheEnsureConfigCommand(t *testing.T) {
-	raw := `{"adapter":"/bin/sh","adapter_args":["adapter"],"profile":"p","config":"/c","port":1,"identity":"i","key_sha256":"k","timeout":1}`
-	r, err := newModelRoutes(raw, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := strings.Join(r.command[:3], " "); got != "/bin/sh adapter p" {
-		t.Fatalf("command %v", r.command)
-	}
-}
-
-// #52: a ccmorph update once deleted the adapter a running session's route
-// still named, and every later /model was refused with a message about gateway
-// availability that named neither the update nor the restart. A missing
-// adapter must say what happened and what to do instead.
-func TestMissingAdapterNamesTheUpdateAndTheRestart(t *testing.T) {
-	raw := `{"adapter":"/nonexistent/ccmorph-adapter","profile":"p","config":"/c","port":1,"identity":"i","key_sha256":"k","timeout":1}`
-	r, err := newModelRoutes(raw, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	msg := r.ensure(parseDoc([]byte(`{"model":"m"}`)), "k", nil, pathMessages)
-	for _, want := range []string{"update", "restart"} {
-		if !strings.Contains(strings.ToLower(msg), want) {
-			t.Fatalf("refusal %q does not name the %s", msg, want)
-		}
-	}
-	if strings.Contains(msg, "gateway availability") {
-		t.Fatalf("refusal %q still blames gateway availability", msg)
-	}
-}
-
-func writeExecutableAdapter(t *testing.T, path, script string) {
+func callbackRoutes(t *testing.T, prepare func(context.Context, string) error) *ModelRoutes {
 	t.Helper()
-	if err := os.WriteFile(path, []byte(script), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(path, 0o755); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func adapterRoutes(t *testing.T, adapter string) *ModelRoutes {
-	t.Helper()
-	spec, _ := json.Marshal(map[string]any{
-		"adapter": adapter, "profile": "p", "config": "/c", "port": 1,
-		"identity": "i", "key_sha256": "k", "timeout": 5,
-	})
-	r, err := newModelRoutes(string(spec), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	r := nativeRoutes(t, "", nil, nil)
+	r.ensureFn = prepare
+	t.Cleanup(r.Close)
 	return r
 }
 
-func assertRestartRefusal(t *testing.T, msg string) {
-	t.Helper()
-	for _, want := range []string{"update", "restart"} {
-		if !strings.Contains(strings.ToLower(msg), want) {
-			t.Fatalf("refusal %q does not name the %s", msg, want)
-		}
-	}
-	if strings.Contains(msg, "gateway availability") {
-		t.Fatalf("refusal %q still blames gateway availability", msg)
-	}
-}
-
-// A stable symlink whose Cellar target was swapped by an upgrade must read as
-// an upgrade underneath the session, not run the new binary through the old
-// route and blame the gateway for it.
-func TestUpgradedAdapterBehindSymlinkRefusesWithRestart(t *testing.T) {
-	dir := t.TempDir()
-	oldBin := filepath.Join(dir, "old-core")
-	newBin := filepath.Join(dir, "new-core")
-	ran := filepath.Join(dir, "new-ran")
-	writeExecutableAdapter(t, oldBin, "#!/bin/sh\nexit 0\n")
-	writeExecutableAdapter(t, newBin, "#!/bin/sh\necho ran > \""+ran+"\"\nexit 0\n")
-	link := filepath.Join(dir, "ccmorph-core")
-	if err := os.Symlink(oldBin, link); err != nil {
-		t.Fatal(err)
-	}
-	routes := adapterRoutes(t, link)
-	if err := os.Remove(link); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(newBin, link); err != nil {
-		t.Fatal(err)
-	}
-	msg := routes.ensure(parseDoc([]byte(`{"model":"gemini-helium"}`)), "k", nil, pathMessages)
-	assertRestartRefusal(t, msg)
-	if _, err := os.Stat(ran); err == nil {
-		t.Fatal("the upgraded adapter was executed under a live session")
-	}
-}
-
-// Replacing the adapter file at the same path (an atomic rename, a new inode)
-// is the same upgrade underneath the session.
-func TestReplacedAdapterAtSamePathRefusesWithRestart(t *testing.T) {
-	dir := t.TempDir()
-	adapter := filepath.Join(dir, "ccmorph-core")
-	ran := filepath.Join(dir, "new-ran")
-	writeExecutableAdapter(t, adapter, "#!/bin/sh\nexit 0\n")
-	routes := adapterRoutes(t, adapter)
-	replacement := filepath.Join(dir, "replacement")
-	writeExecutableAdapter(t, replacement, "#!/bin/sh\necho ran > \""+ran+"\"\nexit 0\n")
-	if err := os.Rename(replacement, adapter); err != nil {
-		t.Fatal(err)
-	}
-	msg := routes.ensure(parseDoc([]byte(`{"model":"gemini-helium"}`)), "k", nil, pathMessages)
-	assertRestartRefusal(t, msg)
-	if _, err := os.Stat(ran); err == nil {
-		t.Fatal("the replaced adapter was executed under a live session")
-	}
-}
-
-func TestAdapterDeletedAfterStartupRefusesWithRestart(t *testing.T) {
-	dir := t.TempDir()
-	adapter := filepath.Join(dir, "ccmorph-core")
-	writeExecutableAdapter(t, adapter, "#!/bin/sh\nexit 0\n")
-	routes := adapterRoutes(t, adapter)
-	if err := os.Remove(adapter); err != nil {
-		t.Fatal(err)
-	}
-	msg := routes.ensure(parseDoc([]byte(`{"model":"gemini-helium"}`)), "k", nil, pathMessages)
-	assertRestartRefusal(t, msg)
-}
-
-// An adapter that is still the same file prepares the model, and a warning on
-// its stderr does not turn a successful preparation into a refusal.
-func TestUnchangedAdapterStillPrepares(t *testing.T) {
-	dir := t.TempDir()
-	log := filepath.Join(dir, "runs")
-	script := "#!/bin/sh\n" +
-		"for last; do :; done\n" +
-		"printf '%s\\n' \"$last\" >> \"" + log + "\"\n" +
-		"printf 'warning on stderr\\n' >&2\n" +
-		"exit 0\n"
-	plain := filepath.Join(dir, "plain")
-	writeExecutableAdapter(t, plain, script)
-	target := filepath.Join(dir, "target")
-	writeExecutableAdapter(t, target, script)
-	link := filepath.Join(dir, "link")
-	if err := os.Symlink(target, link); err != nil {
-		t.Fatal(err)
-	}
-	for _, path := range []string{plain, link} {
-		routes := adapterRoutes(t, path)
-		if msg := routes.ensure(parseDoc([]byte(`{"model":"m"}`)), "k", nil, pathMessages); msg != "" {
-			t.Fatalf("%s: unchanged adapter refused: %s", path, msg)
-		}
-	}
-	b, err := os.ReadFile(log)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := strings.Fields(string(b)); !reflect.DeepEqual(got, []string{"m", "m"}) {
-		t.Fatalf("adapter runs %v, want [m m]", got)
-	}
-}
-
-func TestEnsureConfigStderrSurfacesOnFailure(t *testing.T) {
-	dir := t.TempDir()
-	adapter := filepath.Join(dir, "ccmorph-core")
-	writeExecutableAdapter(t, adapter,
-		"#!/bin/sh\n"+
-			"echo \"ccmorph-adapter: model 'gemini-helium' is not advertised by this gateway\" >&2\n"+
-			"exit 1\n")
-	routes := adapterRoutes(t, adapter)
-	msg := routes.ensure(parseDoc([]byte(`{"model":"gemini-helium"}`)), "k", nil, pathMessages)
-	if !strings.Contains(msg, "not advertised by this gateway") {
-		t.Fatalf("refusal %q swallowed the adapter's stderr", msg)
-	}
-	if !strings.HasPrefix(msg, "Model 'gemini-helium' could not be prepared; check gateway availability and adapter compatibility: ") {
-		t.Fatalf("refusal %q does not keep the generic refusal before the adapter stderr", msg)
-	}
-}
-
-func TestEnsureConfigStderrIsBounded(t *testing.T) {
-	dir := t.TempDir()
-	adapter := filepath.Join(dir, "ccmorph-core")
-	script := "#!/bin/sh\n" +
-		"printf 'STDERR-MARKER:' >&2\n" +
-		"i=0\n" +
-		"while [ $i -lt 1024 ]; do printf '%0100d' 0 >&2; i=$((i+1)); done\n" +
-		"exit 1\n"
-	writeExecutableAdapter(t, adapter, script)
-	routes := adapterRoutes(t, adapter)
-	msg := routes.ensure(parseDoc([]byte(`{"model":"m"}`)), "k", nil, pathMessages)
-	if !strings.Contains(msg, "STDERR-MARKER:") {
-		t.Fatalf("refusal %q dropped the stderr prefix", msg)
-	}
-	if len(msg) > 4096 {
-		t.Fatalf("refusal carries %d bytes of stderr, want it bounded", len(msg))
-	}
-}
-
-// A descendant that inherited the adapter's stderr pipe must not hold the
-// preparation past a bound after the adapter itself exits.
-func TestEnsureConfigDescendantHoldingStderrIsBounded(t *testing.T) {
+func TestInProcessPreparationReportsOutcome(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		status int
-		want   string
+		name, cause, want string
 	}{
-		{"failure", 1, "not advertised by this gateway"},
-		{"success", 0, ""},
+		{"success", "", ""},
+		{"gateway failure", "not advertised by this gateway", "not advertised by this gateway"},
+		{"empty failure", " ", "Model 'm' could not be prepared; check gateway availability and adapter compatibility."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			adapter := filepath.Join(dir, "ccmorph-core")
-			pidFile := filepath.Join(dir, "sleep.pid")
-			script := "#!/bin/sh\n" +
-				"sleep 10 &\n" +
-				"echo $! > \"" + pidFile + "\"\n" +
-				"echo \"ccmorph-adapter: model 'gemini-helium' is not advertised by this gateway\" >&2\n" +
-				fmt.Sprintf("exit %d\n", tc.status)
-			writeExecutableAdapter(t, adapter, script)
-			t.Cleanup(func() {
-				b, err := os.ReadFile(pidFile)
-				if err != nil {
-					return
+			calls := 0
+			routes := callbackRoutes(t, func(_ context.Context, model string) error {
+				if model != "m" {
+					t.Fatalf("prepared %q, want m", model)
 				}
-				pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
-				if err != nil {
-					return
+				calls++
+				if tc.cause != "" {
+					return fmt.Errorf("%s", tc.cause)
 				}
-				if p, err := os.FindProcess(pid); err == nil {
-					_ = p.Kill()
-				}
+				return nil
 			})
-			routes := adapterRoutes(t, adapter)
-			done := make(chan string, 1)
-			go func() {
-				done <- routes.ensure(parseDoc([]byte(`{"model":"gemini-helium"}`)), "k", nil, pathMessages)
-			}()
-			select {
-			case msg := <-done:
-				if tc.want != "" && !strings.Contains(msg, tc.want) {
-					t.Fatalf("refusal %q lost the adapter stderr", msg)
+			msg := routes.ensure(parseDoc([]byte(`{"model":"m"}`)), "k", nil, pathMessages)
+			if tc.want == "" && msg != "" || tc.want != "" && !strings.Contains(msg, tc.want) {
+				t.Fatalf("refusal %q, want %q", msg, tc.want)
+			}
+			if routes.knowsModel("m") != (tc.cause == "") {
+				t.Fatal("known model does not reflect successful preparation")
+			}
+			if tc.cause == "" {
+				routes.ensure(parseDoc([]byte(`{"model":"m"}`)), "k", nil, pathMessages)
+				if calls != 1 {
+					t.Fatalf("prepared known model %d times", calls)
 				}
-				if tc.want == "" && msg != "" {
-					t.Fatalf("successful preparation refused: %s", msg)
-				}
-			case <-time.After(3 * time.Second):
-				t.Fatal("ensure waited on a descendant still holding its stderr pipe")
 			}
 		})
 	}
 }
 
-func TestEnsureConfigDeadlineAllowsRollback(t *testing.T) {
-	dir := t.TempDir()
-	adapter := filepath.Join(dir, "ccmorph-core")
-	pidFile := filepath.Join(dir, "sleep.pid")
-	sentinel := filepath.Join(dir, "route")
-	writeExecutableAdapter(t, adapter, `#!/bin/sh
-cd -- "${0%/*}" || exit 1
-trap 'printf previous > route; wait "$child"; exit 0' TERM
-printf replacement > route
-/bin/sleep 60 &
-child=$!
-printf '%s\n' "$child" > sleep.pid
-wait "$child"
-`)
-	routes := adapterRoutes(t, adapter)
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	got := routes.runAdapter(ctx, "m")
-	raw, err := os.ReadFile(pidFile)
-	if err != nil {
-		t.Fatalf("adapter did not start its sleeper: %v", err)
-	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
-	if err != nil || pid <= 0 {
-		t.Fatalf("invalid sleeper PID: %q", raw)
-	}
-	if err := syscall.Kill(pid, 0); err != syscall.ESRCH {
-		_ = syscall.Kill(pid, syscall.SIGKILL)
-		t.Errorf("sleeper %d was not reaped: %v", pid, err)
-	}
-	if got != deadlineRefusal("m") {
-		t.Errorf("runAdapter = %q, want deadline refusal", got)
-	}
-	if raw, err := os.ReadFile(sentinel); err != nil || string(raw) != "previous" {
-		t.Errorf("route after deadline = %q, %v; want previous state restored", raw, err)
-	}
-}
-
-func TestEnsureConfigFailureWithoutStderrKeepsGenericRefusal(t *testing.T) {
-	dir := t.TempDir()
-	adapter := filepath.Join(dir, "ccmorph-core")
-	writeExecutableAdapter(t, adapter, "#!/bin/sh\nexit 1\n")
-	routes := adapterRoutes(t, adapter)
-	msg := routes.ensure(parseDoc([]byte(`{"model":"m"}`)), "k", nil, pathMessages)
-	if want := "Model 'm' could not be prepared; check gateway availability and adapter compatibility."; msg != want {
-		t.Fatalf("refusal %q, want %q", msg, want)
-	}
+func TestInProcessPreparationDeadlineAllowsRollback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rolledBack := false
+		routes := callbackRoutes(t, func(ctx context.Context, _ string) error {
+			<-ctx.Done()
+			rolledBack = true
+			return ctx.Err()
+		})
+		routes.timeout = time.Second
+		if got := routes.ensure(parseDoc([]byte(`{"model":"m"}`)), "k", nil, pathMessages); got != deadlineRefusal("m") {
+			t.Fatalf("refusal %q", got)
+		}
+		if !rolledBack || routes.knowsModel("m") {
+			t.Fatal("deadline did not roll back preparation")
+		}
+	})
 }

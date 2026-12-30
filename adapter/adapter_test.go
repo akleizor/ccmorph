@@ -50,8 +50,9 @@ var testStateRoot string
 // Unlike XDG_STATE_HOME, nothing outside TestMain sets it (GH-2181).
 const testStateRootEnv = "CCMORPH_TEST_STATE_ROOT"
 
-// The tether re-executes the running binary, which here is the test binary:
-// never spawn it from a test.
+// clipbridge_test.go invokes util/bridge, which re-executes os.Executable()
+// with `translator -bridge ...`. Dispatch that child straight to translator.Main
+// so it never recurses into the test suite.
 func TestMain(m *testing.M) {
 	if len(os.Args) > 2 && os.Args[1] == "translator" {
 		os.Exit(translator.Main(os.Args[2:], func(int) error { return nil }))
@@ -62,7 +63,6 @@ func TestMain(m *testing.M) {
 		}
 		os.Setenv("GORACE", gorace+"atexit_sleep_ms=0")
 	}
-	tether = func(string, *proc, string) {}
 	os.Setenv("CCMORPH_MODELSDEV_OFFLINE", "1")
 	// The in-process shim appends usage rows at paths.StateDir():
 	// $XDG_STATE_HOME/ccmorph, else ~/.local/state/ccmorph. Neither inherited
@@ -118,7 +118,6 @@ func TestMain(m *testing.M) {
 func exits(t *testing.T, fn func(*adapterRun)) (code int, did bool) {
 	t.Helper()
 	run := &adapterRun{}
-	defer run.runCleanups()
 	defer func() {
 		if r := recover(); r != nil {
 			e, ok := r.(exitStatus)
@@ -1925,8 +1924,12 @@ func TestTetherWatchesEveryChildOfOneAdapter(t *testing.T) { // test_sigkilled_a
 	if err := os.Mkdir(state, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	tetherImpl(script, first, state)
-	tetherImpl(script, second, "")
+	if err := watchChild(script, first.cmd.Process.Pid, state); err != nil {
+		t.Fatal(err)
+	}
+	if err := watchChild(script, second.cmd.Process.Pid, ""); err != nil {
+		t.Fatal(err)
+	}
 
 	read := func(name string) string {
 		b, _ := os.ReadFile(filepath.Join(dir, "out."+name))
@@ -1969,28 +1972,6 @@ func TestProfileEnvRunsThePackagedCommand(t *testing.T) { // test_profile_env_so
 	// The install's core, as the `ccmorph` command, with the profile one argument.
 	if path != paths.Core() || !reflect.DeepEqual(argv, []string{"ccmorph", "_env", "p; nope"}) {
 		t.Fatalf("path %q argv %q", path, argv)
-	}
-}
-
-func TestEnsureConfigArmsDeadlineBeforeProfileEnv(t *testing.T) {
-	stubProfile(t, nil)
-	swap(t, &profileEnvFn, (*adapterRun).profileEnv)
-	swap(t, &selectTimeout, 50*time.Millisecond)
-	swap(t, &runCommandContext, func(ctx context.Context, limit time.Duration, cmd *exec.Cmd) (string, string, int) {
-		deadline, ok := ctx.Deadline()
-		if !ok || time.Until(deadline) > selectTimeout {
-			t.Errorf("_env context deadline = %v (%v), want select deadline", deadline, ok)
-			return "", "no select deadline", -1
-		}
-		<-ctx.Done()
-		return "", "timed out", -1
-	})
-	output := captureStdio(t)
-	if got := Main([]string{"demo", "--ensure-config", "unused"}); got != 1 {
-		t.Fatalf("exit = %d, want deadline failure", got)
-	}
-	if got := output(); !strings.Contains(got, "selected model routing timed out") {
-		t.Fatalf("adapter output = %q, want selected-model deadline message", got)
 	}
 }
 
@@ -2078,37 +2059,6 @@ func TestLoopbackInventoryBypassesAmbientProxy(t *testing.T) { // InventoryLoopb
 	}
 }
 
-func TestEnsureConfigPollBypassesAmbientProxy(t *testing.T) { // InventoryLoopbackNoProxyTest.test_ensure_config_poll_bypasses_ambient_proxy
-	proxy, hits := decoy(t)
-	t.Setenv("http_proxy", proxy)
-	t.Setenv("HTTP_PROXY", proxy)
-	translator := inventoryFixture(t)
-	conf := filepath.Join(t.TempDir(), "config.json")
-	writeFile(t, conf, "old", 0o600)
-	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		jsonReply(w, map[string]any{"data": []any{map[string]any{"id": "m1", "supported_endpoints": []any{"/v1/messages"}}}})
-	}))
-	defer gw.Close()
-	up, key := gw.URL, "k"
-	cache := filepath.Join(t.TempDir(), "cache.json")
-	port, _ := strconv.Atoi(translator[strings.LastIndex(translator, ":")+1:])
-	identity := hashHex("[" + q(up) + ", " + q(key) + "]")
-	a := &cliArgs{profile: "p", ensureConfig: conf, ensurePort: port, ensureIdentity: identity}
-	if got := (&adapterRun{}).ensureConfig(context.Background(), a, "m1", up, key, identity, cache, "", map[string]string{}); got != 0 {
-		t.Fatalf("ensureConfig = %d", got)
-	}
-	b, _ := os.ReadFile(conf)
-	if string(b) == "old" {
-		t.Fatalf("config not replaced: %q", b)
-	}
-	if cfg := decodeRenderedConfig(t, string(b)); cfg.Port != port {
-		t.Fatalf("config port = %d, want %d: %q", cfg.Port, port, b)
-	}
-	if hits() != 0 {
-		t.Fatal("the --ensure-config poll went through the ambient proxy")
-	}
-}
-
 func TestLoopbackInventoryRefusesCrossOriginRedirect(t *testing.T) { // InventoryLoopbackNoProxyTest.test_loopback_inventory_refuses_cross_origin_redirect
 	var mu sync.Mutex
 	var hits []string
@@ -2130,113 +2080,6 @@ func TestLoopbackInventoryRefusesCrossOriginRedirect(t *testing.T) { // Inventor
 	defer mu.Unlock()
 	if len(hits) != 0 {
 		t.Fatalf("the key reached another origin: %v", hits)
-	}
-}
-
-func TestTranslatorCommand(t *testing.T) {
-	t.Run("defaults to self translator subcommand", func(t *testing.T) {
-		t.Setenv("CCMORPH_TRANSLATOR", "")
-		bin, args := translatorCommand("/tmp/config.json")
-		if bin != selfPath() {
-			t.Fatalf("bin = %q, want %q", bin, selfPath())
-		}
-		if want := []string{"translator", "-config", "/tmp/config.json"}; !slices.Equal(args, want) {
-			t.Fatalf("args = %v, want %v", args, want)
-		}
-	})
-	t.Run("CCMORPH_TRANSLATOR overrides binary path", func(t *testing.T) {
-		stub := filepath.Join(t.TempDir(), "stub-translator")
-		t.Setenv("CCMORPH_TRANSLATOR", stub)
-		bin, args := translatorCommand("/tmp/config.json")
-		if bin != stub {
-			t.Fatalf("bin = %q, want %q", bin, stub)
-		}
-		if want := []string{"-config", "/tmp/config.json"}; !slices.Equal(args, want) {
-			t.Fatalf("args = %v, want %v", args, want)
-		}
-	})
-}
-
-func TestTranslatorOverrideStartsStubWithConfigJSON(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("TMPDIR", dir)
-	seenArgs := filepath.Join(dir, "args")
-	seenConf := filepath.Join(dir, "seen.json")
-	seenDone := filepath.Join(dir, "done")
-	stub := filepath.Join(dir, "stub-translator")
-	writeFile(t, stub, fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %q\ncp \"$2\" %q\n: > %q\nexec sleep 30\n", seenArgs, seenConf, seenDone), 0o755)
-	t.Setenv("CCMORPH_TRANSLATOR", stub)
-	swap(t, &servingFn, func(int, string) bool { return true })
-	ports := 45980
-	swap(t, &freePortFn, func() (int, error) { ports++; return ports, nil })
-	var (
-		gotEnv  map[string]string
-		rawArgs []byte
-		rawConf []byte
-		readErr error
-	)
-	swap(t, &startShimFn, func(o shim.Options, env map[string]string) (*proc, error) {
-		gotEnv = env
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			if _, err := os.Stat(seenDone); err == nil {
-				rawArgs, _ = os.ReadFile(seenArgs)
-				rawConf, readErr = os.ReadFile(seenConf)
-				break
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		return nil, fmt.Errorf("abandoned")
-	})
-	rows := []Row{
-		{Model: "m-anthropic", Dialect: "anthropic", Status: 200},
-		{Model: "m-chat", Dialect: "chat", Status: 200},
-	}
-	captureStdio(t)
-	exits(t, func(run *adapterRun) {
-		run.serve(&cliArgs{profile: "demo", reserved: -1}, rows, "", "https://gateway", "k", "id", "",
-			map[string]string{"CCMORPH_USER_AGENT": "ua/{version}"}, map[string]string{}, nil)
-	})
-	var argv []string
-	if s := strings.TrimSpace(string(rawArgs)); s != "" {
-		argv = strings.Split(s, "\n")
-	}
-	if len(argv) != 2 || argv[0] != "-config" || filepath.Base(argv[1]) != "config.json" {
-		t.Fatalf("stub argv = %v, want [-config .../config.json]", argv)
-	}
-	if readErr != nil || len(rawConf) == 0 {
-		t.Fatalf("stub did not capture config.json: %v", readErr)
-	}
-	cfg := decodeRenderedConfig(t, string(rawConf))
-	if cfg.APIKey != "k" || cfg.Upstream != "https://gateway" || len(cfg.Models) != 2 {
-		t.Fatalf("unexpected captured config: %+v", cfg)
-	}
-	if envText := strings.Join(kvs(gotEnv), "\n"); strings.Contains(envText, "CCMORPH_TRANSLATOR_CHAT_MODELS") {
-		t.Fatalf("shim env still carries chat models file wiring: %s", envText)
-	}
-}
-
-func TestEnsureConfigRollbackOnFailure(t *testing.T) {
-	conf := filepath.Join(t.TempDir(), "config.json")
-	writeFile(t, conf, `{"port":1}`+"\n", 0o600)
-	writeFile(t, activeRowsFile(conf), `[{"model":"prev","dialect":"chat","status":200}]`, 0o600)
-	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		jsonReply(w, map[string]any{"data": []any{map[string]any{"id": "m-chat", "supported_endpoints": []any{"/v1/chat/completions"}}}})
-	}))
-	defer gw.Close()
-	cache := filepath.Join(t.TempDir(), "cache.json")
-	captureStdio(t)
-	if code, did := exits(t, func(run *adapterRun) {
-		run.ensureConfig(context.Background(), &cliArgs{ensureConfig: conf, ensurePort: 45999, ensureIdentity: "id"},
-			"m-chat", gw.URL, "k", "id", cache, "", nil)
-	}); !did || code != 1 {
-		t.Fatalf("ensureConfig exited %d (exited %v), want 1", code, did)
-	}
-	if b, _ := os.ReadFile(conf); string(b) != "{\"port\":1}\n" {
-		t.Fatalf("config %q, want previous config restored", b)
-	}
-	if b, _ := os.ReadFile(activeRowsFile(conf)); string(b) != `[{"model":"prev","dialect":"chat","status":200}]` {
-		t.Fatalf("active rows %q, want previous sidecar restored", b)
 	}
 }
 
