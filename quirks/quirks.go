@@ -1,8 +1,7 @@
 // Package quirks is the stock shim's gateway quirks: the
 // request repairs and header rules that any Anthropic-compatible gateway may need.
-// Each rule is decided by the request's structure or the HTTP status code, never
-// by a gateway's error text. A custom build calls FromEnv and wraps the hooks it
-// returns before handing them to shim.Main.
+// A custom build calls FromEnv and wraps the hooks it returns before handing
+// them to shim.Main.
 //
 // Profile env (read by FromEnv):
 //
@@ -11,8 +10,8 @@
 //	CCMORPH_QUIRKS=off               no hooks at all: the shim passes requests through untouched
 //
 // On by default: dangling tool_reference repair, malformed/mismatched base64
-// image repair, and one resend without thinking blocks after a 400 on
-// POST /v1/messages.
+// image repair, and one resend after a 400 on POST /v1/messages: clamp a rejected
+// effort (remembered for later turns), otherwise remove thinking blocks.
 package quirks
 
 import (
@@ -67,7 +66,24 @@ func build(affinity, uaTemplate string) (shim.Hooks, error) {
 	if affinity != "" && !headerName.MatchString(affinity) {
 		return shim.Hooks{}, fmt.Errorf("CCMORPH_AFFINITY_HEADER must be a header name of [A-Za-z0-9-], got %q", affinity)
 	}
-	h := shim.Hooks{RepairRequest: repairRequest, ResendBody: resendWithoutThinking}
+	effort := effortCache{byModel: make(map[string]map[string]string)}
+	h := shim.Hooks{
+		RepairRequest: func(body []byte) ([]byte, bool) {
+			if fixed, changed := repairRequest(body); changed {
+				if clamped, ok := effort.repair(fixed); ok {
+					return clamped, true
+				}
+				return fixed, true
+			}
+			return effort.repair(body)
+		},
+		ResendBody: func(request, response []byte) []byte {
+			if next := effort.resend(request, response); next != nil {
+				return next
+			}
+			return resendWithoutThinking(request, response)
+		},
+	}
 	if affinity != "" {
 		h.OutboundHeaders = func(hd http.Header, session string) {
 			if session != "" {

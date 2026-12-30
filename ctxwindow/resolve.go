@@ -12,7 +12,7 @@ import (
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
-// Limit is a context window derived from a models.dev `limit` object.
+// Limit is a catalogue window with its published input and context limits, when available.
 type Limit struct {
 	Value          int64
 	Input, Context *int64
