@@ -219,7 +219,7 @@ func privateViewProfile(cfg string) string {
 // never asks. f is the target's own conf, read by hop for the same fields
 // resolveLaunch routes on.
 func (flow hopFlow) hopCheck(name string, f map[string]string) bool {
-	typ, env, err := util.ProfileEnv(flow.env.dir, flow.env.profileDirs, name, func(string) {})
+	typ, env, err := util.ProfileEnv(flow.env.dir, flow.env.profileDirs, name)
 	if err != nil {
 		return true // the target's own launch reports this in its own words
 	}

@@ -1932,7 +1932,7 @@ func TestSetupDirRefusesALaunchWithoutItsLiveLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := &launcher{profileDirs: profiles}
-	if l.runner().setupDir("p", "proxy", liveRefuse) {
+	if l.runner().setupDir("p", "apikey", liveRefuse) {
 		t.Fatal("a launch that could not take its live lock must not start claude")
 	}
 	if _, err := os.Stat(filepath.Join(profiles, "p")); !os.IsNotExist(err) {
@@ -2015,7 +2015,7 @@ func TestSetupDirProceedsForVerbsThatStartNoSession(t *testing.T) {
 			t.Fatal(err)
 		}
 		os.Stderr = w
-		ok := l.runner().setupDir("p", "proxy", tc.policy)
+		ok := l.runner().setupDir("p", "apikey", tc.policy)
 		w.Close()
 		os.Stderr = saved
 		noteBytes, _ := io.ReadAll(r)
@@ -2090,7 +2090,7 @@ func TestSetupDirLeavesTheAuthFilesToALaunchWhenTheLiveLockCannotBeMade(t *testi
 			blocker := cliBlockLiveLock(t, profiles)
 			t.Cleanup(func() { store.ReleaseLive(profiles, "p") })
 
-			ok, note := setupDirStderr(t, &launcher{profileDirs: profiles}, "p", "proxy", tc.policy)
+			ok, note := setupDirStderr(t, &launcher{profileDirs: profiles}, "p", "apikey", tc.policy)
 			if !ok {
 				t.Fatalf("%s must go on when the live lock cannot be made: %q", tc.name, note)
 			}
@@ -2114,7 +2114,7 @@ func TestSetupDirLeavesTheAuthFilesToALaunchWhenTheLiveLockCannotBeMade(t *testi
 			if err := os.Remove(blocker); err != nil {
 				t.Fatal(err)
 			}
-			if !(&launcher{profileDirs: profiles}).runner().setupDir("p", "proxy", liveRefuse) {
+			if !(&launcher{profileDirs: profiles}).runner().setupDir("p", "apikey", liveRefuse) {
 				t.Fatal("a launch that can make the lock must start")
 			}
 			if got, _ := os.ReadFile(claudeJSON); strings.Contains(string(got), "oauthAccount") {
@@ -2155,7 +2155,7 @@ func TestSetupDirStillRefusesAnInvalidAuthFileWhenTheLiveLockCannotBeMade(t *tes
 			cliBlockLiveLock(t, profiles)
 			t.Cleanup(func() { store.ReleaseLive(profiles, "p") })
 
-			ok, note := setupDirStderr(t, &launcher{profileDirs: profiles}, "p", "proxy", tc.policy)
+			ok, note := setupDirStderr(t, &launcher{profileDirs: profiles}, "p", "apikey", tc.policy)
 			if ok {
 				t.Fatalf("%s must refuse a symlinked .claude.json: %q", tc.name, note)
 			}
@@ -2194,10 +2194,10 @@ func TestSetupDirReleasesTheLiveLockOfTheProfileAHopLeaves(t *testing.T) {
 		store.ReleaseLive(profiles, "b")
 	})
 	l := &launcher{profileDirs: profiles}
-	if !l.runner().setupDir("a", "proxy", liveRefuse) {
+	if !l.runner().setupDir("a", "apikey", liveRefuse) {
 		t.Fatal("the first launch must start")
 	}
-	if !l.runner().setupDir("b", "proxy", liveRefuse) {
+	if !l.runner().setupDir("b", "apikey", liveRefuse) {
 		t.Fatal("the hop target must start")
 	}
 	if !canTakeExclusive(t, paths.LiveLockPath(profiles, "a")) {
@@ -2851,43 +2851,32 @@ func TestAReadAfterTheSameCommandsConfWriteSeesTheNewValueIssue561(t *testing.T)
 	}
 }
 
-// TestConfReadsReplayTheirNoticesAndRefusals guards the memo's side channels
-// (GH-561): a read prints a removed key's notice, and a broken conf's refusal,
-// and one command that stacks reads must hear each of them from every read —
-// never only the first.
-func TestConfReadsReplayTheirNoticesAndRefusalsIssue561(t *testing.T) {
-	for _, row := range []struct {
-		name, conf string
-		ok         bool
-	}{
-		{"notices", "type=apikey\nbase_url=https://gw.test\nlean=1\n", true},
-		{"refusal", "type=sub\n", false},
-	} {
-		name := "heard"
-		l := storeTestLauncher(t, name, row.conf, "")
-		var heard []string
-		for i := 0; i < 2; i++ {
-			saved := os.Stderr
-			r, w, err := os.Pipe()
-			if err != nil {
-				t.Fatal(err)
-			}
-			os.Stderr = w
-			_, ok := l.readRaw(name)
-			w.Close()
-			os.Stderr = saved
-			note, _ := io.ReadAll(r)
-			if ok != row.ok {
-				t.Fatalf("%s: read %d: ok %v, want %v", row.name, i, ok, row.ok)
-			}
-			if len(note) == 0 {
-				t.Fatalf("%s: read %d must say what a fresh read says", row.name, i)
-			}
-			heard = append(heard, string(note))
+// A memoized profile refusal must report the same error on every read (#561).
+func TestConfReadsReplayRefusalsIssue561(t *testing.T) {
+	name := "heard"
+	l := storeTestLauncher(t, name, "type=sub\n", "")
+	var heard []string
+	for i := 0; i < 2; i++ {
+		saved := os.Stderr
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
 		}
-		if heard[0] != heard[1] {
-			t.Fatalf("%s: the reads worded themselves differently:\n%q\n%q", row.name, heard[0], heard[1])
+		os.Stderr = w
+		_, ok := l.readRaw(name)
+		w.Close()
+		os.Stderr = saved
+		note, _ := io.ReadAll(r)
+		if ok {
+			t.Fatalf("read %d unexpectedly accepted a broken profile", i)
 		}
+		if len(note) == 0 {
+			t.Fatalf("read %d must say what a fresh read says", i)
+		}
+		heard = append(heard, string(note))
+	}
+	if heard[0] != heard[1] {
+		t.Fatalf("the reads worded themselves differently:\n%q\n%q", heard[0], heard[1])
 	}
 }
 
@@ -2912,44 +2901,6 @@ func TestNativeBaseOwnsTheDefaultAndItsSpellings(t *testing.T) {
 		if b, native := gatewayd.NativeBase(tc.base); b != tc.wantB || native != tc.native {
 			t.Errorf("gatewayd.NativeBase(%q) = (%q, %t), want (%q, %t)", tc.base, b, native, tc.wantB, tc.native)
 		}
-	}
-}
-
-// _env's answer is the env a script reads, and its stderr is part of that
-// contract: the removed-key notices the read raises stay off both. The launch
-// prints those notices where a person sees them; _env, sharing the one reader
-// through profileEnvironment, drops them.
-func TestEnvVerbKeepsTheRemovedKeyNoticesOffItsAnswer(t *testing.T) {
-	state := t.TempDir()
-	conf := "type=apikey\nbase_url=https://gw.test\napi_key={{SECRET_6h9t9hc7fw2m}}\nlean=1\n"
-	if err := os.WriteFile(filepath.Join(state, "demo.conf"), []byte(conf), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	bin := t.TempDir()
-	if err := os.WriteFile(filepath.Join(bin, "claude"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", bin+":/usr/bin:/bin")
-	t.Setenv("HOME", t.TempDir())
-	l := &launcher{dir: state, profileDirs: filepath.Join(t.TempDir(), "profiles")}
-	saved := os.Stderr
-	er, ew, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	os.Stderr = ew
-	out, rc := captureStdout(t, func() int { return l.controller().envVerb([]string{"demo"}) })
-	ew.Close()
-	os.Stderr = saved
-	note, _ := io.ReadAll(er)
-	if rc != 0 {
-		t.Fatalf("_env refused a profile that launches: rc=%d out=%q note=%q", rc, out, note)
-	}
-	if !strings.Contains(out, "ANTHROPIC_BASE_URL=https://gw.test") {
-		t.Fatalf("the env must be the answer:\n%s", out)
-	}
-	if len(note) != 0 {
-		t.Fatalf("a removed-key notice reached _env's stderr:\n%s", note)
 	}
 }
 

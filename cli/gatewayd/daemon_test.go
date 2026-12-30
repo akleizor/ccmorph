@@ -1932,7 +1932,7 @@ wait "$child"
 
 func TestResolveHelpersAndNonGatewayPaths(t *testing.T) {
 	// ServesProfileType & NativeBase
-	for typ, want := range map[string]bool{"token": true, "apikey": true, "proxy": true, "provider": true, "sub": true, "bogus": false} {
+	for typ, want := range map[string]bool{"token": true, "apikey": true, "proxy": false, "provider": true, "sub": true, "bogus": false} {
 		if got := ServesProfileType(typ); got != want {
 			t.Fatalf("ServesProfileType(%q)=%v, want %v", typ, got, want)
 		}

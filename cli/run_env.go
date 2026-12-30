@@ -486,8 +486,12 @@ func (r routeInspector) modelKnown(name, want string) int {
 		return 2
 	}
 	if f["type"] == "provider" && bridge.BridgeDriverForIn(r.env.dir, f["provider"]).UsesDiscoveredCatalog {
-		d := ctxwindow.ParseDiscovered(f)
-		if d.RouteKnown(f, want) {
+		_, contextFields, err := ctxwindow.ReadConf(filepath.Join(r.env.dir, name+".conf"))
+		if err != nil {
+			return int(ops.ServedUnknown)
+		}
+		d := ctxwindow.ParseDiscovered(contextFields)
+		if d.RouteKnown(contextFields, want) {
 			return int(ops.ServedYes)
 		}
 		return int(ops.ProviderModelServed(want, d.Values, d.Misses))

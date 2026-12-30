@@ -35,10 +35,9 @@ func ValidConfs(dir string) []string {
 }
 
 // ProfileEnv reads, validates and builds the profile's launch environment, one
-// VAR=value per entry, with its type. A refusal is the error; removed-key notices
-// go to notice.
-func ProfileEnv(state, profiles, name string, notice func(string)) (typ string, env []string, err error) {
-	f, err := profile.Read(state, name, true, profile.Defaults(), notice)
+// VAR=value per entry, with its type.
+func ProfileEnv(state, profiles, name string) (typ string, env []string, err error) {
+	f, err := profile.Read(state, name, true, profile.Defaults())
 	if err == nil {
 		err = profile.Validate(name, f)
 	}

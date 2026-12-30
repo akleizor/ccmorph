@@ -270,13 +270,13 @@ func (ed settingEditor) setProfileSetting(name, key string, args []string) int {
 	// A set is judged on the conf it will leave behind: overwriting the one
 	// value the file refuses is the repair, and every other refusal still
 	// stands (GH-839).
-	if _, err := l.profiles.readProfile(name, func(line string) { fmt.Fprintln(os.Stderr, line) }); err != nil {
+	if _, err := l.profiles.readProfile(name); err != nil {
 		repairable := (key == "effort" && slices.Contains(profile.Efforts(), value)) || key == "monthly_budget_usd"
 		if !repairable {
 			l.err(err.Error())
 			return 1
 		}
-		if _, rerr := profile.ReadForSave(l.dir, name, true, profile.Defaults(), func(string) {}, map[string]string{key: replacement}); rerr != nil {
+		if _, rerr := profile.ReadForSave(l.dir, name, true, profile.Defaults(), map[string]string{key: replacement}); rerr != nil {
 			l.err(rerr.Error())
 			return 1
 		}

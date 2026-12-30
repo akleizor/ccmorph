@@ -223,30 +223,26 @@ func TestRunInteractiveOnAnUnreachableGatewayEndsOnTheRouteCheck(t *testing.T) {
 }
 
 // The probe asks the route the launch itself builds (util.ProfileEnv, the read
-// the route check uses too): a legacy proxy conf is the same gateway, and the
+// the route check uses too): the
 // key is the stored one, asked once per pass (#260).
 func TestRunProbeAsksTheRouteTheLaunchUses(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	saved2 := probeListing
 	probeListing = func(string, string, ...string) (string, string) { return "", "000" }
 	t.Cleanup(func() { probeListing = saved2 })
-	for _, conf := range []string{
-		"type=apikey\nbase_url=http://127.0.0.1:9\napi_key=route-key-260",
-		"type=proxy\nbase_url=http://127.0.0.1:9\napi_key=route-key-260\nmodel=m",
-	} {
-		var asked []string
-		saved := reachListing
-		reachListing = func(ctx context.Context, base, key, via string, strip []string, progress func()) ops.Reach {
-			asked = append(asked, base+" "+key)
-			return ops.Reach{}
-		}
-		state, profiles := gatewayProfile(t, "gwroute", conf)
-		libexec, _ := coreCalls(t)
-		_, out := launchAs(t, false, state, profiles, libexec, "gwroute", []string{"--model", "m", "-p", "hi"})
-		reachListing = saved
-		if strings.Join(asked, ",") != "http://127.0.0.1:9 route-key-260" {
-			t.Fatalf("%q: the probe asked %q, want the launch's route once: %s", conf, asked, out)
-		}
+	conf := "type=apikey\nbase_url=http://127.0.0.1:9\napi_key=route-key-260"
+	var asked []string
+	saved := reachListing
+	reachListing = func(ctx context.Context, base, key, via string, strip []string, progress func()) ops.Reach {
+		asked = append(asked, base+" "+key)
+		return ops.Reach{}
+	}
+	state, profiles := gatewayProfile(t, "gwroute", conf)
+	libexec, _ := coreCalls(t)
+	_, out := launchAs(t, false, state, profiles, libexec, "gwroute", []string{"--model", "m", "-p", "hi"})
+	reachListing = saved
+	if strings.Join(asked, ",") != "http://127.0.0.1:9 route-key-260" {
+		t.Fatalf("%q: the probe asked %q, want the launch's route once: %s", conf, asked, out)
 	}
 }
 

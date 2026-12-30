@@ -74,9 +74,12 @@ func asciiJSON(s string) string {
 	return out.String()
 }
 
+// Not a valid conf key: only the sidecar reader can supply this value.
+const discoveredSidecar = "models.json sidecar"
+
 // discoveredDoc verifies the sidecar route. Tests count parses through this seam.
 var discoveredDoc = func(fields map[string]string) obj {
-	doc := parseDict([]byte(fields["context_discovered"]))
+	doc := parseDict([]byte(fields[discoveredSidecar]))
 	if doc != nil && doc["route"] == RouteFingerprint(fields) {
 		return doc
 	}
@@ -202,7 +205,7 @@ func SaveDiscoveredCtx(ctx context.Context, profile string, values map[string]in
 			return nil
 		}
 		// One read of the profile carries the identity to check, the fields to
-		// merge and the text to rewrite (GH-485).
+		// merge (GH-485).
 		snap, serr := profileSnapshot(profile)
 		if snap == nil || *snap.ID != *expected {
 			return nil
@@ -218,30 +221,16 @@ func SaveDiscoveredCtx(ctx context.Context, profile string, values map[string]in
 		if ctx.Err() != nil {
 			return nil // the deadline landed while merging; write nothing
 		}
-		saved, err = writeDiscovered(path, snap.Text, record, expected)
-		return err
+		if err := writeSidecar(DiscoveredPath(path), record, 0o700); err != nil {
+			return err
+		}
+		saved = true
+		return nil
 	})
 	if err != nil || !ran {
 		return false, err
 	}
 	return saved, nil
-}
-
-// writeDiscovered stores a sidecar and removes the legacy inline field under lock.
-func writeDiscovered(conf, text string, record obj, expected *Identity) (bool, error) {
-	inline := false
-	for _, line := range strings.Split(text, "\n") {
-		if strings.HasPrefix(strings.TrimLeft(line, " \t"), "context_discovered=") {
-			inline = true
-		}
-	}
-	if err := writeSidecar(DiscoveredPath(conf), record, 0o700); err != nil {
-		return false, err
-	}
-	if !inline {
-		return true, nil
-	}
-	return replaceFields(conf, text, []Field{{Key: "context_discovered"}}, expected)
 }
 
 // Restamp rebinds conf's models.json from route old to route new, for a conf

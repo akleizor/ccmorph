@@ -582,40 +582,6 @@ func TestQuotaSpendArchiveRewritesInvalidateCaches(t *testing.T) {
 	}
 }
 
-// A cost Python wrote as a NaN token is damage in the price, not a second
-// turn: the live row carrying it overwrites its priced archived sibling under
-// the one merge rule every reader shares, and the month keeps the turn
-// unpriced — the turn report counts as unknown spend and the export counts
-// unpriced. This reader used to decode the pair with encoding/json directly,
-// which refuses the token outright: it kept both rows, then decoded the
-// damaged one to nil, so the same store answered three readers with three
-// month totals (#654).
-func TestQuotaSpendNonFiniteOverlayUnpricesNotOmits(t *testing.T) {
-	useClock(t, time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC))
-	compactUsage = shim.CompactUsage
-	state := t.TempDir()
-	t.Setenv("XDG_STATE_HOME", state)
-	usage := filepath.Join(state, "ccmorph", "usage")
-	day := "2026-10-18"
-	path := writeSpendArchive(t, usage, day, map[string]string{
-		"a.json": spendArchiveReceipt("r", "t", day+"T09:00:00Z", 1, 10),
-	})
-	live := filepath.Join(usage, day, "a.json")
-	writeSpendFixture(t, live, `{"response_id":"r","turn_id":"t","profile":"gw","timestamp":"`+day+`T09:00:00Z","usage":{"cost":NaN,"input_tokens":10},"complete":true}`)
-	stamp := now().Add(time.Second)
-	if err := os.Chtimes(live, stamp, stamp); err != nil {
-		t.Fatal(err)
-	}
-	e := spendEntry("gw", "")
-	if e.Error != "" || e.Spend == nil || e.Spend.MonthUSD != 0 || e.Spend.MonthTurns != 1 || e.Spend.UnpricedTurns != 1 {
-		t.Fatalf("a damaged price changed the month instead of only the price: %+v", e)
-	}
-	rows, err := paths.ReadUsageArchive(path)
-	if err != nil || len(rows) != 1 || !strings.Contains(string(rows[0].Data), "NaN") {
-		t.Fatalf("maintenance did not merge the damaged row into its twin: %v %v", rows, err)
-	}
-}
-
 // A forward NTP step lets maintenance fold a day; the correction back makes
 // that day open again with its folder gone. One boundary helper at the
 // pass's instant means the reader asks the archive the same day it would have

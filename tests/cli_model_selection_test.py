@@ -91,7 +91,7 @@ class ModelSelection(unittest.TestCase):
         # Native token profile (no routing) and a routed gateway with pinned windows.
         (self.state / 'tp.conf').write_text('type=token\ntoken=t\nmodel=sonnet\n')
         (self.state / 'gw.conf').write_text(
-            'type=proxy\nbase_url=http://gw.invalid\napi_key=k\nmodel=claude-sonnet-4-5\n'
+            'type=apikey\nbase_url=http://gw.invalid\napi_key=k\nmodel=claude-sonnet-4-5\n'
             'context_window.claude-opus-5=1000000\ncontext_window.claude-haiku-4-5=200000\n'
             'context_window.pinned-x=424242\n')
 
@@ -122,7 +122,7 @@ class ModelSelection(unittest.TestCase):
         the rendered rows and answers with the FAKE_FZF_PICK row, which is how
         a pick happens with no terminal to hand one to."""
         (self.state / 'cold.conf').write_text(
-            'type=proxy\nbase_url=http://gw.invalid\napi_key=k\n')
+            'type=apikey\nbase_url=http://gw.invalid\napi_key=k\n')
         self.stub.set_rules({'default': {'status': 200, 'body': json.dumps(
             {'data': [{'id': m, 'owned_by': 'fake'} for m in ids]})}})
         stub = self.home / 'bin' / 'fzf'

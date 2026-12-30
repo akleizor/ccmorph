@@ -242,7 +242,7 @@ func TestModelServedWordsUncertaintyAndAbsence(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			srv := listingServer(t, c.body, c.status, nil)
-			if got := ModelServed(c.model, "proxy", srv, "", "test-key"); got != c.want {
+			if got := ModelServed(c.model, "apikey", srv, "", "test-key"); got != c.want {
 				t.Errorf("%s: got %d, want %d", c.name, got, c.want)
 			}
 		})

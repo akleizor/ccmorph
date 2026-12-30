@@ -182,7 +182,7 @@ func pickerSendID(contextConf, confText string, fields map[string]string, confEx
 	if confExists {
 		known = paths.Exists(ctxwindow.DiscoveredPath(contextConf))
 		for _, line := range strings.Split(confText, "\n") {
-			if strings.HasPrefix(line, "context_window.") || strings.HasPrefix(line, "context_discovered=") {
+			if strings.HasPrefix(line, "context_window.") {
 				known = true
 				break
 			}

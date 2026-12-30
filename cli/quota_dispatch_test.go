@@ -61,7 +61,7 @@ esac
 		for _, name := range []string{bad, ok} {
 			account := "login." + name + ".token"
 			accounts = append(accounts, account)
-			conf := "type=token\nlean=1\ntoken=keychain:" + account + "\n"
+			conf := "type=token\ntoken=keychain:" + account + "\n"
 			if err := os.WriteFile(filepath.Join(l.dir, name+".conf"), []byte(conf), 0o600); err != nil {
 				t.Fatal(err)
 			}

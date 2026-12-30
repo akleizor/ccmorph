@@ -56,7 +56,7 @@ func profilePath(name string) string {
 }
 
 // ReadConf returns the conf text and its key=value fields, merging the
-// profile's models.json sidecar into context_discovered when not inline.
+// profile's models.json sidecar as internal metadata.
 func ReadConf(path string) (string, map[string]string, error) {
 	f, err := openConf(path)
 	if err != nil {
@@ -78,7 +78,7 @@ func openConf(path string) (*os.File, error) {
 	return f, err
 }
 
-// decodeConf uses the launch syntax and prefers an inline record to the sidecar.
+// decodeConf uses the launch syntax and includes the sidecar only as internal metadata.
 func decodeConf(path string, data []byte, loadSidecar func() []byte) (string, map[string]string, error) {
 	text, err := textOf(data, path)
 	if err != nil {
@@ -88,12 +88,8 @@ func decodeConf(path string, data []byte, loadSidecar func() []byte) (string, ma
 	if err != nil {
 		return "", nil, err
 	}
-	// Machine-written windows live beside the profile; a conf that still carries
-	// the old inline record wins until the next save moves it out.
-	if _, inline := fields["context_discovered"]; !inline {
-		if sidecar := loadSidecar(); sidecar != nil {
-			fields["context_discovered"] = string(sidecar)
-		}
+	if sidecar := loadSidecar(); sidecar != nil {
+		fields[discoveredSidecar] = string(sidecar)
 	}
 	return text, fields, nil
 }
@@ -117,14 +113,11 @@ var textOf = func(b []byte, path string) (string, error) {
 	return string(b), nil
 }
 
-// parseConf uses launch syntax but rejects duplicate keys even for keys launch ignores.
+// parseConf uses the shared launch syntax.
 func parseConf(path, text string) (map[string]string, error) {
 	name := strings.TrimSuffix(filepath.Base(path), ".conf")
 	fields := map[string]string{}
 	err := profile.ParseConf(name, text, func(k, v string) error {
-		if _, twice := fields[k]; twice {
-			return profile.DuplicateKeyError(name, k)
-		}
 		fields[k] = v
 		return nil
 	})
@@ -264,7 +257,7 @@ var confSections = [][]string{
 		[]string{"env.ANTHROPIC_SMALL_FAST_MODEL", "env.CLAUDE_CODE_SUBAGENT_MODEL", "excluded_models"}),
 	{"private", "usage_route", "prepare_cmd", "env.*"},
 	{"window_sources", "context_window.*"},
-	{"model_defaults", "model_source", "context_discovered"},
+	{"model_defaults", "model_source"},
 }
 
 // tierConfKeys is each tier word's env key as a conf key, in the word order;

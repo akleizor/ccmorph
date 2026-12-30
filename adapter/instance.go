@@ -304,7 +304,7 @@ func startInstance(ctx context.Context, opts InstanceOptions, p *prober) (*Insta
 		pdirs = filepath.Join(stateDir, "profiles")
 	}
 
-	_, envLines, err := util.ProfileEnv(stateDir, pdirs, opts.Profile, func(string) {})
+	_, envLines, err := util.ProfileEnv(stateDir, pdirs, opts.Profile)
 	if err != nil {
 		return nil, fmt.Errorf("profile %s: %w", opts.Profile, err)
 	}

@@ -365,10 +365,7 @@ func visitExportReceipts(root string, since time.Time, notes shim.ReceiptNotes, 
 }
 
 func readExportRow(data []byte) (map[string]any, bool) {
-	// A bare NaN/Infinity token is a price no writer stores; it reads as a
-	// string no price or count accepts, so the turn is counted unpriced instead
-	// of the parser refusing the token and the run with it (#654).
-	dec := json.NewDecoder(bytes.NewReader(paths.NonFiniteTo(data, `"NaN"`)))
+	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
 	var v any
 	if dec.Decode(&v) != nil {

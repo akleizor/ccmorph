@@ -39,7 +39,7 @@ func (e *ProfileError) Error() string {
 // capability; it is false for every non-provider profile. A refusal is always
 // a *ProfileError, never the reader's own message.
 func ReadProfile(stateDir, name string) (Profile, error) {
-	conf, err := profile.Read(stateDir, name, false, profile.Defaults(), func(string) {})
+	conf, err := profile.Read(stateDir, name, false, profile.Defaults())
 	if err != nil {
 		return Profile{}, &ProfileError{Name: name}
 	}

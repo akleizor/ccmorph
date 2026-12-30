@@ -307,7 +307,7 @@ def test_a_route_that_fails_is_a_note_not_a_crash(gateway):
 def test_every_routed_profile_is_swept_when_none_is_named(gateway):
     fx = gateway([{"id": "m", "max_input_tokens": 9000}])
     (fx.state / "native.conf").write_text("type=sub\n")
-    (fx.state / "other.conf").write_text(f"type=proxy\nbase_url={fx.base}\napi_key=k\n")
+    (fx.state / "other.conf").write_text(f"type=apikey\nbase_url={fx.base}\napi_key=k\n")
     result = fx.run()
     assert result.returncode == 0, result.stderr
     assert "gw: found context window sizes for 1 model; 1 saved for new sessions:" in result.stderr

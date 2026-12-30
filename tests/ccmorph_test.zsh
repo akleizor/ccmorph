@@ -556,7 +556,7 @@ setup_home() {
     'trap "exit 0" TERM INT'
 
   printf '%s\n' \
-    'type=proxy' \
+    'type=apikey' \
     'base_url=http://proxy.invalid' \
     'api_key=test-key' \
     'model=bootstrap-model' \
@@ -1248,7 +1248,7 @@ test_a_bridged_path_entry_keeps_its_coresident_tools_issue_476() {
 # `ccmorph model` writes settings.json's `model`, but a profile naming a backend
 # model in its conf ALSO injects `--model <conf value>` at launch -- and a CLI
 # argument outranks every settings layer in Claude Code. So on exactly the profiles
-# this command exists for (proxy/apikey with `model=`), the value it saved was
+# this command exists for (apikey with `model=`), the value it saved was
 # overridden on the very next launch and the command looked inert. The saved default
 # is a later, more specific choice than the conf's bootstrap value, so it wins.
 test_saved_default_model_beats_the_confs_bootstrap_model_at_launch() {
@@ -3751,7 +3751,7 @@ test_direct_resume_derives_the_carried_claude_send_id() {
     'printf '\''{"data":[{"id":"claude-opus-5","max_input_tokens":1000000}]}\n'\''' \
     > "$HOME/bin/curl"
   chmod +x "$HOME/bin/curl"
-  printf '%s\n' 'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' \
+  printf '%s\n' 'type=apikey' 'base_url=http://gw.invalid' 'api_key=test-key' \
     'model=fallback-model' > "$HOME/.config/ccmorph/resume1m.conf"
   write_profile_context resume1m claude-opus-5=1000000
   install_model_window
@@ -3780,7 +3780,7 @@ test_direct_resume_carries_a_model_without_a_profile_default() {
   test_home=$(mktemp -d)
   setup_home "$test_home"
   fake_gateway
-  printf '%s\n' 'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' \
+  printf '%s\n' 'type=apikey' 'base_url=http://gw.invalid' 'api_key=test-key' \
     > "$HOME/.config/ccmorph/nodefault.conf"
   source "$CCMORPH_SOURCE"
 
@@ -3807,7 +3807,7 @@ test_direct_resume_recovers_the_last_assistant_model_without_a_model_command() {
   test_home=$(mktemp -d)
   setup_home "$test_home"
   fake_gateway
-  printf '%s\n' 'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' \
+  printf '%s\n' 'type=apikey' 'base_url=http://gw.invalid' 'api_key=test-key' \
     > "$HOME/.config/ccmorph/nodefault.conf"
   source "$CCMORPH_SOURCE"
 
@@ -4035,9 +4035,9 @@ test_a_hop_reads_the_catalogue_afresh() {
   test_home=$(mktemp -d)
   setup_home "$test_home"
   # gw and next share the endpoint and key, so one memo entry covers both.
-  printf '%s\n' 'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=alpha-chat' \
+  printf '%s\n' 'type=apikey' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=alpha-chat' \
     > "$HOME/.config/ccmorph/gw.conf"
-  printf '%s\n' 'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=alpha-chat' \
+  printf '%s\n' 'type=apikey' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=alpha-chat' \
     > "$HOME/.config/ccmorph/next.conf"
   mkdir -p "$HOME/.config/ccmorph/profiles/gw" "$HOME/.config/ccmorph/profiles/next"
   print -r -- '{}' > "$HOME/.config/ccmorph/profiles/gw/.claude.json"
@@ -4152,7 +4152,7 @@ test_hop_inside_a_core_launch_resumes_on_the_target() {
   local test_home out st rc=0
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  printf '%s\n' 'type=proxy' 'base_url=http://target.invalid' 'api_key=target-key' 'model=target-model' \
+  printf '%s\n' 'type=apikey' 'base_url=http://target.invalid' 'api_key=target-key' 'model=target-model' \
     > "$HOME/.config/ccmorph/target.conf"
   # The resume this test asserts needs a conversation to resume.
   seed_session_transcript hop-session 'spoken before the hop'
@@ -4216,7 +4216,7 @@ test_hop_failure_names_the_way_back_to_the_source_profile() {
   test_home=$(mktemp -d)
   setup_home "$test_home"
   seed_session_transcript hop-session 'spoken before the hop'
-  printf '%s\n' 'type=proxy' 'base_url=http://dead.invalid' 'api_key=dead-key' 'model=dead-model' \
+  printf '%s\n' 'type=apikey' 'base_url=http://dead.invalid' 'api_key=dead-key' 'model=dead-model' \
     > "$HOME/.config/ccmorph/dead.conf"
   # The route answers the pre-close probe (the default curl stub), but only the
   # target's adapter dies before readiness; the source's keeps working.
@@ -4370,7 +4370,7 @@ test_hop_before_the_first_message_starts_a_new_conversation_issue_288() {
   local test_home out st rc=0
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  printf '%s\n' 'type=proxy' 'base_url=http://target.invalid' 'api_key=target-key' 'model=target-model' \
+  printf '%s\n' 'type=apikey' 'base_url=http://target.invalid' 'api_key=target-key' 'model=target-model' \
     > "$HOME/.config/ccmorph/target.conf"
   source "$CCMORPH_SOURCE"
   install_hopping_claude target
@@ -4420,7 +4420,7 @@ test_failed_switch_with_no_conversation_does_not_offer_a_resume_issue_288() {
   local test_home out st rc=0
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  printf '%s\n' 'type=proxy' 'base_url=http://dead.invalid' 'api_key=dead-key' 'model=dead-model' \
+  printf '%s\n' 'type=apikey' 'base_url=http://dead.invalid' 'api_key=dead-key' 'model=dead-model' \
     > "$HOME/.config/ccmorph/dead.conf"
   write_fake_adapter \
     '[ "$1" = dead ] && exit 1' \
@@ -4497,7 +4497,7 @@ test_hop_refuses_to_end_the_session_when_the_target_cannot_start() {
   local test_home out st rc=0
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  printf '%s\n' 'type=proxy' 'base_url=http://dead.invalid' 'api_key=dead-key' \
+  printf '%s\n' 'type=apikey' 'base_url=http://dead.invalid' 'api_key=dead-key' \
     > "$HOME/.config/ccmorph/dead.conf"
   write_apikey_conf anth 'api_key=dead-key'
   source "$CCMORPH_SOURCE"
@@ -4952,7 +4952,7 @@ test_launch_failure_names_the_cause_and_the_doctor_command() {
   local test_home out st rc=0
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  printf '%s\n' 'type=proxy' 'base_url=http://dead.invalid' 'api_key=dead-key' 'model=dead-model' \
+  printf '%s\n' 'type=apikey' 'base_url=http://dead.invalid' 'api_key=dead-key' 'model=dead-model' \
     > "$HOME/.config/ccmorph/dead.conf"
   write_fake_adapter \
     '[ "$1" = dead ] && exit 1' \
@@ -5327,7 +5327,7 @@ test_relay_resume_preserves_dangerous_permission_mode() {
   test_home=$(mktemp -d)
   setup_home "$test_home"
   printf '%s\n' \
-    'type=proxy' \
+    'type=apikey' \
     'base_url=http://target.invalid' \
     'api_key=target-key' \
     'model=target-model' \
@@ -6192,7 +6192,7 @@ fake_adapter_profile() {
 }
 
 write_proxy_model_conf() {
-  printf '%s\n' 'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' \
+  printf '%s\n' 'type=apikey' 'base_url=http://gw.invalid' 'api_key=test-key' \
     "model=$2" > "$HOME/.config/ccmorph/$1.conf"
 }
 
@@ -6697,53 +6697,19 @@ test_apikey_without_model_passes_explicit_model_through() {
 # The profile keeps its REAL base_url; only the environment handed to Claude Code
 # is redirected. That keeps `ccmorph _env` truthful for every other consumer.
 
-test_a_legacy_transport_key_is_reported_and_ignored() {
-  # `transport=`, `forward_ip=`, `subagent_model=`, `lean=` and `role=` were all
-  # removed, not reserved. An unknown key is fatal here, so a conf written before
-  # any of these removals would stop launching — the one outcome a removal must
-  # not cause. Each loads, says once what was removed, and carries on with the key
-  # absent. `role` lost its arm when roles were removed wholesale, so it fell to
-  # the unknown-key error instead of warning like its siblings (GH-425).
-  local test_home
+test_unknown_profile_keys_are_rejected() {
+  local test_home key err rc=0
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  write_apikey_conf gw 'api_key=sk-test' 'base_url=https://g.invalid' \
-    'adapter=true' 'transport=runner-token@east' 'forward_ip=192.0.2.46' \
-    'subagent_model=legacy-subagent-model' 'lean=true' 'role=worker'
   source "$CCMORPH_SOURCE"
 
-  local rc=0 err
-  # `inspect` is the read-only CLI view: it reads the conf alone, prints the
-  # removal notices on stderr, and shows the profile — the read witness the
-  # retired zsh helper gave. (Field omission is asserted in Go, where a test
-  # can look at the parsed fields: profile.TestAllRemovedKeysWarnOnce...)
-  err=$(ccmorph inspect gw 2>&1 >/dev/null) || {
-    print -u2 -- "a conf still declaring legacy keys must still load: ${(qqq)err}"
-    rc=1
-  }
-  assert_contains "$err" 'transport= was removed' \
-    'the removal must name itself on stderr' || rc=1
-  assert_contains "$err" 'HTTPS_PROXY' \
-    'the line must say what to do instead' || rc=1
-  assert_contains "$err" 'forward_ip= was removed' \
-    'the forward_ip removal must name itself on stderr' || rc=1
-  assert_contains "$err" 'subagent_model= was removed' \
-    'the subagent_model removal must name itself on stderr' || rc=1
-  assert_contains "$err" 'lean= was removed' \
-    'the lean removal must name itself on stderr' || rc=1
-  assert_contains "$err" 'role= was removed' \
-    'the role removal must name itself on stderr (GH-425)' || rc=1
-  # `_env` is the public read+validate+env path: the legacy profile still
-  # passes it, and its answer stays clean — the removed-key notices belong to
-  # the human paths, and the removed keys themselves never reach the fields.
-  if ! err=$(ccmorph _env gw 2>&1 >/dev/null); then
-    print -u2 -- "a profile carrying legacy keys must still validate: ${(qqq)err}"
-    rc=1
-  fi
-  [[ -z "$err" ]] || {
-    print -u2 -- "_env must suppress the removal notices; a script reads its stderr-clean env: ${(qqq)err}"
-    rc=1
-  }
+  for key in transport forward_ip subagent_model lean role context_discovered; do
+    write_apikey_conf gw 'api_key=sk-test' 'base_url=https://g.invalid' "$key=value"
+    if err=$(ccmorph inspect gw 2>&1 >/dev/null) || [[ "$err" != *"unknown key '$key'"* ]]; then
+      print -u2 -- "inspect must reject the unknown key '$key': $err"
+      rc=1
+    fi
+  done
 
   # The earlier rename carries NO back-compat alias either: a profile still
   # writing `via=` is rejected as invalid rather than silently ignored.
@@ -6857,7 +6823,7 @@ test_an_unreachable_endpoint_names_the_network_not_an_exception() {
   source "$CCMORPH_SOURCE"
   stub_offline
 
-  printf '%s\n' 'type=proxy' 'base_url=http://unreachable.invalid' 'api_key=k' \
+  printf '%s\n' 'type=apikey' 'base_url=http://unreachable.invalid' 'api_key=k' \
     'model=m' > "$HOME/.config/ccmorph/dead.conf"
 
   local err fail=0
@@ -7662,7 +7628,7 @@ test_conf_window_beats_the_published_one() {
   setup_home "$test_home"
   fake_gateway_with_windows
   printf '%s\n' \
-    'type=proxy' \
+    'type=apikey' \
     'base_url=http://gw.invalid' \
     'api_key=test-key' \
     'model=gpt-5.6-sol' \
@@ -7879,7 +7845,7 @@ test_a_mapped_alias_budgets_against_its_target() {
   test_home=$(mktemp -d)
   setup_home "$test_home"
   printf '%s\n' \
-    'type=proxy' \
+    'type=apikey' \
     'base_url=http://gw.invalid' \
     'api_key=test-key' \
     'model=claude-opus-5' \
@@ -8506,7 +8472,7 @@ test_launch_names_switch_targets_the_trigger_would_overrun() {
   print -r -- '{"availableModels":["roomy","narrow","tiny","wide"]}' \
     > "$HOME/.config/ccmorph/profiles/spread/settings.json"
   printf '%s\n' \
-    'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=roomy' \
+    'type=apikey' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=roomy' \
     > "$HOME/.config/ccmorph/spread.conf"
   write_profile_context spread roomy=1000000 narrow=700000 tiny=262144 wide=1048576
   source "$CCMORPH_SOURCE"
@@ -8547,7 +8513,7 @@ test_the_trigger_follows_a_non_default_percentage() {
   test_home=$(mktemp -d)
   setup_home "$test_home"
   printf '%s\n' \
-    'type=proxy' \
+    'type=apikey' \
     'base_url=http://gw.invalid' \
     'api_key=test-key' \
     'model=roomy' \
@@ -8576,7 +8542,7 @@ test_the_output_reserve_override_reaches_the_hazard_path() {
   test_home=$(mktemp -d)
   setup_home "$test_home"
   printf '%s\n' \
-    'type=proxy' \
+    'type=apikey' \
     'base_url=http://gw.invalid' \
     'api_key=test-key' \
     'model=small' \
@@ -8676,7 +8642,7 @@ test_a_non_finite_saved_budget_does_not_abort_the_launch() {
   test_home=$(mktemp -d)
   setup_home "$test_home"
   printf '%s\n' \
-    'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=small' \
+    'type=apikey' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=small' \
     > "$HOME/.config/ccmorph/gw.conf"
   write_profile_context gw small=200000
   mkdir -p "$HOME/.config/ccmorph/profiles/gw" "$HOME/.claude"
@@ -8774,7 +8740,7 @@ test_a_conf_pinned_ceiling_still_gets_hazard_analysis() {
   test_home=$(mktemp -d)
   setup_home "$test_home"
   printf '%s\n' \
-    'type=proxy' \
+    'type=apikey' \
     'base_url=http://gw.invalid' \
     'api_key=test-key' \
     'model=big' \
@@ -8921,13 +8887,13 @@ test_no_launch_advisory_relies_on_pre_exec_stderr() {
   print -r -- '{"availableModels":["roomy","tiny"]}' \
     > "$HOME/.config/ccmorph/profiles/spread/settings.json"
   printf '%s\n' \
-    'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=roomy' \
+    'type=apikey' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=roomy' \
     > "$HOME/.config/ccmorph/spread.conf"
   write_profile_context spread roomy=1000000 tiny=262144
   # A profile whose model nothing can size, so the other launch-time advisory is
   # held to the same rule.
   printf '%s\n' \
-    'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=unprobed' \
+    'type=apikey' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=unprobed' \
     > "$HOME/.config/ccmorph/blank.conf"
   source "$CCMORPH_SOURCE"
 
@@ -8952,7 +8918,7 @@ test_the_window_probe_cuts_the_marker_where_the_engine_does() {
   fake_empty_model_listing
   : > "$HOME/registry.conf"
   printf '%s\n' \
-    'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=unprobed[1m]-eu' \
+    'type=apikey' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=unprobed[1m]-eu' \
     > "$HOME/.config/ccmorph/blank.conf"
   source "$CCMORPH_SOURCE"
 
@@ -8974,7 +8940,7 @@ test_the_unprobed_model_advisory_persists_in_the_tui() {
   fake_empty_model_listing
   : > "$HOME/registry.conf"
   printf '%s\n' \
-    'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=unprobed' \
+    'type=apikey' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=unprobed' \
     > "$HOME/.config/ccmorph/blank.conf"
   source "$CCMORPH_SOURCE"
 
@@ -9007,7 +8973,7 @@ test_the_switch_warning_caps_the_names_it_lists() {
   print -r -- '{"availableModels":["roomy","n1","n2","n3","n4","n5"]}' \
     > "$HOME/.config/ccmorph/profiles/wide/settings.json"
   printf '%s\n' \
-    'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=roomy' \
+    'type=apikey' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=roomy' \
     > "$HOME/.config/ccmorph/wide.conf"
   write_profile_context wide roomy=1000000 n1=300000 n2=310000 n3=320000 n4=330000 n5=340000
   source "$CCMORPH_SOURCE"
@@ -9049,7 +9015,7 @@ test_the_launch_hazard_advisory_matches_switch_hazard_warn() {
   print -r -- '{"availableModels":["roomy","kimi-k3"]}' \
     > "$HOME/.config/ccmorph/profiles/gw/settings.json"
   printf '%s\n' \
-    'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=roomy' \
+    'type=apikey' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=roomy' \
     > "$HOME/.config/ccmorph/gw.conf"
   # The walls ride the conf, so the advisory's numbers do not depend on a probe.
   write_profile_context gw roomy=1000000 kimi-k3=40000
@@ -9105,7 +9071,7 @@ test_the_hazard_record_sizes_from_the_percentage_the_launch_injects() {
     mkdir -p "$HOME/.config/ccmorph/profiles/gw"
     print -r -- '{"availableModels":["roomy","kimi-k3"]}' \
       > "$HOME/.config/ccmorph/profiles/gw/settings.json"
-    conf=('type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=roomy')
+    conf=('type=apikey' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=roomy')
     case "$case" in
       policy73)
         print -r -- '{"schemaVersion":1,"autoCompactAtPercent":73}' \
@@ -9206,7 +9172,7 @@ test_no_switch_warning_when_the_whole_route_clears_the_trigger() {
   print -r -- '{"availableModels":["roomy","wide"]}' \
     > "$HOME/.config/ccmorph/profiles/safe/settings.json"
   printf '%s\n' \
-    'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=roomy' \
+    'type=apikey' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=roomy' \
     > "$HOME/.config/ccmorph/safe.conf"
   write_profile_context safe roomy=1000000 wide=1048576
   source "$CCMORPH_SOURCE"
@@ -9232,7 +9198,7 @@ test_launch_is_silent_when_every_model_has_headroom() {
   print -r -- '{"availableModels":["claude-fable-5-dd-gib"]}' \
     > "$HOME/.config/ccmorph/profiles/roomy/settings.json"
   printf '%s\n' \
-    'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=gpt-5.6-sol' \
+    'type=apikey' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=gpt-5.6-sol' \
     > "$HOME/.config/ccmorph/roomy.conf"
   write_profile_context roomy big=262144
   source "$CCMORPH_SOURCE"
@@ -9376,7 +9342,7 @@ test_projection_undisguises_ids_and_labels_every_row_with_the_id() {
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
   print -r -- '{}' > "$HOME/.config/ccmorph/profiles/gw/.claude.json"
   print -r -- '{}' > "$HOME/.config/ccmorph/profiles/gw/settings.json"
-  printf '%s\n' 'type=proxy' 'base_url=http://gw.invalid' 'api_key=sk_t' 'model=x' \
+  printf '%s\n' 'type=apikey' 'base_url=http://gw.invalid' 'api_key=sk_t' 'model=x' \
     > "$HOME/.config/ccmorph/gw.conf"
   write_profile_context gw gpt-5.5=922000 glm-5.2=700000 gpt-4o=128000
   source "$CCMORPH_SOURCE"
@@ -9420,7 +9386,7 @@ test_projection_never_drops_the_profiles_own_model() {
   print -r -- '{}' > "$HOME/.config/ccmorph/profiles/gw/.claude.json"
   print -r -- '{"availableModels":["claude-fable-5-dd","gpt-5.6-sol","claude-opus-4-8"]}' \
     > "$HOME/.config/ccmorph/profiles/gw/settings.json"
-  printf '%s\n' 'type=proxy' 'base_url=http://gw.invalid' 'api_key=sk_t' 'model=gpt-5.6-sol' \
+  printf '%s\n' 'type=apikey' 'base_url=http://gw.invalid' 'api_key=sk_t' 'model=gpt-5.6-sol' \
     > "$HOME/.config/ccmorph/gw.conf"
   write_profile_context gw x=1
   source "$CCMORPH_SOURCE"
@@ -9449,7 +9415,7 @@ test_projection_never_drops_the_profiles_own_model() {
 # the promise a hop must not break.
 test_relay_relaunch_keeps_a_mapped_alias_allowed() {
   local -a gw_conf=(
-    'type=proxy'
+    'type=apikey'
     'base_url=http://gw.invalid'
     'api_key=sk_t'
     'model=plain-model'
@@ -9590,7 +9556,7 @@ test_projected_rows_use_the_real_model_id() {
   # has never heard of, and getting a 502.
   print -r -- '{"model":"claude-fable-5-dd-hgihx-los-6.5-tpg"}' \
     > "$HOME/.config/ccmorph/profiles/gw/settings.json"
-  printf '%s\n' 'type=proxy' 'base_url=http://gw.invalid' 'api_key=sk_t' 'model=gpt-5.6-sol' \
+  printf '%s\n' 'type=apikey' 'base_url=http://gw.invalid' 'api_key=sk_t' 'model=gpt-5.6-sol' \
     > "$HOME/.config/ccmorph/gw.conf"
   write_profile_context gw x=1
   source "$CCMORPH_SOURCE"
@@ -9625,7 +9591,7 @@ test_projection_undisguises_a_stored_model() {
   print -r -- '{}' > "$HOME/.config/ccmorph/profiles/gw/.claude.json"
   print -r -- '{"model":"claude-fable-5-dd-hgihx-los-6.5-tpg"}' \
     > "$HOME/.config/ccmorph/profiles/gw/settings.json"
-  printf '%s\n' 'type=proxy' 'base_url=http://gw.invalid' 'api_key=sk_t' 'model=gpt-5.6-sol' \
+  printf '%s\n' 'type=apikey' 'base_url=http://gw.invalid' 'api_key=sk_t' 'model=gpt-5.6-sol' \
     > "$HOME/.config/ccmorph/gw.conf"
   write_profile_context gw x=1
   source "$CCMORPH_SOURCE"
@@ -9819,7 +9785,7 @@ test_launch_warns_about_a_hand_set_disguised_model() {
   # by hand -- and it silently caps the session at 200,000 with nothing said.
   print -r -- '{"model":"claude-fable-5-dd-los-6.5-tpg","availableModels":["gpt-5.6-sol"]}' \
     > "$HOME/.config/ccmorph/profiles/gw/settings.json"
-  printf '%s\n' 'type=proxy' 'base_url=http://gw.invalid' 'api_key=sk_t' 'model=gpt-5.6-sol' \
+  printf '%s\n' 'type=apikey' 'base_url=http://gw.invalid' 'api_key=sk_t' 'model=gpt-5.6-sol' \
     > "$HOME/.config/ccmorph/gw.conf"
   write_profile_context gw x=1
   source "$CCMORPH_SOURCE"
@@ -9846,7 +9812,7 @@ test_projection_omits_models_that_cannot_serve_a_session() {
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
   print -r -- '{}' > "$HOME/.config/ccmorph/profiles/gw/.claude.json"
   print -r -- '{}' > "$HOME/.config/ccmorph/profiles/gw/settings.json"
-  printf '%s\n' 'type=proxy' 'base_url=http://gw.invalid' 'api_key=sk_t' 'model=gpt-5.6-sol' \
+  printf '%s\n' 'type=apikey' 'base_url=http://gw.invalid' 'api_key=sk_t' 'model=gpt-5.6-sol' \
     > "$HOME/.config/ccmorph/gw.conf"
   write_profile_context gw x=1
   source "$CCMORPH_SOURCE"
@@ -11153,9 +11119,9 @@ test_launch_carries_the_persons_answers_to_the_next_profile() {
   test_home=$(mktemp -d)
   setup_home "$test_home"
   local profiles="$HOME/.config/ccmorph/profiles"
-  printf '%s\n' 'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=alpha-chat' \
+  printf '%s\n' 'type=apikey' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=alpha-chat' \
     > "$HOME/.config/ccmorph/gw.conf"
-  printf '%s\n' 'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=alpha-chat' \
+  printf '%s\n' 'type=apikey' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=alpha-chat' \
     > "$HOME/.config/ccmorph/anth.conf"
   mkdir -p "$profiles/gw" "$profiles/anth" "$HOME/work"
   # The person answered on gw, in this folder, and never anywhere else.
@@ -11192,7 +11158,7 @@ test_hop_lands_on_the_resumed_conversation_not_the_questions() {
   test_home=$(mktemp -d)
   setup_home "$test_home"
   local profiles="$HOME/.config/ccmorph/profiles"
-  printf '%s\n' 'type=proxy' 'base_url=http://target.invalid' 'api_key=target-key' 'model=target-model' \
+  printf '%s\n' 'type=apikey' 'base_url=http://target.invalid' 'api_key=target-key' 'model=target-model' \
     > "$HOME/.config/ccmorph/target.conf"
   mkdir -p "$profiles/proxy" "$HOME/work"
   # The hop resumes a conversation, so give the id a transcript Claude Code can
@@ -11249,7 +11215,7 @@ test_launch_names_the_safe_answer_when_a_question_remains() {
   test_home=$(mktemp -d)
   setup_home "$test_home"
   local profiles="$HOME/.config/ccmorph/profiles"
-  printf '%s\n' 'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=alpha-chat' \
+  printf '%s\n' 'type=apikey' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=alpha-chat' \
     > "$HOME/.config/ccmorph/gw.conf"
   mkdir -p "$HOME/work"
   # The hop resumes a conversation, so give the id a transcript Claude Code can
@@ -11258,7 +11224,7 @@ test_launch_names_the_safe_answer_when_a_question_remains() {
   # Claude Code relays once, onto a profile with no answers anywhere to draw
   # from, and records nothing a person would have.
   export CCMORPH_TEST_RELAY_TARGET=to
-  printf '%s\n' 'type=proxy' 'base_url=http://to.invalid' 'api_key=to-key' 'model=alpha-chat' \
+  printf '%s\n' 'type=apikey' 'base_url=http://to.invalid' 'api_key=to-key' 'model=alpha-chat' \
     > "$HOME/.config/ccmorph/to.conf"
   printf '%s\n' \
     '#!/bin/sh' \
@@ -11332,7 +11298,7 @@ test_an_unprobed_launch_is_not_given_a_siblings_ceiling() {
   install_model_window
   # The sibling is probed far above the default; the launched model is not probed.
   printf '%s\n' \
-    'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' \
+    'type=apikey' 'base_url=http://gw.invalid' 'api_key=test-key' \
     'model=unprobed-model' > "$HOME/.config/ccmorph/mix.conf"
   write_profile_context mix big-sibling=1048576
   mkdir -p "$HOME/.config/ccmorph/profiles/mix"
@@ -11371,7 +11337,7 @@ test_the_launch_window_reports_every_window_fact() {
   test_home=$(mktemp -d)
   setup_home "$test_home"
   printf '%s\n' \
-    'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' \
+    'type=apikey' 'base_url=http://gw.invalid' 'api_key=test-key' \
     'model=manual-model' > "$HOME/.config/ccmorph/mix.conf"
   write_profile_context mix manual-model=400000 big-sibling=1048576
   mkdir -p "$HOME/.config/ccmorph/profiles/mix" "$HOME/.claude"
@@ -11442,7 +11408,7 @@ test_a_broken_settings_compose_does_not_take_the_window_facts_with_it() {
   test_home=$(mktemp -d)
   setup_home "$test_home"
   printf '%s\n' \
-    'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' \
+    'type=apikey' 'base_url=http://gw.invalid' 'api_key=test-key' \
     'model=manual-model' > "$HOME/.config/ccmorph/mix.conf"
   write_profile_context mix manual-model=400000 big-sibling=1048576
   mkdir -p "$HOME/.config/ccmorph/profiles/mix" "$HOME/.claude"
@@ -11479,7 +11445,7 @@ test_a_settings_model_still_sizes_the_budget() {
   setup_home "$test_home"
   fake_gateway_with_windows
   printf '%s\n' \
-    'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' \
+    'type=apikey' 'base_url=http://gw.invalid' 'api_key=test-key' \
     > "$HOME/.config/ccmorph/seeded.conf"
   write_profile_context seeded plain-model=131072
   mkdir -p "$HOME/.config/ccmorph/profiles/seeded"
@@ -11511,7 +11477,7 @@ test_launch_hints_when_a_routed_window_is_unprobed() {
   chmod +x "$HOME/bin/curl"
   make_fake_curl_probe_aware
   printf '%s\n' \
-    'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' \
+    'type=apikey' 'base_url=http://gw.invalid' 'api_key=test-key' \
     'model=opaque-model' > "$HOME/.config/ccmorph/opq.conf"
   source "$CCMORPH_SOURCE"
 
@@ -12256,7 +12222,7 @@ test_launch_compacts_at_fleet_percent_unless_the_conf_overrules() {
     'every profile reads the fleet compaction policy instead of a local constant' || rc=1
 
   printf '%s\n' \
-    'type=proxy' \
+    'type=apikey' \
     'base_url=http://proxy.invalid' \
     'api_key=test-key' \
     'model=bootstrap-model' \
@@ -13002,7 +12968,7 @@ test_a_conf_env_budget_pin_reaches_the_launch() {
   test_home=$(mktemp -d)
   setup_home "$test_home"
   printf '%s\n' \
-    'type=proxy' \
+    'type=apikey' \
     'base_url=http://gw.invalid' \
     'api_key=test-key' \
     'model=big' \
@@ -13232,7 +13198,7 @@ test_the_advisory_is_valid_json() {
   local test_home
   test_home=$(mktemp -d)
   setup_home "$test_home"
-  printf '%s\n' 'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=small' \
+  printf '%s\n' 'type=apikey' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=small' \
     'env.CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192' > "$HOME/.config/ccmorph/gw.conf"
   write_profile_context gw small=200000 'one"fifty'=150000
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
@@ -13430,7 +13396,7 @@ run_test test_adapter_launch_withholds_mid_conversation_system_for_claude_models
 run_test test_declared_model_capabilities_is_never_overruled
 run_test test_native_endpoint_keeps_mid_conversation_system
 run_test test_launch_aborts_when_the_adapter_cannot_serve
-run_test test_a_legacy_transport_key_is_reported_and_ignored
+run_test test_unknown_profile_keys_are_rejected
 run_test test_key_prints_the_api_key_for_an_apikey_account
 run_test test_key_does_not_provision_claude_profile_state
 run_test test_secret_prints_whichever_secret_the_account_holds
@@ -13677,7 +13643,7 @@ test_picker_projection_is_complete_before_claude_entry() {
     '{"id":"kimi-k2","capabilities":{"chat_completion":true}},' \
     '{"id":"glm-5","capabilities":{"chat_completion":true}}]}' \
     > "$HOME/gateway-models.json"
-  printf '%s\n' 'type=proxy' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=qwen3-coder' > "$HOME/.config/ccmorph/gw.conf"
+  printf '%s\n' 'type=apikey' 'base_url=http://gw.invalid' 'api_key=test-key' 'model=qwen3-coder' > "$HOME/.config/ccmorph/gw.conf"
   mkdir -p "$HOME/.config/ccmorph/profiles/gw"
   # A stale projected row in the layer and an account-only row in the cache:
   # neither the old catalogue's row nor either cache row may stand at entry.
@@ -14088,12 +14054,12 @@ test_model_mappings_work_for_every_credential_type() {
   local test_home; test_home=$(mktemp -d); setup_home "$test_home"
   source "$CCMORPH_SOURCE"
   local rc=0 kind name output out
-  for kind in sub token apikey proxy provider; do
+  for kind in sub token apikey provider; do
     name="mapping_$kind"
     case "$kind" in
       sub) print -r -- $'type=sub\nemail=test@example.invalid' > "$_CCMORPH_DIR/$name.conf" ;;
       token) print -r -- $'type=token\ntoken=test-token' > "$_CCMORPH_DIR/$name.conf" ;;
-      apikey|proxy) print -r -- "type=$kind"$'\napi_key=test-key\nbase_url=https://gateway.invalid' > "$_CCMORPH_DIR/$name.conf" ;;
+      apikey) print -r -- "type=$kind"$'\napi_key=test-key\nbase_url=https://gateway.invalid' > "$_CCMORPH_DIR/$name.conf" ;;
       provider) print -r -- $'type=provider\nprovider=codex' > "$_CCMORPH_DIR/$name.conf" ;;
     esac
     print -r -- $'env.ANTHROPIC_DEFAULT_OPUS_MODEL=custom-opus\nenv.ANTHROPIC_SMALL_FAST_MODEL=custom-fast' >> "$_CCMORPH_DIR/$name.conf"
@@ -15727,7 +15693,7 @@ test_native_resume_carries_into_native_history_even_inside_a_profile() {
 
 test_hop_carries_the_one_session_into_the_target_history() {
   local test_home; test_home=$(mktemp -d); setup_home "$test_home"
-  printf '%s\n' 'type=proxy' 'base_url=http://target.invalid' 'api_key=target-key' 'model=target-model' \
+  printf '%s\n' 'type=apikey' 'base_url=http://target.invalid' 'api_key=target-key' 'model=target-model' \
     > "$HOME/.config/ccmorph/target.conf"
   printf '%s\n' '#!/bin/sh' 'printf 200' > "$HOME/bin/curl"
   chmod +x "$HOME/bin/curl"

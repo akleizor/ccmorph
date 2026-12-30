@@ -153,10 +153,9 @@ func usageRowsNamedWith(dir string, names []string, onRead func(string)) ([]stor
 	return out, nil
 }
 
-// namesResponse matches the decoded top-level identity, including receipts
-// written with Python's legacy non-finite number tokens.
+// namesResponse matches the decoded top-level identity.
 func namesResponse(data []byte, responseID string) bool {
-	d := parseDoc(paths.NonFiniteToNull(data))
+	d := parseDoc(data)
 	if d == nil {
 		return false
 	}

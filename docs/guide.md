@@ -205,8 +205,7 @@ caller. The endpoint keeps the bridge contract — one detached process per
 profile, readiness on its own health endpoint, and `bridge-stop` to retire it —
 and needs neither cliproxyapi nor an auth directory.
 
-`proxy` is a legacy alias retained only so existing profile files keep working.
-New profiles use `apikey`; endpoint, dialect, network route, model, and effort are
+API-key profiles use `apikey`; endpoint, dialect, network route, model, and effort are
 separate settings rather than additional profile types.
 
 A profile is one file, `~/.config/ccmorph/<name>.conf`, holding `key=value`

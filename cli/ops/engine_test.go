@@ -14,7 +14,7 @@ func TestHazardRecordAndTheFallbackAgree(t *testing.T) {
 	dir := t.TempDir()
 	conf := filepath.Join(dir, "gw.conf")
 	layer := filepath.Join(dir, "settings.json")
-	os.WriteFile(conf, []byte("type=proxy\ncontext_window.roomy=1000000\ncontext_window.kimi-k3=40000"), 0o600)
+	os.WriteFile(conf, []byte("type=apikey\ncontext_window.roomy=1000000\ncontext_window.kimi-k3=40000"), 0o600)
 	os.WriteFile(layer, []byte(`{"availableModels":["roomy","kimi-k3"]}`), 0o600)
 	var fromRecord string
 	for _, r := range LaunchDiagnostics(DiagIn{Source: DiagSource{Paths: []string{layer}, ProfileConf: conf, Profile: "gw"}, PolicyPct: "75", Budget: "1000000", Hazard: true, Withheld: true}) {

@@ -83,7 +83,7 @@ func staticDrop(c Config, r Request, o *Option) string {
 	p, e := c.Profiles[o.Profile], r.snap.entries[o.Profile]
 	pace(o, e, r.snap.now)
 	switch {
-	case !slices.Contains([]string{"sub", "token", "proxy", "apikey", "provider"}, o.details.kind):
+	case !slices.Contains([]string{"sub", "token", "apikey", "provider"}, o.details.kind):
 		return "unsupported profile"
 	case r.exclude[o.key()] || quotaUnavailable(e):
 		return "unavailable"

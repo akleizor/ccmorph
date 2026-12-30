@@ -267,7 +267,7 @@ func (r Record) Fields() []string {
 
 func routed(fields map[string]string) bool {
 	switch fields["type"] {
-	case "apikey", "proxy", "provider":
+	case "apikey", "provider":
 		return true
 	}
 	return false

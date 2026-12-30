@@ -73,7 +73,7 @@ type Edge struct {
 	Parent        int
 	ParentStarted string
 	// Daemon, when set, acquires the route's and switched profiles' upstreams
-	// from the single ccmorph daemon (apikey/proxy gateway routes). Nil keeps
+	// from the single ccmorph daemon (API-key gateway routes). Nil keeps
 	// the provider/direct-endpoint path.
 	Daemon *DaemonConfig
 	// Log, when set, gets one line per request: method and path only.

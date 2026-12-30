@@ -214,26 +214,6 @@ def test_export_reads_without_a_lock_when_the_lock_is_stuck(tmp_path):
     assert stats["rows"] == 1
 
 
-def test_nonfinite_overlay_is_one_turn_priced_as_written(tmp_path):
-    """One merge rule for all three readers (#654): a live row whose cost
-    Python wrote as the NaN token is the same turn as its archived priced
-    sibling — the newer row wins, and every reader gives that turn what its
-    damaged-price rows already get: no dollars, counted unpriced. A reader
-    that refuses to parse the token kept the pair as two rows and then
-    dropped the damaged one, which is how one store came to answer three
-    readers with three month totals."""
-    rows, output = tmp_path / "rows", tmp_path / "out"
-    day = "2026-10-16"
-    (rows / day).mkdir(parents=True)
-    archive(rows, day, [("a.json", receipt("r", "claude-opus-5-5", f"{day}T01:00:00Z", cost=1, input_tokens=10))], mtime_ns=1)
-    write(rows / day, "a.json", receipt("r", "claude-opus-5-5", f"{day}T01:00:00Z", cost=float("nan"), input_tokens=10))
-
-    stats = ue.export(rows, output)
-
-    assert (stats["rows"], stats["usd"], stats["unpriced"]) == (0, 0, 1)
-    assert not (output / "projects" / "ledger" / f"{day}.jsonl").exists()
-
-
 def test_a_truncated_overlay_skips_and_the_rest_of_the_year_exports(tmp_path):
     """One damaged row is not a gate on the export (#654): a live overlay whose
     JSON stops mid-token must skip — its archived sibling still answers, the

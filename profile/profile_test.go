@@ -13,32 +13,30 @@ var lists = Lists{
 	MappingEnv: map[string]bool{"ANTHROPIC_DEFAULT_OPUS_MODEL": true},
 }
 
-func read(t *testing.T, conf string) (map[string]string, []string, error) {
+func read(t *testing.T, conf string) (map[string]string, error) {
 	t.Helper()
 	dir := t.TempDir()
 	os.WriteFile(filepath.Join(dir, "p.conf"), []byte(conf), 0o644)
-	var warned []string
-	f, err := Read(dir, "p", true, lists, func(s string) { warned = append(warned, s) })
+	f, err := Read(dir, "p", true, lists)
 	if fi, _ := os.Stat(filepath.Join(dir, "p.conf")); fi.Mode().Perm() != 0o600 {
 		t.Fatal("not secured to 600")
 	}
-	return f, warned, err
+	return f, err
 }
 
-func TestReadAcceptsEachTypeAndFoldsProxy(t *testing.T) {
+func TestReadAcceptsEachType(t *testing.T) {
 	for conf, typ := range map[string]string{
 		"type=sub\nemail=a@b\n":                                       "sub",
 		"type=token\ntoken=t\n":                                       "token",
 		"# c\ntype=apikey\napi_key=k\nenv.CCMORPH_MASK=1\ntag=\n":     "apikey",
 		"type=provider\nprovider=codex\n":                             "provider",
-		"type=proxy\nbase_url=https://x\napi_key=k\n":                 "apikey",
 		"type=sub\nemail=a\nenv.ANTHROPIC_DEFAULT_OPUS_MODEL=m\n":     "sub",
 		"type=apikey\napi_key=k\ncontext_window.m=1000\neffort.m=max": "apikey",
 		"type=sub\nemail=a\nusage_route=direct\n":                     "sub",
 		"type=token\ntoken=t\nusage_route=direct\n":                   "token",
 		"type=provider\nprovider=codex\nusage_route=direct\n":         "provider",
 	} {
-		f, _, err := read(t, conf)
+		f, err := read(t, conf)
 		if err != nil || f["type"] != typ {
 			t.Fatalf("%q: %v %v", conf, f, err)
 		}
@@ -49,9 +47,9 @@ func TestReadAcceptsEachTypeAndFoldsProxy(t *testing.T) {
 // exclusions must survive the read for inspect's row to show them — the
 // witness the retired zsh read helper used to give.
 func TestReadKeepsProviderPickerExclusions(t *testing.T) {
-	f, warned, err := read(t, "type=provider\nprovider=codex\nexcluded_models=gpt-5.5,gpt-image-2\n")
-	if err != nil || f["excluded_models"] != "gpt-5.5,gpt-image-2" || len(warned) != 0 {
-		t.Fatalf("provider excluded_models refused: f=%v warned=%v err=%v", f, warned, err)
+	f, err := read(t, "type=provider\nprovider=codex\nexcluded_models=gpt-5.5,gpt-image-2\n")
+	if err != nil || f["excluded_models"] != "gpt-5.5,gpt-image-2" {
+		t.Fatalf("provider excluded_models refused: f=%v err=%v", f, err)
 	}
 }
 
@@ -59,7 +57,7 @@ func TestReadKeepsProviderPickerExclusions(t *testing.T) {
 // surfaces that must name the same list of levels (#264).
 func TestReadAcceptsEveryEffortLevel(t *testing.T) {
 	for _, lvl := range Efforts() {
-		if _, _, err := read(t, "type=apikey\napi_key=k\neffort="+lvl+"\n"); err != nil {
+		if _, err := read(t, "type=apikey\napi_key=k\neffort="+lvl+"\n"); err != nil {
 			t.Fatalf("effort=%s: %v", lvl, err)
 		}
 	}
@@ -72,7 +70,7 @@ func TestReadNamesAnInvalidEffortValueAndTheLevels(t *testing.T) {
 api_key=k
 effort=ultra
 `
-	_, _, err := read(t, conf)
+	_, err := read(t, conf)
 	if err == nil {
 		t.Fatal("effort=ultra loaded")
 	}
@@ -90,7 +88,7 @@ effort=ultra
 // a hand edit most often leaves) names the line to remove before the removal
 // that always works (GH-839).
 func TestRepairNamesTheUnknownKeyAndTheRemoval(t *testing.T) {
-	_, _, err := read(t, "type=apikey\nbogus_key=1\n")
+	_, err := read(t, "type=apikey\nbogus_key=1\n")
 	if err == nil {
 		t.Fatal("bogus_key loaded")
 	}
@@ -106,7 +104,7 @@ func TestRepairNamesTheUnknownKeyAndTheRemoval(t *testing.T) {
 // away (GH-649), and the same holds for a credential the keychain lost
 // (GH-839).
 func TestRepairKeepsTheRepairTheRefusalAlreadyNames(t *testing.T) {
-	_, _, err := read(t, "type=sub\n")
+	_, err := read(t, "type=sub\n")
 	if got := Repair(err, "p"); got != "sign in again: ccmorph login p" {
 		t.Fatalf("half-made sign-in repair %q", got)
 	}
@@ -114,14 +112,14 @@ func TestRepairKeepsTheRepairTheRefusalAlreadyNames(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	ref := "keychain" + ":" + "absent-839"
 	conf := "type=apikey\n" + "api_key" + "=" + ref + "\n"
-	_, _, err = read(t, conf)
+	_, err = read(t, conf)
 	if got := Repair(err, "p"); got != "set it again with: ccmorph config p" {
 		t.Fatalf("keychain repair %q (err %v)", got, err)
 	}
 	if got := RepairOf(err); got != "set it again with: ccmorph config p" {
 		t.Fatalf("RepairOf %q", got)
 	}
-	_, _, err = read(t, "type=token\n")
+	_, err = read(t, "type=token\n")
 	if got := RepairOf(err); got != "" {
 		t.Fatalf("RepairOf on a refusal with no repair %q", got)
 	}
@@ -164,7 +162,7 @@ func TestRepairQuotesANameTheShellWouldEat(t *testing.T) {
 // usage_route is a key every launch of that type may carry, and only "direct"
 // is a route: Read accepts the key, Validate refuses any other value.
 func TestValidateRefusesAnUnknownUsageRoute(t *testing.T) {
-	f, _, err := read(t, "type=sub\nemail=a\nusage_route=edge\n")
+	f, err := read(t, "type=sub\nemail=a\nusage_route=edge\n")
 	if err != nil {
 		t.Fatalf("the key must load so the value can be refused: %v", err)
 	}
@@ -174,20 +172,26 @@ func TestValidateRefusesAnUnknownUsageRoute(t *testing.T) {
 }
 
 func TestReadAcceptsPrepareCmdAndRefusesEmptyValue(t *testing.T) {
-	f, _, err := read(t, "type=sub\nemail=a\nprepare_cmd=echo ready\n")
+	f, err := read(t, "type=sub\nemail=a\nprepare_cmd=echo ready\n")
 	if err != nil || f["prepare_cmd"] != "echo ready" {
 		t.Fatalf("prepare_cmd did not load: f=%v err=%v", f, err)
 	}
 	if err := Validate("p", f); err != nil {
 		t.Fatalf("Validate rejected prepare_cmd: %v", err)
 	}
-	if _, _, err := read(t, "type=sub\nemail=a\nprepare_cmd=   \n"); err == nil || !strings.Contains(err.Error(), "prepare_cmd") {
+	if _, err := read(t, "type=sub\nemail=a\nprepare_cmd=   \n"); err == nil || !strings.Contains(err.Error(), "prepare_cmd") {
 		t.Fatalf("blank prepare_cmd must be refused: %v", err)
 	}
 }
 
 func TestReadRefusesWithTheMessageZshPrinted(t *testing.T) {
 	for conf, want := range map[string]string{
+		"type=sub\nemail=a@b\ntransport=x\n":          "unknown key 'transport'",
+		"type=sub\nemail=a@b\nforward_ip=x\n":         "unknown key 'forward_ip'",
+		"type=sub\nemail=a@b\nsubagent_model=x\n":     "unknown key 'subagent_model'",
+		"type=sub\nemail=a@b\nlean=x\n":               "unknown key 'lean'",
+		"type=sub\nemail=a@b\nrole=x\n":               "unknown key 'role'",
+		"type=sub\nemail=a@b\ncontext_discovered=x\n": "unknown key 'context_discovered'",
 		"type=sub\n":                                                "has no email",
 		"type=apikey\nnoequals\n":                                   "malformed config",
 		"type=apikey\napi_key=a\r\n":                                "malformed config",
@@ -206,16 +210,16 @@ func TestReadRefusesWithTheMessageZshPrinted(t *testing.T) {
 		"type=apikey\napi_key=k\nmonthly_budget_usd=lots\n":         "monthly_budget_usd must be",
 		"type=apikey\napi_key=k\n" + "endpoint" + "_side=outside\n": "unknown key 'endpoint_side'",
 		"type=token\ntoken=t\nadapter=true\n":                       "key 'adapter' is invalid for token",
-		"type=proxy\napi_key=k\n":                                   "proxy 'p' has no base_url",
+		"type=proxy\nbase_url=https://x\napi_key=k\n":               "invalid or missing type",
 	} {
-		if _, _, err := read(t, conf); err == nil || !strings.Contains(err.Error(), want) {
+		if _, err := read(t, conf); err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("%q: got %v, want %q", conf, err, want)
 		}
 	}
 }
 
 // monthly_budget_usd belongs to a sibling tool's shared conf: a number loads, and
-// an apikey or proxy profile may declare adapter=true, which survives parsing.
+// an apikey profile may declare adapter=true, which survives parsing.
 func TestParseMonthlyBudget(t *testing.T) {
 	for _, bad := range []string{"1e3", "+5", "1_0", "0", "0.0", "-1", "NaN", "Inf", " 5 ", strings.Repeat("9", 400), "0." + strings.Repeat("0", 400) + "1"} {
 		if got, err := ParseMonthlyBudget(bad); got != 0 || err == nil || err.Error() != "monthly_budget_usd must be a positive number" {
@@ -236,9 +240,9 @@ func TestReadLoadsTheBudgetAndKeepsTheAdapterDeclaration(t *testing.T) {
 	for _, conf := range []string{
 		"type=apikey\napi_key=k\nbase_url=https://g\nmonthly_budget_usd=500\n",
 		"type=apikey\napi_key=k\nbase_url=https://g\nadapter=true\n",
-		"type=proxy\nbase_url=http://127.0.0.1:11434\napi_key=none\nmodel=local-model\nadapter=true\n",
+		"type=apikey\nbase_url=http://127.0.0.1:11434\napi_key=none\nmodel=local-model\nadapter=true\n",
 	} {
-		f, _, err := read(t, conf)
+		f, err := read(t, conf)
 		if err != nil || f["type"] != "apikey" {
 			t.Fatalf("%q: %v %v", conf, f, err)
 		}
@@ -251,95 +255,33 @@ func TestReadLoadsTheBudgetAndKeepsTheAdapterDeclaration(t *testing.T) {
 // GH-862: model_source marks that the conf's model was imported from
 // ~/.claude/settings.json; only that one marker loads.
 func TestReadAcceptsOnlyTheClaudeSettingsModelSourceIssue862(t *testing.T) {
-	f, _, err := read(t, "type=apikey\napi_key=k\nmodel_source=claude-settings\n")
+	f, err := read(t, "type=apikey\napi_key=k\nmodel_source=claude-settings\n")
 	if err != nil || f["model_source"] != "claude-settings" {
 		t.Fatalf("model_source=claude-settings refused: %v %v", f, err)
 	}
-	if _, _, err := read(t, "type=apikey\napi_key=k\nmodel_source=mine\n"); err == nil || !strings.Contains(err.Error(), "invalid model source marker") {
+	if _, err := read(t, "type=apikey\napi_key=k\nmodel_source=mine\n"); err == nil || !strings.Contains(err.Error(), "invalid model source marker") {
 		t.Fatalf("model_source=mine: %v", err)
-	}
-}
-
-func TestRemovedKeysWarnAndAreDropped(t *testing.T) {
-	f, warned, err := read(t, "type=apikey\napi_key=k\ntransport=x\n")
-	if _, kept := f["transport"]; err != nil || len(warned) != 1 || !strings.Contains(warned[0], "transport= was removed") || kept {
-		t.Fatal(f, warned, err)
-	}
-}
-
-// A removed key written twice loads with a warning per line, as it did before
-// ParseConf: the launch warns about each line and never keeps the value, so no
-// reader can disagree on it. Every key in removed is tried, so the next
-// removal is covered the day it lands. A key the launch kept twice stays
-// refused.
-func TestARemovedKeyMayRepeatButALiveKeyMayNot(t *testing.T) {
-	for k := range removed {
-		f, warned, err := read(t, "type=sub\nemail=a@b\n"+k+"=1\n"+k+"=1\n")
-		if _, kept := f[k]; err != nil || f["type"] != "sub" || kept || len(warned) != 2 ||
-			!strings.Contains(warned[0], k+"= was removed") || !strings.Contains(warned[1], k+"= was removed") {
-			t.Fatalf("removed key %q twice: err=%v type=%q kept=%t warned=%q; want a load with two warnings and no removed field",
-				k, err, f["type"], kept, warned)
-		}
-	}
-	if _, _, err := read(t, "type=sub\nemail=a@b\nemail=c@d\n"); err == nil ||
-		!strings.Contains(err.Error(), "duplicate key 'email'") {
-		t.Fatalf("a live key twice: err=%v", err)
-	}
-}
-
-// SLIM-02: the legacy-key profile the zsh suite migrated onto `inspect`/`_env`
-// — one conf carrying every removed key beside a valid apikey route: each warns
-// exactly once, none survives into the fields (the check the zsh assoc made
-// possible), and the profile still validates for launch.
-func TestAllRemovedKeysWarnOnceAndDropFromAValidatingAPIKeyProfile(t *testing.T) {
-	f, warned, err := read(t, "type=apikey\napi_key=k\nbase_url=https://g\n"+
-		"transport=runner-token@east\nforward_ip=192.0.2.46\n"+
-		"subagent_model=legacy-subagent-model\nlean=true\nrole=worker\n")
-	if err != nil {
-		t.Fatalf("a conf carrying only removed keys beside a valid route must load: %v", err)
-	}
-	if len(warned) != len(removed) {
-		t.Fatalf("warned=%q, want one line per removed key", warned)
-	}
-	for k := range removed {
-		if v, kept := f[k]; kept {
-			t.Errorf("removed key %q survived into the fields: %q", k, v)
-		}
-		n := 0
-		for _, line := range warned {
-			if strings.HasPrefix(line, "ccmorph: "+k+"= was removed") {
-				n++
-			}
-		}
-		if n != 1 {
-			t.Errorf("%q warned %d times, want once: %q", k, n, warned)
-		}
-	}
-	if err := Validate("p", f); err != nil {
-		t.Fatalf("a profile carrying removed keys must still validate: %v", err)
 	}
 }
 
 // The launch's whole accept/refuse set through Read, pinned as one table
 // (GH-1090): the day a parser unification or syntax move shifts one verdict,
-// its named row fails. A kept key twice is refused; a removed key twice loads
-// with a warning per line and the key stays out of the fields; the three line
+// its named row fails. A repeated key and the three line
 // faults are refused; a value keeps the trailing space the launch read.
 func TestTheLaunchAcceptAndRefuseSetThroughRead(t *testing.T) {
 	for _, c := range []struct {
 		name, conf string
 		refuse     string // the fault a refusal must name; "" when the conf must load
-		warn       string // when set, both occurrences must warn about this key
-		key, want  string // a field a load must carry, when named
+
+		key, want string // a field a load must carry, when named
 	}{
-		{"a kept key twice", "type=sub\nemail=a@b\nemail=c@d\n", "duplicate key 'email'", "", "", ""},
-		{"a removed key twice", "type=sub\nemail=a@b\ntransport=x\ntransport=y\n", "", "transport", "", ""},
-		{"a line without =", "type=sub\nemail=a@b\nnoequals\n", "malformed config", "", "", ""},
-		{"a carriage return", "type=apikey\r\napi_key=k\r\n", "malformed config", "", "", ""},
-		{"an indented key", "type=sub\nemail=a@b\n model=m\n", "invalid key", "", "", ""},
-		{"a trailing space is part of the value", "type=sub\nemail=a@b\nmodel=m \n", "", "", "model", "m "},
+		{"a kept key twice", "type=sub\nemail=a@b\nemail=c@d\n", "duplicate key 'email'", "", ""},
+		{"a line without =", "type=sub\nemail=a@b\nnoequals\n", "malformed config", "", ""},
+		{"a carriage return", "type=apikey\r\napi_key=k\r\n", "malformed config", "", ""},
+		{"an indented key", "type=sub\nemail=a@b\n model=m\n", "invalid key", "", ""},
+		{"a trailing space is part of the value", "type=sub\nemail=a@b\nmodel=m \n", "", "model", "m "},
 	} {
-		f, warned, err := read(t, c.conf)
+		f, err := read(t, c.conf)
 		if c.refuse != "" {
 			if err == nil || !strings.Contains(err.Error(), c.refuse) {
 				t.Errorf("%s: err=%v, want a refusal naming %q", c.name, err, c.refuse)
@@ -349,15 +291,6 @@ func TestTheLaunchAcceptAndRefuseSetThroughRead(t *testing.T) {
 		if err != nil {
 			t.Errorf("%s: err=%v, want a load", c.name, err)
 			continue
-		}
-		if c.warn != "" {
-			_, kept := f[c.warn]
-			if kept || len(warned) != 2 || !strings.Contains(warned[0], c.warn+"= was removed") ||
-				!strings.Contains(warned[1], c.warn+"= was removed") {
-				t.Errorf("%s: kept=%t warned=%q, want %q absent with two removal warnings", c.name, kept, warned, c.warn)
-			}
-		} else if len(warned) != 0 {
-			t.Errorf("%s: warned=%q, want no warnings", c.name, warned)
 		}
 		if got, kept := f[c.key]; c.key != "" && (!kept || got != c.want) {
 			t.Errorf("%s: %s=%q present=%t, want %s=%q", c.name, c.key, got, kept, c.key, c.want)
@@ -370,16 +303,15 @@ func TestTheLaunchAcceptAndRefuseSetThroughRead(t *testing.T) {
 // key on sub and token (a ProfileEnv key, not a MappingEnv one) while the tier
 // mapping still loads — non-secure, as the zsh helper read it.
 func TestReadRefusesTheWindowCeilingForSubAndToken(t *testing.T) {
-	quiet := func(string) {}
 	for _, base := range []string{"type=sub\nemail=a@b\n", "type=token\ntoken=t\n"} {
 		dir := t.TempDir()
 		path := filepath.Join(dir, "p.conf")
 		os.WriteFile(path, []byte(base+"env.ANTHROPIC_DEFAULT_OPUS_MODEL=custom-opus\n"), 0o644)
-		if _, err := Read(dir, "p", false, Defaults(), quiet); err != nil {
+		if _, err := Read(dir, "p", false, Defaults()); err != nil {
 			t.Fatalf("%q: the tier mapping must load: %v", base, err)
 		}
 		os.WriteFile(path, []byte(base+"env.ANTHROPIC_DEFAULT_OPUS_MODEL=custom-opus\nenv.CLAUDE_CODE_MAX_CONTEXT_TOKENS=999999\n"), 0o644)
-		if _, err := Read(dir, "p", false, Defaults(), quiet); err == nil ||
+		if _, err := Read(dir, "p", false, Defaults()); err == nil ||
 			!strings.Contains(err.Error(), "CLAUDE_CODE_MAX_CONTEXT_TOKENS") {
 			t.Fatalf("%q: the window ceiling must be refused by name: %v", base, err)
 		}
@@ -391,7 +323,7 @@ func TestReadRefusesBadNamesAndSymlinks(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "real.conf"), []byte("type=token\ntoken=t\n"), 0o600)
 	os.Symlink(filepath.Join(dir, "real.conf"), filepath.Join(dir, "link.conf"))
 	for _, name := range []string{"link", "Active", "a-b", ""} {
-		if _, err := Read(dir, name, false, lists, func(string) {}); err == nil {
+		if _, err := Read(dir, name, false, lists); err == nil {
 			t.Fatal(name)
 		}
 	}
@@ -501,7 +433,7 @@ func TestKindLabelNamesEveryProfileKindForPeople(t *testing.T) {
 		{"sub", "", "Claude account"},
 		{"token", "", "Claude token"},
 		{"apikey", "", "API key"},
-		{"proxy", "", "API key"},
+
 		{"provider", "codex", "Codex"},
 		{"provider", "xai", "xAI"},
 		// #366: the two Kimi logins carry the provider list's names — the
@@ -525,7 +457,7 @@ func TestKindPhraseGivesEveryKindLabelItsArticle(t *testing.T) {
 		{"sub", "", "a Claude account"},
 		{"token", "", "a Claude token"},
 		{"apikey", "", "an API key"},
-		{"proxy", "", "an API key"},
+
 		{"provider", "codex", "a Codex"},
 		{"provider", "xai", "a xAI"},
 		{"provider", "", "a Provider"},

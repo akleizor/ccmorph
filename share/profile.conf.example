@@ -14,7 +14,7 @@
 # to the key line under it.
 
 # ── 1. Connection — which account and endpoint ───────────────────────────────
-# type        sub | token | apikey | provider        (required; `proxy` = old apikey)
+# type        sub | token | apikey | provider        (required)
 # provider    provider:  provider name, e.g. codex
 # email       sub:       account email (the profile's identity)
 # token       token:     a Claude token from claude setup-token
@@ -75,5 +75,4 @@ effort=medium
 # model_source=claude-settings
 #                          the saved model came from ~/.claude/settings.json;
 #                          dropped when you save a model (set or config)
-# context_discovered={...} legacy inline limits; moved to profiles/<name>/models.json
 #                          on next use, never written here again

@@ -3,7 +3,6 @@ package cli
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -176,7 +175,7 @@ func (flow *doctorRunner) diagnoseProfile(name string, verbose bool) int {
 		}
 		return 1
 	}
-	f, readErr := l.profiles.readProfile(name, func(line string) { fmt.Fprintln(os.Stderr, line) })
+	f, readErr := l.profiles.readProfile(name)
 	if readErr != nil {
 		l.err(readErr.Error())
 		printStatus("FAIL", "config: invalid profile schema (launch would reject it)")
