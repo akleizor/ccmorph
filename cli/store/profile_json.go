@@ -52,65 +52,60 @@ func liveExclusiveLock(profiles, name, path string) (func(), error) {
 		path = lock
 	}
 	liveMu.Lock()
-	_, held := liveFDs[lock]
-	if liveEx[lock] > 0 && held {
-		// SetupProfile holds this profile's lock exclusively for its whole run
-		// (#185); a writer's window nests inside it. Count the hold and leave
-		// the descriptor exclusive — a downgrade here would open the history
-		// merge to a second launch's setup (#938).
+	live, held := liveFDs[lock]
+	if held {
+		if liveEx[lock] > 0 {
+			// SetupProfile holds this profile's lock exclusively for its whole run
+			// (#185); a writer's window nests inside it. Count the hold and leave
+			// the descriptor exclusive — a downgrade here would open the history
+			// merge to a second launch's setup (#938).
+			liveEx[lock]++
+			liveMu.Unlock()
+			return func() {
+				liveMu.Lock()
+				liveEx[lock]--
+				if liveEx[lock] <= 0 {
+					delete(liveEx, lock)
+				}
+				liveMu.Unlock()
+			}, nil
+		}
+		upgraded, restored := paths.TryUpgradeLive(live)
+		if !upgraded {
+			liveMu.Unlock()
+			if !restored {
+				ReleaseLive(profiles, name)
+			}
+			return nil, fmt.Errorf("%s: %w", path, ErrProfileInUse)
+		}
 		liveEx[lock]++
 		liveMu.Unlock()
 		return func() {
 			liveMu.Lock()
 			liveEx[lock]--
-			if liveEx[lock] <= 0 {
+			rem := liveEx[lock]
+			if rem <= 0 {
 				delete(liveEx, lock)
+			}
+			cur, still := liveFDs[lock]
+			if rem <= 0 && still && cur == live {
+				paths.FlockWithin(live, syscall.LOCK_SH)
 			}
 			liveMu.Unlock()
 		}, nil
 	}
 	liveMu.Unlock()
-	live, why := HoldLive(profiles, name, nil)
+	// A caller that starts no session of this profile — a hop's check, a
+	// config verb — takes its own exclusive descriptor and closes it when
+	// done, never sharing or closing another goroutine's cached live fd.
+	live, why := paths.TakeLive(lock, syscall.LOCK_EX, nil, nil)
 	if live == nil {
 		if errors.Is(why, paths.ErrLiveHeld) {
 			return nil, fmt.Errorf("%s: another launch is rewriting the profile's config: %w", path, ErrProfileInUse)
 		}
 		return nil, fmt.Errorf("%s: %w: %v", lock, errLiveLockUnavailable, why)
 	}
-	if held {
-		if upgraded, restored := paths.TryUpgradeLive(live); !upgraded {
-			if !restored {
-				ReleaseLive(profiles, name)
-			}
-			return nil, fmt.Errorf("%s: %w", path, ErrProfileInUse)
-		}
-	} else if !paths.FlockWithin(live, syscall.LOCK_EX) {
-		ReleaseLive(profiles, name)
-		return nil, fmt.Errorf("%s: %w", path, ErrProfileInUse)
-	}
-	liveMu.Lock()
-	liveEx[lock]++
-	liveMu.Unlock()
-	return func() {
-		liveMu.Lock()
-		liveEx[lock]--
-		rem := liveEx[lock]
-		if rem <= 0 {
-			delete(liveEx, lock)
-		}
-		_, still := liveFDs[lock]
-		liveMu.Unlock()
-		if rem > 0 || !still {
-			return
-		}
-		if !held {
-			// A caller that starts no session of this profile — a hop's check,
-			// a config verb — must not keep its lock past the write.
-			ReleaseLive(profiles, name)
-			return
-		}
-		paths.FlockWithin(live, syscall.LOCK_SH)
-	}, nil
+	return func() { live.Close() }, nil
 }
 
 // RewriteProfileJSON is the one read-modify-write of a JSON object file a

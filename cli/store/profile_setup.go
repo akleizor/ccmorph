@@ -159,11 +159,11 @@ func setupUpgradeLive(profiles, name string, live *os.File, serialized bool, log
 			if rem <= 0 {
 				delete(liveEx, lock)
 			}
-			_, still := liveFDs[lock]
-			liveMu.Unlock()
-			if rem <= 0 && still {
+			cur, still := liveFDs[lock]
+			if rem <= 0 && still && cur == live {
 				paths.FlockWithin(live, syscall.LOCK_SH) // back to live, for claude
 			}
+			liveMu.Unlock()
 		}
 	}
 	if !paths.FlockWithin(live, syscall.LOCK_SH) {
