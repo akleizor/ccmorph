@@ -1,17 +1,24 @@
 #!/usr/bin/env python3
 """Compute host-bounded worker budgets for `make gate` and `make test-go` (#2257).
 
-`make gate` runs pytest and the six Go variant passes at the same time.  Each
-Go variant runs `scripts/ci/test-go-variant` with a job pool and `go test -p`;
-left alone those multiply (variants x workers x -p) and oversubscribe the host.
-This module is the one place the split is calculated, so the Makefile, the
-variant runner and the dry-run tests agree on the same numbers.
+`make gate` runs the zsh launch suite (sharded), pytest and the six Go variant
+passes at the same time (#2289).  Each Go variant runs `scripts/ci/test-go-variant`
+with a job pool and `go test -p`; left alone those multiply (variants x workers
+x -p) and oversubscribe the host.  This module is the one place the split is
+calculated, so the Makefile, the variant runner and the dry-run tests agree on
+the same numbers.
 
 A Go variant's worst-case concurrency is `workers - 1 + p`: one of the workers
 may be the `go test -p p` "other packages" job, which runs p package processes
 while occupying one pool slot, and while compiling `go test -c -p p` its build
 uses p compiler workers.  Six variants at `variants` in parallel therefore fit
 inside `variants * (workers - 1 + p)`.
+
+On hosts with at least three cores the zsh shards, pytest workers and Go share
+partition the host between them.  Below three cores three groups cannot run at
+once, so `make gate` serializes the zsh group and the split only has to fit
+pytest + Go in the parallel phase.  `gate-configure` and the `test-harness`
+build are serialized before the parallel phase and are not part of the split.
 """
 from __future__ import annotations
 
@@ -20,6 +27,8 @@ import os
 import sys
 
 TEST_GO_VARIANTS = 6
+# tests/ccmorph_test.zsh caps its own default shard fan-out at 18.
+ZSH_MAX_SHARDS = 18
 
 
 def host_cpus() -> int:
@@ -40,11 +49,28 @@ def host_cpus() -> int:
     return max(1, n)
 
 
+def gate_zsh_workers(cpus: int) -> int:
+    """Shards for the zsh launch suite (`CCMORPH_TEST_JOBS`) inside `make gate`."""
+    cpus = max(1, int(cpus))
+    return min(ZSH_MAX_SHARDS, max(1, cpus // 6))
+
+
+def gate_zsh_concurrent(cpus: int) -> bool:
+    """Whether gate-launch runs in the parallel suite phase (needs 3 groups to fit)."""
+    return int(cpus) >= 3
+
+
 def gate_budget(cpus: int) -> tuple[int, int]:
     """(pytest xdist workers, Go test/compile workers) for one `make gate`."""
     cpus = max(1, int(cpus))
-    py = max(1, cpus // 3)
-    go = max(1, cpus - py)
+    if not gate_zsh_concurrent(cpus):
+        py = 1
+        go = max(1, cpus - py)
+        return py, go
+    zsh = gate_zsh_workers(cpus)
+    remaining = cpus - zsh
+    py = max(1, remaining // 3)
+    go = max(1, remaining - py)
     return py, go
 
 
@@ -64,7 +90,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--mode", choices=("gate",), help="gate split mode")
     ap.add_argument("--budget", type=int, help="Go test/compile worker budget")
     ap.add_argument("--cpus-count", type=int, help="host core count (for tests; default detected)")
-    ap.add_argument("--get", choices=("py", "go", "variants", "workers", "p"))
+    ap.add_argument("--get", choices=("py", "go", "zsh", "variants", "workers", "p"))
     args = ap.parse_args(argv)
     cpus = args.cpus_count if args.cpus_count is not None else host_cpus()
     if args.cpus:
@@ -72,8 +98,9 @@ def main(argv: list[str]) -> int:
         return 0
     if args.mode == "gate":
         py, go = gate_budget(cpus)
-        if args.get in ("py", "go"):
-            print(py if args.get == "py" else go)
+        values = {"py": py, "go": go, "zsh": gate_zsh_workers(cpus)}
+        if args.get in values:
+            print(values[args.get])
             return 0
     if args.budget is not None:
         variants, workers, p = test_go_budget(args.budget)
@@ -81,7 +108,7 @@ def main(argv: list[str]) -> int:
         if args.get in values:
             print(values[args.get])
             return 0
-    ap.error("select --cpus, --mode gate --get py|go, or --budget N --get variants|workers|p")
+    ap.error("select --cpus, --mode gate --get py|go|zsh, or --budget N --get variants|workers|p")
     return 2
 
 

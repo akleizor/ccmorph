@@ -50,7 +50,7 @@ def test_check_coverage_accounts_for_every_listed_package(monkeypatch, capsys, r
     pkg = "github.com/akleizor/ccmorph/other"
     outputs = {
         ("go", "list", "./..."): f"{passing}\n{pkg}\n",
-        ("go", "test", "-cover", passing, pkg): (
+        ("go", "test", "-p", "1", "-cover", passing, pkg): (
             f"ok\t{passing}\t(cached)\tcoverage: 80.0% of statements\n" + result.format(pkg=pkg)
         ),
     }
@@ -65,7 +65,9 @@ def test_check_coverage_accounts_for_every_listed_package(monkeypatch, capsys, r
         return CompletedProcess(argv, 0, stdout)
 
     monkeypatch.setattr(mod.subprocess, "run", run)
-    assert mod.main([]) == exit_code
+    # --workers 1 pins the budget so the fake sees one bounded `go test -p 1`
+    # instead of a host-core-dependent fan-out.
+    assert mod.main(["--workers", "1"]) == exit_code
     captured = capsys.readouterr()
     if exit_code:
         assert pkg in captured.err
@@ -92,12 +94,14 @@ def test_check_coverage_shards_cli_and_merges_covdata(monkeypatch, capsys):
             return CompletedProcess(argv, 0, "PASS\n")
         if argv[:3] == ["go", "tool", "covdata"]:
             return CompletedProcess(argv, 0, f"\t{cli}\t\tcoverage: 81.2% of statements\n")
-        if argv[:4] == ["go", "test", "-p", "8"]:
+        # A 4-worker budget splits into 2 shard buckets + `go test -p 2`, so
+        # the two concurrent groups together never exceed the budget.
+        if argv[:4] == ["go", "test", "-p", "2"]:
             return CompletedProcess(argv, 0, f"ok\t{shim}\t0.10s\tcoverage: 86.0% of statements\n")
         raise AssertionError(f"unexpected command: {argv}")
 
-    monkeypatch.setenv("CCMORPH_COVERAGE_SHARDS", "2")
+    monkeypatch.delenv("CCMORPH_COVERAGE_WORKERS", raising=False)
     monkeypatch.setattr(mod.subprocess, "run", fake_run)
-    assert mod.main([]) == 0
+    assert mod.main(["--workers", "4"]) == 0
     assert len(seen_covdirs) == 2
     assert "all 2 Go packages >= 80.0%" in capsys.readouterr().out

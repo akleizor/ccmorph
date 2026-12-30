@@ -4,12 +4,20 @@
 Every non-testdata Go package must keep at least FLOOR% pure unit statement
 coverage under `go test -cover`. Exits non-zero naming every package below the
 floor, its measured percentage, and the fix.
+
+Worker budget: this tool fans out a compiled test binary across concurrent
+shard processes AND runs a bounded `go test` for the remaining packages. The
+total concurrent test/compile processes it may have in flight is capped by
+`--workers` (or CCMORPH_COVERAGE_WORKERS, else the host core count) so `make
+gate`'s coverage phase never exceeds the host core count. `coverage_split` is
+the one place that split is computed.
 """
 from __future__ import annotations
 
 import argparse
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -24,7 +32,35 @@ COVDATA_RE = re.compile(r"^\s*(\S+)\s+coverage:\s+([0-9]+(?:\.[0-9]+)?)% of stat
 NO_STMTS_RE = re.compile(r"^ok\s+(\S+)\s+\S+\s+coverage:\s+\[no statements\]")
 NO_TESTS_RE = re.compile(r"^\?\s+(\S+)\s+\[no test files\]")
 SHARDED_REL_PKGS = ("cli",)
-DEFAULT_SHARDS = 8
+# Last-resort worker count when neither --workers, the env, nor the OS reports
+# a core count; only the total concurrent-process cap reads this.
+WORKERS_FALLBACK = 8
+
+
+def coverage_split(workers: int) -> tuple[int, int]:
+    """(shard buckets, direct `go test -p`) that together fit one worker budget.
+
+    For `workers >= 2` the two groups run concurrently, so their sum is the
+    phase's peak process count and must not exceed the budget; the split uses
+    the whole budget. For `workers <= 1` the runner serializes the two groups,
+    so one process runs at a time and each group still gets a single worker.
+    """
+    workers = max(1, int(workers))
+    if workers == 1:
+        return 1, 1
+    direct_p = max(1, workers // 2)
+    shards = max(1, workers - direct_p)
+    return shards, direct_p
+
+
+def resolve_workers(explicit: int | None) -> int:
+    """The total concurrent test/compile process cap for this run."""
+    if explicit is not None:
+        return max(1, int(explicit))
+    env = os.environ.get("CCMORPH_COVERAGE_WORKERS")
+    if env:
+        return max(1, int(env))
+    return max(1, os.cpu_count() or WORKERS_FALLBACK)
 
 
 def _reset_signals() -> None:
@@ -101,24 +137,47 @@ def _sharded_rel(pkg: str, root: str) -> str | None:
     return None
 
 
-def _run_sharded_coverage(root: str, pkg: str, rel: str, shards: int) -> tuple[int, str]:
-    with tempfile.TemporaryDirectory(prefix=f"ccmorph-cov-{rel}.") as tmp:
-        binary = os.path.join(tmp, f"{rel}.test")
-        pkg_dir = os.path.join(root, rel)
-        build = _run(["go", "test", "-c", "-cover", f"./{rel}", "-o", binary], root)
-        if build.returncode != 0:
-            return build.returncode, build.stdout
-        listed = _run([binary, "-test.list", "^Test"], pkg_dir)
-        if listed.returncode != 0:
-            return listed.returncode, listed.stdout
-        tests = [line.strip() for line in listed.stdout.splitlines() if line.strip().startswith("Test")]
-        if not tests:
-            return 0, f"{pkg}\t\tcoverage: 0.0% of statements\n"
-        buckets = [tests[i::shards] for i in range(shards)]
-        buckets = [b for b in buckets if b]
-        covdirs: list[str] = []
-        with ThreadPoolExecutor(max_workers=len(buckets)) as pool:
-            futs = []
+def _build_test_binary(root: str, pkg: str, rel: str, workers: int) -> tuple[int, object]:
+    """Compile one sharded package's coverage binary and list its tests.
+
+    The compile runs alone with `-p workers` so it never overlaps the fan-out
+    below; the caller owns the returned temp dir and removes it when done.
+    """
+    tmp = tempfile.mkdtemp(prefix=f"ccmorph-cov-{rel}.")
+    binary = os.path.join(tmp, f"{rel}.test")
+    build = _run(["go", "test", "-c", "-cover", "-p", str(workers), f"./{rel}", "-o", binary], root)
+    if build.returncode != 0:
+        shutil.rmtree(tmp, ignore_errors=True)
+        return build.returncode, build.stdout
+    listed = _run([binary, "-test.list", "^Test"], os.path.join(root, rel))
+    if listed.returncode != 0:
+        shutil.rmtree(tmp, ignore_errors=True)
+        return listed.returncode, listed.stdout
+    tests = [line.strip() for line in listed.stdout.splitlines() if line.strip().startswith("Test")]
+    return 0, (binary, tmp, rel, tests)
+
+
+def _run_shards(root: str, built: dict, bucket_count: int) -> tuple[int, object]:
+    """Run every built sharded binary across `bucket_count` concurrent buckets.
+
+    One shared pool of `bucket_count` workers bounds shard concurrency across
+    ALL sharded packages at once, so the caller's shard-group footprint never
+    exceeds `bucket_count` processes however many packages are sharded. Each
+    package's covdata merge runs only after the pool drains, so a merge never
+    adds a process on top of a full shard pool. Returns (rc, outputs) where a
+    non-zero rc carries the offending output as a string to report.
+    """
+    outputs: list[str] = []
+    covroots: dict[str, list[str]] = {}
+    futs: list = []
+    with ThreadPoolExecutor(max_workers=bucket_count) as pool:
+        for pkg, (binary, tmp, rel, tests) in built.items():
+            if not tests:
+                outputs.append(f"{pkg}\t\tcoverage: 0.0% of statements\n")
+                continue
+            buckets = [tests[i::bucket_count] for i in range(bucket_count)]
+            buckets = [b for b in buckets if b]
+            covdirs: list[str] = []
             for idx, bucket in enumerate(buckets):
                 covdir = os.path.join(tmp, f"cov-{idx}")
                 os.mkdir(covdir)
@@ -128,26 +187,88 @@ def _run_sharded_coverage(root: str, pkg: str, rel: str, shards: int) -> tuple[i
                     pool.submit(
                         _run,
                         [binary, "-test.timeout=10m", f"-test.run={pattern}", f"-test.gocoverdir={covdir}"],
-                        pkg_dir,
+                        os.path.join(root, rel),
                     )
                 )
-            for fut in futs:
-                res = fut.result()
-                if res.returncode != 0:
-                    return res.returncode, res.stdout
-        merged = _run(["go", "tool", "covdata", "percent", f"-i={','.join(covdirs)}"], root)
-        if merged.returncode != 0:
-            return merged.returncode, merged.stdout
-        for line in merged.stdout.splitlines():
-            m = COVDATA_RE.match(line)
-            if m and m.group(1) == pkg:
-                return 0, f"ok\t{pkg}\t0.00s\tcoverage: {m.group(2)}% of statements\n"
-        return 0, merged.stdout
+            covroots[pkg] = covdirs
+        for fut in futs:
+            res = fut.result()
+            if res.returncode != 0:
+                return res.returncode, res.stdout
+    for pkg, covdirs in covroots.items():
+        rc, out = _merge_covdata(root, pkg, covdirs)
+        if rc != 0:
+            return rc, out
+        outputs.append(out)
+    return 0, outputs
+
+
+def _run_coverage_bounded(root: str, sharded, direct_pkgs, workers, shards, direct_p):
+    """Build sharded binaries alone, then fan out shards + direct within budget.
+
+    Phase A compiles each sharded binary by itself with `-p workers`. Phase B
+    runs the shard pool (bucket_count processes) and the bounded direct `go
+    test -p direct_p` concurrently, so the phase's peak is
+    `bucket_count + direct_p <= shards + direct_p <= workers`.
+    """
+    bucket_count = max(1, shards // max(1, len(sharded)))
+    built: dict = {}
+    tmp_roots: list[str] = []
+    try:
+        for pkg, rel in sharded:
+            rc, info = _build_test_binary(root, pkg, rel, workers)
+            if rc != 0:
+                sys.stdout.write(info)
+                return rc, []
+            built[pkg] = info
+            tmp_roots.append(info[1])
+
+        def shard_group():
+            return _run_shards(root, built, bucket_count)
+
+        def direct_group():
+            res = _run(["go", "test", "-p", str(direct_p), "-cover", *direct_pkgs], root)
+            if res.returncode != 0:
+                return res.returncode, res.stdout
+            return 0, [res.stdout]
+
+        groups = ([direct_group] if direct_pkgs else []) + [shard_group]
+        results: list = []
+        if workers >= 2 and len(groups) > 1:
+            with ThreadPoolExecutor(max_workers=len(groups)) as pool:
+                futures = [pool.submit(group) for group in groups]
+                results = [fut.result() for fut in futures]
+        else:
+            results = [group() for group in groups]
+
+        outputs: list[str] = []
+        for rc, payload in results:
+            if rc != 0:
+                sys.stdout.write(payload if isinstance(payload, str) else "")
+                return rc, []
+            outputs.extend(payload)
+        return 0, outputs
+    finally:
+        for tmp in tmp_roots:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _merge_covdata(root: str, pkg: str, covdirs: list[str]) -> tuple[int, str]:
+    merged = _run(["go", "tool", "covdata", "percent", f"-i={','.join(covdirs)}"], root)
+    if merged.returncode != 0:
+        return merged.returncode, merged.stdout
+    for line in merged.stdout.splitlines():
+        m = COVDATA_RE.match(line)
+        if m and m.group(1) == pkg:
+            return 0, f"ok\t{pkg}\t0.00s\tcoverage: {m.group(2)}% of statements\n"
+    return 0, merged.stdout
 
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Check per-package Go statement coverage floor.")
     parser.add_argument("--floor", type=float, default=80.0, help="Minimum coverage percentage per package (default: 80.0)")
+    parser.add_argument("--workers", type=int, default=None,
+                        help="Total concurrent go test/compile processes allowed (default: host cores)")
     args = parser.parse_args(argv)
 
     root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -156,15 +277,16 @@ def main(argv: list[str]) -> int:
         print("check-coverage: no Go packages found", file=sys.stderr)
         return 1
 
-    shards = max(1, int(os.environ.get("CCMORPH_COVERAGE_SHARDS") or DEFAULT_SHARDS))
-    sharded = [(p, rel) for p in pkgs if shards > 1 and (rel := _sharded_rel(p, root)) is not None]
+    workers = resolve_workers(args.workers)
+    shards, direct_p = coverage_split(workers)
+    sharded = [(p, rel) for p in pkgs if shards >= 2 and (rel := _sharded_rel(p, root)) is not None]
     sharded_set = {p for p, _ in sharded}
     direct_pkgs = [p for p in pkgs if p not in sharded_set]
 
-    outputs: list[str] = []
     if not sharded:
+        # No package benefits from sharding: one bounded `go test` for all.
         proc = subprocess.run(
-            ["go", "test", "-cover", *direct_pkgs],
+            ["go", "test", "-p", str(workers), "-cover", *direct_pkgs],
             cwd=root,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -173,21 +295,11 @@ def main(argv: list[str]) -> int:
         if proc.returncode != 0:
             sys.stdout.write(proc.stdout)
             return proc.returncode
-        outputs.append(proc.stdout)
+        outputs = [proc.stdout]
     else:
-        with ThreadPoolExecutor(max_workers=len(sharded) + (1 if direct_pkgs else 0)) as pool:
-            futs = [pool.submit(_run_sharded_coverage, root, p, rel, shards) for p, rel in sharded]
-            if direct_pkgs:
-                def _run_direct() -> tuple[int, str]:
-                    res = _run(["go", "test", "-p", "8", "-cover", *direct_pkgs], root)
-                    return res.returncode, res.stdout
-                futs.append(pool.submit(_run_direct))
-            for fut in futs:
-                rc, out = fut.result()
-                if rc != 0:
-                    sys.stdout.write(out)
-                    return rc
-                outputs.append(out)
+        rc, outputs = _run_coverage_bounded(root, sharded, direct_pkgs, workers, shards, direct_p)
+        if rc != 0:
+            return rc
 
     measured, missing, below = evaluate_output("\n".join(outputs), args.floor, pkgs)
 

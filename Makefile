@@ -80,7 +80,7 @@ build:
 	   ! security find-identity -v -p codesigning 2>/dev/null | grep -qF "$$ident"; then \
 	  echo "build: no codesigning identity $$ident on this Mac; leaving the linker's ad-hoc signature" >&2; return 0; fi; \
 	codesign -f -s "$$ident" -i "$${1##*/}" "$$1"; }; \
-	buildit() { go build -trimpath -ldflags "-X main.version=$(VERSION)" -o "$$1" "./cmd/$${1##*/}" && sign "$$1"; }; \
+	buildit() { go build -p $(GATE_CPUS) -trimpath -ldflags "-X main.version=$(VERSION)" -o "$$1" "./cmd/$${1##*/}" && sign "$$1"; }; \
 	dev() { stat -c %d "$$1" 2>/dev/null || stat -f %d "$$1" 2>/dev/null; }; \
 	same() { [ -n "$$(dev "$$1")" ] && [ "$$(dev "$$1")" = "$$(dev bin)" ] && [ "$$(dev "$$1")" = "$$(dev libexec)" ]; }; \
 	stage=; made=; \
@@ -99,13 +99,21 @@ build:
 
 # Test-only commands never enter build or the release tarball. Build privately
 # beside the destination, then publish the finished binary by atomic rename.
+# `make gate` builds it once, serially, in its build-check phase and passes
+# GATE_HARNESS_READY=1 to the suite sub-makes, so the suites reuse that binary
+# instead of starting an unbounded build alongside the budgeted workers.
+ifeq ($(GATE_HARNESS_READY),)
 test-harness:
 	@stage=$$(mktemp -d libexec/.test-harness.XXXXXX) || exit 1; \
 	trap 'rm -rf "$$stage"' EXIT; trap 'exit 1' HUP INT TERM; \
-	go build -tags ccmorph_test_harness -trimpath -ldflags "-X main.version=$(VERSION)" \
+	go build -p $(GATE_CPUS) -tags ccmorph_test_harness -trimpath -ldflags "-X main.version=$(VERSION)" \
 	  -o "$$stage/ccmorph-test" ./cmd/ccmorph && \
 	  { cmp -s "$$stage/ccmorph-test" libexec/ccmorph-test 2>/dev/null || \
 	    mv -f "$$stage/ccmorph-test" libexec/ccmorph-test; }
+else
+test-harness:
+	@:
+endif
 
 test: gate
 
@@ -139,6 +147,23 @@ TEST_GO_BUDGET ?= $(GATE_CPUS)
 GATE_GO_VARIANTS ?= $(shell $(GATE_BUDGET) --budget $(TEST_GO_BUDGET) --get variants)
 GATE_GO_WORKERS ?= $(shell $(GATE_BUDGET) --budget $(TEST_GO_BUDGET) --get workers)
 GATE_GO_P ?= $(shell $(GATE_BUDGET) --budget $(TEST_GO_BUDGET) --get p)
+GATE_ZSH_WORKERS ?= $(shell $(GATE_BUDGET) --mode gate --cpus-count $(GATE_CPUS) --get zsh)
+# `make gate` never schedules more workers than host cores. The build
+# and check phase is serial (-j1): build, test-harness, check-psgrace,
+# boundaries, deadcode, check-coverage and gate-configure. The suites then
+# overlap only as far as the budget leaves room: gate-py and test-go always;
+# gate-launch joins them when the host has cores for its shards on top (>= 3),
+# otherwise it runs in a serial -j1 phase after them.
+ifeq ($(shell [ "$(GATE_CPUS)" -ge 3 ] && echo 1 || echo 0),1)
+GATE_PARALLEL_TARGETS := gate-launch gate-py test-go
+GATE_SERIAL_TARGETS :=
+else ifeq ($(shell [ "$(GATE_CPUS)" -ge 2 ] && echo 1 || echo 0),1)
+GATE_PARALLEL_TARGETS := gate-py test-go
+GATE_SERIAL_TARGETS := gate-launch
+else
+GATE_PARALLEL_TARGETS := gate-py
+GATE_SERIAL_TARGETS := test-go gate-launch
+endif
 
 # The six passes are independent processes with their own scratch dirs, so they run at once
 # (`make -j`): vet once, build once to warm the cache, then every pass in parallel. Each pass
@@ -195,13 +220,21 @@ test-go-legacyhome:
 # first, sequentially inside the Go share so their go run builds never overlap
 # the suites. The suites then overlap: each works in its own scratch homes and
 # mostly waits on process spawns, so one after another is 185 s but about a
-# minute at once on a quiet host. Never chain the suites.
-gate: build check-psgrace
-	@$(MAKE) --no-print-directory -j1 GATE_GO_BUDGET=$(GATE_GO_BUDGET) boundaries deadcode check-coverage
-	@$(MAKE) -j6 GATE_PY_WORKERS=$(GATE_PY_WORKERS) TEST_GO_BUDGET=$(GATE_GO_BUDGET) gate-launch gate-configure gate-py test-go
+# minute at once on a quiet host. Never chain the suites. `build` and
+# `check-psgrace` are not prerequisites: as independent prerequisites a top-level
+# `make -j gate` would run both Go compiles at once, doubling the host's workers.
+# They run in the serial sub-make below so the whole build-check phase stays
+# within one host-core share.
+gate:
+	@$(MAKE) --no-print-directory -j1 GATE_CPUS=$(GATE_CPUS) GATE_GO_BUDGET=$(GATE_GO_BUDGET) build check-psgrace test-harness boundaries deadcode check-coverage gate-configure
+	@$(MAKE) -j6 GATE_CPUS=$(GATE_CPUS) GATE_PY_WORKERS=$(GATE_PY_WORKERS) TEST_GO_BUDGET=$(GATE_GO_BUDGET) GATE_ZSH_WORKERS=$(GATE_ZSH_WORKERS) GATE_HARNESS_READY=1 $(GATE_PARALLEL_TARGETS)
+ifeq ($(GATE_SERIAL_TARGETS),)
+else
+	@$(MAKE) --no-print-directory -j1 GATE_CPUS=$(GATE_CPUS) GATE_ZSH_WORKERS=$(GATE_ZSH_WORKERS) GATE_HARNESS_READY=1 $(GATE_SERIAL_TARGETS)
+endif
 
 gate-launch: test-harness
-	@zsh tests/ccmorph_test.zsh
+	@CCMORPH_TEST_JOBS=$(GATE_ZSH_WORKERS) zsh tests/ccmorph_test.zsh
 
 gate-configure: test-harness
 	@zsh tests/cli_configure_test.zsh
@@ -245,11 +278,14 @@ deadcode:
 # The Go parser guard in util/psgrace_guard_test.go sees function scope: a
 # file-wide exemption also let callers in util/hop.go bypass the shared read.
 check-psgrace:
-	@go test ./util/ -run '^TestPsGrace' -count=1 || { printf '%s\n' 'ERROR (#1072): ps grace guard failed; see the finding above. Fix: call psOutput and use its graced result to make only the consumer’s own decision.'; exit 1; }
+	@go test -p $(GATE_CPUS) ./util/ -run '^TestPsGrace' -count=1 || { printf '%s\n' 'ERROR (#1072): ps grace guard failed; see the finding above. Fix: call psOutput and use its graced result to make only the consumer’s own decision.'; exit 1; }
 
-# Per-package Go unit statement coverage floor (80% across every non-testdata package).
+# Per-package Go unit statement coverage floor (80% across every non-testdata
+# package). The runner fans out shard processes and a bounded go test; --workers
+# caps their combined concurrency at this host's core count so the coverage
+# phase never exceeds it. Standalone `make check-coverage` reads the same default.
 check-coverage:
-	@python3 scripts/ci/check-coverage --floor 80
+	@python3 scripts/ci/check-coverage --floor 80 --workers $(GATE_CPUS)
 
 # Three places state the version and nothing checked they agree: the assignment
 # the binary reports, the changelog a reader trusts, and the tag a package
