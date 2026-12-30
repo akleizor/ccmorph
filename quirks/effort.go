@@ -48,22 +48,22 @@ type effortMatch struct {
 }
 
 func readModelEffort(body []byte) (effortMatch, bool) {
-	top, ok := topObject(body)
+	top, ok := shim.TopObject(body)
 	if !ok {
 		return effortMatch{}, false
 	}
-	m, hasModel := member(top, "model")
-	oc, hasConfig := member(top, "output_config")
+	m, hasModel := shim.FindMember(top, "model")
+	oc, hasConfig := shim.FindMember(top, "output_config")
 	if !hasModel || !hasConfig {
 		return effortMatch{}, false
 	}
-	members := objectAt(body, oc)
-	v, found := member(members, "effort")
+	members := shim.ObjectAt(body, oc)
+	v, found := shim.FindMember(members, "effort")
 	if !found {
 		return effortMatch{}, false
 	}
-	model, _ := strOf(body, m)
-	effort, _ := strOf(body, v)
+	model, _ := shim.StringOf(body, m)
+	effort, _ := shim.StringOf(body, v)
 	if model == "" || !slices.Contains(effortLevels, effort) {
 		return effortMatch{}, false
 	}

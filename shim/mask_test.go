@@ -41,8 +41,8 @@ func maskOne(t *testing.T, m *masker, text string) string {
 	msgs, _ := d.last("messages")
 	turns := Array(out, msgs.Start)
 	ms := Object(out, turns[0].Start)
-	c, _ := lastMember(ms, "content")
-	got, _ := str(out, c)
+	c, _ := FindMember(ms, "content")
+	got, _ := StringOf(out, c)
 	return got
 }
 

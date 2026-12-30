@@ -121,53 +121,9 @@ func build(affinity, uaTemplate string) (shim.Hooks, error) {
 	return h, nil
 }
 
-// --- JSON span helpers -------------------------------------------------------
-
-func member(ms []shim.Member, key string) (shim.Span, bool) {
-	for i := len(ms) - 1; i >= 0; i-- {
-		if ms[i].Key == key {
-			return ms[i].Value, true
-		}
-	}
-	return shim.Span{}, false
-}
-
-func strOf(b []byte, s shim.Span) (string, bool) {
-	if b[s.Start] != '"' {
-		return "", false
-	}
-	return shim.Unquote(b[s.Start:s.End]), true
-}
-
 func isStr(b []byte, s shim.Span, want string) bool {
-	v, ok := strOf(b, s)
+	v, ok := shim.StringOf(b, s)
 	return ok && v == want
-}
-
-func objectAt(b []byte, s shim.Span) []shim.Member {
-	if b[s.Start] != '{' {
-		return nil
-	}
-	return shim.Object(b, s.Start)
-}
-
-func arrayAt(b []byte, s shim.Span) []shim.Span {
-	if b[s.Start] != '[' {
-		return nil
-	}
-	return shim.Array(b, s.Start)
-}
-
-// topObject is the body's top-level members, or false when it is not an object.
-func topObject(b []byte) ([]shim.Member, bool) {
-	i := 0
-	for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') {
-		i++
-	}
-	if i >= len(b) || b[i] != '{' {
-		return nil, false
-	}
-	return shim.Object(b, i), true
 }
 
 // --- dangling tool_reference -------------------------------------------------
@@ -178,22 +134,22 @@ func topObject(b []byte) ([]shim.Member, bool) {
 func declaredToolNames(b []byte, top []shim.Member) map[string]bool {
 	names := map[string]bool{}
 	add := func(ms []shim.Member) {
-		if sp, ok := member(ms, "name"); ok {
-			if n, isString := strOf(b, sp); isString {
+		if sp, ok := shim.FindMember(ms, "name"); ok {
+			if n, isString := shim.StringOf(b, sp); isString {
 				names[n] = true
 			}
 		}
 	}
-	tools, ok := member(top, "tools")
+	tools, ok := shim.FindMember(top, "tools")
 	if !ok {
 		return names
 	}
-	for _, t := range arrayAt(b, tools) {
-		ms := objectAt(b, t)
+	for _, t := range shim.ArrayAt(b, tools) {
+		ms := shim.ObjectAt(b, t)
 		add(ms)
-		if sp, ok := member(ms, "tools"); ok {
-			for _, m := range arrayAt(b, sp) {
-				add(objectAt(b, m))
+		if sp, ok := shim.FindMember(ms, "tools"); ok {
+			for _, m := range shim.ArrayAt(b, sp) {
+				add(shim.ObjectAt(b, m))
 			}
 		}
 	}
@@ -201,11 +157,11 @@ func declaredToolNames(b []byte, top []shim.Member) map[string]bool {
 }
 
 func blockType(b []byte, ms []shim.Member) (string, bool) {
-	sp, ok := member(ms, "type")
+	sp, ok := shim.FindMember(ms, "type")
 	if !ok {
 		return "", false
 	}
-	return strOf(b, sp)
+	return shim.StringOf(b, sp)
 }
 
 func textBlockEdit(sp shim.Span, text string) shim.Edit {
@@ -229,23 +185,23 @@ func repairRequest(body []byte) ([]byte, bool) {
 	if !bytes.Contains(body, []byte(`"image"`)) && !bytes.Contains(body, []byte(`"tool_reference"`)) {
 		return nil, false
 	}
-	top, ok := topObject(body)
+	top, ok := shim.TopObject(body)
 	if !ok {
 		return nil, false
 	}
-	msgs, ok := member(top, "messages")
+	msgs, ok := shim.FindMember(top, "messages")
 	if !ok {
 		return nil, false
 	}
 	var known map[string]bool
 	var edits []shim.Edit
-	for _, m := range arrayAt(body, msgs) {
-		blocks, ok := member(objectAt(body, m), "content")
+	for _, m := range shim.ArrayAt(body, msgs) {
+		blocks, ok := shim.FindMember(shim.ObjectAt(body, m), "content")
 		if !ok {
 			continue
 		}
-		for _, block := range arrayAt(body, blocks) {
-			ms := objectAt(body, block)
+		for _, block := range shim.ArrayAt(body, blocks) {
+			ms := shim.ObjectAt(body, block)
 			typ, ok := blockType(body, ms)
 			if !ok {
 				continue
@@ -267,12 +223,12 @@ func repairRequest(body []byte) ([]byte, bool) {
 }
 
 func repairToolResult(body []byte, top, ms []shim.Member, known *map[string]bool, edits *[]shim.Edit) {
-	content, ok := member(ms, "content")
+	content, ok := shim.FindMember(ms, "content")
 	if !ok {
 		return // string content carries no blocks
 	}
-	for _, inner := range arrayAt(body, content) {
-		ims := objectAt(body, inner)
+	for _, inner := range shim.ArrayAt(body, content) {
+		ims := shim.ObjectAt(body, inner)
 		it, ok := blockType(body, ims)
 		if !ok {
 			continue
@@ -287,8 +243,8 @@ func repairToolResult(body []byte, top, ms []shim.Member, known *map[string]bool
 				*known = declaredToolNames(body, top)
 			}
 			text := "[tool_reference]"
-			if sp, ok := member(ims, "tool_name"); ok {
-				if name, isString := strOf(body, sp); isString {
+			if sp, ok := shim.FindMember(ims, "tool_name"); ok {
+				if name, isString := shim.StringOf(body, sp); isString {
 					if (*known)[name] {
 						continue
 					}
@@ -312,30 +268,30 @@ func repairToolResult(body []byte, top, ms []shim.Member, known *map[string]bool
 // shim gives the client the first 400 (shim/server.go), so the real error is
 // never replaced by the repair's own refusal.
 func resendWithoutThinking(request, _ []byte) []byte {
-	top, ok := topObject(request)
+	top, ok := shim.TopObject(request)
 	if !ok {
 		return nil
 	}
-	msgs, ok := member(top, "messages")
+	msgs, ok := shim.FindMember(top, "messages")
 	if !ok {
 		return nil
 	}
 	var edits []shim.Edit
-	for _, m := range arrayAt(request, msgs) {
-		ms := objectAt(request, m)
-		if sp, ok := member(ms, "role"); !ok || !isStr(request, sp, "assistant") {
+	for _, m := range shim.ArrayAt(request, msgs) {
+		ms := shim.ObjectAt(request, m)
+		if sp, ok := shim.FindMember(ms, "role"); !ok || !isStr(request, sp, "assistant") {
 			continue
 		}
-		content, ok := member(ms, "content")
+		content, ok := shim.FindMember(ms, "content")
 		if !ok {
 			continue
 		}
-		blocks := arrayAt(request, content)
+		blocks := shim.ArrayAt(request, content)
 		var kept [][]byte
 		for _, b := range blocks {
-			bm := objectAt(request, b)
-			if sp, ok := member(bm, "type"); ok {
-				t, _ := strOf(request, sp)
+			bm := shim.ObjectAt(request, b)
+			if sp, ok := shim.FindMember(bm, "type"); ok {
+				t, _ := shim.StringOf(request, sp)
 				if t == "redacted_thinking" || t == "thinking" {
 					continue
 				}

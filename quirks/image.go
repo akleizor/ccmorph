@@ -87,25 +87,25 @@ var (
 // placeholder so a single broken image cannot poison every remaining turn of
 // a shim-fronted session with HTTP 400.
 func repairImageBlock(body []byte, block shim.Span, ms []shim.Member) (shim.Edit, bool) {
-	srcSpan, ok := member(ms, "source")
+	srcSpan, ok := shim.FindMember(ms, "source")
 	if !ok {
 		return shim.Edit{}, false
 	}
-	src := objectAt(body, srcSpan)
+	src := shim.ObjectAt(body, srcSpan)
 	if src == nil {
 		return shim.Edit{}, false
 	}
-	if sp, ok := member(src, "type"); !ok || !isStr(body, sp, "base64") {
+	if sp, ok := shim.FindMember(src, "type"); !ok || !isStr(body, sp, "base64") {
 		return shim.Edit{}, false
 	}
-	mtSpan, hasMT := member(src, "media_type")
+	mtSpan, hasMT := shim.FindMember(src, "media_type")
 	declaredMT := ""
 	if hasMT {
-		if s, isString := strOf(body, mtSpan); isString {
+		if s, isString := shim.StringOf(body, mtSpan); isString {
 			declaredMT = strings.ToLower(strings.TrimSpace(s))
 		}
 	}
-	dataSpan, ok := member(src, "data")
+	dataSpan, ok := shim.FindMember(src, "data")
 	if !ok || body[dataSpan.Start] != '"' || dataSpan.End-dataSpan.Start < 2 {
 		return omittedImageEdit(block, declaredMT), true
 	}

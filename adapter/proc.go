@@ -39,40 +39,12 @@ type adapterRun struct {
 	probeFailed bool // --print-config fell back to cached classification (GH-592)
 	stopping    atomic.Bool
 	exiting     atomic.Bool
-	cleanupMu   sync.Mutex
-	cleanups    []func()
-}
-
-func (run *adapterRun) atExit(fn func()) {
-	run.cleanupMu.Lock()
-	defer run.cleanupMu.Unlock()
-	run.cleanups = append(run.cleanups, fn)
-}
-
-// Only the launching goroutine registers cleanups; the watchdog can drain
-// them first. On a successful route update the rollback is no longer needed.
-func (run *adapterRun) discardLastCleanup() {
-	run.cleanupMu.Lock()
-	defer run.cleanupMu.Unlock()
-	if n := len(run.cleanups); n > 0 {
-		run.cleanups = run.cleanups[:n-1]
-	}
-}
-
-func (run *adapterRun) runCleanups() {
-	run.cleanupMu.Lock()
-	defer run.cleanupMu.Unlock()
-	for i := len(run.cleanups) - 1; i >= 0; i-- {
-		run.cleanups[i]()
-	}
-	run.cleanups = nil
 }
 
 type exitStatus int
 
 func (run *adapterRun) exit(code int) {
 	if run.exiting.CompareAndSwap(false, true) {
-		run.runCleanups()
 		if run.exitCh == nil {
 			panic(exitStatus(code))
 		}
@@ -218,15 +190,6 @@ type proc struct {
 	stop func() // in-process only: ends the server
 }
 
-func start(cmd *exec.Cmd) (*proc, error) {
-	if err := cmd.Start(); err != nil {
-		return nil, err
-	}
-	p := &proc{cmd: cmd, done: make(chan struct{})}
-	go func() { cmd.Wait(); close(p.done) }()
-	return p, nil
-}
-
 func (p *proc) exited() bool {
 	select {
 	case <-p.done:
@@ -303,27 +266,14 @@ func stopProcesses(procs ...*proc) {
 	}
 }
 
-// tether starts a separate tiny process that outlives a SIGKILLed adapter: the
-// adapter's own handlers cannot run then, and macOS has no parent-death signal,
-// so its children were reparented to launchd and served an empty port forever
-// (40 translator+shim pairs found leaked on 2026-10-02). Once the adapter is
-// gone the tether stops every child with the same TERM-then-KILL grace and
-// removes the state directory holding the credential.
-// One tether watches every child of its adapter (#29): the first call starts it
-// with the state dir, and every call registers one more child on its stdin,
-// so an adapter with a translator still costs one process, not two.
-var tether = tetherImpl
-
 var (
 	tetherMu sync.Mutex
 	tetherIn *os.File // the running tether's stdin, nil until the first child
 )
 
-func tetherImpl(exe string, child *proc, state string) {
-	_ = watchChild(exe, child.cmd.Process.Pid, state)
-}
-
-// WatchChild gives a bridge the same parent-death protection as an adapter.
+// WatchChild gives a bridge child (e.g. cliproxyapi under translator -bridge)
+// parent-death protection so a SIGKILLed supervisor cannot leave it orphaned.
+// One tether watches every child registered in this process (#29).
 func WatchChild(pid int) error {
 	exe, err := os.Executable()
 	if err != nil {

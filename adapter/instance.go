@@ -249,17 +249,14 @@ type routeSpec struct {
 	cacheFile     string
 }
 
-func prepareRouteSpec(profileName, model string, env map[string]string, pdirs string, mapModel bool) (routeSpec, error) {
+func prepareRouteSpec(profileName, model string, env map[string]string, pdirs string) (routeSpec, error) {
 	modelMap := map[string]any{}
 	if raw := env["CCMORPH_MODEL_MAP"]; raw != "" {
 		if err := json.Unmarshal([]byte(raw), &modelMap); err != nil {
 			return routeSpec{}, fmt.Errorf("profile %s: CCMORPH_MODEL_MAP is not a JSON object: %w", profileName, err)
 		}
 	}
-	required := modelid.TrimWindowMarker(strings.TrimSpace(model))
-	if model != "" && mapModel {
-		required = LaunchModel(model, modelMap)
-	}
+	required := LaunchModel(model, modelMap)
 	key := env["ANTHROPIC_API_KEY"]
 	if key == "" {
 		return routeSpec{}, fmt.Errorf("profile %s has no key", profileName)
@@ -313,7 +310,7 @@ func startInstance(ctx context.Context, opts InstanceOptions, p *prober) (*Insta
 	}
 	env := envLinesToMap(envLines)
 
-	spec, err := prepareRouteSpec(opts.Profile, opts.Model, env, pdirs, true)
+	spec, err := prepareRouteSpec(opts.Profile, opts.Model, env, pdirs)
 	if err != nil {
 		return nil, err
 	}

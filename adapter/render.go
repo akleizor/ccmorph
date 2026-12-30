@@ -148,7 +148,3 @@ func marshalConfig(cfg translator.Config) string {
 	}
 	return buf.String()
 }
-
-func render(rows []Row, key string, port int, upstream, proxy string, shimEnv []string) string {
-	return marshalConfig(renderConfig(rows, key, port, upstream, proxy, shimEnv))
-}

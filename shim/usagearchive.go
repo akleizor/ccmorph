@@ -153,73 +153,15 @@ func usageRowsNamedWith(dir string, names []string, onRead func(string)) ([]stor
 	return out, nil
 }
 
-func scanTopMember(data []byte, i int) (key string, vs, ve, next int, ok bool) {
-	if data[i] != '"' {
-		return "", 0, 0, 0, false
-	}
-	ke := paths.ScanJSONString(data, i)
-	if ke >= len(data) || data[ke-1] != '"' {
-		return "", 0, 0, 0, false
-	}
-	key = Unquote(data[i:ke])
-	i = skipWS(data, ke)
-	if i >= len(data) || data[i] != ':' {
-		return "", 0, 0, 0, false
-	}
-	vs = skipWS(data, i+1)
-	if vs >= len(data) {
-		return "", 0, 0, 0, false
-	}
-	ve = scanValue(data, vs)
-	if ve <= vs || ve >= len(data) {
-		return "", 0, 0, 0, false
-	}
-	return key, vs, ve, skipWS(data, ve), true
-}
-
-// namesResponse is the archive scan's cheap filter: the row's top-level
-// response_id member decodes to this id. The writer JSON-escapes non-ASCII
-// ids, so raw bytes cannot carry the decoded identity; scan the top-level
-// members and decode the last response_id value the way parseDoc/d.str do. A
-// #633 spill is found by its name; a spill a build before it wrote is found by
-// the id the row carries, and sameResponse still decides whether the row is
-// this response.
+// namesResponse matches the decoded top-level identity, including receipts
+// written with Python's legacy non-finite number tokens.
 func namesResponse(data []byte, responseID string) bool {
-	i := skipWS(data, 0)
-	if i >= len(data) || data[i] != '{' {
+	d := parseDoc(paths.NonFiniteToNull(data))
+	if d == nil {
 		return false
 	}
-	i = skipWS(data, i+1)
-	id := ""
-	found := false
-	for i < len(data) && data[i] != '}' {
-		key, vs, ve, next, ok := scanTopMember(data, i)
-		if !ok {
-			return false
-		}
-		if key == "response_id" {
-			id, found = memberString(data, vs, ve)
-		}
-		if i, ok = nextObjectMember(data, next); !ok {
-			return false
-		}
-	}
+	id, found := d.str("response_id")
 	return found && id == responseID
-}
-
-func memberString(data []byte, vs, ve int) (string, bool) {
-	if data[vs] == '"' && data[ve-1] == '"' {
-		return Unquote(data[vs:ve]), true
-	}
-	return "", false
-}
-
-func nextObjectMember(data []byte, i int) (int, bool) {
-	if i < len(data) && data[i] == ',' {
-		i = skipWS(data, i+1)
-		return i, i < len(data) && data[i] != '}'
-	}
-	return i, i < len(data) && data[i] == '}'
 }
 
 // usageRowsFor reads only the names one response can own, plus relay spills.

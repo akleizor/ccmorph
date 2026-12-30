@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -60,7 +59,7 @@ func runTranslationCase(t *testing.T, dialect, model, body string) translationRu
 		io.WriteString(w, providerReply(dialect))
 	}))
 	defer gw.Close()
-	s := &server{path: filepath.Join(t.TempDir(), "config.json")}
+	s := &server{}
 	publish(t, s, Config{Host: "127.0.0.1", APIKey: "test-key", Upstream: gw.URL, Models: []ModelRoute{{Name: model, Dialect: dialect}}})
 	status, response := postMessages(t, s, body)
 	mu.Lock()

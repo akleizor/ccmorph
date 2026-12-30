@@ -673,13 +673,11 @@ func (x *relayFlow) resolveRoute() bool {
 		x.sidecar = s.Routes.usage
 	}
 	// The client's choice, before any explicit map or family resolution.
-	if x.sidecar != nil || s.Routes.command == nil {
-		if mappedFrom != "" {
-			m := mappedFrom
-			x.requested = &m
-		} else if m, ok := requestedModel(x.docOf()); ok {
-			x.requested = &m
-		}
+	if mappedFrom != "" {
+		m := mappedFrom
+		x.requested = &m
+	} else if m, ok := requestedModel(x.docOf()); ok {
+		x.requested = &m
 	}
 	if x.sidecar != nil {
 		x.sidecar = x.sidecar.tagged(tagsOf(rq.header))

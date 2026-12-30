@@ -5,7 +5,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -27,7 +26,7 @@ func runResponsesTurn(t *testing.T, stream bool, upstream string) string {
 		}
 	}))
 	defer gw.Close()
-	s := &server{path: filepath.Join(t.TempDir(), "config.json")}
+	s := &server{}
 	publish(t, s, Config{
 		Host: "127.0.0.1", APIKey: "test-key", Upstream: gw.URL,
 		Models: []ModelRoute{{Name: "m-responses", Dialect: "responses"}},

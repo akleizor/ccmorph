@@ -27,15 +27,11 @@ func ClosestMatches(word string, models []string, n int) []string {
 	}
 	var rows []scored
 	b := []rune(word)
-	positions := map[rune][]int{}
-	for j, r := range b {
-		positions[r] = append(positions[r], j)
-	}
 	for _, m := range models {
 		a := []rune(m)
 		score := 1.0
 		if total := len(a) + len(b); total > 0 {
-			score = 2 * float64(matchingRunes(a, positions, 0, len(b))) / float64(total)
+			score = 2 * float64(matchingRunes(a, b)) / float64(total)
 		}
 		if score >= 0.6 {
 			rows = append(rows, scored{m, score})
@@ -53,34 +49,30 @@ func ClosestMatches(word string, models []string, n int) []string {
 }
 
 // matchingRunes counts matches by splitting around the longest common run, as
-// Python's SequenceMatcher does. Ties go to the earliest start in a, then b.
-// The same index for b is reused for every subrange.
-func matchingRunes(a []rune, positions map[rune][]int, lo, hi int) int {
-	if len(a) == 0 || lo >= hi {
+// Python's SequenceMatcher does; ties go to the earliest start in a, then b.
+func matchingRunes(a, b []rune) int {
+	if len(a) == 0 || len(b) == 0 {
 		return 0
 	}
 	var ai, bj, best int
-	prev := map[int]int{}
-	for i, r := range a {
-		next := map[int]int{}
-		for _, j := range positions[r] {
-			if j >= hi {
-				break
+	prev := make([]int, len(b)+1)
+	for i, ra := range a {
+		for j := len(b) - 1; j >= 0; j-- {
+			if ra != b[j] {
+				prev[j+1] = 0
+				continue
 			}
-			if j >= lo {
-				n := prev[j-1] + 1
-				next[j] = n
-				if n > best {
-					ai, bj, best = i-n+1, j-n+1, n
-				}
+			n := prev[j] + 1
+			prev[j+1] = n
+			if n > best || (n == best && i-n+1 == ai && j-n+1 < bj) {
+				ai, bj, best = i-n+1, j-n+1, n
 			}
 		}
-		prev = next
 	}
 	if best == 0 {
 		return 0
 	}
-	return best + matchingRunes(a[:ai], positions, lo, bj) + matchingRunes(a[ai+best:], positions, bj+best, hi)
+	return best + matchingRunes(a[:ai], b[:bj]) + matchingRunes(a[ai+best:], b[bj+best:])
 }
 
 // gFormat is Python's "{:g}" for a float.

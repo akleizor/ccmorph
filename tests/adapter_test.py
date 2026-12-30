@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Tests for ccmorph-adapter against a stub endpoint.
 
-No network: a stdlib HTTP server stands in for the gateway. Most serving tests
-exercise the built-in translator directly; lifecycle and error-path tests install
-a stub via CCMORPH_TRANSLATOR so the tests assert the adapter's own behaviour.
+No network: a stdlib HTTP server stands in for the gateway. The adapter runs
+its built-in translator and shim in-process.
 """
 
 from __future__ import annotations
@@ -14,7 +13,6 @@ import json
 import os
 import re
 import shutil
-import signal
 import socket
 import subprocess
 import sys
@@ -28,7 +26,7 @@ from weakref import WeakKeyDictionary
 
 import pytest
 
-from support import (CORE, stub_core, FAKE_SERVER_NO_DNS, HANG_TIMEOUT, adapter_cmd,
+from support import (CORE, stub_core, HANG_TIMEOUT, adapter_cmd,
                      needs_loopback, port_outside_the_ephemeral_pool, wait_until)
 
 REPO = Path(__file__).resolve().parent.parent
@@ -435,16 +433,6 @@ class AdapterTest(unittest.TestCase):
         assert result.stdout.startswith("EXIT=") and "CCMORPH_REMAINING_BUDGET_MICRO_USD" in result.stdout
         assert not marker.exists() and not PROBES
 
-    def _install_fake_translator(self, source=None):
-        target = self.path_bin / "stub-translator"
-        if source is None:
-            source = self.home / "stub-translator"
-        if Path(source).exists():
-            shutil.copy2(source, target)
-        target.chmod(0o755)
-        self.adapter_env["CCMORPH_TRANSLATOR"] = str(target)
-        return target
-
     def cache_file(self, base=None):
         """The shared endpoint-keyed classification cache the adapter writes —
         keyed by base_url hash, not per-profile, so profiles on one gateway share
@@ -686,6 +674,7 @@ class AdapterTest(unittest.TestCase):
         # set nothink for such models; models that only think when asked keep
         # the knob (and omit the false zero field).
         cfg = json.loads(self.run_adapter("--print-config").stdout)
+        self.assertTrue(0 < cfg["port"] <= 65535, f"unexpected printed port: {cfg['port']!r}")
         by_name = {m["name"]: m for m in cfg["models"]}
         self.assertTrue(by_name["m-reasoner"].get("nothink"),
                         "m-reasoner must carry nothink=true")
@@ -982,15 +971,10 @@ class AdapterTest(unittest.TestCase):
             self.assertEqual(response.status, 200)
 
     def test_parent_death_stops_the_translator_and_removes_the_config(self):
-        stub = self.home / "stub-translator"
-        stub.write_text("#!/bin/sh\nexec sleep 300\n")
-        stub.chmod(0o755)
-
-        self._install_fake_translator(stub)
-
         tmp = self.home / "tmp-parent-death"
         tmp.mkdir()
-        # A parent that exits immediately: the adapter must notice and clean up.
+        # A parent that exits immediately: the adapter must notice and exit cleanly
+        # without leaving any rendered config behind.
         parent = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.5)"])
         proc = subprocess.Popen(
             [*adapter_cmd(), "p", "--parent-pid", str(parent.pid)],
@@ -1006,134 +990,6 @@ class AdapterTest(unittest.TestCase):
                          "rendered config holding the credential was left behind")
         self.assertFalse((self.profiles / "p/adapter/config.json").exists(),
                          "rendered config holding the credential was left behind")
-
-    @staticmethod
-    def _pid_alive(pid):
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return False
-        return True
-
-    def _tethers(self, adapter_pid):
-        """The `ccmorph-core tether <adapter_pid> ...` processes running now.
-
-        -ww because ps truncates its command column to $COLUMNS when it is
-        not a tty -- pytest's capture exports COLUMNS=80, and on a host whose
-        checkout path is long (CI runners are ~55 chars; a nomad rig worker's
-        is ~110) the default 80-column line cuts off before `tether <pid>`,
-        so the readiness wait below could never see its own tether (#892
-        gate investigation, 2026-11-26: the Linux-rig failure was this, not
-        a leaked process).
-        """
-        out = subprocess.run(["ps", "-ww", "-A", "-o", "pid=,command="],
-                             capture_output=True, text=True, check=True,
-                             timeout=HANG_TIMEOUT).stdout
-        pattern = re.compile(rf"\stether {adapter_pid}(\s|$)")
-        return {int(line.split(None, 1)[0]) for line in out.splitlines()
-                if pattern.search(line)}
-
-    # #892: this case keeps an adapter, a stub translator
-    # and their tethers alive across waits whose own budgets are HANG_TIMEOUT —
-    # double the suite-wide ceiling — so on a loaded gate a clean run can
-    # legitimately pass the one-minute mark (the 2026-11-25 night gate struck
-    # exactly this test). The marker is its per-test headroom: the ceiling
-    # stays 60 s everywhere else, and a timeout here is still a verdict for
-    # this test alone, never a session killer.
-    @pytest.mark.timeout(300)
-    def test_sigkilled_adapter_does_not_leak_its_children(self):
-        # SIGKILL skips every handler and atexit in the adapter, which is how 40
-        # translator+shim pairs were found reparented to launchd on 2026-10-02.
-        # One tether per adapter now watches every child it starts (#29), and
-        # the shim runs in-process, so the whole session costs one tether
-        # process, not one per child.
-        self.seeded_cache(id_recycle=True, legacy=True, cap=0)
-
-        def stub(path, marker, port_line):
-            """A translator stand-in: serves /v1/models, records its pid."""
-            path.write_text(
-                f"#!{sys.executable}\n"
-                "import json, os, re, sys\n"
-                "if len(sys.argv) > 1 and sys.argv[1] == '-h':\n"
-                "    sys.exit(0)\n"
-                "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
-                + FAKE_SERVER_NO_DNS +
-                f"open({str(marker)!r}, 'w').write(str(os.getpid()))\n"
-                "class H(BaseHTTPRequestHandler):\n"
-                "    def log_message(self, *a): pass\n"
-                "    def do_GET(self):\n"
-                "        body = json.dumps({'data': [{'id': 'm-anthropic'}]}).encode()\n"
-                "        self.send_response(200)\n"
-                "        self.send_header('content-length', str(len(body)))\n"
-                "        self.end_headers()\n"
-                "        self.wfile.write(body)\n"
-                + port_line +
-                "HTTPServer(('127.0.0.1', port), H).serve_forever()\n")
-            path.chmod(0o755)
-
-        translator_port = "port = json.load(open(sys.argv[2]))['port']\n"
-        tmp = self.home / "tmp-translator"
-        tmp.mkdir()
-        tpid = self.home / "translator.pid"
-        stub(self.home / "stub-translator", tpid, translator_port)
-        self._install_fake_translator(self.home / "stub-translator")
-        out = tmp / "adapter.out"
-        with open(out, "w") as log:
-            proc = subprocess.Popen(
-                [*adapter_cmd(), "p"], stdout=log, stderr=subprocess.DEVNULL,
-                env=self._launch_env(TMPDIR=str(tmp)))
-        child_pids, seen = [], set()
-        try:
-            def served():
-                # PORT= follows the translator's readiness, so its pid has
-                # reached the tether by then.
-                seen.update(self._tethers(proc.pid))
-                ready = tpid.exists() and "PORT=" in out.read_text()
-                if ready and seen:
-                    return True
-                if proc.poll() is not None:
-                    self.fail(f"adapter exited {proc.returncode}: {out.read_text()}")
-                return False
-            self.assertTrue(wait_until(served, HANG_TIMEOUT),
-                            f"adapter never served: {out.read_text()}")
-            child_pids = [int(tpid.read_text())]
-            self.assertEqual(len(seen), 1,
-                             f"one tether per adapter, saw {sorted(seen)}")
-            proc.kill()
-            proc.wait(timeout=HANG_TIMEOUT)
-            survivors, tethers, state = [], [], []
-
-            def cleaned():
-                nonlocal survivors, tethers, state
-                seen.update(self._tethers(proc.pid))
-                survivors = [p for p in child_pids if self._pid_alive(p)]
-                tethers = [p for p in seen if self._pid_alive(p)]
-                state = list(tmp.glob("ccmorph-adapter-*"))
-                return not survivors and not tethers and not state
-            self.assertTrue(wait_until(cleaned, HANG_TIMEOUT),
-                            f"children alive {survivors}, "
-                            f"tethers alive {tethers}, state left {state}")
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=HANG_TIMEOUT)
-            for pid in child_pids + sorted(seen):
-                if self._pid_alive(pid):
-                    os.kill(pid, signal.SIGKILL)
-
-    def test_ready_timeout_exits_non_zero(self):
-        # The contract with ccmorph: anything short of "printed PORT and served"
-        # exits non-zero, so the caller aborts the launch. A translator that starts
-        # but never serves used to exit 0, which read as success and left Claude
-        # Code pointed at a port nothing listened on.
-        stub = self.home / "stub-translator"
-        stub.write_text("#!/bin/sh\nexec sleep 300\n")  # alive, never serves
-        stub.chmod(0o755)
-        self._install_fake_translator(stub)
-        out = self.run_adapter(_constants={"READY_TIMEOUT": 3})
-        self.assertNotEqual(out.returncode, 0,
-                            "a ready-timeout must not look like success")
-        self.assertNotIn("PORT=", out.stdout)
 
     def test_profile_keys_ferry_into_the_shim_env_not_new_flags(self):
         # The shim runs inside the adapter, so the profile keys reach it as env
@@ -1323,12 +1179,10 @@ class AdapterTest(unittest.TestCase):
         p = port_outside_the_ephemeral_pool()
         token = "h" * 40
         f = self.token_file(token)
-        # Missing CCMORPH_TRANSLATOR: reaching PORT= at all proves the native
-        # path (frontDirectly) served this endpoint without spawning a translator.
+        # Reaching PORT= serves the native path (frontDirectly) in-process.
         proc, line = self.start_endpoint("--auto", "--model", "m-anthropic",
                                          "--port", str(p),
-                                         "--inbound-token-file", str(f),
-                                         env={"CCMORPH_TRANSLATOR": str(self.home / "no-translator")})
+                                         "--inbound-token-file", str(f))
         self.assertEqual(line, f"PORT={p}")
         req = urllib.request.Request(
             f"http://127.0.0.1:{p}{fixture['path']}",
@@ -1363,8 +1217,7 @@ class AdapterTest(unittest.TestCase):
             [*adapter_cmd(), "p", "--port", str(p),
              "--inbound-token-file", str(f)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            env=self._launch_env(XDG_STATE_HOME=str(self.home / ".local/state"),
-                                 CCMORPH_TRANSLATOR=str(self.home / "no-translator")))
+            env=self._launch_env(XDG_STATE_HOME=str(self.home / ".local/state")))
 
         def stop():
             if proc.poll() is None:
@@ -1372,10 +1225,8 @@ class AdapterTest(unittest.TestCase):
             proc.communicate(timeout=HANG_TIMEOUT)
 
         self.addCleanup(stop)
-        # No cache and no translator: the adapter sweeps the stub gateway's
-        # models first — exactly the window the reservation must cover — and
-        # dies at the translator check afterwards, which the assertion has
-        # long outlived by then.
+        # No cache: the adapter sweeps the stub gateway's models first —
+        # exactly the window the reservation must cover.
         for line in proc.stderr:
             if "new model(s)" in line:
                 break
@@ -1654,8 +1505,7 @@ class AdapterTest(unittest.TestCase):
             [*adapter_cmd(), "p", "--port", str(p),
              "--inbound-token-file", str(f)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            env=self._launch_env(XDG_STATE_HOME=str(self.home / ".local/state"),
-                                 CCMORPH_TRANSLATOR=str(self.home / "no-translator")))
+            env=self._launch_env(XDG_STATE_HOME=str(self.home / ".local/state")))
 
         def stop():
             if proc.poll() is None:

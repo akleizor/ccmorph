@@ -300,70 +300,26 @@ def test_ticket_budget_real_translator(tmp_path, gateway, dialect):
     assert len(hits) == 2
 
 
-TRANSLATOR_STUB = r'''import json, os, sys, urllib.error, urllib.request
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from pathlib import Path
-assert not any(k in os.environ for k in ("CCMORPH_REMAINING_BUDGET_MICRO_USD", "CCMORPH_MAX_ATTEMPT_MICRO_USD"))
-assert sys.argv[1] == "-config", sys.argv
-config = Path(sys.argv[2])
-original = config.read_text()
-cfg = json.loads(original)
-assert cfg["request_retry"] == 3, cfg
-assert "317000" not in original
-assert isinstance(cfg["port"], int) and cfg["api_key"]
-assert cfg["models"] and all("name" in m and "dialect" in m for m in cfg["models"]), cfg["models"]
-base = cfg["openai_base"]
-port = cfg["port"]
-class Handler(BaseHTTPRequestHandler):
-    def result(self, code, data):
-        self.send_response(code)
-        self.send_header("content-type", "application/json")
-        self.end_headers()
-        self.wfile.write(data)
-    def do_GET(self):
-        self.result(200, b'{"data":[{"id":"m-wire"}]}')
-    def do_POST(self):
-        assert config.read_text() == original
-        data = self.rfile.read(int(self.headers["Content-Length"]))
-        key = self.headers["x-api-key"]
-        assert key == cfg["api_key"]
-        auth = {"authorization": "Bearer " + key, "content-type": "application/json",
-                "x-ccmorph-test-private": "not-for-provider"}
-        op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        replies = []
-        for n in (1, 2):
-            path = base + "/chat/completions?attempt=" + str(n)
-            try:
-                with op.open(urllib.request.Request(path, data, auth), timeout=6) as resp:
-                    replies.append((resp.status, resp.read()))
-            except urllib.error.HTTPError as err:
-                replies.append((err.code, err.read()))
-        assert replies[1][0] == 402, replies
-        if replies[0][0] == 200:
-            self.result(200, b'{"id":"msg_reused","model":"m-wire","usage":{"input_tokens":4,"output_tokens":1}}')
-        else:
-            self.result(*replies[0])
-HTTPServer(("127.0.0.1", port), Handler).serve_forever()
-'''
-
-
 def test_ticket_budget_translator_retry_and_live_preparation(tmp_path, gateway):
     server, hits = gateway
     server.models = [{"id": "m-wire", "supported_endpoints": ["/v1/chat/completions"]}]
     box = setup_box(tmp_path, server, "live")
-    # The advertised model is deliberately cold at startup, then a model the
-    # shim did not prepare is requested while the translator is already live.
-    stub = box.home / "bin/translator-stub"
-    stub.write_text(f"#!{sys.executable}\n" + TRANSLATOR_STUB)
-    stub.chmod(0o755)
-    box.env["CCMORPH_TRANSLATOR"] = str(stub)
+    box.env["ANTHROPIC_CUSTOM_HEADERS"] = "x-ccmorph-test-private: not-for-provider"
     result = run(box, 317000)
     assert [s for s, _ in result["results"]] == [400, 200, 402], result
     assert "not prepared" in result["results"][0][1]
-    assert len(hits) == 1 and hits[0][0] == "/prefix/v1/chat/completions?attempt=1"
+    assert len(hits) == 1 and hits[0][0] == "/prefix/v1/chat/completions"
     assert hits[0][1]["authorization"] == "Bearer " + KEY
     assert "x-ccmorph-test-private" not in hits[0][1]
     assert len(rows(box)) == 1
+
+    # On a transient 503, the real translator's retry hits the paid forwarder's
+    # 402 cap so only a single upstream provider attempt ever reaches the gateway.
+    server.mode = "retry"
+    retried = run(box, 317000, "--resume", SESSION)
+    assert retried["results"][0][0] == 400 and "not prepared" in retried["results"][0][1]
+    assert retried["results"][-1][0] == 402, retried
+    assert len(hits) == 2
 
 
 def test_ticket_budget_isolated_from_shared_listener(tmp_path, gateway):
