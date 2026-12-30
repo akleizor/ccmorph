@@ -111,45 +111,38 @@ func configure(verb, name string, flags map[string]string) error {
 			return fmt.Errorf("set needs an option")
 		}
 		for k, v := range flags {
-			if err := applyConfigFlag(m, p, k, v); err != nil {
-				return err
+			switch k {
+			case "--reserved", "--no-reserved", "--class":
+				if p == nil {
+					return fmt.Errorf("%s needs a profile", k)
+				}
+				if k != "--class" {
+					p["reserved"] = k == "--reserved"
+				} else if v == "auto" {
+					delete(p, "class")
+				} else if slices.Contains([]string{"api", "free", "subscription", "budget"}, v) {
+					p["class"] = v
+				} else {
+					return fmt.Errorf("invalid class %s", v)
+				}
+			case "--classifier":
+				if v == "off" {
+					delete(m, "classifier")
+					continue
+				}
+				n, model, _ := strings.Cut(v, ":")
+				if f, err := fields(n); err != nil || f["type"] != "apikey" {
+					return fmt.Errorf("expected API-key classifier profile")
+				}
+				m["classifier"] = judge{Profile: n, Model: model}
+			case "--benchmarks-file", "--benchmarks-url":
+				m[strings.ReplaceAll(k[2:], "-", "_")] = v
+			default:
+				section(m, "rulers")[k[8:]] = v
 			}
 		}
 		return nil
 	})
-}
-
-func applyConfigFlag(m, p object, k, v string) error {
-	switch k {
-	case "--reserved", "--no-reserved", "--class":
-		if p == nil {
-			return fmt.Errorf("%s needs a profile", k)
-		}
-		if k != "--class" {
-			p["reserved"] = k == "--reserved"
-		} else if v == "auto" {
-			delete(p, "class")
-		} else if slices.Contains([]string{"api", "free", "subscription", "budget"}, v) {
-			p["class"] = v
-		} else {
-			return fmt.Errorf("invalid class %s", v)
-		}
-	case "--classifier":
-		if v == "off" {
-			delete(m, "classifier")
-			return nil
-		}
-		n, model, _ := strings.Cut(v, ":")
-		if f, err := fields(n); err != nil || f["type"] != "apikey" {
-			return fmt.Errorf("expected API-key classifier profile")
-		}
-		m["classifier"] = judge{Profile: n, Model: model}
-	case "--benchmarks-file", "--benchmarks-url":
-		m[strings.ReplaceAll(k[2:], "-", "_")] = v
-	default:
-		section(m, "rulers")[k[8:]] = v
-	}
-	return nil
 }
 
 func unexpectedArg(v string) string {
@@ -157,17 +150,6 @@ func unexpectedArg(v string) string {
 		return "unknown option '" + v + "'"
 	}
 	return "unexpected argument '" + v + "'"
-}
-
-func isRouterBoolFlag(verb, k string, task bool) bool {
-	return (task || verb == "status") && (k == "--refresh" || k == "--json") ||
-		task && (k == "--dry-run" || k == "--no-decider" || k == "--explain") ||
-		verb == "set" && (k == "--reserved" || k == "--no-reserved")
-}
-
-func isRouterValFlag(verb, k string, task bool, vals map[string]*string) bool {
-	return task && vals[k] != nil ||
-		verb == "set" && slices.Contains([]string{"--class", "--classifier", "--benchmarks-url", "--benchmarks-file", "--ruler"}, k)
 }
 
 func parseMainArgs(verb string, args []string) (job, map[string]string, string) {
@@ -192,9 +174,12 @@ func parseMainArgs(verb string, args []string) (job, map[string]string, string) 
 				return j, flags, unexpectedArg(k)
 			}
 			words = append(words, k)
-		case isRouterBoolFlag(verb, k, task):
+		case (task || verb == "status") && (k == "--refresh" || k == "--json") ||
+			task && (k == "--dry-run" || k == "--no-decider" || k == "--explain") ||
+			verb == "set" && (k == "--reserved" || k == "--no-reserved"):
 			flags[k] = "yes"
-		case isRouterValFlag(verb, k, task, vals):
+		case task && vals[k] != nil ||
+			verb == "set" && slices.Contains([]string{"--class", "--classifier", "--benchmarks-url", "--benchmarks-file", "--ruler"}, k):
 			if len(args) == 0 {
 				return j, flags, k + " needs a value"
 			}
@@ -202,8 +187,16 @@ func parseMainArgs(verb string, args []string) (job, map[string]string, string) 
 			if args = args[1:]; strings.HasPrefix(v, "-") {
 				return j, flags, k + " needs a value, not the option '" + v + "'"
 			}
-			if msg := assignRouterValue(vals[k], flags, k, v); msg != "" {
-				return j, flags, msg
+			if dst := vals[k]; dst != nil {
+				*dst = v
+			} else if k == "--ruler" {
+				id, model, ok := strings.Cut(v, "=")
+				if !ok {
+					return j, flags, "expected KEY=MODEL"
+				}
+				flags["--ruler="+id] = model
+			} else {
+				flags[k] = v
 			}
 		default:
 			return j, flags, unexpectedArg(k)
@@ -212,34 +205,6 @@ func parseMainArgs(verb string, args []string) (job, map[string]string, string) 
 	j.req.prompt = strings.Join(words, " ")
 	j.req.mode.refresh, j.req.mode.noJudge = flags["--refresh"] != "", flags["--no-decider"] != ""
 	return j, flags, ""
-}
-
-func assignRouterValue(dst *string, flags map[string]string, k, v string) string {
-	if dst != nil {
-		*dst = v
-		return ""
-	}
-	if k == "--ruler" {
-		id, model, ok := strings.Cut(v, "=")
-		if !ok {
-			return "expected KEY=MODEL"
-		}
-		flags["--ruler="+id] = model
-		return ""
-	}
-	flags[k] = v
-	return ""
-}
-
-func readStdinPrompt(stdin io.Reader) (string, error) {
-	if f, ok := stdin.(*os.File); ok && util.IsTerminal(int(f.Fd())) {
-		stdin = strings.NewReader("")
-	}
-	b, err := io.ReadAll(stdin)
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(string(b)), nil
 }
 
 func (rt routerRuntime) runPreview(verb string, c Config, j job, jsonOut, explain bool, stdout, stderr io.Writer) int {
@@ -270,27 +235,6 @@ func (rt routerRuntime) runPreview(verb string, c Config, j job, jsonOut, explai
 		}
 	}
 	return 0
-}
-
-func (rt routerRuntime) runTaskVerb(verb string, c Config, j job, flags map[string]string, stdin io.Reader, stdout, stderr io.Writer, bad func(string) int, fail func(error) int) int {
-	if j.req.prompt == "" {
-		p, err := readStdinPrompt(stdin)
-		if err != nil {
-			return fail(err)
-		}
-		j.req.prompt = p
-	}
-	if j.req.prompt == "" {
-		return bad(verb + " needs a task: give it as words or on stdin")
-	}
-	if err := directive(&j.req); err != nil {
-		return bad(err.Error())
-	}
-	j.req.mode.preview = j.req.mode.preview || flags["--dry-run"] != ""
-	if !j.req.mode.preview {
-		return rt.dispatch(c, j, stdout, stderr)
-	}
-	return rt.runPreview(verb, c, j, flags["--json"] != "", flags["--explain"] != "", stdout, stderr)
 }
 
 // Main runs a router command. A nil quotaInput restricts quota reads to the cache.
@@ -338,5 +282,25 @@ func (rt routerRuntime) main(args []string, stdin io.Reader, stdout, stderr io.W
 	if verb != "task" && verb != "dispatch" {
 		return bad(unexpectedArg(verb))
 	}
-	return rt.runTaskVerb(verb, c, j, flags, stdin, stdout, stderr, bad, fail)
+	if j.req.prompt == "" {
+		if f, ok := stdin.(*os.File); ok && util.IsTerminal(int(f.Fd())) {
+			stdin = strings.NewReader("")
+		}
+		b, err := io.ReadAll(stdin)
+		if err != nil {
+			return fail(err)
+		}
+		j.req.prompt = strings.TrimSpace(string(b))
+	}
+	if j.req.prompt == "" {
+		return bad(verb + " needs a task: give it as words or on stdin")
+	}
+	if err := directive(&j.req); err != nil {
+		return bad(err.Error())
+	}
+	j.req.mode.preview = j.req.mode.preview || flags["--dry-run"] != ""
+	if !j.req.mode.preview {
+		return rt.dispatch(c, j, stdout, stderr)
+	}
+	return rt.runPreview(verb, c, j, flags["--json"] != "", flags["--explain"] != "", stdout, stderr)
 }

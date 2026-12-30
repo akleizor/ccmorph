@@ -65,13 +65,6 @@ func atomicJSON(path string, data *ordjson.Obj) error {
 	return paths.AtomicWrite(paths.WriteIn{Path: path, Temp: ".ccmorph.*", Data: append(ordjson.Marshal(data, false), '\n'), Mode: 0o600, Sync: true})
 }
 
-// baseClaudeJSONs is where the base install keeps its .claude.json: the home
-// dir, its .claude subdir the fallback. The pair, in order, is the seed a
-// fresh profile is provisioned from.
-func baseClaudeJSONs(home string) []string {
-	return []string{filepath.Join(home, ".claude.json"), filepath.Join(paths.ClaudeHomeFor(home), ".claude.json")}
-}
-
 // provisionSeeds returns the app config path and .claude.json seed candidates.
 // Under CCMORPH_HOME, provisioning stays strictly inside paths.ClaudeHome() and
 // never reads $HOME (which may be unreadable or belong to another boundary).
@@ -83,7 +76,7 @@ func provisionSeeds() (appCfg string, seeds []string) {
 	if err != nil {
 		home = ""
 	}
-	return filepath.Join(home, "Library/Application Support/Claude/config.json"), baseClaudeJSONs(home)
+	return filepath.Join(home, "Library/Application Support/Claude/config.json"), []string{filepath.Join(home, ".claude.json"), filepath.Join(paths.ClaudeHomeFor(home), ".claude.json")}
 }
 
 // configEdit applies a profile's auth scoping to config.json's decoded content
@@ -236,7 +229,23 @@ func provisionProfile(pdir, kind string) error {
 	if err := provisionConfigJSON(profiles, name, cfg, kind, appCfg, write, chmod); err != nil {
 		return err
 	}
-	return provisionClaudeJSON(profiles, name, claudeJSON, kind, seeds, claudeWrite)
+	if !claudeWrite {
+		return os.Chmod(claudeJSON, 0o600)
+	}
+	return provisionJSON(profiles, name, claudeJSON, func() error {
+		existing, err := loadProfileAuth(claudeJSON)
+		if err != nil {
+			return err
+		}
+		data, write, err := claudeJSONEdit(kind, seeds, existing)
+		if err != nil {
+			return err
+		}
+		if !write {
+			return os.Chmod(claudeJSON, 0o600)
+		}
+		return atomicJSON(claudeJSON, data)
+	})
 }
 
 func provisionConfigJSON(profiles, name, cfg, kind, appCfg string, write, chmod bool) error {
@@ -263,24 +272,4 @@ func provisionConfigJSON(profiles, name, cfg, kind, appCfg string, write, chmod 
 		return os.Chmod(cfg, 0o600)
 	}
 	return nil
-}
-
-func provisionClaudeJSON(profiles, name, claudeJSON, kind string, seeds []string, claudeWrite bool) error {
-	if !claudeWrite {
-		return os.Chmod(claudeJSON, 0o600)
-	}
-	return provisionJSON(profiles, name, claudeJSON, func() error {
-		existing, err := loadProfileAuth(claudeJSON)
-		if err != nil {
-			return err
-		}
-		data, write, err := claudeJSONEdit(kind, seeds, existing)
-		if err != nil {
-			return err
-		}
-		if !write {
-			return os.Chmod(claudeJSON, 0o600)
-		}
-		return atomicJSON(claudeJSON, data)
-	})
 }

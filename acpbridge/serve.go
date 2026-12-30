@@ -23,38 +23,6 @@ var (
 	supersededIdleGrace     = 30 * time.Second
 )
 
-func ensureServeWorkDir(tmp string) string {
-	if tmp == "" {
-		return ""
-	}
-	w := filepath.Join(tmp, "work")
-	if os.MkdirAll(w, 0o700) != nil {
-		return ""
-	}
-	return w
-}
-
-func takeBridgeKey(b Backend) string {
-	key := os.Getenv("CCMORPH_BRIDGE_KEY")
-	if key == "" && b.LegacyKeyEnv != "" {
-		key = os.Getenv(b.LegacyKeyEnv)
-	}
-	_ = os.Unsetenv("CCMORPH_BRIDGE_KEY")
-	if b.LegacyKeyEnv != "" {
-		_ = os.Unsetenv(b.LegacyKeyEnv)
-	}
-	return key
-}
-
-func wantsSystemPromptAppend(b Backend) bool {
-	for _, env := range b.SystemPromptEnv {
-		if v, ok := os.LookupEnv(env); ok {
-			return strings.EqualFold(strings.TrimSpace(v), "append")
-		}
-	}
-	return false
-}
-
 // Serve runs `<driver> serve --port N --tmp <dir> [--<flag> path] [--bridge-state path]`.
 func (s *Server) Serve(args []string) int {
 	b := s.Backend
@@ -67,7 +35,12 @@ func (s *Server) Serve(args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	workDir := ensureServeWorkDir(*tmp)
+	workDir := ""
+	if *tmp != "" {
+		if dir := filepath.Join(*tmp, "work"); os.MkdirAll(dir, 0o700) == nil {
+			workDir = dir
+		}
+	}
 	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", *port))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, name+":", err)
@@ -77,7 +50,14 @@ func (s *Server) Serve(args []string) int {
 	defer stop()
 	fmt.Printf("PORT=%d\n", ln.Addr().(*net.TCPAddr).Port)
 
-	key := takeBridgeKey(b)
+	key := os.Getenv("CCMORPH_BRIDGE_KEY")
+	if key == "" && b.LegacyKeyEnv != "" {
+		key = os.Getenv(b.LegacyKeyEnv)
+	}
+	_ = os.Unsetenv("CCMORPH_BRIDGE_KEY")
+	if b.LegacyKeyEnv != "" {
+		_ = os.Unsetenv(b.LegacyKeyEnv)
+	}
 	baseCtx, cancelAll := context.WithCancel(sigCtx)
 	defer cancelAll()
 
@@ -85,7 +65,13 @@ func (s *Server) Serve(args []string) int {
 	s.Key = key
 	s.WorkDir = workDir
 	s.BinaryID = bridge.CurrentCoreIdentity(s.Version)
-	s.AppendClientSystem = wantsSystemPromptAppend(b)
+	s.AppendClientSystem = false
+	for _, env := range b.SystemPromptEnv {
+		if v, ok := os.LookupEnv(env); ok {
+			s.AppendClientSystem = strings.EqualFold(strings.TrimSpace(v), "append")
+			break
+		}
+	}
 	s.touchActivity()
 
 	var conns, bg sync.WaitGroup

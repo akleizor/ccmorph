@@ -173,89 +173,6 @@ func collectExportBatch(root string, since time.Time) (*exportBatch, error) {
 	return b, nil
 }
 
-// validateExportFolders refuses destination folders that already exist and do
-// not belong to this exporter before writing any files (#383).
-func validateExportFolders(projects string, order []dayKey) error {
-	checked := map[string]bool{}
-	for _, k := range order {
-		if checked[k.folder] {
-			continue
-		}
-		checked[k.folder] = true
-		target := projects + "/" + k.folder
-		info, lerr := os.Lstat(target)
-		if lerr == nil && (info.Mode()&os.ModeSymlink != 0 || !exportClaimed(target)) {
-			return faultf("projects/%s already exists and is not this exporter's", k.folder)
-		}
-	}
-	return nil
-}
-
-func (b *exportBatch) tallyStats() {
-	distinct := map[string]bool{}
-	for _, k := range b.order {
-		distinct[k.day] = true
-		for _, r := range b.days[k] {
-			switch r.Meta.CostSource {
-			case "gateway":
-				b.stats.GatewayRows++
-				b.stats.USD += *r.CostUSD
-			case "estimate":
-				b.stats.EstimatedRows++
-				b.stats.EstimatedUSD += *r.CostUSD
-			default:
-				b.stats.ListRows++
-			}
-		}
-	}
-	b.stats.Rows, b.stats.Days = len(b.seen), len(distinct)
-}
-
-func writeExportDays(projects string, order []dayKey, days map[dayKey][]exportRecord) error {
-	for _, k := range order {
-		if err := ownFolder(projects + "/" + k.folder); err != nil {
-			return exportErr(err)
-		}
-		records := days[k]
-		sort.SliceStable(records, func(i, j int) bool { return records[i].Timestamp < records[j].Timestamp })
-		var body bytes.Buffer
-		enc := json.NewEncoder(&body)
-		enc.SetEscapeHTML(false)
-		for _, r := range records {
-			if err := enc.Encode(r); err != nil {
-				return exportErr(err)
-			}
-		}
-		if err := exportWrite(projects+"/"+k.folder+"/"+k.day+".jsonl", body.Bytes()); err != nil {
-			return exportErr(err)
-		}
-	}
-	return nil
-}
-
-func pruneExportDays(projects string, since time.Time, marked map[dayKey]int64, days map[dayKey][]exportRecord) error {
-	// A snapshot of this run's range: an owned day no usable receipt supports
-	// any more goes, so the summary and what the consumer reads agree. Earlier
-	// days, days another run has written since, and every file this exporter
-	// does not own are left alone.
-	firstDay := ""
-	if !since.IsZero() {
-		firstDay = since.Format(paths.DayLayout)
-	}
-	for k, stamp := range marked {
-		if _, wrote := days[k]; wrote || k.day < firstDay {
-			continue
-		}
-		path := projects + "/" + k.folder + "/" + k.day + ".jsonl"
-		if info, err := os.Lstat(path); err == nil && info.ModTime().UnixNano() == stamp {
-			if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return exportErr(err)
-			}
-		}
-	}
-	return nil
-}
-
 // runExport is one export of the store at root into output.
 func runExport(root, output string, since time.Time, onStep func(step string)) (exportStats, error) {
 	// The days this rerun reconciles are the ones already exported when it
@@ -276,10 +193,36 @@ func runExport(root, output string, since time.Time, onStep func(step string)) (
 	if b.conversionErr != nil {
 		return b.stats, b.conversionErr
 	}
-	if err := validateExportFolders(projects, b.order); err != nil {
-		return b.stats, err
+	// Refuse existing folders that do not belong to this exporter before writing (#383).
+	checked := map[string]bool{}
+	for _, k := range b.order {
+		if checked[k.folder] {
+			continue
+		}
+		checked[k.folder] = true
+		target := projects + "/" + k.folder
+		info, lerr := os.Lstat(target)
+		if lerr == nil && (info.Mode()&os.ModeSymlink != 0 || !exportClaimed(target)) {
+			return b.stats, faultf("projects/%s already exists and is not this exporter's", k.folder)
+		}
 	}
-	b.tallyStats()
+	distinct := map[string]bool{}
+	for _, k := range b.order {
+		distinct[k.day] = true
+		for _, r := range b.days[k] {
+			switch r.Meta.CostSource {
+			case "gateway":
+				b.stats.GatewayRows++
+				b.stats.USD += *r.CostUSD
+			case "estimate":
+				b.stats.EstimatedRows++
+				b.stats.EstimatedUSD += *r.CostUSD
+			default:
+				b.stats.ListRows++
+			}
+		}
+	}
+	b.stats.Rows, b.stats.Days = len(b.seen), len(distinct)
 	if len(b.stats.Unreadable) > 0 {
 		// A day file is rewritten whole and a day no receipt supports is
 		// removed, so a run that could not read every receipt would drop the
@@ -287,11 +230,42 @@ func runExport(root, output string, since time.Time, onStep func(step string)) (
 		// export stands, and the counts are what this run could read (#654).
 		return b.stats, nil
 	}
-	if err := writeExportDays(projects, b.order, b.days); err != nil {
-		return b.stats, err
+	for _, k := range b.order {
+		if err := ownFolder(projects + "/" + k.folder); err != nil {
+			return b.stats, exportErr(err)
+		}
+		records := b.days[k]
+		sort.SliceStable(records, func(i, j int) bool { return records[i].Timestamp < records[j].Timestamp })
+		var body bytes.Buffer
+		enc := json.NewEncoder(&body)
+		enc.SetEscapeHTML(false)
+		for _, r := range records {
+			if err := enc.Encode(r); err != nil {
+				return b.stats, exportErr(err)
+			}
+		}
+		if err := exportWrite(projects+"/"+k.folder+"/"+k.day+".jsonl", body.Bytes()); err != nil {
+			return b.stats, exportErr(err)
+		}
 	}
-	if err := pruneExportDays(projects, since, marked, b.days); err != nil {
-		return b.stats, err
+	// A snapshot of this run's range: an owned day no usable receipt supports
+	// any more goes, so the summary and what the consumer reads agree. Earlier
+	// days, days another run has written since, and every file this exporter
+	// does not own are left alone.
+	firstDay := ""
+	if !since.IsZero() {
+		firstDay = since.Format(paths.DayLayout)
+	}
+	for k, stamp := range marked {
+		if _, wrote := b.days[k]; wrote || k.day < firstDay {
+			continue
+		}
+		path := projects + "/" + k.folder + "/" + k.day + ".jsonl"
+		if info, err := os.Lstat(path); err == nil && info.ModTime().UnixNano() == stamp {
+			if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return b.stats, exportErr(err)
+			}
+		}
 	}
 	// ccusage refuses a config dir without projects/, even for an empty range.
 	if err := os.MkdirAll(projects, 0o700); err != nil {
@@ -430,7 +404,14 @@ func parseExportArgs(argv []string) (o exportOptions, help bool, usageMsg string
 			i++
 			value = argv[i]
 		}
-		o.set(match[0], value)
+		switch match[0] {
+		case "--output":
+			o.output, o.haveOutput = value, true
+		case "--source":
+			o.source, o.haveSource = value, true
+		case "--since":
+			o.since, o.haveSince = value, true
+		}
 	}
 	if len(extra) > 0 {
 		return o, false, "unrecognized arguments: " + strings.Join(extra, " ")
@@ -439,39 +420,6 @@ func parseExportArgs(argv []string) (o exportOptions, help bool, usageMsg string
 		return o, false, "the following arguments are required: --output"
 	}
 	return o, false, ""
-}
-
-func (o *exportOptions) set(name, value string) {
-	switch name {
-	case "--output":
-		o.output, o.haveOutput = value, true
-	case "--source":
-		o.source, o.haveSource = value, true
-	case "--since":
-		o.since, o.haveSince = value, true
-	}
-}
-
-func resolveExportSource(o exportOptions, defaultSource string) (source string, firstSession bool, errMsg string) {
-	if !o.haveSource {
-		source = defaultSource
-		// An absent default is the empty store of #647, and its cause is that
-		// no session has ever run (GH-1033). Only true when the default is
-		// simply not a folder: a file there, or an unsearchable parent, keeps
-		// the named refusal.
-		_, err := os.Stat(source)
-		return source, errors.Is(err, fs.ErrNotExist), ""
-	}
-	// A source named on the command line that is not a folder is a wrong
-	// path, not an empty store (GH-843).
-	info, err := os.Stat(o.source)
-	switch {
-	case err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR):
-		return "", false, exportPlain(err)
-	case err != nil || !info.IsDir():
-		return "", false, "no receipts folder at " + o.source
-	}
-	return o.source, false, ""
 }
 
 // ExportMain is `ccmorph-core usage-export --output ROOT [--source ROOT]
@@ -506,9 +454,22 @@ func ExportMain(argv []string, stdout, stderr io.Writer) int {
 		}
 		sinceTime = t
 	}
-	source, firstSession, errMsg := resolveExportSource(o, defaultSource)
-	if errMsg != "" {
-		return fail(errMsg)
+	source, firstSession := defaultSource, false
+	if !o.haveSource {
+		// A missing default means no session has run. Other stat errors still
+		// get the usual named refusal when the store is read.
+		_, err := os.Stat(source)
+		firstSession = errors.Is(err, fs.ErrNotExist)
+	} else {
+		// A source named on the command line must be an existing folder.
+		source = o.source
+		info, err := os.Stat(source)
+		switch {
+		case err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR):
+			return fail(exportPlain(err))
+		case err != nil || !info.IsDir():
+			return fail("no receipts folder at " + source)
+		}
 	}
 	stats, err := runExport(source, o.output, sinceTime, nil)
 	if err != nil {

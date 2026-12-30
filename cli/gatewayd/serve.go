@@ -25,47 +25,6 @@ type serveConfig struct {
 	parentPID int
 }
 
-func readServeToken(tokenFile string, stderr io.Writer) (string, int) {
-	if tokenFile == "" {
-		return strings.TrimSpace(os.Getenv("CCMORPH_SERVE_TOKEN")), 0
-	}
-	raw, err := paths.ReadRegularFile(tokenFile)
-	if err != nil {
-		fmt.Fprintf(stderr, "ccmorph: serve: read --token-file: %v\n", err)
-		return "", 1
-	}
-	token := strings.TrimSpace(string(raw))
-	if token == "" {
-		fmt.Fprintln(stderr, "ccmorph: serve: --token-file is empty")
-		return "", 1
-	}
-	return token, 0
-}
-
-func parseAllowedProfiles(raw string, stderr io.Writer) (map[string]bool, int) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return nil, 0
-	}
-	allowed := map[string]bool{}
-	for _, part := range strings.Split(trimmed, ",") {
-		name := strings.TrimSpace(part)
-		if name == "" {
-			continue
-		}
-		if !profile.ValidName(name) {
-			fmt.Fprintf(stderr, "ccmorph: serve: invalid profile name %q\n", name)
-			return nil, 2
-		}
-		allowed[name] = true
-	}
-	if len(allowed) == 0 {
-		fmt.Fprintln(stderr, "ccmorph: serve: --profiles named no profiles")
-		return nil, 2
-	}
-	return allowed, 0
-}
-
 func parseServeArgs(args []string, stderr io.Writer) (serveConfig, int) {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -86,13 +45,39 @@ func parseServeArgs(args []string, stderr io.Writer) (serveConfig, int) {
 		fmt.Fprintln(stderr, "ccmorph: serve: --parent-pid must be non-negative")
 		return serveConfig{}, 2
 	}
-	token, rc := readServeToken(*tokenFile, stderr)
-	if rc != 0 {
-		return serveConfig{}, rc
+	var token string
+	if *tokenFile == "" {
+		token = strings.TrimSpace(os.Getenv("CCMORPH_SERVE_TOKEN"))
+	} else {
+		raw, err := paths.ReadRegularFile(*tokenFile)
+		if err != nil {
+			fmt.Fprintf(stderr, "ccmorph: serve: read --token-file: %v\n", err)
+			return serveConfig{}, 1
+		}
+		token = strings.TrimSpace(string(raw))
+		if token == "" {
+			fmt.Fprintln(stderr, "ccmorph: serve: --token-file is empty")
+			return serveConfig{}, 1
+		}
 	}
-	allowed, rc := parseAllowedProfiles(*profilesFlag, stderr)
-	if rc != 0 {
-		return serveConfig{}, rc
+	var allowed map[string]bool
+	if trimmed := strings.TrimSpace(*profilesFlag); trimmed != "" {
+		allowed = map[string]bool{}
+		for _, part := range strings.Split(trimmed, ",") {
+			name := strings.TrimSpace(part)
+			if name == "" {
+				continue
+			}
+			if !profile.ValidName(name) {
+				fmt.Fprintf(stderr, "ccmorph: serve: invalid profile name %q\n", name)
+				return serveConfig{}, 2
+			}
+			allowed[name] = true
+		}
+		if len(allowed) == 0 {
+			fmt.Fprintln(stderr, "ccmorph: serve: --profiles named no profiles")
+			return serveConfig{}, 2
+		}
 	}
 	return serveConfig{
 		listen:    *listen,

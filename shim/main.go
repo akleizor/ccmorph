@@ -52,9 +52,16 @@ func Listen(h Hooks, o Options, getenv func(string) string) (*http.Server, net.L
 		return nil, nil, fmt.Errorf("shim: %w", err)
 	}
 	s.transport.Upstream = netroute.Parse(getenv("CCMORPH_UPSTREAM_PROXY"))
-	if err := configureListenBudget(s, o, getenv); err != nil {
-		return nil, nil, err
+	b := o.Budget
+	if b == nil && !o.Guarded {
+		if b, err = budget.ParseTicketBudgetFromGetenv(getenv); err != nil {
+			return nil, nil, fmt.Errorf("shim: %w", err)
+		}
 	}
+	if b != nil {
+		s.policy.Budget = NewLaunchAllowance(b)
+	}
+	s.policy.Guarded = o.Guarded || b != nil
 	s.setClients()
 	if spec := getenv("CCMORPH_MODEL_ROUTE"); spec != "" {
 		if s.Routes, err = newModelRoutes(spec, s.transport.remote); err != nil {
@@ -71,8 +78,18 @@ func Listen(h Hooks, o Options, getenv func(string) string) (*http.Server, net.L
 		}
 		s.Inbound = in
 	}
-	if err := configureListenMask(s, getenv); err != nil {
-		return nil, nil, err
+	switch v := strings.TrimSpace(getenv("CCMORPH_MASK")); v {
+	case "", "0", "off":
+	case "1", "on":
+		key, err := maskKey()
+		if err != nil {
+			return nil, nil, fmt.Errorf("gateway-shim: masking key: %w", err)
+		}
+		if s.mask, err = newMasker(key, getenv("CCMORPH_MASK_COMMANDS")); err != nil {
+			return nil, nil, fmt.Errorf("gateway-shim: %w", err)
+		}
+	default:
+		return nil, nil, fmt.Errorf("gateway-shim: CCMORPH_MASK must be 1 or 0, got %q", v)
 	}
 	s.policy.PreserveIDs, s.policy.RandomDeviceID, s.policy.RetryTransport = o.PreserveIDs, o.RandomDeviceID, o.RetryTransport
 	s.policy.KeepAdvisor = wire.EngineBool(getenv("CCMORPH_KEEP_ADVISOR"))
@@ -89,39 +106,6 @@ func Listen(h Hooks, o Options, getenv func(string) string) (*http.Server, net.L
 	return srv, ln, nil
 }
 
-func configureListenBudget(s *Server, o Options, getenv func(string) string) error {
-	b := o.Budget
-	if b == nil && !o.Guarded {
-		var err error
-		if b, err = budget.ParseTicketBudgetFromGetenv(getenv); err != nil {
-			return fmt.Errorf("shim: %w", err)
-		}
-	}
-	if b != nil {
-		s.policy.Budget = NewLaunchAllowance(b)
-	}
-	s.policy.Guarded = o.Guarded || b != nil
-	return nil
-}
-
-func configureListenMask(s *Server, getenv func(string) string) error {
-	switch v := strings.TrimSpace(getenv("CCMORPH_MASK")); v {
-	case "", "0", "off":
-		return nil
-	case "1", "on":
-		key, err := maskKey()
-		if err != nil {
-			return fmt.Errorf("gateway-shim: masking key: %w", err)
-		}
-		if s.mask, err = newMasker(key, getenv("CCMORPH_MASK_COMMANDS")); err != nil {
-			return fmt.Errorf("gateway-shim: %w", err)
-		}
-		return nil
-	default:
-		return fmt.Errorf("gateway-shim: CCMORPH_MASK must be 1 or 0, got %q", v)
-	}
-}
-
 var pidRE = regexp.MustCompile(`^[0-9]+$`)
 
 // Main is the shim's command line: `<port> <target> [flags]`, or the report,
@@ -131,7 +115,22 @@ func Main(h Hooks) int {
 	if len(argv) > 1 {
 		switch argv[1] {
 		case "report":
-			return runReport(argv)
+			rest := argv[2:]
+			days := -1.0
+			if len(rest) == 0 {
+				days = 1
+			} else if len(rest) == 2 && rest[0] == "--days" {
+				if f, err := strconv.ParseFloat(strings.TrimSpace(rest[1]), 64); err == nil {
+					days = f
+				}
+			}
+			if !(days > 0) {
+				return fail(fmt.Sprintf("usage: %s report [--days N]", argv[0]))
+			}
+			if err := report(days); err != nil {
+				return fail(err.Error())
+			}
+			return 0
 		case "outcome":
 			if len(argv) != 4 {
 				return fail(fmt.Sprintf("usage: %s outcome <task> accepted|rejected|escalated|parked", argv[0]))
@@ -145,88 +144,58 @@ func Main(h Hooks) int {
 	return runShim(h, argv)
 }
 
-func runReport(argv []string) int {
-	rest := argv[2:]
-	days := -1.0
-	if len(rest) == 0 {
-		days = 1
-	} else if len(rest) == 2 && rest[0] == "--days" {
-		if f, err := strconv.ParseFloat(strings.TrimSpace(rest[1]), 64); err == nil {
-			days = f
-		}
-	}
-	if !(days > 0) {
-		return fail(fmt.Sprintf("usage: %s report [--days N]", argv[0]))
-	}
-	if err := report(days); err != nil {
-		return fail(err.Error())
-	}
-	return 0
-}
-
-type shimArgs struct {
-	options   Options
-	parentPID []string
-}
-
-func parseShimArgs(argv []string) (shimArgs, string) {
+func runShim(h Hooks, argv []string) int {
 	// Flags are position-free so the "<port> <target>" call form keeps working.
 	var args []string
-	flags := map[string]bool{}
-	for _, a := range argv[1:] {
-		if strings.HasPrefix(a, "--") {
-			flags[a] = true
-		} else {
-			args = append(args, a)
-		}
-	}
+	var options Options
 	var parentPID []string
 	unknown := false
-	for f := range flags {
+	for _, arg := range argv[1:] {
 		switch {
-		case f == "--preserve-tool-ids", f == "--random-device-id", f == "--retry-transport":
-		case strings.HasPrefix(f, "--parent-pid="):
-			parentPID = append(parentPID, strings.TrimPrefix(f, "--parent-pid="))
-		default:
+		case arg == "--preserve-tool-ids":
+			options.PreserveIDs = true
+		case arg == "--random-device-id":
+			options.RandomDeviceID = true
+		case arg == "--retry-transport":
+			options.RetryTransport = true
+		case strings.HasPrefix(arg, "--parent-pid="):
+			pid := strings.TrimPrefix(arg, "--parent-pid=")
+			if len(parentPID) == 0 {
+				parentPID = []string{pid}
+			} else if parentPID[0] != pid {
+				unknown = true
+			}
+		case strings.HasPrefix(arg, "--"):
 			unknown = true
+		default:
+			args = append(args, arg)
 		}
 	}
-	if unknown || len(args) != 2 || len(parentPID) > 1 || (len(parentPID) == 1 && !pidRE.MatchString(parentPID[0])) {
-		return shimArgs{}, fmt.Sprintf("usage: %s <port> <target> [--preserve-tool-ids] [--random-device-id] "+
-			"[--retry-transport] [--parent-pid=<pid>]", argv[0])
+	if unknown || len(args) != 2 || (len(parentPID) == 1 && !pidRE.MatchString(parentPID[0])) {
+		return fail(fmt.Sprintf("usage: %s <port> <target> [--preserve-tool-ids] [--random-device-id] "+
+			"[--retry-transport] [--parent-pid=<pid>]", argv[0]))
 	}
 	port, err := strconv.Atoi(strings.TrimSpace(args[0]))
 	if err != nil {
-		return shimArgs{}, fmt.Sprintf("shim: invalid port %q", args[0])
+		return fail(fmt.Sprintf("shim: invalid port %q", args[0]))
 	}
-	return shimArgs{
-		options: Options{Port: port, Target: args[1], PreserveIDs: flags["--preserve-tool-ids"],
-			RandomDeviceID: flags["--random-device-id"], RetryTransport: flags["--retry-transport"]},
-		parentPID: parentPID,
-	}, ""
-}
-
-func runShim(h Hooks, argv []string) int {
-	args, msg := parseShimArgs(argv)
-	if msg != "" {
-		return fail(msg)
-	}
+	options.Port, options.Target = port, args[1]
 	tb, err := budget.ParseTicketBudget(os.LookupEnv)
 	if err != nil {
 		return fail(err.Error())
 	}
-	args.options.Budget = tb
-	srv, ln, err := Listen(h, args.options, os.Getenv)
+	options.Budget = tb
+	srv, ln, err := Listen(h, options, os.Getenv)
 	if err != nil {
 		return fail(err.Error())
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), proc.TermSignals()...)
 	defer stop()
-	parentGone := watchShimParent(ctx, args.parentPID)
+	parentGone := watchShimParent(ctx, parentPID)
 	// Every shim start runs closed-day compaction in the background, so it
 	// never waits on a manual report (#513).
 	MoveFlatRowsAsync()
-	fmt.Printf("shim :%d -> %s\n", ln.Addr().(*net.TCPAddr).Port, args.options.Target)
+	fmt.Printf("shim :%d -> %s\n", ln.Addr().(*net.TCPAddr).Port, options.Target)
 	result := make(chan error, 1)
 	go func() { result <- srv.Serve(ln) }()
 	select {

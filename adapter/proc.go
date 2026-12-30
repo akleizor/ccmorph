@@ -433,36 +433,6 @@ func (c trackedChild) alive() bool {
 	return pidstate.ParentAlive(c.pid, c.started, pidstate.StartToken)
 }
 
-func readTetherChildren(input io.Reader, mu *sync.Mutex, children *[]trackedChild, done chan<- struct{}) {
-	defer close(done)
-	s := bufio.NewScanner(input)
-	for s.Scan() {
-		fields := strings.Fields(s.Text())
-		if len(fields) == 0 {
-			continue
-		}
-		pid, err := strconv.Atoi(fields[0])
-		if err != nil || pid <= 0 {
-			continue
-		}
-		var started string
-		if len(fields) > 1 {
-			started = fields[1]
-		} else {
-			started, _ = pidstate.StartToken(pid)
-			if started == "" && pidstate.Probe(pid) == pidstate.Alive {
-				started, _ = pidstate.StartToken(pid)
-			}
-		}
-		if started == "" {
-			continue
-		}
-		mu.Lock()
-		*children = append(*children, trackedChild{pid: pid, started: started})
-		mu.Unlock()
-	}
-}
-
 // Tether is the `ccmorph-core tether <adapter-pid> <state-dir>` body. Stdin
 // carries each child's PID and, when available, its start token, one per line.
 func Tether(args []string) int {
@@ -482,7 +452,35 @@ func tetherFrom(args []string, input io.Reader) int {
 	// Pids arrive while the adapter runs; a pid it wrote just before dying is
 	// still in the pipe when the poll below notices it is gone.
 	read := make(chan struct{})
-	go readTetherChildren(input, &mu, &children, read)
+	go func() {
+		defer close(read)
+		s := bufio.NewScanner(input)
+		for s.Scan() {
+			fields := strings.Fields(s.Text())
+			if len(fields) == 0 {
+				continue
+			}
+			pid, err := strconv.Atoi(fields[0])
+			if err != nil || pid <= 0 {
+				continue
+			}
+			var started string
+			if len(fields) > 1 {
+				started = fields[1]
+			} else {
+				started, _ = pidstate.StartToken(pid)
+				if started == "" && pidstate.Probe(pid) == pidstate.Alive {
+					started, _ = pidstate.StartToken(pid)
+				}
+			}
+			if started == "" {
+				continue
+			}
+			mu.Lock()
+			children = append(children, trackedChild{pid: pid, started: started})
+			mu.Unlock()
+		}
+	}()
 	for os.Getppid() == adapter {
 		time.Sleep(2 * time.Second)
 		mu.Lock()

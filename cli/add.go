@@ -27,11 +27,43 @@ import (
 // add is `ccmorph add [name]`: a sign-in method, its credential, and a saved
 // profile, rolled back whole on any failure.
 func (flow *addWizard) add(args []string) int {
-	name, rc := flow.resolveAddName(args)
-	if rc != 0 {
-		return rc
+	l := flow.env
+	name := ""
+	if len(args) > 0 {
+		name = args[0]
 	}
-	if !flow.checkAddTarget(name) {
+	if name == "" && isTTY(0) {
+		v, rc := ui.Input("New profile name: ", false)
+		if rc != 0 {
+			if ui.InputClosed(rc) {
+				l.err(configNeedsTerminal)
+			}
+			return 1
+		}
+		name = v
+	}
+	if name == "" {
+		l.err("usage: " + usageLine("add"))
+		return 1
+	}
+	if !profile.ValidName(name) {
+		return l.badName("add", name)
+	}
+	if l.exists(name) {
+		// A broken conf reads as no type here; existsMsg's default still answers
+		// with config, and readQuiet keeps its own refusal off the screen.
+		f, _ := l.profiles.readQuiet(name)
+		for _, line := range existsMsg(name, f["type"]) {
+			l.err(line)
+		}
+		return 1
+	}
+	if twin := l.profiles.caseTwin(name); twin != "" {
+		l.err(caseClashMsg(name, twin))
+		return 1
+	}
+	if paths.Lexists(filepath.Join(l.profileDirs, name)) || paths.Lexists(filepath.Join(l.dir, "auth", name)) {
+		l.err("leftover private state for '" + name + "'; run ccmorph rm " + name + " to review and remove it, or choose another name")
 		return 1
 	}
 	if rc := flow.addWithSignIn(name); rc != 0 {
@@ -44,54 +76,6 @@ func (flow *addWizard) add(args []string) int {
 	}
 	fmt.Println("Next: ccmorph run " + name)
 	return 0
-}
-
-func (flow *addWizard) resolveAddName(args []string) (string, int) {
-	l := flow.env
-	name := ""
-	if len(args) > 0 {
-		name = args[0]
-	}
-	if name == "" && isTTY(0) {
-		v, rc := ui.Input("New profile name: ", false)
-		if rc != 0 {
-			if ui.InputClosed(rc) {
-				l.err(configNeedsTerminal)
-			}
-			return "", 1
-		}
-		name = v
-	}
-	if name == "" {
-		l.err("usage: " + usageLine("add"))
-		return "", 1
-	}
-	if !profile.ValidName(name) {
-		return "", l.badName("add", name)
-	}
-	return name, 0
-}
-
-func (flow *addWizard) checkAddTarget(name string) bool {
-	l := flow.env
-	if l.exists(name) {
-		// A broken conf reads as no type here; existsMsg's default still answers
-		// with config, and readQuiet keeps its own refusal off the screen.
-		f, _ := l.profiles.readQuiet(name)
-		for _, line := range existsMsg(name, f["type"]) {
-			l.err(line)
-		}
-		return false
-	}
-	if twin := l.profiles.caseTwin(name); twin != "" {
-		l.err(caseClashMsg(name, twin))
-		return false
-	}
-	if paths.Lexists(filepath.Join(l.profileDirs, name)) || paths.Lexists(filepath.Join(l.dir, "auth", name)) {
-		l.err("leftover private state for '" + name + "'; run ccmorph rm " + name + " to review and remove it, or choose another name")
-		return false
-	}
-	return true
 }
 
 func (flow *addWizard) addWithSignIn(name string) int {
@@ -257,8 +241,24 @@ func (flow *addWizard) providerLogin(name, provider string) bool {
 		return false
 	}
 	auth := filepath.Join(flow.env.dir, "auth", name)
-	if driver.UsesAuthDir && !flow.ensureProviderAuthDir(name, auth) {
-		return false
+	if driver.UsesAuthDir {
+		root := filepath.Join(flow.env.dir, "auth")
+		if paths.IsSymlink(root) {
+			flow.env.err("auth directory root is a symlink, refusing: " + root)
+			return false
+		}
+		if paths.IsSymlink(auth) {
+			flow.env.err("auth directory for '" + name + "' is a symlink, refusing: " + auth)
+			return false
+		}
+		if os.MkdirAll(root, 0o700) != nil {
+			return false
+		}
+		os.Chmod(root, 0o700)
+		if os.MkdirAll(auth, 0o700) != nil || os.Chmod(auth, 0o700) != nil {
+			flow.env.err("could not create auth directory")
+			return false
+		}
 	}
 	if driver.VerifyLogin != nil {
 		fmt.Println(flow.env.colors.dim + providerSignInNotice(flow.env.dir, provider) + flow.env.colors.reset)
@@ -302,7 +302,12 @@ func (flow *addWizard) providerLogin(name, provider string) bool {
 		flow.env.err(providerLabel(flow.env.dir, provider) + " login failed")
 		return false
 	}
-	cred = findSignInCredential(auth)
+	for _, f := range util.SignInFiles(auth) {
+		if paths.IsFile(f) {
+			cred = f
+			break
+		}
+	}
 	if cred == "" {
 		flow.env.err("no credential appeared after login — check your browser")
 		return false
@@ -357,37 +362,6 @@ func runWithForwardedSignals(cmd *exec.Cmd, sigs <-chan os.Signal) error {
 			grace = nil
 		}
 	}
-}
-
-func (flow *addWizard) ensureProviderAuthDir(name, auth string) bool {
-	l := flow.env
-	root := filepath.Join(l.dir, "auth")
-	if paths.IsSymlink(root) {
-		l.err("auth directory root is a symlink, refusing: " + root)
-		return false
-	}
-	if paths.IsSymlink(auth) {
-		l.err("auth directory for '" + name + "' is a symlink, refusing: " + auth)
-		return false
-	}
-	if os.MkdirAll(root, 0o700) != nil {
-		return false
-	}
-	os.Chmod(root, 0o700)
-	if os.MkdirAll(auth, 0o700) != nil || os.Chmod(auth, 0o700) != nil {
-		l.err("could not create auth directory")
-		return false
-	}
-	return true
-}
-
-func findSignInCredential(auth string) string {
-	for _, f := range util.SignInFiles(auth) {
-		if paths.IsFile(f) {
-			return f
-		}
-	}
-	return ""
 }
 
 // login is `ccmorph login [profile]`: sign a profile in again — a Claude

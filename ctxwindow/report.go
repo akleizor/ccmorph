@@ -199,33 +199,6 @@ func reportProfiles(w io.Writer, tried []string, notes []Note, sized, checked ma
 // NoProfilesMsg is shared by discovery and other profile commands.
 const NoProfilesMsg = "No profiles yet — run: ccmorph add <name>"
 
-func (result Run) finishCheckOnly(sized map[string]int, unknown bool, stdout, errw io.Writer) int {
-	changed := map[string]int{}
-	for _, k := range slices.Sorted(maps.Keys(result.Values)) {
-		v := result.Values[k]
-		if windowChanged(result.Baseline, k, v) {
-			before := "None"
-			if b, ok := result.Baseline[k]; ok {
-				before = fmt.Sprint(b)
-			}
-			fmt.Fprintf(stdout, "DRIFT %s: %s -> %d\n", k, before, v)
-			profile, _, _ := strings.Cut(k, ":")
-			changed[profile]++
-		}
-	}
-	if len(changed) == 0 && !unknown {
-		fmt.Fprintln(stdout, "No context-limit changes found.")
-	}
-	reportProfiles(errw, result.Profiles, result.Notes, sized, changed)
-	switch {
-	case len(changed) > 0:
-		return 2
-	case unknown:
-		return 1
-	}
-	return 0
-}
-
 // Finish reports the result and saves it unless this is a check. The save
 // shares the discovery deadline, including time waiting on profile locks.
 func (result Run) Finish(sigctx context.Context, checkOnly bool, stdout, errw io.Writer) int {
@@ -265,7 +238,30 @@ func (result Run) Finish(sigctx context.Context, checkOnly bool, stdout, errw io
 	}
 
 	if checkOnly {
-		return result.finishCheckOnly(sized, unknown, stdout, errw)
+		changed := map[string]int{}
+		for _, k := range slices.Sorted(maps.Keys(result.Values)) {
+			v := result.Values[k]
+			if windowChanged(result.Baseline, k, v) {
+				before := "None"
+				if b, ok := result.Baseline[k]; ok {
+					before = fmt.Sprint(b)
+				}
+				fmt.Fprintf(stdout, "DRIFT %s: %s -> %d\n", k, before, v)
+				profile, _, _ := strings.Cut(k, ":")
+				changed[profile]++
+			}
+		}
+		if len(changed) == 0 && !unknown {
+			fmt.Fprintln(stdout, "No context-limit changes found.")
+		}
+		reportProfiles(errw, result.Profiles, result.Notes, sized, changed)
+		switch {
+		case len(changed) > 0:
+			return 2
+		case unknown:
+			return 1
+		}
+		return 0
 	}
 
 	remaining := result.deadline - time.Since(result.started).Seconds()

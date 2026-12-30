@@ -172,7 +172,18 @@ func LaunchDiagnostics(in DiagIn) (recs []Record) {
 		}
 	}
 
-	emitLaunchEnv(in, merged, emit)
+	for _, k := range in.Keys {
+		if s, ok := ordjson.GetKey(merged, k).(string); ok && s != "" {
+			emit("chosen", k)
+		}
+	}
+	if hk := in.HdrKey; hk != "" {
+		if s, ok := ordjson.GetKey(merged, hk).(string); ok {
+			if s = strings.TrimRight(s, "\n"); s != "" {
+				emit("userset", s)
+			}
+		}
+	}
 
 	var cachedWalls map[string]int64
 	haveWalls := false
@@ -195,22 +206,6 @@ func LaunchDiagnostics(in DiagIn) (recs []Record) {
 		emitLaunchHazard(in, view, pct, pctSet, getWalls, emit)
 	}
 	return recs
-}
-
-func emitLaunchEnv(in DiagIn, merged *ordjson.Obj, emit func(...string)) {
-	for _, k := range in.Keys {
-		if s, ok := ordjson.GetKey(merged, k).(string); ok && s != "" {
-			emit("chosen", k)
-		}
-	}
-
-	if hk := in.HdrKey; hk != "" {
-		if s, ok := ordjson.GetKey(merged, hk).(string); ok {
-			if s = strings.TrimRight(s, "\n"); s != "" {
-				emit("userset", s)
-			}
-		}
-	}
 }
 
 func emitLaunchHazard(in DiagIn, view *ordjson.Obj, pct string, pctSet bool, getWalls func() map[string]int64, emit func(...string)) {

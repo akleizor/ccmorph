@@ -311,8 +311,8 @@ func TestBoundedCmdSingleOwner(t *testing.T) { t.Parallel(); walkTypedPackages(t
 
 var hardExitOwners = map[string]string{
 	"cmd/ccmorph-core/main.go:main": "os.Exit", "cmd/ccmorph-driver-agy/main.go:main": "os.Exit",
-	"cli/main.go:execRunLaunch":        "syscall.Exec",
-	"cli/ops/session.go:claudeSession": "syscall.Exec", "cli/sessions.go:execInstalled": "cli.execSyscall",
+	"cli/main.go:launchController.runVerb": "syscall.Exec",
+	"cli/ops/session.go:claudeSession":     "syscall.Exec", "cli/sessions.go:execInstalled": "cli.execSyscall",
 	"rc/launcher.go:launcherSession.execHost": "syscall.Exec",
 }
 

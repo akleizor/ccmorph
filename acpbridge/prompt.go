@@ -356,49 +356,44 @@ func flattenContent(v any, media *[]mediaAttachment, toolNames map[string]string
 				parts = append(parts, "[unknown content block omitted]")
 				continue
 			}
-			parts = appendBlockContent(parts, block, media, toolNames)
+			typ, _ := block["type"].(string)
+			switch typ {
+			case "text":
+				if t, ok := block["text"].(string); ok {
+					parts = append(parts, t)
+				}
+			case "tool_use":
+				name, _ := block["name"].(string)
+				if id, _ := block["id"].(string); id != "" {
+					parts = append(parts, "[tool call "+name+" id="+id+" "+compactJSON(block["input"])+"]")
+				} else {
+					parts = append(parts, "[tool call "+name+" "+compactJSON(block["input"])+"]")
+				}
+			case "tool_result":
+				parts = append(parts, flattenToolResult(block, media, toolNames))
+			case "image":
+				if note, ok := attachBase64Media(block, "image", "image/png", "image", media); ok {
+					parts = append(parts, note)
+				} else if u := sourceString(block, "url"); u != "" {
+					parts = append(parts, "[image url: "+u+"]")
+				} else {
+					parts = append(parts, "[image omitted: base64 source required]")
+				}
+			case "document":
+				parts = append(parts, flattenDocument(block, media, toolNames))
+			case "compaction":
+				if body := strings.TrimSpace(flattenContent(block["content"], media, toolNames)); body != "" {
+					parts = append(parts, "[compaction summary]\n"+body)
+				}
+			case "thinking", "redacted_thinking":
+			default:
+				parts = appendOtherContent(parts, block, typ, media, toolNames)
+			}
 		}
 		return strings.Join(parts, "\n")
 	default:
 		return compactJSON(v)
 	}
-}
-
-func appendBlockContent(parts []string, block map[string]any, media *[]mediaAttachment, toolNames map[string]string) []string {
-	typ, _ := block["type"].(string)
-	switch typ {
-	case "text":
-		if t, ok := block["text"].(string); ok {
-			parts = append(parts, t)
-		}
-	case "tool_use":
-		name, _ := block["name"].(string)
-		if id, _ := block["id"].(string); id != "" {
-			parts = append(parts, "[tool call "+name+" id="+id+" "+compactJSON(block["input"])+"]")
-		} else {
-			parts = append(parts, "[tool call "+name+" "+compactJSON(block["input"])+"]")
-		}
-	case "tool_result":
-		parts = append(parts, flattenToolResult(block, media, toolNames))
-	case "image":
-		if note, ok := attachBase64Media(block, "image", "image/png", "image", media); ok {
-			parts = append(parts, note)
-		} else if u := sourceString(block, "url"); u != "" {
-			parts = append(parts, "[image url: "+u+"]")
-		} else {
-			parts = append(parts, "[image omitted: base64 source required]")
-		}
-	case "document":
-		parts = append(parts, flattenDocument(block, media, toolNames))
-	case "compaction":
-		if body := strings.TrimSpace(flattenContent(block["content"], media, toolNames)); body != "" {
-			parts = append(parts, "[compaction summary]\n"+body)
-		}
-	case "thinking", "redacted_thinking":
-	default:
-		parts = appendOtherContent(parts, block, typ, media, toolNames)
-	}
-	return parts
 }
 
 func flattenToolResult(block map[string]any, media *[]mediaAttachment, toolNames map[string]string) string {

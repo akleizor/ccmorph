@@ -65,7 +65,17 @@ func toolsDigest(tools []toolDef) [32]byte {
 func newToolTag() string   { return "ccmorph_tool_call_" + randHex(8) }
 func newToolUseID() string { return "toolu_" + randHex(12) }
 
-func filterClientTools(tools []toolDef) ([]toolDef, map[string]bool) {
+func resolveActiveTools(tools []toolDef, choice *toolChoice) ([]toolDef, map[string]bool, *toolChoice, error) {
+	if choice != nil {
+		switch choice.Type {
+		case "", "auto", "none", "any", "tool":
+		default:
+			return nil, nil, nil, fmt.Errorf("unsupported tool_choice type %q", choice.Type)
+		}
+		if choice.Type == "none" {
+			return nil, nil, choice, nil
+		}
+	}
 	named := make([]toolDef, 0, len(tools))
 	droppedServer := map[string]bool{}
 	for _, t := range tools {
@@ -78,49 +88,23 @@ func filterClientTools(tools []toolDef) ([]toolDef, map[string]bool) {
 		}
 		named = append(named, t)
 	}
-	return named, droppedServer
-}
-
-func applyNamedToolChoice(named []toolDef, droppedServer map[string]bool, choice *toolChoice) (map[string]bool, *toolChoice, bool, error) {
-	if choice.Name == "" {
-		return nil, nil, false, fmt.Errorf("tool_choice of type \"tool\" requires a non-empty name")
-	}
-	for _, t := range named {
-		if t.Name == choice.Name {
-			return map[string]bool{t.Name: true}, choice, true, nil
-		}
-	}
-	if !droppedServer[choice.Name] {
-		return nil, nil, false, fmt.Errorf("tool_choice names unknown tool %q", choice.Name)
-	}
-	if choice.DisableParallelToolUse {
-		return nil, &toolChoice{Type: "auto", DisableParallelToolUse: true}, false, nil
-	}
-	return nil, nil, false, nil
-}
-
-func resolveActiveTools(tools []toolDef, choice *toolChoice) ([]toolDef, map[string]bool, *toolChoice, error) {
-	if choice != nil {
-		switch choice.Type {
-		case "", "auto", "none", "any", "tool":
-		default:
-			return nil, nil, nil, fmt.Errorf("unsupported tool_choice type %q", choice.Type)
-		}
-		if choice.Type == "none" {
-			return nil, nil, choice, nil
-		}
-	}
-	named, droppedServer := filterClientTools(tools)
 	effective := choice
 	if choice != nil && choice.Type == "tool" {
-		allowed, eff, matched, err := applyNamedToolChoice(named, droppedServer, choice)
-		if err != nil {
-			return nil, nil, nil, err
+		if choice.Name == "" {
+			return nil, nil, nil, fmt.Errorf("tool_choice of type \"tool\" requires a non-empty name")
 		}
-		if matched {
-			return named, allowed, eff, nil
+		for _, t := range named {
+			if t.Name == choice.Name {
+				return named, map[string]bool{t.Name: true}, choice, nil
+			}
 		}
-		effective = eff
+		if !droppedServer[choice.Name] {
+			return nil, nil, nil, fmt.Errorf("tool_choice names unknown tool %q", choice.Name)
+		}
+		effective = nil
+		if choice.DisableParallelToolUse {
+			effective = &toolChoice{Type: "auto", DisableParallelToolUse: true}
+		}
 	}
 	if len(named) == 0 {
 		if effective != nil && effective.Type == "any" && len(droppedServer) == 0 {
@@ -287,67 +271,50 @@ func (p *responseParser) resetTag() {
 	p.scan = tagScanState{buf: p.scan.buf[:0]}
 }
 
-func (p *responseParser) ensureJSONObjectStart(b []byte) bool {
-	if p.scan.jsonChecked {
-		return true
+func (p *responseParser) scanCloseTag() int {
+	b, closeB := p.scan.buf, []byte(p.closeTag)
+	if !p.scan.jsonChecked {
+		for p.scan.pos < len(b) && strings.IndexByte(" \t\n\r", b[p.scan.pos]) >= 0 {
+			p.scan.pos++
+		}
+		if p.scan.pos == len(b) {
+			return -1
+		}
+		p.scan.jsonChecked = true
+		p.scan.jsonOK = b[p.scan.pos] == '{'
 	}
-	for p.scan.pos < len(b) && strings.IndexByte(" \t\n\r", b[p.scan.pos]) >= 0 {
-		p.scan.pos++
-	}
-	if p.scan.pos == len(b) {
-		return false
-	}
-	p.scan.jsonChecked = true
-	p.scan.jsonOK = b[p.scan.pos] == '{'
-	return true
-}
-
-func (p *responseParser) scanJSONObject(b, closeB []byte) int {
 	for p.scan.jsonOK && p.scan.pos < len(b) {
 		c := b[p.scan.pos]
 		if p.scan.inStr {
-			if !p.scanJSONStringByte(c) {
+			if p.scan.esc || c == '\\' {
+				p.scan.esc = !p.scan.esc
+			} else if c == '"' {
+				p.scan.inStr = false
+			} else if c == '\n' {
+				p.scan.jsonOK = false
 				break
 			}
 			p.scan.pos++
 			continue
 		}
-		if idx := p.stepJSONByte(b, closeB, c); idx >= -1 {
-			return idx
+		switch c {
+		case '"':
+			p.scan.inStr = true
+		case '{':
+			p.scan.depth++
+		case '}':
+			if p.scan.depth--; p.scan.depth == 0 {
+				p.scan.jsonOK = false
+			}
+		case '<':
+			if bytes.HasPrefix(b[p.scan.pos:], closeB) {
+				return p.scan.pos
+			}
+			if len(b)-p.scan.pos < len(closeB) && bytes.HasPrefix(closeB, b[p.scan.pos:]) {
+				return -1
+			}
 		}
 		p.scan.pos++
-	}
-	return -2
-}
-
-func (p *responseParser) stepJSONByte(b, closeB []byte, c byte) int {
-	switch c {
-	case '"':
-		p.scan.inStr = true
-	case '{':
-		p.scan.depth++
-	case '}':
-		if p.scan.depth--; p.scan.depth == 0 {
-			p.scan.jsonOK = false
-		}
-	case '<':
-		if bytes.HasPrefix(b[p.scan.pos:], closeB) {
-			return p.scan.pos
-		}
-		if len(b)-p.scan.pos < len(closeB) && bytes.HasPrefix(closeB, b[p.scan.pos:]) {
-			return -1
-		}
-	}
-	return -2
-}
-
-func (p *responseParser) scanCloseTag() int {
-	b, closeB := p.scan.buf, []byte(p.closeTag)
-	if !p.ensureJSONObjectStart(b) {
-		return -1
-	}
-	if idx := p.scanJSONObject(b, closeB); idx != -2 {
-		return idx
 	}
 	if p.scan.jsonOK {
 		return -1
@@ -361,55 +328,10 @@ func (p *responseParser) scanCloseTag() int {
 	return -1
 }
 
-func (p *responseParser) scanJSONStringByte(c byte) bool {
-	if p.scan.esc {
-		p.scan.esc = false
-	} else if c == '\\' {
-		p.scan.esc = true
-	} else if c == '"' {
-		p.scan.inStr = false
-	} else if c == '\n' {
-		p.scan.jsonOK = false
-		return false
-	}
-	return true
-}
-
 func (p *responseParser) emitLiteral(s string, emit func(parsedEvent)) {
 	if s != "" && !p.stopped {
 		emit(parsedEvent{kind: parsedEventText, text: s})
 	}
-}
-
-func (p *responseParser) feedInTag(emit func(parsedEvent)) bool {
-	closeIdx := p.scanCloseTag()
-	if closeIdx < 0 {
-		return false
-	}
-	payload, rest := string(p.scan.buf[:closeIdx]), string(p.scan.buf[closeIdx+len(p.closeTag):])
-	p.resetTag()
-	if call, ok := decodeToolCall(payload, p.allowed); ok {
-		emit(parsedEvent{kind: parsedEventTool, call: call})
-	} else {
-		p.emitLiteral(p.openTag+payload+p.closeTag, emit)
-	}
-	p.buf = rest
-	return true
-}
-
-func (p *responseParser) flushSafePrefix(emit func(parsedEvent)) {
-	if len(p.buf) <= p.maxHold {
-		return
-	}
-	safe := len(p.buf) - p.maxHold
-	for safe > 0 && !utf8.RuneStart(p.buf[safe]) {
-		safe--
-	}
-	if safe == 0 {
-		return
-	}
-	p.emitLiteral(p.buf[:safe], emit)
-	p.buf = p.buf[safe:]
 }
 
 func (p *responseParser) feed(chunk string, emit func(parsedEvent)) {
@@ -427,12 +349,31 @@ func (p *responseParser) feed(chunk string, emit func(parsedEvent)) {
 	}
 	for !p.stopped {
 		if p.inTag {
-			if !p.feedInTag(emit) {
+			closeIdx := p.scanCloseTag()
+			if closeIdx < 0 {
 				return
 			}
+			payload, rest := string(p.scan.buf[:closeIdx]), string(p.scan.buf[closeIdx+len(p.closeTag):])
+			p.resetTag()
+			if call, ok := decodeToolCall(payload, p.allowed); ok {
+				emit(parsedEvent{kind: parsedEventTool, call: call})
+			} else {
+				p.emitLiteral(p.openTag+payload+p.closeTag, emit)
+			}
+			p.buf = rest
 			continue
 		}
-		bestIdx, bestStop, isOpen := p.nextMarker()
+		bestIdx, bestStop, isOpen := -1, "", false
+		if p.openTag != "" {
+			if idx := strings.Index(p.buf, p.openTag); idx >= 0 {
+				bestIdx, isOpen = idx, true
+			}
+		}
+		for _, st := range p.stops {
+			if idx := strings.Index(p.buf, st); idx >= 0 && (bestIdx < 0 || idx < bestIdx || (idx == bestIdx && len(st) > len(bestStop))) {
+				bestIdx, bestStop, isOpen = idx, st, false
+			}
+		}
 		if bestIdx >= 0 {
 			p.emitLiteral(p.buf[:bestIdx], emit)
 			if p.stopped {
@@ -448,24 +389,20 @@ func (p *responseParser) feed(chunk string, emit func(parsedEvent)) {
 			emit(parsedEvent{kind: parsedEventStop, stop: bestStop})
 			return
 		}
-		p.flushSafePrefix(emit)
+		if len(p.buf) <= p.maxHold {
+			return
+		}
+		safe := len(p.buf) - p.maxHold
+		for safe > 0 && !utf8.RuneStart(p.buf[safe]) {
+			safe--
+		}
+		if safe == 0 {
+			return
+		}
+		p.emitLiteral(p.buf[:safe], emit)
+		p.buf = p.buf[safe:]
 		return
 	}
-}
-
-func (p *responseParser) nextMarker() (int, string, bool) {
-	bestIdx, bestStop, isOpen := -1, "", false
-	if p.openTag != "" {
-		if idx := strings.Index(p.buf, p.openTag); idx >= 0 {
-			bestIdx, isOpen = idx, true
-		}
-	}
-	for _, st := range p.stops {
-		if idx := strings.Index(p.buf, st); idx >= 0 && (bestIdx < 0 || idx < bestIdx || (idx == bestIdx && len(st) > len(bestStop))) {
-			bestIdx, bestStop, isOpen = idx, st, false
-		}
-	}
-	return bestIdx, bestStop, isOpen
 }
 
 func (p *responseParser) finish(emit func(parsedEvent), dropUnclosedTag bool) {

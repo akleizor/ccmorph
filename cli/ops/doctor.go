@@ -58,7 +58,28 @@ func doctorRoute(name, typ, base, model, modelMap string, need func(listing stri
 		row(kind, msg)
 	}
 	if verbose {
-		doctorAdapterListeners(row, running)
+		switch {
+		case running == "__UNKNOWN__":
+			row("SKIP", "adapter: could not tell whether a translator is running")
+		case running != "":
+			pid, children, _ := strings.Cut(running, "\t")
+			for _, spec := range strings.Split(children, ",") {
+				cpid, cname, _ := strings.Cut(spec, ":")
+				what := cname + " child"
+				if cpid == pid {
+					what = "in-process shim"
+				}
+				listener := listenerOf(cpid)
+				switch {
+				case listener == "__UNKNOWN__":
+					row("SKIP", fmt.Sprintf("adapter: %s listener status unknown (pid %s)", what, cpid))
+				case listener != "":
+					row("OK", fmt.Sprintf("adapter: %s listener %s (pid %s; read-only check)", what, listener, cpid))
+				default:
+					row("WARN", fmt.Sprintf("adapter: %s running without TCP listener (pid %s)", what, cpid))
+				}
+			}
+		}
 	}
 	return rows, failed, keyRejected, listing
 }
@@ -98,34 +119,29 @@ func doctorNativeRoute(row func(string, string, ...string), name, typ, key, home
 			row("WARN", "endpoint: Anthropic answered HTTP "+code+", so the token was not checked")
 		}
 	case typ == "sub":
-		doctorStoredSignin(row, name, home, readSignin)
+		token, refresh, known := readSignin(home)
+		switch {
+		case known && token == "" && refresh == "":
+			row("FAIL", "credentials: signed out of Claude; sign in again: ccmorph login "+name, "sign in again: ccmorph login "+name)
+		case token == "":
+			row("WARN", "credentials: the sign-in was not checked (no stored sign-in could be read; the next session refreshes it if it can)")
+		default:
+			code := store.ProbeToken(token)
+			switch ProbeVerdict(code) {
+			case ProbeAccepted:
+				row("OK", "credentials: Anthropic accepted the stored sign-in (HTTP "+code+")")
+			case ProbeRejected:
+				row("WARN", "credentials: Anthropic rejected the stored sign-in (HTTP "+code+"); the next session refreshes it if it can, else sign in again: ccmorph login "+name)
+			case ProbeSilent:
+				row("WARN", "endpoint: Anthropic did not answer, so the sign-in was not checked (check your network)")
+			default:
+				row("WARN", "endpoint: Anthropic answered HTTP "+code+", so the sign-in was not checked")
+			}
+		}
 	default:
 		row("SKIP", "endpoint: Anthropic; no credential to check")
 	}
 	return keyRejected
-}
-
-func doctorStoredSignin(row func(string, string, ...string), name, home string, readSignin func(string) (string, string, bool)) {
-	token, refresh, known := readSignin(home)
-	switch {
-	case known && token == "" && refresh == "":
-		row("FAIL", "credentials: signed out of Claude; sign in again: ccmorph login "+name,
-			"sign in again: ccmorph login "+name)
-	case token == "":
-		row("WARN", "credentials: the sign-in was not checked (no stored sign-in could be read; the next session refreshes it if it can)")
-	default:
-		code := store.ProbeToken(token)
-		switch ProbeVerdict(code) {
-		case ProbeAccepted:
-			row("OK", "credentials: Anthropic accepted the stored sign-in (HTTP "+code+")")
-		case ProbeRejected:
-			row("WARN", "credentials: Anthropic rejected the stored sign-in (HTTP "+code+"); the next session refreshes it if it can, else sign in again: ccmorph login "+name)
-		case ProbeSilent:
-			row("WARN", "endpoint: Anthropic did not answer, so the sign-in was not checked (check your network)")
-		default:
-			row("WARN", "endpoint: Anthropic answered HTTP "+code+", so the sign-in was not checked")
-		}
-	}
 }
 
 func doctorGatewayRoute(row func(string, string, ...string), name, typ, base, model, modelMap, key string) (listing string, keyRejected bool) {
@@ -192,31 +208,6 @@ func doctorGatewayListing(row func(string, string, ...string), name, typ, model,
 		}
 	}
 	return body
-}
-
-func doctorAdapterListeners(row func(string, string, ...string), running string) {
-	switch {
-	case running == "__UNKNOWN__":
-		row("SKIP", "adapter: could not tell whether a translator is running")
-	case running != "":
-		pid, children, _ := strings.Cut(running, "\t")
-		for _, spec := range strings.Split(children, ",") {
-			cpid, cname, _ := strings.Cut(spec, ":")
-			what := cname + " child"
-			if cpid == pid {
-				what = "in-process shim"
-			}
-			listener := listenerOf(cpid)
-			switch {
-			case listener == "__UNKNOWN__":
-				row("SKIP", fmt.Sprintf("adapter: %s listener status unknown (pid %s)", what, cpid))
-			case listener != "":
-				row("OK", fmt.Sprintf("adapter: %s listener %s (pid %s; read-only check)", what, listener, cpid))
-			default:
-				row("WARN", fmt.Sprintf("adapter: %s running without TCP listener (pid %s)", what, cpid))
-			}
-		}
-	}
 }
 
 func adapterLine(name, model, listing, running string, n TranslatorNeed) (kind, msg string) {

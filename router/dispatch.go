@@ -174,60 +174,6 @@ func dispatchContext(parent context.Context, deadline time.Time) (context.Contex
 	return context.WithDeadline(parent, deadline)
 }
 
-func dispatchEnv(task, id string, budget float64, stderr io.Writer) ([]string, int) {
-	env := append(os.Environ(), WorkerEnv+"=1", "CCMORPH_TASK="+cmp.Or(task, id), fmt.Sprintf("CCMORPH_BUDGET_USD=%g", budget))
-	if budget <= 0 {
-		return env, 0
-	}
-	spent, err := quota.TaskSpendUSD(task)
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return nil, 1
-	}
-	if spent >= budget {
-		fmt.Fprintln(stderr, "budget_exceeded")
-		return nil, 20
-	}
-	return append(env, fmt.Sprintf("CCMORPH_BUDGET_REMAINING_USD=%g", budget-spent)), 0
-}
-
-func parseStreamOutput(raw []byte) (result streamEvent, final []byte, active bool) {
-	for line := range bytes.Lines(raw) {
-		var ev streamEvent
-		if json.Unmarshal(line, &ev) != nil {
-			active = true
-			continue
-		}
-		if ev.Type == "result" {
-			result, final = ev, line
-		}
-		if ev.Type == "assistant" && ev.Message.Model != util.SyntheticModel || slices.ContainsFunc(ev.Message.Content, func(b contentBlock) bool { return b.Type == "tool_use" }) {
-			active = true
-		}
-	}
-	return result, final, active
-}
-
-func recordDispatchFailure(ctx context.Context, v *outcome, cmd *exec.Cmd, raw []byte, logText string, result streamEvent, active bool) {
-	v.Failure = failure(logText, result.Result, fmt.Sprint(result.Error))
-	if ctx.Err() != nil {
-		v.Failure = "aborted"
-	}
-	prelaunch := !active && len(bytes.TrimSpace(raw)) == 0 && (cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == util.RCGatewayDown || prelaunchErr.MatchString(logText))
-	if prelaunch {
-		v.provider = true
-		if v.Failure == "request" {
-			v.Failure = "transient"
-		}
-	}
-	v.Preflight = prelaunch || !active && result.Turns != nil && *result.Turns == 0 && result.Usage != nil && v.Usage == (usage{})
-}
-
-func shouldRetryDispatch(v outcome, attempt int, fullPin bool) bool {
-	return v.Preflight && attempt < 3 && !fullPin &&
-		slices.Contains([]string{"quota", "auth", "balance", "model", "effort", "transient"}, v.Failure)
-}
-
 type dispatchAttempt struct {
 	raw, final, log []byte
 	result          streamEvent
@@ -249,13 +195,40 @@ func runDispatchAttempt(ctx context.Context, d Decision, id string, attempt int,
 	if cmd.Process != nil {
 		proc.DrainGroup(cmd.Process.Pid, 0)
 	}
-	result, final, active := parseStreamOutput(raw)
+	var result streamEvent
+	var final []byte
+	active := false
+	for line := range bytes.Lines(raw) {
+		var ev streamEvent
+		if json.Unmarshal(line, &ev) != nil {
+			active = true
+			continue
+		}
+		if ev.Type == "result" {
+			result, final = ev, line
+		}
+		if ev.Type == "assistant" && ev.Message.Model != util.SyntheticModel || slices.ContainsFunc(ev.Message.Content, func(b contentBlock) bool { return b.Type == "tool_use" }) {
+			active = true
+		}
+	}
 	if result.Usage != nil {
 		v.Usage = *result.Usage
 	}
 	v.End = time.Now().Unix()
 	if runErr != nil || result.IsError {
-		recordDispatchFailure(ctx, &v, cmd, raw, log.String(), result, active)
+		logText := log.String()
+		v.Failure = failure(logText, result.Result, fmt.Sprint(result.Error))
+		if ctx.Err() != nil {
+			v.Failure = "aborted"
+		}
+		prelaunch := !active && len(bytes.TrimSpace(raw)) == 0 && (cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == util.RCGatewayDown || prelaunchErr.MatchString(logText))
+		if prelaunch {
+			v.provider = true
+			if v.Failure == "request" {
+				v.Failure = "transient"
+			}
+		}
+		v.Preflight = prelaunch || !active && result.Turns != nil && *result.Turns == 0 && result.Usage != nil && v.Usage == (usage{})
 	}
 	if err := changeState(v.End, v.settle); err != nil {
 		fmt.Fprintln(stderr, err)
@@ -320,9 +293,18 @@ func (rt routerRuntime) dispatch(c Config, j job, out, stderr io.Writer) int {
 			return 124
 		}
 		o := d.Pick
-		env, code := dispatchEnv(task, id, budget, stderr)
-		if code != 0 {
-			return code
+		env := append(os.Environ(), WorkerEnv+"=1", "CCMORPH_TASK="+cmp.Or(task, id), fmt.Sprintf("CCMORPH_BUDGET_USD=%g", budget))
+		if budget > 0 {
+			spent, err := quota.TaskSpendUSD(task)
+			if err != nil {
+				fmt.Fprintln(stderr, err)
+				return 1
+			}
+			if spent >= budget {
+				fmt.Fprintln(stderr, "budget_exceeded")
+				return 20
+			}
+			env = append(env, fmt.Sprintf("CCMORPH_BUDGET_REMAINING_USD=%g", budget-spent))
 		}
 		if ctx.Err() != nil {
 			return 124
@@ -331,7 +313,8 @@ func (rt routerRuntime) dispatch(c Config, j job, out, stderr io.Writer) int {
 		if ctx.Err() != nil {
 			return 124
 		}
-		if shouldRetryDispatch(run.outcome, attempt, j.req.mode.fullPin) {
+		if run.outcome.Preflight && attempt < 3 && !j.req.mode.fullPin &&
+			slices.Contains([]string{"quota", "auth", "balance", "model", "effort", "transient"}, run.outcome.Failure) {
 			j.req.exclude[o.key()] = true
 			j.req.maxTier = cmp.Or(o.Label.Tier, j.req.tier, "top")
 			if level(j.req.tier) > level(j.req.maxTier) {

@@ -151,11 +151,6 @@ func (ctx *uninstallContext) claudeAliasesNative() bool {
 		(ctx.claudeResolved == ctx.nativeClaudeResolved || paths.SameFile(ctx.claudeResolved, ctx.nativeClaudeResolved))
 }
 
-func (ctx *uninstallContext) usingCcmorphHomeClaude() bool {
-	return paths.CcmorphHomeSpelling() != "" &&
-		ctx.claudeResolved != ctx.nativeClaudeResolved && !paths.SameFile(ctx.claudeResolved, ctx.nativeClaudeResolved)
-}
-
 func uninstallRepairPlugins(ctx *uninstallContext) string {
 	claudeHomes := []string{paths.AnchorPath(ctx.claudeRoot)}
 	if native := paths.AnchorPath(paths.ClaudeHomeFor(ctx.home)); native != claudeHomes[0] {
@@ -188,7 +183,7 @@ func discoverUninstall(ctx *uninstallContext) *uninstallPlan {
 	}
 	plan := &uninstallPlan{
 		Home: ctx.home, ClaudeRoot: ctx.claudeRoot, ConfigRoot: planConfigRoot,
-		Redirected: ctx.redirected, UsingCcmorphHome: ctx.usingCcmorphHomeClaude(),
+		Redirected: ctx.redirected, UsingCcmorphHome: paths.CcmorphHomeSpelling() != "" && ctx.claudeResolved != ctx.nativeClaudeResolved && !paths.SameFile(ctx.claudeResolved, ctx.nativeClaudeResolved),
 	}
 	var stateReadable bool
 	plan.ProfileConfs, stateReadable = uninstallConfFiles(ctx.stateRoot)
@@ -199,7 +194,26 @@ func discoverUninstall(ctx *uninstallContext) *uninstallPlan {
 		plan.PriorProfiles = len(plan.PriorProfileConfs)
 	}
 	collector := &uninstallCollector{ctx: ctx}
-	discoverUninstallRoots(ctx, collector, plan, stateReadable, priorReadable)
+	if ctx.hostConfigOutsideSandbox() {
+		plan.Named = collector.unlinked(ctx.stateRoot)
+		plan.CodeDir = plan.Named
+	} else if !ctx.redirected {
+		plan.CodeDir = collector.unlinked(ctx.configRoot)
+		plan.Named = plan.CodeDir
+	} else {
+		plan.Named = collector.unlinked(ctx.stateRoot)
+		plan.CodeDir = collector.unlinked(ctx.configRoot)
+	}
+	if !stateReadable && !slices.Contains(collector.unread, plan.Named) {
+		collector.unread = append(collector.unread, plan.Named)
+	}
+	if !priorReadable && !slices.Contains(collector.unread, plan.CodeDir) {
+		collector.unread = append(collector.unread, plan.CodeDir)
+	}
+	plan.Rm = []string{plan.Named}
+	if ctx.redirected && paths.IsDir(ctx.configRoot) {
+		plan.Rm = append(plan.Rm, plan.CodeDir)
+	}
 	plan.StateNamed = ctx.usageRoot
 	plan.HasState = paths.IsDir(ctx.usageRoot) || paths.IsSymlink(ctx.usageRoot)
 	if plan.HasState {
@@ -222,29 +236,6 @@ func discoverUninstall(ctx *uninstallContext) *uninstallPlan {
 		plan.preserve.CredentialRefs, plan.preserve.UnreadConfs = uninstallKeychainRefs(plan)
 	}
 	return plan
-}
-
-func discoverUninstallRoots(ctx *uninstallContext, collector *uninstallCollector, plan *uninstallPlan, stateReadable, priorReadable bool) {
-	if ctx.hostConfigOutsideSandbox() {
-		plan.Named = collector.unlinked(ctx.stateRoot)
-		plan.CodeDir = plan.Named
-	} else if !ctx.redirected {
-		plan.CodeDir = collector.unlinked(ctx.configRoot)
-		plan.Named = plan.CodeDir
-	} else {
-		plan.Named = collector.unlinked(ctx.stateRoot)
-		plan.CodeDir = collector.unlinked(ctx.configRoot)
-	}
-	if !stateReadable && !slices.Contains(collector.unread, plan.Named) {
-		collector.unread = append(collector.unread, plan.Named)
-	}
-	if !priorReadable && !slices.Contains(collector.unread, plan.CodeDir) {
-		collector.unread = append(collector.unread, plan.CodeDir)
-	}
-	plan.Rm = []string{plan.Named}
-	if ctx.redirected && paths.IsDir(ctx.configRoot) {
-		plan.Rm = append(plan.Rm, plan.CodeDir)
-	}
 }
 
 func uninstallConfFiles(root string) ([]string, bool) {
@@ -601,7 +592,7 @@ func renderUninstallRemoval(w io.Writer, plan *uninstallPlan) {
 		fmt.Fprintf(w, "  rm -rf %s\n", strings.Join(quoted, " "))
 	}
 	loginKeychain := ""
-	if uninstallHasLoginRef(plan.preserve.CredentialRefs) {
+	if slices.ContainsFunc(plan.preserve.CredentialRefs, profile.IsLoginKeychainAccount) {
 		loginKeychain = uninstallLoginKeychain()
 	}
 	for _, ref := range plan.preserve.CredentialRefs {
@@ -614,10 +605,6 @@ func renderUninstallRemoval(w io.Writer, plan *uninstallPlan) {
 			fmt.Fprintf(w, "  In Keychain Access, remove service ccmorph, account %s, from the login keychain.\n", ref)
 		}
 	}
-}
-
-func uninstallHasLoginRef(refs []string) bool {
-	return slices.ContainsFunc(refs, profile.IsLoginKeychainAccount)
 }
 
 func uninstallLoginKeychain() string {

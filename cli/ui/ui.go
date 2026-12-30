@@ -434,13 +434,32 @@ func (t uiTheme) runKeyMenu(prompt string, m *menuState, k *keys, sigs, winch <-
 	repaint := true
 	for {
 		if repaint {
-			v = prepareMenuRepaint(m, v, dumb, hasFooter, lines, promptLines)
+			if lines > 0 {
+				if !m.numbered {
+					fmt.Fprintf(os.Stderr, "\033[%dA\r", lines)
+				} else {
+					fmt.Fprintln(os.Stderr)
+					if !dumb {
+						EraseLines(lines + promptLines)
+					}
+					v = measureMenu(m.rows, true, m.note != "", hasFooter)
+				}
+			}
 			lines, promptLines = t.paintMenu(prompt, m, v, dumb)
 		}
 		before := m.input
 		key, status := k.menuKey(sigs, winch)
 		if status != 0 {
-			return menuRow{}, keyMenuStatus(status, m.numbered), lines, promptLines
+			if m.numbered {
+				switch status {
+				case sigRC(syscall.SIGHUP):
+					status = InputEnded
+				case InputEnded:
+				default:
+					status = 1
+				}
+			}
+			return menuRow{}, status, lines, promptLines
 		}
 		if key == keyResize && !m.numbered {
 			v = measureMenu(m.rows, false, false, hasFooter)
@@ -457,35 +476,6 @@ func (t uiTheme) runKeyMenu(prompt string, m *menuState, k *keys, sigs, winch <-
 				promptLines = 2 + typedLines(Cells(string(m.input)), columns)
 			}
 		}
-	}
-}
-
-func prepareMenuRepaint(m *menuState, v menuLayout, dumb, hasFooter bool, lines, promptLines int) menuLayout {
-	if lines <= 0 {
-		return v
-	}
-	if !m.numbered {
-		fmt.Fprintf(os.Stderr, "\033[%dA\r", lines)
-		return v
-	}
-	fmt.Fprintln(os.Stderr)
-	if !dumb {
-		EraseLines(lines + promptLines)
-	}
-	return measureMenu(m.rows, true, m.note != "", hasFooter)
-}
-
-func keyMenuStatus(status int, numbered bool) int {
-	if !numbered {
-		return status
-	}
-	switch status {
-	case sigRC(syscall.SIGHUP):
-		return InputEnded
-	case InputEnded:
-		return status
-	default:
-		return 1
 	}
 }
 

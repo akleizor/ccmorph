@@ -72,7 +72,29 @@ func claudeSession(args []string, _ io.Reader, out, errw io.Writer) int {
 		entries = args[4:sep] // #137: a v0.4.4-or-earlier launcher sends them inline
 	}
 	tuning := strings.Fields(args[0])
-	clearSessionEnv(tuning, args[1], args[2], args[3])
+	profileKeys, launchKeys, backendKeys := args[1], args[2], args[3]
+	clear := append(append([]string{"CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_EFFORT_LEVEL", "CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "CLAUDE_CODE_SUBAGENT_MODEL"}, maskedKeys...), append(strings.Fields(launchKeys), strings.Fields(backendKeys)...)...)
+	for _, k := range strings.Fields(os.Getenv("CCMORPH_SET_ENV")) {
+		if slices.Contains(tuning, k) {
+			clear = append(clear, k)
+		}
+	}
+	for _, k := range strings.Fields(profileKeys) {
+		if !slices.Contains(tuning, k) {
+			clear = append(clear, k)
+		}
+	}
+	clear = append(clear, "CCMORPH_SET_ENV", "CCMORPH_AGENT_PROXY")
+	if os.Getenv("CLAUDE_CODE_CHILD_SESSION") == "1" {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		tbl := processTableWithin(ctx)
+		cancel()
+		clear = append(clear, childSessionEnvClear(tbl, os.Getpid()))
+	}
+	// A nested launch must not inherit the parent session’s environment.
+	for _, k := range clear {
+		os.Unsetenv(k)
+	}
 	notice := os.Getenv("CCMORPH_NOTICE")
 	os.Unsetenv("CCMORPH_NOTICE")
 	runDir := os.Getenv("_CCMORPH_RUN_DIR")
@@ -105,34 +127,6 @@ func claudeSession(args []string, _ io.Reader, out, errw io.Writer) int {
 		return execErr(syscall.Exec(bin, append([]string{"claude"}, rest...), os.Environ()), errw)
 	}
 	return privateSession(bin, rest, runDir, say, errw)
-}
-
-func clearSessionEnv(tuning []string, profileKeys, launchKeys, backendKeys string) {
-	clear := append(append([]string{"CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_EFFORT_LEVEL", "CLAUDE_CONFIG_DIR",
-		"CLAUDE_SECURESTORAGE_CONFIG_DIR", "CLAUDE_CODE_SUBAGENT_MODEL"}, maskedKeys...),
-		append(strings.Fields(launchKeys), strings.Fields(backendKeys)...)...)
-	for _, k := range strings.Fields(os.Getenv("CCMORPH_SET_ENV")) {
-		if slices.Contains(tuning, k) {
-			clear = append(clear, k)
-		}
-	}
-	for _, k := range strings.Fields(profileKeys) {
-		if !slices.Contains(tuning, k) {
-			clear = append(clear, k)
-		}
-	}
-	clear = append(clear, "CCMORPH_SET_ENV", "CCMORPH_AGENT_PROXY") // an outer session's agent proxy is not this one's
-	// `claude --bare` sets CLAUDE_CODE_SIMPLE in its own children; a nested launch
-	// must not inherit that session's value.
-	if os.Getenv("CLAUDE_CODE_CHILD_SESSION") == "1" {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		tbl := processTableWithin(ctx)
-		cancel()
-		clear = append(clear, childSessionEnvClear(tbl, os.Getpid()))
-	}
-	for _, k := range clear {
-		os.Unsetenv(k)
-	}
 }
 
 func applySessionEnv(entries, tuning []string) (private, ok bool) {
@@ -252,7 +246,16 @@ func privateSession(bin string, args []string, runDir string, say func(), errw i
 	if err := cmd.Start(); err != nil {
 		return execErr(err, errw)
 	}
-	writePrivateSessionOwner(tmp, cmd.Process.Pid)
+	// Publish the kernel start mark before the owner record. The sweep follows
+	// Claude, not this helper, and keeps an unverified live PID (#218).
+	pid := cmd.Process.Pid
+	writeRecord := func(name, value string) {
+		_ = paths.AtomicWrite(paths.WriteIn{Path: filepath.Join(tmp, name), Temp: "." + name + ".*", Data: []byte(value), Mode: 0o600})
+	}
+	if mark, ok := proc.StartToken(pid); ok {
+		writeRecord(paths.PrivateOwnerStart, mark)
+	}
+	writeRecord(paths.PrivateOwner, strconv.Itoa(pid))
 	return waitPrivateSession(cmd, sigs, errw)
 }
 
@@ -270,32 +273,6 @@ func makePrivateSessionRoot(runDir string) (string, error) {
 		return "", err
 	}
 	return os.MkdirTemp(runDir, paths.PrivateViewPrefix)
-}
-
-func writePrivateSessionOwner(tmp string, pid int) {
-	// The sweep follows claude's pid, never this helper's: a SIGKILL can take
-	// this process while claude lives on, and the view must follow claude. A
-	// record that never lands — the write failed, or this process died in the
-	// moment — puts the view out of the sweep's reach for good: with no
-	// record, age cannot tell a live session from a dead one, so the sweep
-	// takes no view on age alone.
-	// The mark lands before the record, so any record a sweep sees from this
-	// build has its mark; a mark that cannot be read leaves the record alone,
-	// which the sweep keeps while the pid lives (#218).
-	// Both records are published by rename: a reader either misses a record or
-	// sees its whole value, never a name that exists before the content.
-	writeRecord := func(name, value string) {
-		_ = paths.AtomicWrite(paths.WriteIn{
-			Path: filepath.Join(tmp, name),
-			Temp: "." + name + ".*",
-			Data: []byte(value),
-			Mode: 0o600,
-		})
-	}
-	if mark, ok := proc.StartToken(pid); ok {
-		writeRecord(paths.PrivateOwnerStart, mark)
-	}
-	writeRecord(paths.PrivateOwner, strconv.Itoa(pid))
 }
 
 func waitPrivateSession(cmd *exec.Cmd, sigs <-chan os.Signal, errw io.Writer) int {

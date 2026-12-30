@@ -85,14 +85,10 @@ func (flow *doctorRunner) diagnose(name string, verbose bool) int {
 	if !flow.reportDaemonFiles() {
 		return 1
 	}
-	flow.reportRouter()
-	return flow.diagnoseProfile(name, verbose)
-}
-
-func (flow *doctorRunner) reportRouter() {
 	if _, err := router.Enabled(flow.env.dir); err != nil {
 		printStatus("WARN", "router: "+err.Error()+"; routing is disabled until restored")
 	}
+	return flow.diagnoseProfile(name, verbose)
 }
 
 // reportDaemonFiles checks the paths serve needs without starting or locking it.
@@ -113,8 +109,24 @@ func (flow *doctorRunner) reportDaemonFiles() bool {
 		printStatus("FAIL", "daemon runtime directory: "+runDir+" is not accessible ("+err.Error()+"); restore read/write/execute permissions")
 		return false
 	}
-	socketOK := reportDaemonSocket(daemonclient.DaemonSocketPath(state))
-	lockOK := reportDaemonLock(daemonclient.DaemonLockPath(state))
+	path := daemonclient.DaemonSocketPath(state)
+	fi, err = os.Lstat(path)
+	socketOK := false
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		socketOK = true
+	case err != nil:
+		printStatus("FAIL", "daemon socket: "+path+" cannot be inspected ("+err.Error()+"); restore access")
+	case fi.Mode()&os.ModeSocket == 0:
+		printStatus("FAIL", "daemon socket: "+path+" is not a usable Unix socket; remove or relocate the obstruction")
+	default:
+		socketOK = true
+	}
+	lockOK := true
+	if err := checkOptionalRegularFile(daemonclient.DaemonLockPath(state), os.O_RDWR); err != nil {
+		printStatus("FAIL", "daemon startup lock: "+err.Error()+"; restore read/write access or remove the obstruction with serve stopped")
+		lockOK = false
+	}
 	return socketOK && lockOK
 }
 
@@ -128,29 +140,6 @@ func checkWritableDir(dir string) error {
 	return syscall.Access(dir, writeSearch)
 }
 
-func reportDaemonSocket(path string) bool {
-	fi, err := os.Lstat(path)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		return true
-	case err != nil:
-		printStatus("FAIL", "daemon socket: "+path+" cannot be inspected ("+err.Error()+"); restore access")
-	case fi.Mode()&os.ModeSocket == 0:
-		printStatus("FAIL", "daemon socket: "+path+" is not a usable Unix socket; remove or relocate the obstruction")
-	default:
-		return true
-	}
-	return false
-}
-
-func reportDaemonLock(path string) bool {
-	if err := checkOptionalRegularFile(path, os.O_RDWR); err != nil {
-		printStatus("FAIL", "daemon startup lock: "+err.Error()+"; restore read/write access or remove the obstruction with serve stopped")
-		return false
-	}
-	return true
-}
-
 func (flow *doctorRunner) diagnoseProfile(name string, verbose bool) int {
 	if name == "" {
 		read, err := flow.env.profiles.readActiveFile()
@@ -161,54 +150,19 @@ func (flow *doctorRunner) diagnoseProfile(name string, verbose bool) int {
 		name, _ = flow.env.profiles.resolveActiveName(read)
 	}
 	if name == "" {
-		return flow.diagnoseNoProfile()
+		if len(flow.env.profiles.confNames()) == 0 {
+			return flow.doctorEnvironment()
+		}
+		printStatus("FAIL", "profile: no profile selected (use: ccmorph doctor <profile>)")
+		flow.doctorDaemonBinary()
+		(profileGuard{env: flow.env}).accountsHint()
+		return 1
 	}
 	if !profile.ValidName(name) {
 		return flow.env.badName("doctor", name)
 	}
 	conf := filepath.Join(flow.env.dir, name+".conf")
 	recreate := "edit " + conf + " to fix it, or re-create the profile: ccmorph rm " + name + " && ccmorph add " + name
-	f, ok := flow.readDoctorProfile(name, conf, recreate)
-	if !ok {
-		return 1
-	}
-	typ, base := f["type"], f["base_url"]
-	key, keyField := f["api_key"], "api_key"
-	if key == "" {
-		key, keyField = f["token"], "token"
-	}
-	if typ == "" {
-		printStatus("FAIL", "config: missing type")
-		printStatus("FAIL", "not ready: "+recreate)
-		return 1
-	}
-	d := doctorDiagnosis{env: flow.env, name: name, conf: conf, f: f, typ: typ, base: base, key: key, keyField: keyField}
-	d.reportProfile(recreate)
-	d.home = filepath.Join(flow.env.profileDirs, name)
-	d.reportHome()
-	d.reportProfileFiles()
-	if f["private"] == "1" {
-		d.report("INFO", "history: deleted when the session ends (private=1)")
-	}
-	d.reportSettings()
-	d.reportRoute(verbose)
-	flow.doctorCompinit(flow.doctorCompletion())
-	d.reportMasking()
-	flow.doctorRemoteControl(name, f)
-	return d.verdict()
-}
-
-func (flow *doctorRunner) diagnoseNoProfile() int {
-	if len(flow.env.profiles.confNames()) == 0 {
-		return flow.doctorEnvironment()
-	}
-	printStatus("FAIL", "profile: no profile selected (use: ccmorph doctor <profile>)")
-	flow.doctorDaemonBinary()
-	(profileGuard{env: flow.env}).accountsHint()
-	return 1
-}
-
-func (flow *doctorRunner) readDoctorProfile(name, conf, recreate string) (map[string]string, bool) {
 	l := flow.env
 	// GH-259: on a volume that ignores letter case present(conf) is true for a
 	// name typed with the wrong case, and doctor read tok.conf as TOK and
@@ -220,7 +174,7 @@ func (flow *doctorRunner) readDoctorProfile(name, conf, recreate string) (map[st
 		} else {
 			printStatus("FAIL", "profile: "+profileGuard{env: l}.noProfileMsg(name))
 		}
-		return nil, false
+		return 1
 	}
 	f, readErr := l.profiles.readProfile(name, func(line string) { fmt.Fprintln(os.Stderr, line) })
 	if readErr != nil {
@@ -239,9 +193,58 @@ func (flow *doctorRunner) readDoctorProfile(name, conf, recreate string) (map[st
 		} else {
 			printStatus("FAIL", "not ready: "+recreate)
 		}
-		return nil, false
+		return 1
 	}
-	return f, true
+	typ, base := f["type"], f["base_url"]
+	key, keyField := f["api_key"], "api_key"
+	if key == "" {
+		key, keyField = f["token"], "token"
+	}
+	if typ == "" {
+		printStatus("FAIL", "config: missing type")
+		printStatus("FAIL", "not ready: "+recreate)
+		return 1
+	}
+	d := doctorDiagnosis{env: flow.env, name: name, conf: conf, f: f, typ: typ, base: base, key: key, keyField: keyField}
+	d.reportProfile(recreate)
+	d.home = filepath.Join(flow.env.profileDirs, name)
+	home := d.home
+	switch err := checkStateDirectory(home); {
+	case err != nil:
+		d.reportHomeBlocker(err)
+	case paths.IsDir(home):
+		d.report("OK", "profile home: "+home)
+	default:
+		// GH-291: the home is the launch's own artefact — run makes it, and so
+		// does the login a refused key or a signed-out account needs — so a
+		// profile copied in or hand-written, never yet launched, is ready: the
+		// missing folder is a note, not a failed check.
+		d.report("INFO", "profile home: not created yet ("+home+"); the first launch makes it: ccmorph run "+name)
+	}
+	d.reportProfileFiles()
+	if f["private"] == "1" {
+		d.report("INFO", "history: deleted when the session ends (private=1)")
+	}
+	d.reportSettings()
+	d.reportRoute(verbose)
+	flow.doctorCompinit(flow.doctorCompletion())
+	// A masking mismatch is a privacy gap, not a start failure: the profile
+	// still runs, so the row warns without weighing on the verdict (#293).
+	// A value the shim refuses is different: the launch stops in the shim, so
+	// the row fails and the verdict names the value to replace (#411).
+	maskOn, maskBad := ops.MaskOn(f["env.CCMORPH_MASK"])
+	maskable := ops.Maskable(typ, base)
+	switch {
+	case maskable && maskBad:
+		d.report("FAIL", "masking: env.CCMORPH_MASK="+f["env.CCMORPH_MASK"]+
+			" is refused — a launch stops in the shim before a session starts (must be 1 or 0)",
+			"set env.CCMORPH_MASK=1 or 0: ccmorph config "+name)
+	case maskOn && !maskable:
+		printStatus("WARN", "masking: env.CCMORPH_MASK="+f["env.CCMORPH_MASK"]+
+			" is set but nothing is masked — this route reaches its backend without ccmorph's shim; masking covers gateway (apikey) routes only")
+	}
+	flow.doctorRemoteControl(name, f)
+	return d.verdict()
 }
 
 type doctorDiagnosis struct {
@@ -334,22 +337,6 @@ func (d *doctorDiagnosis) reportHomeBlocker(pathErr *os.PathError) {
 	d.report("FAIL", "profile home: cannot be created — "+blocker, fix)
 }
 
-func (d *doctorDiagnosis) reportHome() {
-	name, home := d.name, d.home
-	switch err := checkStateDirectory(home); {
-	case err != nil:
-		d.reportHomeBlocker(err)
-	case paths.IsDir(home):
-		d.report("OK", "profile home: "+home)
-	default:
-		// GH-291: the home is the launch's own artefact — run makes it, and so
-		// does the login a refused key or a signed-out account needs — so a
-		// profile copied in or hand-written, never yet launched, is ready: the
-		// missing folder is a note, not a failed check.
-		d.report("INFO", "profile home: not created yet ("+home+"); the first launch makes it: ccmorph run "+name)
-	}
-}
-
 func (d *doctorDiagnosis) reportProfileFiles() {
 	for _, file := range []string{"config.json", ".claude.json"} {
 		path := filepath.Join(d.home, file)
@@ -414,67 +401,49 @@ func (d *doctorDiagnosis) reportSettings() {
 	// The effective model is named below and adjudicated by DoctorRoute when the
 	// listing answers (#267); read it once, read-only.
 	d.savedModel = l.profiles.accountModel(name)
-	model, tierMissing := d.resolveModel()
-	d.model = model
-	cacheBlocked := d.reportSettingsLock()
-	broken := d.reportSettingsFiles(settings, cacheBlocked)
-	d.reportEffectiveDefaults(broken)
-	if tierMissing != "" {
-		// Launch's own refusal (adapterModel), in its words: the alias, where it
-		// came from, and the one command that picks a served model (#475, #862).
-		d.report("FAIL", "model: "+ops.UnservedTier(name, tierMissing, profileGuard{env: l}.modelOrigin(name), nil), ops.UnservedTierFix(name))
-	}
-}
-
-// reportSettingsLock reports whether a cache directory obstruction was found.
-func (d *doctorDiagnosis) reportSettingsLock() bool {
-	lockPath := settingscompose.LockPath(d.home)
-	cacheDir := filepath.Dir(lockPath)
-	fi, err := os.Lstat(cacheDir)
-	if errors.Is(err, os.ErrNotExist) {
-		return false
-	}
-	if err != nil || !fi.IsDir() || checkWritableDir(cacheDir) != nil {
-		printStatus("WARN", "profile settings lock: "+cacheDir+" is not a writable directory — launch cannot refresh settings.json; remove or fix "+cacheDir)
-		return true
-	}
-	if err := checkOptionalRegularFile(lockPath, os.O_RDWR|syscall.O_NOFOLLOW); err != nil {
-		printStatus("WARN", "profile settings lock: "+lockPath+" cannot be opened ("+err.Error()+") — launch cannot refresh settings.json; remove what blocks "+lockPath)
-	}
-	return false
-}
-
-func (d *doctorDiagnosis) resolveModel() (model, tierMissing string) {
-	l, name, savedModel, typ, base, f := d.env, d.name, d.savedModel, d.typ, d.base, d.f
-	model = savedModel
+	model, tierMissing := d.savedModel, ""
 	// A tier word is a valid saved model (#475), and a launch resolves it to a
 	// gateway id before it classifies one — resolveTier, the one spelling of
 	// that rule, which this mirrored by hand until #517. The rows below ask
 	// about that id, the one launch classifies; asking about the tier word left
 	// a chat-dialect gateway behind an alias with no adapter row and a ready
 	// verdict (#412, one branch over).
-	if bare := modelid.TierWord(savedModel); modelid.IsTier(bare) && typ == "apikey" && !util.NativeBase(base) {
-		if resolved, ok := resolveTier(savedModel,
-			func(key string) (string, bool) { v, ok := f["env."+key]; return v, ok },
+	if bare := modelid.TierWord(d.savedModel); modelid.IsTier(bare) && d.typ == "apikey" && !util.NativeBase(d.base) {
+		if resolved, ok := resolveTier(d.savedModel,
+			func(key string) (string, bool) { v, ok := d.f["env."+key]; return v, ok },
 			func(tier string) (string, bool) { return l.profiles.tierAlias(name, tier) }); ok {
 			model = resolved
 		} else {
 			tierMissing = bare
 		}
 	}
-	return model, tierMissing
-}
-
-func (d *doctorDiagnosis) reportSettingsFiles(settings string, cacheBlocked bool) bool {
+	d.model = model
+	lockPath := settingscompose.LockPath(d.home)
+	cacheDir := filepath.Dir(lockPath)
+	fi, err := os.Lstat(cacheDir)
+	cacheBlocked := false
+	if !errors.Is(err, os.ErrNotExist) {
+		if err != nil || !fi.IsDir() || checkWritableDir(cacheDir) != nil {
+			cacheBlocked = true
+			printStatus("WARN", "profile settings lock: "+cacheDir+" is not a writable directory — launch cannot refresh settings.json; remove or fix "+cacheDir)
+		} else if err := checkOptionalRegularFile(lockPath, os.O_RDWR|syscall.O_NOFOLLOW); err != nil {
+			printStatus("WARN", "profile settings lock: "+lockPath+" cannot be opened ("+err.Error()+") — launch cannot refresh settings.json; remove what blocks "+lockPath)
+		}
+	}
 	broken, layerPresent := false, false
 	generated := filepath.Join(d.home, settingscompose.GeneratedFile)
 	base := filepath.Join(d.home, settingscompose.BaseFile)
 	for _, path := range []string{d.env.canonical(), settings, base, generated, filepath.Join(d.home, settingscompose.PolicyFile)} {
-		// Do not count a base made unreachable by the already-reported cache blocker twice.
+		// Do not count a base made unreachable by the reported cache blocker twice.
 		if cacheBlocked && path == base && !paths.Lexists(base) {
 			continue
 		}
-		err := checkDoctorSettings(path, path == settings || path == generated)
+		var err error
+		if (path == settings || path == generated) && paths.IsSymlink(path) {
+			err = &os.PathError{Op: "cannot read", Path: path, Err: errors.New("profile settings must not be a symlink")}
+		} else {
+			err = store.ValidateSettingsFile(path)
+		}
 		if errors.Is(err, os.ErrNotExist) && !paths.Lexists(path) {
 			continue
 		}
@@ -496,27 +465,22 @@ func (d *doctorDiagnosis) reportSettingsFiles(settings string, cacheBlocked bool
 		} else {
 			d.report("INFO", "profile settings: none yet (a launch writes them)")
 		}
+		d.reportEffectiveDefaults()
 	}
-	return broken
+	if tierMissing != "" {
+		// Launch's own refusal (adapterModel), in its words: the alias, where it
+		// came from, and the one command that picks a served model (#475, #862).
+		d.report("FAIL", "model: "+ops.UnservedTier(name, tierMissing, profileGuard{env: l}.modelOrigin(name), nil), ops.UnservedTierFix(name))
+	}
 }
 
-func checkDoctorSettings(path string, rejectLink bool) error {
-	if rejectLink && paths.IsSymlink(path) {
-		return &os.PathError{Op: "cannot read", Path: path, Err: errors.New("profile settings must not be a symlink")}
-	}
-	return store.ValidateSettingsFile(path)
-}
-
-func (d *doctorDiagnosis) reportEffectiveDefaults(broken bool) {
+func (d *doctorDiagnosis) reportEffectiveDefaults() {
 	l, name, typ, base := d.env, d.name, d.typ, d.base
 	model, savedModel := d.model, d.savedModel
 	// The effective rows answer what a plain launch of this profile runs with, in
 	// the words every screen shares for the unsaved state (#381). They stand with
 	// or without a settings file — a profile never launched is ready (#291) — and
 	// only a broken file above, or a store that cannot answer, leaves them out.
-	if broken {
-		return
-	}
 	var diagnostic strings.Builder
 	read, rc := l.profiles.storeRead(name, &diagnostic)
 	if rc != 0 {
@@ -655,25 +619,6 @@ func (d *doctorDiagnosis) reportPicker(listing string, need func(string) ops.Tra
 		case savedModel == "" && !need(listing).Known && pickable:
 			d.report("INFO", "model: none saved; in a terminal, ccmorph run asks which model first, and without one it stops: "+util.NoModelReason(name))
 		}
-	}
-}
-
-func (d *doctorDiagnosis) reportMasking() {
-	name, typ, base, f := d.name, d.typ, d.base, d.f
-	// A masking mismatch is a privacy gap, not a start failure: the profile
-	// still runs, so the row warns without weighing on the verdict (#293).
-	// A value the shim refuses is different: the launch stops in the shim, so
-	// the row fails and the verdict names the value to replace (#411).
-	maskOn, maskBad := ops.MaskOn(f["env.CCMORPH_MASK"])
-	maskable := ops.Maskable(typ, base)
-	switch {
-	case maskable && maskBad:
-		d.report("FAIL", "masking: env.CCMORPH_MASK="+f["env.CCMORPH_MASK"]+
-			" is refused — a launch stops in the shim before a session starts (must be 1 or 0)",
-			"set env.CCMORPH_MASK=1 or 0: ccmorph config "+name)
-	case maskOn && !maskable:
-		printStatus("WARN", "masking: env.CCMORPH_MASK="+f["env.CCMORPH_MASK"]+
-			" is set but nothing is masked — this route reaches its backend without ccmorph's shim; masking covers gateway (apikey) routes only")
 	}
 }
 

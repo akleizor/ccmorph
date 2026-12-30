@@ -458,7 +458,7 @@ and fixed in v1.15.3:
   lib-dir spellings are checked, since a pre-1.8 profile may hold either **[test]**.
 
 One finding was deliberately **not** fixed, recorded so it is not rediscovered as new:
-in `cli/ops/picker.go`, `editPickerLayer` replaces `availableModels` on a fresh
+in `cli/ops/picker.go`, `projectPicker` replaces `availableModels` on a fresh
 projection with the list built by `freshPickerAllowlist`. For routed profiles this is
 by design: the table above gives gateway's list as tier aliases plus the projected
 served ids, and `ProjectPicker` documents withdrawal. The rebuilt list also keeps

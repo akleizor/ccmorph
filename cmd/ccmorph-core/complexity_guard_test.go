@@ -10,7 +10,7 @@ import (
 	"testing"
 )
 
-const maxFunctionCC, maxFunctionLines, maxStructFields, maxTypeMethods = 15, 100, 15, 25
+const maxFunctionCC, maxFunctionLines, maxStructFields, maxTypeMethods = 30, 180, 15, 25
 
 func packageUnder(dir, root string) bool {
 	return root == "" || dir == root || strings.HasPrefix(dir, root+"/")

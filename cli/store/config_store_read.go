@@ -134,7 +134,20 @@ func inheritStoreDefaults(defaults, doc *ordjson.Obj, sharedName string, mapping
 	if env == nil {
 		env = ordjson.New()
 	}
-	inheritStoreModel(defaults, doc, native, env)
+	docEnv := ordjson.AsObj(ordjson.GetKey(doc, "env"))
+	chosen, fromShared := ordjson.GetKey(env, "ANTHROPIC_MODEL"), false
+	if ordjson.Truthy(chosen) {
+		fromShared = docEnv == nil || !ordjson.Truthy(ordjson.GetKey(docEnv, "ANTHROPIC_MODEL"))
+	} else {
+		chosen = ordjson.GetKey(native, "model")
+		fromShared = !ordjson.Truthy(ordjson.GetKey(doc, "model"))
+	}
+	if ordjson.Truthy(chosen) && !defaults.Has("model") {
+		defaults.Set("model", chosen)
+		if fromShared {
+			defaults.Set("model_source", profile.ModelSourceSettings)
+		}
+	}
 	setDefault := func(name string, v any) {
 		if !defaults.Has(name) {
 			defaults.Set(name, v)
@@ -180,25 +193,6 @@ func readSharedStoreSettings(sharedName string) (*ordjson.Obj, error) {
 		return nil, err
 	}
 	return shared, nil
-}
-
-func inheritStoreModel(defaults, doc, native, env *ordjson.Obj) {
-	// GH-862: a model taken from the shared ~/.claude/settings.json, and not
-	// from this profile's own layer, is marked so every screen can name its source.
-	docEnv := ordjson.AsObj(ordjson.GetKey(doc, "env"))
-	chosen, fromShared := ordjson.GetKey(env, "ANTHROPIC_MODEL"), false
-	if ordjson.Truthy(chosen) {
-		fromShared = docEnv == nil || !ordjson.Truthy(ordjson.GetKey(docEnv, "ANTHROPIC_MODEL"))
-	} else {
-		chosen = ordjson.GetKey(native, "model")
-		fromShared = !ordjson.Truthy(ordjson.GetKey(doc, "model"))
-	}
-	if ordjson.Truthy(chosen) && !defaults.Has("model") {
-		defaults.Set("model", chosen)
-		if fromShared {
-			defaults.Set("model_source", profile.ModelSourceSettings)
-		}
-	}
 }
 
 func projectStoreDefaults(defaults *ordjson.Obj) (*ordjson.Obj, error) {

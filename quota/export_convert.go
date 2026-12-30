@@ -133,23 +133,6 @@ func resolveReceiptModel(requested, served, answered any) (string, error) {
 	return modelName, nil
 }
 
-func parseReceiptBuckets(usage map[string]any) ([4]json.Number, error) {
-	var buckets [4]json.Number
-	for i, name := range exportBuckets {
-		v := usage[name]
-		if !ordjson.Truthy(v) {
-			buckets[i] = "0"
-			continue
-		}
-		f, ok := number(v)
-		if !ok || f < 0 {
-			return buckets, errors.New("invalid token count")
-		}
-		buckets[i] = v.(json.Number)
-	}
-	return buckets, nil
-}
-
 // parseReceiptPrice applies quota's pricing rule and reports whether a present
 // price field was damaged so unpriced turns with damaged prices are excluded.
 func parseReceiptPrice(usage map[string]any) (value float64, kind priceKind, damaged bool) {
@@ -173,17 +156,6 @@ func parseReceiptPrice(usage map[string]any) (value float64, kind priceKind, dam
 		damaged = damaged || (p != nil && !billable(p))
 	}
 	return value, kind, damaged
-}
-
-func costSourceLabel(kind priceKind) string {
-	switch kind {
-	case billed:
-		return "gateway"
-	case estimated:
-		return "estimate"
-	default:
-		return "list"
-	}
 }
 
 // convertReceipt turns one decoded receipt into its export record. A nil record
@@ -210,17 +182,41 @@ func convertReceipt(row map[string]any) (stamp time.Time, rec *exportRecord, cou
 	if err != nil {
 		return stamp, nil, false, err
 	}
-	usage, err := exportReceiptUsage(row)
-	if err != nil {
-		return stamp, nil, false, err
+	if p := row["profile"]; p != nil {
+		if _, ok := p.(string); !ok {
+			return stamp, nil, false, errors.New("receipt profile is not a name")
+		}
 	}
-	buckets, err := parseReceiptBuckets(usage)
-	if err != nil {
-		return stamp, nil, false, err
+	var usage map[string]any
+	if ordjson.Truthy(row["usage"]) {
+		var isMap bool
+		if usage, isMap = row["usage"].(map[string]any); !isMap {
+			return stamp, nil, false, errors.New("receipt usage is not an object")
+		}
+	}
+	var buckets [4]json.Number
+	for i, name := range exportBuckets {
+		v := usage[name]
+		if !ordjson.Truthy(v) {
+			buckets[i] = "0"
+			continue
+		}
+		f, ok := number(v)
+		if !ok || f < 0 {
+			return stamp, nil, false, errors.New("invalid token count")
+		}
+		buckets[i] = v.(json.Number)
 	}
 	value, kind, damaged := parseReceiptPrice(usage)
 	if kind == unpriced && damaged {
 		return stamp, nil, true, nil
+	}
+	costSource := "list"
+	switch kind {
+	case billed:
+		costSource = "gateway"
+	case estimated:
+		costSource = "estimate"
 	}
 	turn, _ := str(row["turn_id"])
 	// The identity is wire.ResponseKey's: id, stamp as written and, when it has
@@ -242,29 +238,13 @@ func convertReceipt(row map[string]any) (stamp time.Time, rec *exportRecord, cou
 		// The recorded identities are copied verbatim, so a mapped row keeps
 		// the picker's id next to what actually answered.
 		Meta: exportMeta{Profile: strPtr(row["profile"]), Task: row["task"], Attempt: row["attempt"],
-			CostSource: costSourceLabel(kind), RequestedModel: strPtr(requested), ServedModel: strPtr(served),
+			CostSource: costSource, RequestedModel: strPtr(requested), ServedModel: strPtr(served),
 			ResponseModel: strPtr(answered)},
 	}
 	if kind != unpriced {
 		rec.CostUSD = &value
 	}
 	return stamp, rec, true, nil
-}
-
-func exportReceiptUsage(row map[string]any) (map[string]any, error) {
-	if p := row["profile"]; p != nil {
-		if _, ok := p.(string); !ok {
-			return nil, errors.New("receipt profile is not a name")
-		}
-	}
-	var usage map[string]any
-	if ordjson.Truthy(row["usage"]) {
-		var isMap bool
-		if usage, isMap = row["usage"].(map[string]any); !isMap {
-			return nil, errors.New("receipt usage is not an object")
-		}
-	}
-	return usage, nil
 }
 
 // exportPlain is an error as a person reads it: the path and what is wrong

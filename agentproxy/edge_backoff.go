@@ -40,7 +40,15 @@ func (b *edgeBackoff) clear(profile string) {
 	}
 }
 
-func (b *edgeBackoff) isBackedOffLocked(profile, model string, now time.Time) bool {
+// isBackedOff reports whether (profile, model) — or a profile-wide wildcard
+// entry with empty model — is inside its 429 quota cooldown window, pruning
+// expired entries.
+func (b *edgeBackoff) isBackedOff(profile, model string, now time.Time) bool {
+	if !isSwitchedProfile(profile) {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	check := func(k backoffKey) bool {
 		until, ok := b.until[k]
 		if !ok {
@@ -54,18 +62,6 @@ func (b *edgeBackoff) isBackedOffLocked(profile, model string, now time.Time) bo
 	}
 	return check(backoffKey{profile: profile, model: model}) ||
 		(model != "" && check(backoffKey{profile: profile, model: ""}))
-}
-
-// isBackedOff reports whether (profile, model) — or a profile-wide wildcard
-// entry with empty model — is inside its 429 quota cooldown window, pruning
-// expired entries.
-func (b *edgeBackoff) isBackedOff(profile, model string, now time.Time) bool {
-	if !isSwitchedProfile(profile) {
-		return false
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.isBackedOffLocked(profile, model, now)
 }
 
 func parseRetryAfter(hdr string, now time.Time) time.Duration {
@@ -89,21 +85,16 @@ func parseRetryAfter(hdr string, now time.Time) time.Duration {
 // on cooldown after a fallback-triggering status (429 quota/balance or 402) and
 // logs the cooldown window.
 func (b *edgeBackoff) noteAndLog(profile, model, retryAfter string, status int, now time.Time, logf func(string, ...any)) {
-	d := b.note(profile, model, retryAfter, now)
+	d := parseRetryAfter(retryAfter, now)
+	b.mu.Lock()
+	if b.until == nil {
+		b.until = make(map[backoffKey]time.Time)
+	}
+	b.until[backoffKey{profile: profile, model: model}] = now.Add(d)
+	b.mu.Unlock()
 	suffix := ""
 	if model != "" {
 		suffix = " (" + model + ")"
 	}
 	logf("fallback  %s%s returned %d (cooldown %s)", profile, suffix, status, d.Round(time.Second))
-}
-
-func (b *edgeBackoff) note(profile, model, retryAfter string, now time.Time) time.Duration {
-	d := parseRetryAfter(retryAfter, now)
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.until == nil {
-		b.until = make(map[backoffKey]time.Time)
-	}
-	b.until[backoffKey{profile: profile, model: model}] = now.Add(d)
-	return d
 }

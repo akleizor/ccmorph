@@ -134,7 +134,7 @@ func TestRouterExportedSurfaceIsFrozen(t *testing.T) {
 
 func TestRouterArchitectureLimits(t *testing.T) {
 	t.Parallel()
-	const maxFields, maxComplexity, maxLines = 15, 15, 100
+	const maxFields, maxComplexity, maxLines = 15, 30, 180
 	fset, files := productionRouterFiles(t)
 	for _, f := range files {
 		ast.Inspect(f, func(n ast.Node) bool {

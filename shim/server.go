@@ -580,8 +580,34 @@ func (s *Server) relay(rq *request) {
 		// runs; a session-long shim must hand that back, not sit on it.
 		defer debug.FreeOSMemory()
 	}
-	x := &relayFlow{s: s, rq: rq, body: body}
-	if !x.prepare() {
+	// A guarded launch decides what may go out before anything else can spend:
+	// the metadata-only paths pass unmetered, the billable ones carry the
+	// meter flag into open, and an operation the guard has no rule for ends
+	// here, locally, before any upstream byte (#1285).
+	if s.policy.Guarded || s.policy.Budget != nil {
+		if s.Routes != nil && !shaMatches(bearerKey(rq.header), s.Routes.keySHA256) {
+			rq.fail(401)
+			return
+		}
+		metered, allowed := GuardedOperation(rq.r.Method, rq.path)
+		if !allowed {
+			rq.errorBody(http.StatusPaymentRequired, guardPathRefusedBody(rq.r.Method, rq.path))
+			return
+		}
+		rq.meter = metered
+		// Do not even resolve a catalogue entry for an exhausted ticket.
+		if metered && s.policy.Budget != nil && s.policy.Budget.hold > 0 && s.policy.Budget.left() == 0 {
+			s.policy.Budget.Deny(rq.w)
+			return
+		}
+	}
+	rq.session = rq.header.Get("x-claude-code-session-id")
+	isPost := rq.r.Method == "POST"
+	x := &relayFlow{s: s, rq: rq, relayRequest: relayRequest{
+		body: body, messagePost: isPost && rq.path == pathMessages,
+		modelEndpoint: isPost && (rq.path == pathMessages || rq.path == pathCount),
+	}}
+	if !x.resolveRoute() || !x.clean() {
 		return
 	}
 	a := x.attempt()
@@ -621,63 +647,22 @@ type relayFlow struct {
 	relayRequest
 }
 
-func (x *relayFlow) allow() bool {
-	// A guarded launch decides what may go out before anything else can spend:
-	// the metadata-only paths pass unmetered, the billable ones carry the
-	// meter flag into open, and an operation the guard has no rule for ends
-	// here, locally, before any upstream byte (#1285).
-	s, rq := x.s, x.rq
-	if s.policy.Guarded || s.policy.Budget != nil {
-		if s.Routes != nil && !shaMatches(bearerKey(rq.header), s.Routes.keySHA256) {
-			rq.fail(401)
-			return false
-		}
-		metered, allowed := GuardedOperation(rq.r.Method, rq.path)
-		if !allowed {
-			rq.errorBody(http.StatusPaymentRequired, guardPathRefusedBody(rq.r.Method, rq.path))
-			return false
-		}
-		rq.meter = metered
-		// Do not even resolve a catalogue entry for an exhausted ticket.
-		if metered && s.policy.Budget != nil && s.policy.Budget.hold > 0 && s.policy.Budget.left() == 0 {
-			s.policy.Budget.Deny(rq.w)
-			return false
-		}
-	}
-	return true
-}
-
-func (x *relayFlow) prepare() bool {
-	if !x.allow() {
-		return false
-	}
-	rq := x.rq
-	rq.session = rq.header.Get("x-claude-code-session-id")
-	isPost := rq.r.Method == "POST"
-	x.messagePost = isPost && rq.path == pathMessages
-	x.modelEndpoint = isPost && (rq.path == pathMessages || rq.path == pathCount)
-	return x.resolveRoute() && x.clean()
-}
-
-// route accounts for the edge's single-hop mapping and count-token
-// requests before the body is resolved locally.
-func (x *relayFlow) route() (string, bool) {
-	if x.modelEndpoint && len(x.body) > 0 && x.s.Routes != nil && len(x.s.Routes.modelMap) > 0 {
-		if m, ok := requestedModel(x.docOf()); ok {
-			mappedFrom := x.s.Routes.alreadyMapped(x.rq.header, m)
-			if x.messagePost || mappedFrom != "" {
-				return mappedFrom, true
-			}
-			_, mapped := x.s.Routes.mappingTarget(m)
-			return mappedFrom, mapped
-		}
-	}
-	return "", x.messagePost
-}
-
 func (x *relayFlow) resolveRoute() bool {
 	rq, s := x.rq, x.s
-	mappedFrom, modelPost := x.route()
+	// Account for the edge's single-hop mapping and count-token requests.
+	var mappedFrom string
+	modelPost := x.messagePost
+	if x.modelEndpoint && len(x.body) > 0 && s.Routes != nil && len(s.Routes.modelMap) > 0 {
+		if m, ok := requestedModel(x.docOf()); ok {
+			mappedFrom = s.Routes.alreadyMapped(rq.header, m)
+			if mappedFrom != "" {
+				modelPost = true
+			} else if !modelPost {
+				_, mapped := s.Routes.mappingTarget(m)
+				modelPost = mapped
+			}
+		}
+	}
 	if len(x.body) == 0 || s.Routes == nil || !modelPost {
 		return true
 	}
@@ -790,9 +775,19 @@ func (x *relayFlow) attempt() *relayAttempts {
 	for {
 		up, err := x.open()
 		if err != nil {
-			if a.retryOpen(x, err) {
+			// A local budget denial is neither retryable nor an upstream failure.
+			if errors.Is(err, errTicketBudget) {
+				s.policy.Budget.Deny(rq.w)
+				return nil
+			}
+			if rq.r.Context().Err() != nil {
+				return nil
+			}
+			if !errors.Is(err, errStall) && a.retrying && a.retries < a.limit && !errors.Is(err, errConnectStall) {
+				a.backoff(x)
 				continue
 			}
+			a.failTransport(x, err)
 			return nil
 		}
 		a.up = up
@@ -810,28 +805,22 @@ func (x *relayFlow) attempt() *relayAttempts {
 				return nil
 			}
 		}
-		if a.repair(x) || a.retryResponse(x) {
+		if !a.resent && x.messagePost && up.resp.StatusCode == 400 {
+			if next := callResend(s.Hooks, x.body, a.data); next != nil {
+				// If the repair is also refused, prefer the original error.
+				if !a.isStream {
+					a.first = &relayRejection{ctype: up.resp.Header.Get("Content-Type"), data: a.data}
+				}
+				up.close()
+				x.body, a.resent = next, true
+				continue
+			}
+		}
+		if a.retryResponse(x) {
 			continue
 		}
 		return a
 	}
-}
-
-func (a *relayAttempts) retryOpen(x *relayFlow, err error) bool {
-	// A local budget denial is neither retryable nor an upstream failure.
-	if errors.Is(err, errTicketBudget) {
-		x.s.policy.Budget.Deny(x.rq.w)
-		return false
-	}
-	if x.rq.r.Context().Err() != nil {
-		return false
-	}
-	if !errors.Is(err, errStall) && a.retrying && a.retries < a.limit && !errors.Is(err, errConnectStall) {
-		a.backoff(x)
-		return true
-	}
-	a.failTransport(x, err)
-	return false
 }
 
 func (a *relayAttempts) backoff(x *relayFlow) {
@@ -851,23 +840,6 @@ func (a *relayAttempts) failTransport(x *relayFlow, err error) {
 	} else {
 		x.rq.fail(502)
 	}
-}
-
-func (a *relayAttempts) repair(x *relayFlow) bool {
-	if a.resent || !x.messagePost || a.up.resp.StatusCode != 400 {
-		return false
-	}
-	next := callResend(x.s.Hooks, x.body, a.data)
-	if next == nil {
-		return false
-	}
-	// If a speculative repair is also refused, prefer the original error.
-	if !a.isStream {
-		a.first = &relayRejection{ctype: a.up.resp.Header.Get("Content-Type"), data: a.data}
-	}
-	a.up.close()
-	x.body, a.resent = next, true
-	return true
 }
 
 func (a *relayAttempts) retryResponse(x *relayFlow) bool {
@@ -896,7 +868,14 @@ func (a *relayAttempts) retryResponse(x *relayFlow) bool {
 func (x *relayFlow) respond(a *relayAttempts) {
 	rq := x.rq
 	up := a.up
-	data, ctype, status, restored := x.outcome(a)
+	data := a.data
+	status := up.resp.StatusCode
+	ctype := up.resp.Header.Get("Content-Type")
+	restored := !a.isStream && a.first != nil && status >= 400 && status < 500 && !retryStatus(status) &&
+		!(x.s.policy.Guarded && status == http.StatusPaymentRequired)
+	if restored {
+		data, ctype, status = a.first.data, a.first.ctype, 400 // only a 400 is resent
+	}
 	if a.breaker != nil {
 		a.breaker.record(!retryStatus(status))
 	}
@@ -908,56 +887,6 @@ func (x *relayFlow) respond(a *relayAttempts) {
 		sidecar.lineageHead, sidecar.lineage = lineageOf(x.body, x.d)
 	}
 	defer up.close()
-	h, sidecar := x.applyHeaders(up, a, sidecar, status, ctype, restored)
-	if a.isStream {
-		h.Set("Connection", "close") // EOF is the client's only completion signal
-		rq.w.WriteHeader(status)
-		rq.flush()
-		x.stream(up, sidecar)
-		return
-	}
-	data = x.rewriteBody(ctype, status, data)
-	h.Set("Content-Length", strconv.Itoa(len(data)))
-	rq.w.WriteHeader(status)
-	rq.w.Write(data)
-	// After the client has its bytes: the response is the product, the row is
-	// bookkeeping.
-	if sidecar != nil {
-		sidecar.response(data, x.requested)
-	}
-}
-
-func (x *relayFlow) outcome(a *relayAttempts) (data []byte, ctype string, status int, restored bool) {
-	data = a.data
-	status = a.up.resp.StatusCode
-	ctype = a.up.resp.Header.Get("Content-Type")
-	restored = !a.isStream && a.first != nil && status >= 400 && status < 500 && !retryStatus(status) &&
-		!(x.s.policy.Guarded && status == http.StatusPaymentRequired)
-	if restored {
-		return a.first.data, a.first.ctype, 400, true // only a 400 is resent
-	}
-	return data, ctype, status, false
-}
-
-func (x *relayFlow) applyHeaders(up *upstream, a *relayAttempts, sidecar *UsageSidecar, status int, ctype string, restored bool) (http.Header, *UsageSidecar) {
-	h := x.copyHeaders(up)
-	if !restored && (a.nonRetryable || (a.isStream && status == http.StatusPaymentRequired)) {
-		h.Set(ShouldRetryHeader, "false")
-	}
-	if x.s.policy.Guarded || x.s.policy.Budget != nil {
-		if status == http.StatusPaymentRequired {
-			sidecar = nil
-		}
-		guardRedirect(status, h)
-	}
-	if restored {
-		h.Set("Content-Type", ctype)
-	}
-	return h, sidecar
-}
-
-func (x *relayFlow) copyHeaders(up *upstream) http.Header {
-	rq := x.rq
 	h := rq.w.Header()
 	// A mixed gateway may recycle native ids while translated tool calls
 	// need their original ids for the next turn's metadata lookup.
@@ -970,10 +899,25 @@ func (x *relayFlow) copyHeaders(up *upstream) http.Header {
 			}
 		}
 	}
-	return h
-}
-
-func (x *relayFlow) rewriteBody(ctype string, status int, data []byte) []byte {
+	if !restored && (a.nonRetryable || (a.isStream && status == http.StatusPaymentRequired)) {
+		h.Set(ShouldRetryHeader, "false")
+	}
+	if x.s.policy.Guarded || x.s.policy.Budget != nil {
+		if status == http.StatusPaymentRequired {
+			sidecar = nil
+		}
+		guardRedirect(status, h)
+	}
+	if restored {
+		h.Set("Content-Type", ctype)
+	}
+	if a.isStream {
+		h.Set("Connection", "close") // EOF is the client's only completion signal
+		rq.w.WriteHeader(status)
+		rq.flush()
+		x.stream(up, sidecar)
+		return
+	}
 	s := x.s
 	if strings.Contains(ctype, "json") {
 		var out []byte
@@ -981,7 +925,7 @@ func (x *relayFlow) rewriteBody(ctype string, status int, data []byte) []byte {
 			out = unwrapGatewayError(data)
 		}
 		if out == nil {
-			out, _ = s.rewrite(data, x.answerAs, true, x.rq.preserveIDs)
+			out, _ = s.rewrite(data, x.answerAs, true, rq.preserveIDs)
 			if s.mask != nil {
 				out = s.mask.restoreBody(out, true)
 			}
@@ -992,7 +936,14 @@ func (x *relayFlow) rewriteBody(ctype string, status int, data []byte) []byte {
 			data = out
 		}
 	}
-	return data
+	h.Set("Content-Length", strconv.Itoa(len(data)))
+	rq.w.WriteHeader(status)
+	rq.w.Write(data)
+	// After the client has its bytes: the response is the product, the row is
+	// bookkeeping.
+	if sidecar != nil {
+		sidecar.response(data, x.requested)
+	}
 }
 
 // callResend shields the request from a panicking hook: no resend.

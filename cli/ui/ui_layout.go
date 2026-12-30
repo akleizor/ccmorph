@@ -184,41 +184,6 @@ func wrapDetail(s string, width int) []string {
 	return out
 }
 
-// visibleWindow fills a line budget from the selected row outward: the
-// selected row stays on screen, rows above it keep the list's place while it
-// scrolls, and as many rows below as the budget allows. A row taller than the
-// whole budget is shown alone, never cut.
-func visibleWindow(heights []int, selected, budget int) (start, end, used int) {
-	if len(heights) == 0 {
-		return 0, 0, 0
-	}
-	selected = min(max(selected, 0), len(heights)-1)
-	start, end = selected, selected+1
-	used = heights[selected]
-	for start > 0 && used+heights[start-1] <= budget {
-		start--
-		used += heights[start]
-	}
-	for end < len(heights) && used+heights[end] <= budget {
-		used += heights[end]
-		end++
-	}
-	if used > budget {
-		return selected, selected + 1, heights[selected]
-	}
-	return start, end, used
-}
-
-// rowHeight is rowLines' line count without the styling, read by the window
-// Fit before anything is painted.
-func rowHeight(row string, labelWidth, rowWidth int) int {
-	_, detail, has := strings.Cut(row, "\t")
-	if !has || detail == "" {
-		return 1
-	}
-	return max(1, len(wrapDetail(detail, rowWidth-labelWidth-uiGap)))
-}
-
 // rowLines lays one menu row out as one or more terminal lines: the label
 // keeps its column and a detail too wide for the row continues under that
 // detail's own column. The first line carries the label; continuation lines
@@ -290,7 +255,11 @@ func measureMenu(rows []menuRow, numbered, noted, hasFooter bool) menuLayout {
 	v := menuLayout{columns: columns, width: width, heights: make([]int, len(rows))}
 	total := 0
 	for i, r := range rows {
-		v.heights[i] = rowHeight(r.text, width, room)
+		lines := 1
+		if _, detail, has := strings.Cut(r.text, "\t"); has && detail != "" {
+			lines = max(1, len(wrapDetail(detail, room-width-uiGap)))
+		}
+		v.heights[i] = lines
 		total += v.heights[i]
 	}
 	if numbered {
@@ -310,8 +279,26 @@ func (v menuLayout) window(anchor int) (start, end int) {
 	if !v.cut {
 		return 0, len(v.heights)
 	}
-	start, end, _ = visibleWindow(v.heights, anchor, v.budget)
-	return
+	// Keep the selected row whole, then fit neighboring rows into the line budget.
+	heights := v.heights
+	if len(heights) == 0 {
+		return 0, 0
+	}
+	selected := min(max(anchor, 0), len(heights)-1)
+	start, end = selected, selected+1
+	used := heights[selected]
+	for start > 0 && used+heights[start-1] <= v.budget {
+		start--
+		used += heights[start]
+	}
+	for end < len(heights) && used+heights[end] <= v.budget {
+		used += heights[end]
+		end++
+	}
+	if used > v.budget {
+		return selected, selected + 1
+	}
+	return start, end
 }
 
 // paintRows writes one shared row body. Numbered lists may abbreviate IDs;

@@ -106,17 +106,59 @@ func setupProfile(profiles, name, kind string, withoutLive bool, log, errf func(
 		defer releaseExclusive()
 	}
 	busy := setupHistoryBusy(dir, name, serialized, lockErr, releaseExclusive != nil, liveErr, log)
-	unreachable, ok := setupSharedDirs(dir, canonical, name, log, fail)
-	if !ok || !setupProvisionProfile(dir, name, kind, withoutLive, log, fail) {
-		return false
+	if err := os.MkdirAll(dir, 0o777); err != nil {
+		return fail("cannot create profile '" + name + "' at '" + dir + "': " + err.Error())
+	}
+	// #185: a shared history store may sit on a volume that is not mounted —
+	// ~/.claude/projects as a link to another disk. Its absence is logged and
+	// the profile keeps its own history; only the rest of the shared layer is
+	// required to provision.
+	unreachable := map[string]bool{}
+	for _, d := range sharedDirs {
+		src := canonical + "/" + d
+		if err := os.MkdirAll(src, 0o777); err != nil {
+			if !historyShares[d] {
+				return fail("cannot prepare shared '" + d + "' at '" + src + "' for '" + name + "': " + err.Error())
+			}
+			unreachable[d] = true
+			log("shared '" + d + "' at '" + src + "' cannot be reached; profile '" + name + "' stays on its own '" + d + "'")
+		}
+	}
+	// Best effort: mkdir already set the mode, and a filesystem refusing chmod must
+	// not brick provisioning. Only the profile's own dir: ~/.claude is Claude Code's,
+	// and its mode is the user's to set.
+	_ = os.Chmod(dir, 0o700)
+	if err := provisionProfile(dir, kind); err != nil {
+		switch {
+		case errors.Is(err, ErrProfileInUse):
+			// A session or another launch holds the profile's live lock, so the
+			// auth files are not rewritten under it: they stay as they are and
+			// the next launch provisions them (ProvisionOK). Nothing records
+			// the skip (GH-938).
+			log("provisioning of '" + name + "' skipped: " + err.Error() + "; the next launch retries it")
+		case withoutLive && errors.Is(err, errLiveLockUnavailable):
+			// `add` and `use` go on when the live lock cannot be made (#217);
+			// nothing rewrites the auth files without it, so the write waits
+			// for a launch, which refuses until the lock can be made.
+			log("provisioning of '" + name + "' skipped: " + err.Error() + "; the next launch that can make the lock provisions it")
+		default:
+			fmt.Fprintln(os.Stderr, err)
+			return fail("profile setup failed for '" + name + "'")
+		}
 	}
 	for _, item := range append(append([]string{}, sharedDirs...), sharedFiles...) {
 		if !setupSharedItem(canonical+"/"+item, dir+"/"+item, item, name, unreachable[item], busy, log, errf, fail) {
 			return false
 		}
 	}
-	if !busy && !setupIdleHistory(dir, canonical, name, unreachable["projects"], log, errf, fail) {
-		return false
+	if !busy {
+		// #185: recover transcripts parked by older launches or failed merges.
+		if !unreachable["projects"] {
+			mergeParks(dir, canonical+"/projects", log)
+		}
+		if !setupPromptHistory(canonical+"/history.jsonl", dir+"/history.jsonl", name, log, errf, fail) {
+			return false
+		}
 	}
 
 	generated := filepath.Join(dir, settingscompose.GeneratedFile)
@@ -126,14 +168,6 @@ func setupProfile(profiles, name, kind string, withoutLive bool, log, errf func(
 		}
 	}
 	return true
-}
-
-func setupIdleHistory(dir, canonical, name string, projectsUnreachable bool, log, errf func(string), fail func(string) bool) bool {
-	// #185: recover transcripts parked by older launches or failed merges.
-	if !projectsUnreachable {
-		mergeParks(dir, canonical+"/projects", log)
-	}
-	return setupPromptHistory(canonical+"/history.jsonl", dir+"/history.jsonl", name, log, errf, fail)
 }
 
 func setupUpgradeLive(profiles, name string, live *os.File, serialized bool, log func(string)) func() {
@@ -201,54 +235,6 @@ func setupHistoryBusy(dir, name string, serialized bool, lockErr error, exclusiv
 	return busy
 }
 
-func setupSharedDirs(dir, canonical, name string, log func(string), fail func(string) bool) (map[string]bool, bool) {
-	if err := os.MkdirAll(dir, 0o777); err != nil {
-		return nil, fail("cannot create profile '" + name + "' at '" + dir + "': " + err.Error())
-	}
-	// #185: a shared history store may sit on a volume that is not mounted —
-	// ~/.claude/projects as a link to another disk. Its absence is logged and
-	// the profile keeps its own history; only the rest of the shared layer is
-	// required to provision.
-	unreachable := map[string]bool{}
-	for _, d := range sharedDirs {
-		src := canonical + "/" + d
-		if err := os.MkdirAll(src, 0o777); err != nil {
-			if !historyShares[d] {
-				return nil, fail("cannot prepare shared '" + d + "' at '" + src + "' for '" + name + "': " + err.Error())
-			}
-			unreachable[d] = true
-			log("shared '" + d + "' at '" + src + "' cannot be reached; profile '" + name + "' stays on its own '" + d + "'")
-		}
-	}
-	return unreachable, true
-}
-
-func setupProvisionProfile(dir, name, kind string, withoutLive bool, log func(string), fail func(string) bool) bool {
-	// Best effort: mkdir already set the mode, and a filesystem refusing chmod must
-	// not brick provisioning. Only the profile's own dir: ~/.claude is Claude Code's,
-	// and its mode is the user's to set.
-	_ = os.Chmod(dir, 0o700)
-	if err := provisionProfile(dir, kind); err != nil {
-		switch {
-		case errors.Is(err, ErrProfileInUse):
-			// A session or another launch holds the profile's live lock, so the
-			// auth files are not rewritten under it: they stay as they are and
-			// the next launch provisions them (ProvisionOK). Nothing records
-			// the skip (GH-938).
-			log("provisioning of '" + name + "' skipped: " + err.Error() + "; the next launch retries it")
-		case withoutLive && errors.Is(err, errLiveLockUnavailable):
-			// `add` and `use` go on when the live lock cannot be made (#217);
-			// nothing rewrites the auth files without it, so the write waits
-			// for a launch, which refuses until the lock can be made.
-			log("provisioning of '" + name + "' skipped: " + err.Error() + "; the next launch that can make the lock provisions it")
-		default:
-			fmt.Fprintln(os.Stderr, err)
-			return fail("profile setup failed for '" + name + "'")
-		}
-	}
-	return true
-}
-
 // ValidateSharedLinks checks the links setup would refuse, without moving history.
 func ValidateSharedLinks(dir string) error {
 	canonical := paths.ClaudeHome()
@@ -293,7 +279,19 @@ func sharedLinkRefusal(src, link, item string) error {
 
 func setupSharedItem(src, link, item, name string, unreachable, busy bool, log, errf func(string), fail func(string) bool) bool {
 	if unreachable {
-		return setupUnreachableShare(src, link, item, name, busy, fail)
+		// Keep a real profile-local directory when the store is unreachable (#185).
+		if paths.IsSymlink(link) && linkTargetIs(link, src) {
+			if busy {
+				return true
+			}
+			if os.Remove(link) != nil {
+				return fail("could not unlink '" + item + "' for '" + name + "'")
+			}
+		}
+		if !paths.Lexists(link) && os.MkdirAll(link, 0o777) != nil {
+			return fail("cannot create profile '" + name + "'")
+		}
+		return true
 	}
 	if err := sharedLinkRefusal(src, link, item); err != nil {
 		return fail(err.Error())
@@ -314,7 +312,34 @@ func setupSharedItem(src, link, item, name string, unreachable, busy bool, log, 
 		}
 		return migrateSetupShare(src, link, item, name, log, fail)
 	case paths.Lexists(link):
-		return setupLocalShare(src, link, item, name, busy, log, errf, fail)
+		if !paths.IsDir(link) {
+			// A real profile-local file is a deliberate override.
+			log("OVERRIDE profile-local '" + item + "' kept for profile=" + name)
+			return true
+		}
+		if busy && mergeable[item] {
+			return true
+		}
+		// Finder metadata must not prevent repair of an otherwise empty directory.
+		_ = os.Remove(link + "/.DS_Store")
+		_ = os.Remove(link + "/.localized")
+		nested := link + "/" + item
+		if ents, _ := os.ReadDir(link); len(ents) == 1 && paths.IsSymlink(nested) && resolved(nested) == resolved(src) {
+			if os.Remove(nested) != nil {
+				return fail("could not remove legacy nested '" + item + "' link for '" + name + "'")
+			}
+		}
+		if os.Remove(link) == nil {
+			if !ensureSymlink(src, link) {
+				return fail("could not link '" + item + "' for '" + name + "'")
+			}
+			return true
+		}
+		if !mergeable[item] {
+			errf("shared '" + item + "' collision at '" + link + "'; nothing moved — reconcile through its owning tool")
+			return fail("could not migrate profile-local '" + item + "' for '" + name + "'")
+		}
+		return migrateSetupShare(src, link, item, name, log, fail)
 	default:
 		if busy && historyShares[item] {
 			return true
@@ -324,59 +349,6 @@ func setupSharedItem(src, link, item, name string, unreachable, busy bool, log, 
 		}
 	}
 	return true
-}
-
-func setupUnreachableShare(src, link, item, name string, busy bool, fail func(string) bool) bool {
-	// #185: the store cannot be reached, so the profile keeps a real
-	// dir of its own; a link into the missing store is replaced.
-	if paths.IsSymlink(link) && linkTargetIs(link, src) {
-		if busy {
-			return true
-		}
-		if os.Remove(link) != nil {
-			return fail("could not unlink '" + item + "' for '" + name + "'")
-		}
-	}
-	if !paths.Lexists(link) && os.MkdirAll(link, 0o777) != nil {
-		return fail("cannot create profile '" + name + "'")
-	}
-	return true
-}
-
-func setupLocalShare(src, link, item, name string, busy bool, log, errf func(string), fail func(string) bool) bool {
-	if !paths.IsDir(link) {
-		// A real profile-local FILE (a per-profile CLAUDE.md) is a deliberate override.
-		log("OVERRIDE profile-local '" + item + "' kept for profile=" + name)
-		return true
-	}
-	if busy && mergeable[item] {
-		// No swap while one of the profile's sessions lives (#177).
-		return true
-	}
-	// Finder drops these the instant a folder opens; they must not defeat the empty-dir heal.
-	_ = os.Remove(link + "/.DS_Store")
-	_ = os.Remove(link + "/.localized")
-	nested := link + "/" + item
-	if ents, _ := os.ReadDir(link); len(ents) == 1 && paths.IsSymlink(nested) && resolved(nested) == resolved(src) {
-		if os.Remove(nested) != nil {
-			return fail("could not remove legacy nested '" + item + "' link for '" + name + "'")
-		}
-	}
-	if os.Remove(link) == nil {
-		if !ensureSymlink(src, link) {
-			return fail("could not link '" + item + "' for '" + name + "'")
-		}
-		return true
-	}
-	// A non-empty real dir where a shared link belongs: merge it into the
-	// store and link. The merge copies and verifies (#177), so it works
-	// with the store on another filesystem, and a failure leaves the
-	// profile on its own copy — logged, never a failed launch.
-	if !mergeable[item] {
-		errf("shared '" + item + "' collision at '" + link + "'; nothing moved — reconcile through its owning tool")
-		return fail("could not migrate profile-local '" + item + "' for '" + name + "'")
-	}
-	return migrateSetupShare(src, link, item, name, log, fail)
 }
 
 func migrateSetupShare(src, link, item, name string, log func(string), fail func(string) bool) bool {

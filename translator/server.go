@@ -109,22 +109,6 @@ func (h *Handler) Close() {
 	}
 }
 
-func buildRoutes(models []ModelRoute) (map[string]ModelRoute, bool) {
-	routes := make(map[string]ModelRoute, len(models))
-	hasNative := false
-	for _, route := range models {
-		routes[route.Name] = route
-		if route.Dialect == "anthropic" {
-			hasNative = true
-		}
-	}
-	return routes, hasNative
-}
-
-func sameSidecarScope(old, c *snapshot) bool {
-	return old != nil && old.cfg.APIKey == c.cfg.APIKey && old.cfg.Upstream == c.cfg.Upstream && old.cfg.OpenAIBase == c.cfg.OpenAIBase
-}
-
 func snapshotClient(old *snapshot, proxyURL string) *http.Client {
 	if old != nil && old.cfg.ProxyURL == proxyURL {
 		return old.client
@@ -153,8 +137,14 @@ func buildSnapshot(old *snapshot, cfg Config, requireLoopback bool) (*snapshot, 
 	if c.cfg.OpenAIBase == "" {
 		c.cfg.OpenAIBase = ctxwindow.APIURL(c.cfg.Upstream, "/v1")
 	}
-	c.routes, c.hasNative = buildRoutes(c.cfg.Models)
-	if sameSidecarScope(old, c) {
+	c.routes = make(map[string]ModelRoute, len(c.cfg.Models))
+	for _, route := range c.cfg.Models {
+		c.routes[route.Name] = route
+		if route.Dialect == "anthropic" {
+			c.hasNative = true
+		}
+	}
+	if old != nil && old.cfg.APIKey == c.cfg.APIKey && old.cfg.Upstream == c.cfg.Upstream && old.cfg.OpenAIBase == c.cfg.OpenAIBase {
 		c.cache = old.cache
 	} else {
 		c.cache = &sidecar{}
@@ -364,7 +354,27 @@ func (s *server) serveCountTokens(w http.ResponseWriter, r *http.Request, c *sna
 }
 
 func (s *server) serveMessages(w http.ResponseWriter, r *http.Request, c *snapshot) {
-	body, raw, top, model, err := readMessages(r, s.bridge != nil || c.hasNative)
+	var (
+		body  object
+		raw   []byte
+		top   map[string]json.RawMessage
+		model string
+		err   error
+	)
+	if s.bridge != nil || c.hasNative {
+		raw, err = io.ReadAll(r.Body)
+		if err == nil {
+			top, err = decodeTop(raw)
+		}
+		if err == nil {
+			_ = json.Unmarshal(top["model"], &model)
+		}
+	} else {
+		body, err = decode(r.Body)
+		if err == nil {
+			model = str(body["model"])
+		}
+	}
 	if err != nil {
 		sendJSON(w, 400, failure(400, "invalid request"))
 		return
@@ -412,35 +422,13 @@ func (s *server) serveMessages(w http.ResponseWriter, r *http.Request, c *snapsh
 		}
 		payload, _ = json.Marshal(translated)
 	}
-	c.serveMessageResponse(w, r, route, cd, target, payload, body)
-}
-
-func readMessages(r *http.Request, readRaw bool) (body object, raw []byte, top map[string]json.RawMessage, model string, err error) {
-	if readRaw {
-		raw, err = io.ReadAll(r.Body)
-		if err == nil {
-			top, err = decodeTop(raw)
-		}
-		if err == nil {
-			_ = json.Unmarshal(top["model"], &model)
-		}
-		return
-	}
-	body, err = decode(r.Body)
-	if err == nil {
-		model = str(body["model"])
-	}
-	return
-}
-
-func (c *snapshot) serveMessageResponse(w http.ResponseWriter, r *http.Request, route ModelRoute, cd codec, target string, payload []byte, body object) {
 	resp, err := c.forward(r, target, route.Dialect, payload)
 	if err != nil {
 		c.upstreamFailure(w, r, target, err)
 		return
 	}
 	defer resp.Body.Close()
-	if route.Dialect == "anthropic" || resp.StatusCode/100 != 2 {
+	if native || resp.StatusCode/100 != 2 {
 		copyUpstreamResponse(w, resp)
 		return
 	}
@@ -576,10 +564,48 @@ func (c *snapshot) forward(r *http.Request, target, dialect string, payload []by
 		var retryHdr http.Header
 		resp, err := c.client.Do(req)
 		if err == nil {
-			var done bool
-			done, retryHdr, err = c.checkUpstreamResponse(resp, httpAttempts)
-			if done {
+			code := resp.StatusCode
+			if code/100 == 2 {
+				if isSSE(resp) {
+					reader := bufio.NewReader(resp.Body)
+					if _, err = reader.Peek(1); err == nil {
+						resp.Body = readCloser{reader, resp.Body}
+						return resp, nil
+					}
+					resp.Body.Close()
+				} else {
+					// A truncated JSON body is still retryable: nothing has been sent yet.
+					var data []byte
+					data, err = io.ReadAll(resp.Body)
+					resp.Body.Close()
+					if err == nil {
+						resp.Body = io.NopCloser(bytes.NewReader(data))
+						return resp, nil
+					}
+				}
+			} else if code == http.StatusPaymentRequired {
+				resp.Header.Set(shim.ShouldRetryHeader, "false")
 				return resp, nil
+			} else if code == http.StatusTooManyRequests && !shim.RetryForbidden(resp.Header) {
+				errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+				nonRetryable := shim.IsNonRetryableError(code, errBody)
+				ra, hasRA := parseRetryAfterHeader(resp.Header)
+				longLockout := hasRA && ra > forwardRetryCap
+				if nonRetryable || longLockout || httpAttempts >= c.cfg.RequestRetry {
+					if nonRetryable {
+						resp.Header.Set(shim.ShouldRetryHeader, "false")
+					}
+					resp.Body = readCloser{io.MultiReader(bytes.NewReader(errBody), resp.Body), resp.Body}
+					return resp, nil
+				}
+				retryHdr = resp.Header
+				resp.Body.Close()
+			} else if httpAttempts >= c.cfg.RequestRetry || shim.RetryForbidden(resp.Header) || (code != 408 && code != 429 && code < 500) {
+				return resp, nil
+			} else {
+				retryHdr = resp.Header
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+				resp.Body.Close()
 			}
 		}
 		if r.Context().Err() != nil {
@@ -637,67 +663,4 @@ func (c *snapshot) newUpstreamRequest(r *http.Request, target, dialect string, p
 		req.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
 	}
 	return req, nil
-}
-
-func peekSuccessBody(resp *http.Response) (bool, error) {
-	if isSSE(resp) {
-		reader := bufio.NewReader(resp.Body)
-		if _, err := reader.Peek(1); err == nil {
-			resp.Body = readCloser{reader, resp.Body}
-			return true, nil
-		} else {
-			resp.Body.Close()
-			return false, err
-		}
-	}
-	// A truncated JSON body is still retryable: nothing has been sent yet.
-	data, err := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if err == nil {
-		resp.Body = io.NopCloser(bytes.NewReader(data))
-		return true, nil
-	}
-	return false, err
-}
-
-func (c *snapshot) checkRateLimitResponse(resp *http.Response, httpAttempts int) (bool, http.Header) {
-	errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-	nonRetryable := shim.IsNonRetryableError(resp.StatusCode, errBody)
-	ra, hasRA := parseRetryAfterHeader(resp.Header)
-	longLockout := hasRA && ra > forwardRetryCap
-	if nonRetryable || longLockout || httpAttempts >= c.cfg.RequestRetry {
-		if nonRetryable {
-			resp.Header.Set(shim.ShouldRetryHeader, "false")
-		}
-		resp.Body = readCloser{io.MultiReader(bytes.NewReader(errBody), resp.Body), resp.Body}
-		return true, nil
-	}
-	resp.Body.Close()
-	return false, resp.Header
-}
-
-func isRetryableStatus(code int) bool {
-	return code == 408 || code == 429 || code >= 500
-}
-
-func (c *snapshot) checkUpstreamResponse(resp *http.Response, httpAttempts int) (bool, http.Header, error) {
-	code := resp.StatusCode
-	if code/100 == 2 {
-		ok, err := peekSuccessBody(resp)
-		return ok, nil, err
-	}
-	if code == http.StatusPaymentRequired {
-		resp.Header.Set(shim.ShouldRetryHeader, "false")
-		return true, nil, nil
-	}
-	if code == http.StatusTooManyRequests && !shim.RetryForbidden(resp.Header) {
-		done, retryHdr := c.checkRateLimitResponse(resp, httpAttempts)
-		return done, retryHdr, nil
-	}
-	if httpAttempts >= c.cfg.RequestRetry || shim.RetryForbidden(resp.Header) || !isRetryableStatus(code) {
-		return true, nil, nil
-	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-	resp.Body.Close()
-	return false, resp.Header, nil
 }

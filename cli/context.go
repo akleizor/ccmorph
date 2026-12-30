@@ -98,7 +98,12 @@ func (flow *contextProjector) contextEnv(name string, penv []string, explicit, d
 	resumeCarried, needsAdapter, isProvider, subcommand, userAutoCompact bool, projection contextProjection) ([]string, bool) {
 	cp := contextPlanner{env: flow.env}
 	penv, window := cp.planContextWindow(name, penv, explicit, defaultModel, needsAdapter, isProvider)
-	userACW, pacw := effectiveContextACW(penv, window)
+	envACW, _ := wire.EnvGet(penv, "CLAUDE_CODE_AUTO_COMPACT_WINDOW")
+	userACW := ops.EffectiveACW(envACW, window.saved, "")
+	pacw := userACW
+	if pacw == "" {
+		pacw = window.derived
+	}
 
 	penv, advisories, withhold, ok := cp.applyContextDiagnostics(name, penv, pacw, window.ceiling, needsAdapter || isProvider, userAutoCompact, projection.chosen)
 	if !ok {
@@ -147,22 +152,6 @@ func (cp contextPlanner) planContextWindow(name string, penv []string, explicit,
 	}
 
 	pbase, _ := wire.EnvGet(penv, "ANTHROPIC_BASE_URL")
-	pmodel := cp.contextProbeModel(name, penv, explicit, defaultModel)
-	// The probe sizes the window the engine sizes, so it cuts the marker
-	// where the engine does (modelid.CutWindowMarker), anywhere in the id.
-	plw, modelACW := (windowReader{env: l}).launchWindow(name, modelid.CutWindowMarker(pmodel), needsAdapter || isProvider)
-	pwin, refresh := contextProbedWindow(plw, pmodel, needsAdapter, isProvider)
-	pceil, setCeiling := contextCeiling(plw, modelACW, pwin, pmodel)
-	if setCeiling {
-		penv = append(penv, "CLAUDE_CODE_MAX_CONTEXT_TOKENS="+pceil)
-		l.log("window ceiling profile=" + name + " tokens=" + pceil)
-	}
-	derived, refreshUnprobed := cp.deriveContextWindow(name, penv, plw, pwin, pmodel, pbase, needsAdapter, isProvider)
-	return penv, contextWindow{model: pmodel, ceiling: pceil, derived: derived, saved: field(plw, 6), modelACW: modelACW, refresh: refresh || refreshUnprobed}
-}
-
-func (cp contextPlanner) contextProbeModel(name string, penv []string, explicit, defaultModel string) string {
-	l := cp.env
 	pmodel, _ := wire.EnvGet(penv, "ANTHROPIC_MODEL")
 	if explicit != "" {
 		pmodel = explicit
@@ -179,10 +168,11 @@ func (cp contextPlanner) contextProbeModel(name string, penv []string, explicit,
 		l.log("alias resolved profile=" + name + " alias=" + pmodel + " model=" + resolved)
 		pmodel = resolved
 	}
-	return pmodel
-}
-
-func contextProbedWindow(plw []string, pmodel string, needsAdapter, isProvider bool) (pwin string, refresh bool) {
+	// The probe sizes the window the engine sizes, so it cuts the marker
+	// where the engine does (modelid.CutWindowMarker), anywhere in the id.
+	plw, modelACW := (windowReader{env: l}).launchWindow(name, modelid.CutWindowMarker(pmodel), needsAdapter || isProvider)
+	var pwin string
+	var refresh bool
 	if pmodel != "" {
 		if _, ok := posInt(field(plw, 1)); ok {
 			if field(plw, 2) == "catalogue-bundled" && !isProvider {
@@ -193,7 +183,36 @@ func contextProbedWindow(plw []string, pmodel string, needsAdapter, isProvider b
 			}
 		}
 	}
-	return pwin, refresh
+	pceil, setCeiling := contextCeiling(plw, modelACW, pwin, pmodel)
+	if setCeiling {
+		penv = append(penv, "CLAUDE_CODE_MAX_CONTEXT_TOKENS="+pceil)
+		l.log("window ceiling profile=" + name + " tokens=" + pceil)
+	}
+	var derived string
+	if _, ok := posInt(pwin); ok {
+		if !envHas(penv, "CLAUDE_CODE_AUTO_COMPACT_WINDOW") {
+			derived = ops.ClampACW(pwin)
+		}
+		l.log("window derived profile=" + name + " model=" + pmodel + " tokens=" + pwin)
+	} else if (needsAdapter || isProvider) && pmodel != "" {
+		if !isProvider && pbase != "" {
+			refresh = true
+		}
+		pdef := ""
+		if field(plw, 1) == "" && ordjson.IsDigits(field(plw, 3)) {
+			pdef = field(plw, 3)
+		}
+		if pdef != "" && !envHas(penv, "CLAUDE_CODE_AUTO_COMPACT_WINDOW") {
+			derived = ops.ClampACW(pdef)
+			l.log("window fallback profile=" + name + " model=" + pmodel + " tokens=" + pdef + " (unprobed)")
+		}
+		fb := pdef
+		if fb == "" {
+			fb = "none"
+		}
+		l.log("window unknown profile=" + name + " model=" + modelid.CutWindowMarker(pmodel) + " fallback=" + fb)
+	}
+	return penv, contextWindow{model: pmodel, ceiling: pceil, derived: derived, saved: field(plw, 6), modelACW: modelACW, refresh: refresh}
 }
 
 func contextCeiling(plw []string, modelACW map[string]int64, pwin, pmodel string) (string, bool) {
@@ -230,85 +249,6 @@ func contextCeiling(plw []string, modelACW map[string]int64, pwin, pmodel string
 	return pceil, false
 }
 
-func (cp contextPlanner) deriveContextWindow(name string, penv, plw []string, pwin, pmodel, pbase string, needsAdapter, isProvider bool) (derived string, refresh bool) {
-	l := cp.env
-	if _, ok := posInt(pwin); ok {
-		if !envHas(penv, "CLAUDE_CODE_AUTO_COMPACT_WINDOW") {
-			derived = ops.ClampACW(pwin)
-		}
-		l.log("window derived profile=" + name + " model=" + pmodel + " tokens=" + pwin)
-	} else if (needsAdapter || isProvider) && pmodel != "" {
-		if !isProvider && pbase != "" {
-			refresh = true
-		}
-		pdef := ""
-		if field(plw, 1) == "" && ordjson.IsDigits(field(plw, 3)) {
-			pdef = field(plw, 3)
-		}
-		if pdef != "" && !envHas(penv, "CLAUDE_CODE_AUTO_COMPACT_WINDOW") {
-			derived = ops.ClampACW(pdef)
-			l.log("window fallback profile=" + name + " model=" + pmodel + " tokens=" + pdef + " (unprobed)")
-		}
-		fb := pdef
-		if fb == "" {
-			fb = "none"
-		}
-		l.log("window unknown profile=" + name + " model=" + modelid.CutWindowMarker(pmodel) + " fallback=" + fb)
-	}
-	return derived, refresh
-}
-
-func effectiveContextACW(penv []string, window contextWindow) (userACW, pacw string) {
-	envACW, _ := wire.EnvGet(penv, "CLAUDE_CODE_AUTO_COMPACT_WINDOW")
-	userACW = ops.EffectiveACW(envACW, window.saved, "")
-	pacw = userACW
-	if pacw == "" {
-		pacw = window.derived
-	}
-	return userACW, pacw
-}
-
-type contextDiagnostics struct {
-	policyPct, hazardMsg, userHdrs string
-	pctInEnv, pctSet, withhold     bool
-	hazardDone                     bool
-	invariant                      []ops.Record
-}
-
-func (cp contextPlanner) readContextDiagnostics(name string, penv []string, pacw, pceil string, routeKeys []string, chosen map[string]bool) contextDiagnostics {
-	l := cp.env
-	pct, maxout, no1m := (&contextProjector{env: l}).triggerEnv(penv)
-	pctInEnv := envHas(penv, "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE")
-	hdrKey := ""
-	if envHas(penv, "ANTHROPIC_CUSTOM_HEADERS") {
-		hdrKey = "ANTHROPIC_CUSTOM_HEADERS"
-	}
-	policyPct := ""
-	if !paths.Exists(l.env.policy) {
-		policyPct = "75"
-	}
-	withhold := withheld() == "1"
-	diag := (&contextProjector{env: l}).diagnostics(name, pctInEnv, pct, maxout, no1m, pacw, policyPct, hdrKey, withhold, pceil, routeKeys)
-	result := contextDiagnostics{policyPct: policyPct, pctInEnv: pctInEnv, withhold: withhold}
-	for _, rec := range diag {
-		switch rec.Kind {
-		case "pct-set":
-			result.pctSet = true
-		case "policy":
-			result.policyPct = rec.Text
-		case "chosen":
-			chosen[rec.Text] = true
-		case "userset":
-			result.userHdrs = rec.Text
-		case "hazard":
-			result.hazardDone, result.hazardMsg = true, rec.Text
-		case "disguised", "unsafe":
-			result.invariant = append(result.invariant, rec)
-		}
-	}
-	return result
-}
-
 func (cp contextPlanner) applyContextDiagnostics(name string, penv []string, pacw, pceil string, routed, userAutoCompact bool, chosen map[string]bool) ([]string, []string, bool, bool) {
 	l := cp.env
 	var defaults, routeKeys []string
@@ -320,9 +260,38 @@ func (cp contextPlanner) applyContextDiagnostics(name string, penv []string, pac
 			routeKeys = append(routeKeys, k)
 		}
 	}
-	diag := cp.readContextDiagnostics(name, penv, pacw, pceil, routeKeys, chosen)
-	policyPct := diag.policyPct
-	if !userAutoCompact && !diag.pctInEnv && !diag.pctSet {
+	pct, maxout, no1m := (&contextProjector{env: l}).triggerEnv(penv)
+	pctInEnv := envHas(penv, "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE")
+	hdrKey := ""
+	if envHas(penv, "ANTHROPIC_CUSTOM_HEADERS") {
+		hdrKey = "ANTHROPIC_CUSTOM_HEADERS"
+	}
+	policyPct := ""
+	if !paths.Exists(l.env.policy) {
+		policyPct = "75"
+	}
+	withhold := withheld() == "1"
+	records := (&contextProjector{env: l}).diagnostics(name, pctInEnv, pct, maxout, no1m, pacw, policyPct, hdrKey, withhold, pceil, routeKeys)
+	var pctSet, hazardDone bool
+	var userHdrs, hazardMsg string
+	var invariant []ops.Record
+	for _, rec := range records {
+		switch rec.Kind {
+		case "pct-set":
+			pctSet = true
+		case "policy":
+			policyPct = rec.Text
+		case "chosen":
+			chosen[rec.Text] = true
+		case "userset":
+			userHdrs = rec.Text
+		case "hazard":
+			hazardDone, hazardMsg = true, rec.Text
+		case "disguised", "unsafe":
+			invariant = append(invariant, rec)
+		}
+	}
+	if !userAutoCompact && !pctInEnv && !pctSet {
 		if policyPct == "" {
 			var ok bool
 			if policyPct, ok = (&contextProjector{env: l}).compactionPercent(); !ok {
@@ -337,25 +306,18 @@ func (cp contextPlanner) applyContextDiagnostics(name string, penv []string, pac
 			penv = append(penv, d)
 		}
 	}
-	if diag.userHdrs != "" {
+	if userHdrs != "" {
 		for i, e := range penv {
 			if v, ok := strings.CutPrefix(e, "ANTHROPIC_CUSTOM_HEADERS="); ok {
-				penv[i] = "ANTHROPIC_CUSTOM_HEADERS=" + diag.userHdrs + "\n" + v
+				penv[i] = "ANTHROPIC_CUSTOM_HEADERS=" + userHdrs + "\n" + v
 			}
 		}
 	}
-	advisories := cp.contextHazardAdvisories(name, pacw, pceil, penv, diag)
-	(&contextProjector{env: l}).reportInvariant(name, diag.invariant)
-	return penv, advisories, diag.withhold, true
-}
-
-func (cp contextPlanner) contextHazardAdvisories(name, pacw, pceil string, penv []string, diag contextDiagnostics) []string {
-	l := cp.env
 	var advisories []string
-	if diag.withhold {
-		if diag.hazardDone {
-			if diag.hazardMsg != "" {
-				advisories = append(advisories, diag.hazardMsg)
+	if withhold {
+		if hazardDone {
+			if hazardMsg != "" {
+				advisories = append(advisories, hazardMsg)
 			}
 		} else if rows := (&contextProjector{env: l}).hazardSet(name, pacw, pceil, "", penv); len(rows) > 0 {
 			if msg := ops.HazardMessage(rows, true); msg != "" {
@@ -363,7 +325,8 @@ func (cp contextPlanner) contextHazardAdvisories(name, pacw, pceil string, penv 
 			}
 		}
 	}
-	return advisories
+	(&contextProjector{env: l}).reportInvariant(name, invariant)
+	return penv, advisories, withhold, true
 }
 
 func contextLaunchSettings(window contextWindow, launchModel, userACW string, modelPinned, userAutoCompact bool, advisories []string) ([][2]string, []string) {

@@ -145,18 +145,7 @@ func (g *Gateway) Close() error {
 	g.upgrades.closeAll()
 	err := netroute.Shutdown(g.srv, g.shutdownTimeout)
 	<-g.done
-	select {
-	case <-g.joinHandlers():
-	case <-time.After(g.shutdownTimeout):
-		err = context.DeadlineExceeded
-	}
-	g.rp.Transport.(*http.Transport).CloseIdleConnections()
-	return err
-}
-
-func (g *Gateway) joinHandlers() <-chan struct{} {
 	g.activeMu.Lock()
-	defer g.activeMu.Unlock()
 	// An accepted connection can enter ServeHTTP after Server.Close returns.
 	// Close admission before Wait so a late request cannot add new work.
 	if g.activeDone == nil {
@@ -167,7 +156,15 @@ func (g *Gateway) joinHandlers() <-chan struct{} {
 			close(done)
 		}()
 	}
-	return g.activeDone
+	done := g.activeDone
+	g.activeMu.Unlock()
+	select {
+	case <-done:
+	case <-time.After(g.shutdownTimeout):
+		err = context.DeadlineExceeded
+	}
+	g.rp.Transport.(*http.Transport).CloseIdleConnections()
+	return err
 }
 
 func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
@@ -190,7 +187,16 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		writeGatewayError(w, http.StatusNotFound, "not_found_error", "expected /p/<profile>/<path>")
 		return
 	}
-	if !g.allowGatewayProfile(w, r, prof) {
+	if g.opts.Token != "" && !authorizedGatewayRequest(r, g.opts.Token) {
+		writeGatewayError(w, http.StatusUnauthorized, "authentication_error", "invalid or missing gateway token")
+		return
+	}
+	if !profile.ValidName(prof) {
+		writeGatewayError(w, http.StatusBadRequest, "invalid_request_error", "invalid profile name")
+		return
+	}
+	if len(g.opts.AllowedProfiles) > 0 && !g.opts.AllowedProfiles[prof] {
+		writeGatewayError(w, http.StatusForbidden, "permission_error", fmt.Sprintf("profile %q is not exposed by this gateway", prof))
 		return
 	}
 	routeStatus, inference := gatewayRoute(r.Method, restPath)
@@ -208,9 +214,20 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	trackBudget, ok := g.checkGatewayBudget(w, r, prof, restPath, inference)
-	if !ok {
-		return
+	trackBudget := false
+	if inference && g.budget != nil {
+		limit, spent, exceeded, err := g.budget.Check(prof)
+		if err != nil {
+			g.opts.Logf("gateway: budget read for %s failed: %v", prof, err)
+		}
+		if exceeded {
+			if limit > 0 {
+				g.opts.Logf("gateway: blocked %s %s on %s (monthly budget $%.2f / $%.2f)", r.Method, restPath, prof, spent, limit)
+			}
+			writeBudgetError(w, prof, spent, limit)
+			return
+		}
+		trackBudget = limit > 0
 	}
 	body, ok := readGatewayBody(w, r, inference)
 	if !ok {
@@ -263,22 +280,6 @@ func serveGatewayHealth(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (g *Gateway) allowGatewayProfile(w http.ResponseWriter, r *http.Request, prof string) bool {
-	if g.opts.Token != "" && !authorizedGatewayRequest(r, g.opts.Token) {
-		writeGatewayError(w, http.StatusUnauthorized, "authentication_error", "invalid or missing gateway token")
-		return false
-	}
-	if !profile.ValidName(prof) {
-		writeGatewayError(w, http.StatusBadRequest, "invalid_request_error", "invalid profile name")
-		return false
-	}
-	if len(g.opts.AllowedProfiles) > 0 && !g.opts.AllowedProfiles[prof] {
-		writeGatewayError(w, http.StatusForbidden, "permission_error", fmt.Sprintf("profile %q is not exposed by this gateway", prof))
-		return false
-	}
-	return true
-}
-
 func canonicalGatewayPath(u *url.URL) (string, bool) {
 	// The server mounts serveHTTP directly, not on an http.ServeMux, so the
 	// request path arrives raw: "//" and ".." segments are exactly as the
@@ -305,27 +306,6 @@ func canonicalGatewayPath(u *url.URL) (string, bool) {
 		}
 	}
 	return origRawPath, cleanedPath
-}
-
-func (g *Gateway) checkGatewayBudget(w http.ResponseWriter, r *http.Request, prof, restPath string, inference bool) (trackBudget, allowed bool) {
-	if inference && g.budget != nil {
-		limit, spent, exceeded, err := g.budget.Check(prof)
-		if err != nil {
-			g.opts.Logf("gateway: budget read for %s failed: %v", prof, err)
-		}
-		if exceeded {
-			if limit > 0 {
-				g.opts.Logf("gateway: blocked %s %s on %s (monthly budget $%.2f / $%.2f)", r.Method, restPath, prof, spent, limit)
-			}
-			writeBudgetError(w, prof, spent, limit)
-			return false, false
-		}
-		if limit > 0 {
-			trackBudget = true
-		}
-	}
-
-	return trackBudget, true
 }
 
 type gatewayBody struct {

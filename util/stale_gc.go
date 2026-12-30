@@ -55,15 +55,52 @@ var gcProcessScan = psOutput
 // something is old: at most once for views and relays and once for scratch dirs.
 func GCStale(state, _, tmp string, bridgeLive func(lines []string, dir string) bool) {
 	g := gcSweep{now: time.Now()}
-	g.reapLauncherRecords(state)
+	relays, _ := filepath.Glob(filepath.Join(paths.GlobQuote(state), paths.ReswitchPrefix+"*"))
+	for _, f := range relays {
+		g.reapLauncherRecord(f, strings.TrimPrefix(filepath.Base(f), paths.ReswitchPrefix))
+	}
+	// Registry files follow the same relay ID ownership rule as .reswitch files.
+	sessions := filepath.Join(state, "sessions")
+	if entries, err := os.ReadDir(sessions); err == nil {
+		for _, e := range entries {
+			if stem, ok := strings.CutSuffix(e.Name(), ".json"); ok {
+				g.reapLauncherRecord(filepath.Join(sessions, e.Name()), stem)
+			}
+		}
+	}
 	c := collectGCCandidates(state, tmp)
 	g.reapSessionFiles(c.envs)
 	// A session-end record is consumed the instant its launcher's claude exits;
 	// a minute-old one belongs to a launcher that died before it could read it.
 	g.reapSessionFiles(c.ends)
 	g.reapPrivateViews(c.views)
-	g.reapAgentRuns(c.agentRuns)
-	g.reapLaunchArtifacts(c, bridgeLive)
+	// A live or unknown launcher PID keeps its run dir (#189).
+	for _, d := range c.agentRuns {
+		pid, err := strconv.Atoi(strings.TrimPrefix(filepath.Base(d), paths.AgentProxyRunPrefix))
+		if err == nil && pid > 0 && paths.IsDir(d) && g.old(d, time.Minute) && proc.Probe(pid) == proc.Gone {
+			_ = os.RemoveAll(d)
+		}
+	}
+	var live string
+	var liveLines []string
+	scanned, known := false, false
+	scanOnce := func() bool {
+		if !scanned {
+			live, liveLines, known = scanGCCommands()
+			scanned = true
+		}
+		return known
+	}
+	g.reapRefreshDirs(c.refreshes, func(d string) bool { return scanOnce() && !strings.Contains(live, filepath.Join(d, "config.yaml")) })
+	// Each driver must recognize its live scratch directory (#1550).
+	if bridgeLive == nil {
+		bridgeLive = bridgeCommandLive
+	}
+	for _, d := range c.bridges {
+		if paths.IsDir(d) && g.old(d, 12*time.Hour) && scanOnce() && !bridgeLive(liveLines, d) {
+			_ = os.RemoveAll(d)
+		}
+	}
 }
 
 type gcSweep struct {
@@ -90,24 +127,6 @@ func (g *gcSweep) holds(pid int, since time.Time) bool {
 	}
 	r, ok := g.tab[pid]
 	return !ok || r.start.IsZero() || !r.start.After(since.Add(time.Minute))
-}
-
-func (g *gcSweep) reapLauncherRecords(state string) {
-	relays, _ := filepath.Glob(filepath.Join(paths.GlobQuote(state), paths.ReswitchPrefix+"*"))
-	for _, f := range relays {
-		g.reapLauncherRecord(f, strings.TrimPrefix(filepath.Base(f), paths.ReswitchPrefix))
-	}
-
-	// Live session registry files (<state>/sessions/<relay_id>.json) follow the
-	// same relay_id ownership rule as .reswitch.* files.
-	sessions := filepath.Join(state, "sessions")
-	if entries, err := os.ReadDir(sessions); err == nil {
-		for _, e := range entries {
-			if stem, ok := strings.CutSuffix(e.Name(), ".json"); ok {
-				g.reapLauncherRecord(filepath.Join(sessions, e.Name()), stem)
-			}
-		}
-	}
 }
 
 func (g *gcSweep) reapLauncherRecord(f, stem string) {
@@ -239,45 +258,6 @@ func (g *gcSweep) staleRefreshDir(d string) bool {
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	return ok && stat.Uid == uint32(os.Geteuid())
-}
-
-// An agent proxy's run dir (run/agent-proxy.<launcher pid>, cli/agentproxy.go)
-// holds the trust bundle and the Bash env file; its launcher removes it on
-// the way out, so one a minute old whose launcher is gone was left by a kill.
-// The launcher's pid is the only owner mark, so a number that answers kill
-// keeps the dir: the sweep never takes live state on a guess (#189).
-func (g *gcSweep) reapAgentRuns(agentRuns []string) {
-	for _, d := range agentRuns {
-		pid, err := strconv.Atoi(strings.TrimPrefix(filepath.Base(d), paths.AgentProxyRunPrefix))
-		if err == nil && pid > 0 && paths.IsDir(d) && g.old(d, time.Minute) && proc.Probe(pid) == proc.Gone {
-			_ = os.RemoveAll(d)
-		}
-	}
-}
-
-func (g *gcSweep) reapLaunchArtifacts(c gcCandidates, bridgeLive func([]string, string) bool) {
-	var live string
-	var liveLines []string
-	scanned, known := false, false
-	scanOnce := func() bool {
-		if !scanned {
-			live, liveLines, known = scanGCCommands()
-			scanned = true
-		}
-		return known
-	}
-	g.reapRefreshDirs(c.refreshes, func(d string) bool {
-		return scanOnce() && !strings.Contains(live, filepath.Join(d, "config.yaml"))
-	})
-	if bridgeLive == nil {
-		bridgeLive = bridgeCommandLive
-	}
-	for _, d := range c.bridges {
-		// Each driver must recognize its live scratch directory (#1550).
-		if paths.IsDir(d) && g.old(d, 12*time.Hour) && scanOnce() && !bridgeLive(liveLines, d) {
-			_ = os.RemoveAll(d)
-		}
-	}
 }
 
 func (g *gcSweep) reapRefreshDirs(dirs []string, orphaned func(string) bool) {

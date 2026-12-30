@@ -81,7 +81,12 @@ func (obs spendReader) scanReceipts(dir string, mode scanMode) (marks []fileMark
 	var stamps []string
 	switch mode {
 	case checkReadability:
-		return nil, "", !allReceiptsReadable(dir, entries), true
+		for _, e := range entries {
+			if isReceiptEntry(e) && !receiptReadable(dir, e.Name()) {
+				return nil, "", true, true
+			}
+		}
+		return nil, "", false, true
 	case markReceipts:
 		marks = make([]fileMark, 0, len(entries))
 	case fingerprintOverlay:
@@ -116,15 +121,6 @@ func (obs spendReader) scanReceipts(dir string, mode scanMode) (marks []fileMark
 
 func isReceiptEntry(e os.DirEntry) bool {
 	return !e.IsDir() && paths.IsReceiptName(e.Name())
-}
-
-func allReceiptsReadable(dir string, entries []os.DirEntry) bool {
-	for _, e := range entries {
-		if isReceiptEntry(e) && !receiptReadable(dir, e.Name()) {
-			return false
-		}
-	}
-	return true
 }
 
 func (obs spendReader) receiptMarks(dir string) ([]fileMark, bool, bool) {
