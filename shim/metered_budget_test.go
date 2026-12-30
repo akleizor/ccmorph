@@ -349,6 +349,119 @@ func TestMeteredAcquireNeverTakesPartialHold(t *testing.T) {
 	})
 }
 
+// TestMeteredOverlappingSettlementKeepsDebt (#2301): when held reservations
+// temporarily exhaust the free credit, a settle whose cost exceeds its own
+// hold must carry the difference as debt that later refunds repay before they
+// restore credit — clamping the free balance at zero discards it, and later
+// refunds then restore credit as if the overage had never been billed. Four
+// 250000-micro holds on a 1000000-micro ticket, one settled to 700000 (above
+// the 250000 reserve, so it is also the observed peak) and the other three
+// refunded to zero, must read the same true headroom (300000) and the same
+// admission result (denied — admitting the peak again would take total spend
+// to 1400000 of a 1000000 ticket) in both settlement orders. Controls: an
+// ordinary refund still returns the difference below the hold, a balance
+// exactly at the observed peak still admits, and provider-visible costs near
+// MaxInt64 saturate the debt instead of wrapping it into free credit.
+func TestMeteredOverlappingSettlementKeepsDebt(t *testing.T) {
+	const ticket, hold, cost = 1_000_000, 250_000, 700_000
+	for _, bigFirst := range []bool{true, false} {
+		order := "refunds first"
+		if bigFirst {
+			order = "cost first"
+		}
+		t.Run(order, func(t *testing.T) {
+			a := meter(ticket, hold)
+			var holds []*Lease
+			for i := range 4 {
+				l, ok := a.Acquire()
+				if !ok {
+					t.Fatalf("hold %d of 4 refused on a %d-micro ticket at a %d-micro hold", i, ticket, hold)
+				}
+				holds = append(holds, l)
+			}
+			if left := a.left(); left != 0 {
+				t.Fatalf("four whole holds left free credit %d, want 0", left)
+			}
+			big, refunds := holds[0], holds[1:]
+			settleRefunds := func() {
+				for _, l := range refunds {
+					l.settle(0, true)
+				}
+			}
+			if !bigFirst {
+				settleRefunds()
+			}
+			big.settle(cost, true)
+			if bigFirst {
+				settleRefunds()
+			}
+			// The whole ticket is conserved: one billed 700000, three holds
+			// refunded in full. Order must not decide the balance.
+			if left := a.left(); left != ticket-cost {
+				t.Fatalf("settlement order %q lost a settlement debt of %d micro: the %d-micro settle of a %d-micro hold clamped the free balance at zero and discarded the %d-micro difference, so the refunds restored credit as if it had never been billed — balance reads %d micro, true headroom is %d-%d=%d micro. Refunds must repay the debt first, not re-sell it.", order, cost-hold, cost, hold, cost-hold, left, ticket, cost, ticket-cost)
+			}
+			if l, ok := a.Acquire(); ok {
+				t.Fatalf("settlement order %q admitted a %d-micro hold when the true balance is %d: the %d micro billed above the first hold was lost, and one more request at the observed peak would take total spend to %d micro of a %d-micro ticket", order, l.hold, ticket-cost, cost-hold, 2*cost, ticket)
+			}
+		})
+	}
+	t.Run("ordinary refund still returns credit", func(t *testing.T) {
+		a := meter(ticket, hold)
+		l, ok := a.Acquire()
+		if !ok {
+			t.Fatal("acquire refused on a fresh metered ticket")
+		}
+		l.settle(100_000, true)
+		if left := a.left(); left != ticket-100_000 {
+			t.Fatalf("a refund below the hold did not return the difference: left=%d want %d", left, ticket-100_000)
+		}
+		if _, ok := a.Acquire(); !ok {
+			t.Fatal("a refunded ticket stopped admitting")
+		}
+	})
+	t.Run("exact-peak admission still works", func(t *testing.T) {
+		// A ticket whose headroom lands exactly on the observed peak admits
+		// the whole peak — keeping debt must not degrade into blanket denial.
+		a := meter(ticket+cost, hold)
+		first, ok := a.Acquire()
+		if !ok {
+			t.Fatal("first acquire refused")
+		}
+		first.settle(cost, true)
+		second, ok := a.Acquire()
+		if !ok {
+			t.Fatalf("exact-peak admission refused at %d micro remaining against max(hold, peak) %d", a.left(), cost)
+		}
+		if second.hold != cost {
+			t.Fatalf("second hold=%d want the observed peak %d", second.hold, cost)
+		}
+	})
+	t.Run("near-MaxInt64 settles saturate the debt", func(t *testing.T) {
+		// explicitMicro accepts a provider-reported cost up to MaxInt64, so
+		// two overlapping settles above MaxInt64/2 are attacker-visible: the
+		// conserved debt must saturate, never wrap into a huge positive
+		// balance that re-opens admission.
+		const big = 1<<62 + 100
+		a := meter(20, 10)
+		first, ok := a.Acquire()
+		if !ok {
+			t.Fatal("first acquire refused")
+		}
+		second, ok := a.Acquire()
+		if !ok {
+			t.Fatal("second acquire refused")
+		}
+		first.settle(big, true)
+		second.settle(big, true)
+		if left := a.left(); left != 0 {
+			t.Fatalf("two overlapping near-MaxInt64 settles wrapped the conserved balance to %d micro — the debt became free credit and admission is re-opened past the ticket", left)
+		}
+		if l, ok := a.Acquire(); ok {
+			t.Fatalf("admitted a %d-micro hold after the balance saturated at debt: the wrapped balance re-opened admission", l.hold)
+		}
+	})
+}
+
 // TestMeteredPeakHeadroomBoundsBilledSpend (#2292) replays the live
 // multi-request sequence through the real gateway: a $1.25 metered ticket
 // budget, the $0.25 default reserve, and streamed requests that each bill

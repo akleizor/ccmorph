@@ -2,6 +2,7 @@ package shim
 
 import (
 	"errors"
+	"math"
 	"net/http"
 	"strconv"
 	"sync"
@@ -61,11 +62,15 @@ func (a *TicketAllowance) reserve() bool {
 }
 
 // left is the allowance remaining, for messages that must not promise what
-// the next attempt cannot pay for.
+// the next attempt cannot pay for. A metered balance can sit below zero when
+// a settle overran its hold while other holds were still out (#2301);
+// presentation floors that debt at zero — the conserved internal balance
+// keeps it, so an exhausted-ticket probe on left() still denies, and
+// admission reads the conserved value under the lock.
 func (a *TicketAllowance) left() int64 {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.remaining
+	return max(0, a.remaining)
 }
 
 // errTicketBudget is the guard's local denial. It is not a transport failure:
@@ -145,8 +150,24 @@ func (l *Lease) settle(cost int64, known bool) {
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		a.peak = max(a.peak, cost)
-		// Outstanding holds plus the free balance never exceed the initial balance.
-		a.remaining = max(0, a.remaining+l.hold-cost)
+		// One conserved balance covers outstanding holds and settled costs:
+		// the balance may sit below zero when a settle exceeds its own hold
+		// while other holds are still out, and later refunds repay that debt
+		// before they restore credit. Clamping at zero here discarded the
+		// overage, and the refunds then re-sold it to the next request
+		// (#2301). Bounded arithmetic: this hold was deducted at Acquire and
+		// conservation keeps remaining+l.hold at or below the initial
+		// balance, so no positive overflow is reachable; but a provider
+		// reported cost is attacker-visible up to MaxInt64, so overlapping
+		// settles can exceed what a negative int64 holds — the debt then
+		// saturates at -MaxInt64 (deny-forever) instead of wrapping into a
+		// huge positive balance that would re-open admission.
+		a.remaining += l.hold
+		if a.remaining < cost-math.MaxInt64 {
+			a.remaining = -math.MaxInt64
+		} else {
+			a.remaining -= cost
+		}
 	})
 }
 
