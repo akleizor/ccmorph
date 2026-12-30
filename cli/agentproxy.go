@@ -18,7 +18,6 @@ import (
 	"github.com/akleizor/ccmorph/cli/gatewayd"
 	"github.com/akleizor/ccmorph/netroute"
 	"github.com/akleizor/ccmorph/profile"
-	"github.com/akleizor/ccmorph/router"
 	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/util/daemonclient"
 	"github.com/akleizor/ccmorph/util/paths"
@@ -82,7 +81,7 @@ func (flow *proxySession) hasMonthlyBudget(name string) bool {
 // proxy as its base URL, which sends it on to that endpoint. Inside a Remote
 // Control edge the edge's own proxy routes agents and enforces budgets instead.
 // The run before it, if any, has already ended: its proxy is stopped here.
-func (flow *proxySession) agentProxyEnv(name string, env []string) []string {
+func (flow *proxySession) agentProxyEnv(name string, env []string, routerEnabled bool) []string {
 	flow.swapAgents(nil).stop()
 	metered := flow.routes.adapter.ticket.Metered()
 	// A private adapter already meters at the provider connection. Only the
@@ -96,7 +95,7 @@ func (flow *proxySession) agentProxyEnv(name string, env []string) []string {
 		flow.env.log("agent proxy not started: " + err.Error())
 		return env
 	}
-	if !agentProxyNeeded(flow, name, nativeTicket, metered) {
+	if !agentProxyNeeded(flow, name, nativeTicket, routerEnabled && !metered) {
 		return env
 	}
 	get := func(k string) string {
@@ -105,7 +104,7 @@ func (flow *proxySession) agentProxyEnv(name string, env []string) []string {
 		}
 		return os.Getenv(k)
 	}
-	o := agentproxy.Options{Profile: name, ConfDir: flow.env.dir, DisableRouting: metered || !router.Enabled()}
+	o := agentproxy.Options{Profile: name, ConfDir: flow.env.dir, DisableRouting: metered || !routerEnabled}
 	if nativeTicket {
 		o.Ticket = shim.NewLaunchAllowance(flow.routes.adapter.ticket)
 	}
@@ -131,7 +130,7 @@ func (flow *proxySession) agentProxyEnv(name string, env []string) []string {
 	return applyAgentProxyEnv(env, native, nativeTicket, addr, bundle, restore, h.p.Dir)
 }
 
-func agentProxyNeeded(flow *proxySession, name string, nativeTicket, metered bool) bool {
+func agentProxyNeeded(flow *proxySession, name string, nativeTicket, routing bool) bool {
 	daemonOrigin := flow.routes.hasDaemonSessionLease(name, true)
 	if nativeTicket {
 		return true
@@ -142,7 +141,7 @@ func agentProxyNeeded(flow *proxySession, name string, nativeTicket, metered boo
 	if daemonOrigin {
 		return true
 	}
-	if router.Enabled() && !metered {
+	if routing {
 		return true
 	}
 	return flow.hasMonthlyBudget(name)

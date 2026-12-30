@@ -21,6 +21,8 @@ import (
 // consumer that keeps a graced scan's candidates (#1064; #1072 pins the split
 // so hop's consumers use the flush and this one does not).
 func TestGCOverlaysAndBridgesScanProcessesOnlyWhenSomethingIsOld(t *testing.T) {
+	origLimit := gcScanLimit
+	t.Cleanup(func() { gcScanLimit = origLimit })
 	for _, c := range []struct {
 		name        string
 		state       string // empty, young, old, live
@@ -38,6 +40,10 @@ func TestGCOverlaysAndBridgesScanProcessesOnlyWhenSomethingIsOld(t *testing.T) {
 		{"a stalled process scan keeps them and returns", "old", 0, true, 1, true, false},
 		{"a pipe-graced process scan keeps them", "live", 0, true, 1, false, true},
 	} {
+		gcScanLimit = 10 * time.Second
+		if c.psStalls {
+			gcScanLimit = origLimit
+		}
 		root := t.TempDir()
 		// A tmp dir whose own path looks like a bridge must not make its neighbours one.
 		tmp := filepath.Join(root, "ccmorph-bridge-"+strconv.Itoa(os.Getuid())+"-tmp")

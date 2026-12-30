@@ -17,7 +17,7 @@ import (
 
 // gcScanLimit bounds the process scan GCStale makes on the launch path, the
 // bound runningAdapter's table read has (GH-467).
-const gcScanLimit = time.Second
+var gcScanLimit = time.Second
 
 // gcProcessScan answers the one command scan for scratch and launch artifacts.
 // Production runs psOutput; a test about the sweep's file handling answers

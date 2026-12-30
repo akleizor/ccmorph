@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -196,7 +197,7 @@ func (flow *liveSessions) currentCorePath() string {
 	return currentExecPath()
 }
 
-func (flow *liveSessions) discoverSessions() SessionsReport {
+func (flow *liveSessions) discoverSessions() (SessionsReport, error) {
 	curBin := flow.currentCorePath()
 	report := SessionsReport{
 		CurrentVersion: flow.env.version,
@@ -216,7 +217,11 @@ func (flow *liveSessions) discoverSessions() SessionsReport {
 	seenClaude := map[int]bool{}
 
 	// Registry records take precedence over legacy session files.
-	report.Sessions = flow.appendRegistered(report.Sessions, table, seenClaude, curBin)
+	registered, err := flow.registeredSessions(table, seenClaude, curBin)
+	if err != nil {
+		return SessionsReport{}, err
+	}
+	report.Sessions = append(report.Sessions, registered...)
 	report.Sessions = flow.appendLegacy(report.Sessions, table, seenClaude)
 
 	sort.Slice(report.Sessions, func(i, j int) bool {
@@ -225,41 +230,59 @@ func (flow *liveSessions) discoverSessions() SessionsReport {
 		}
 		return report.Sessions[i].ClaudePID < report.Sessions[j].ClaudePID
 	})
-	return report
+	return report, nil
 }
 
-func (flow *liveSessions) appendRegistered(sessions []LiveSession, table ops.ProcTable, seenClaude map[int]bool, curBin string) []LiveSession {
+func (flow *liveSessions) registeredSessions(table ops.ProcTable, seenClaude map[int]bool, curBin string) ([]LiveSession, error) {
 	dir := flow.sessionsDir()
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return sessions
+	f, err := paths.OpenDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
 	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	entries, err := f.ReadDir(-1)
+	if err != nil {
+		return nil, err
+	}
+	var sessions []LiveSession
 	for _, e := range entries {
 		if !strings.HasSuffix(e.Name(), ".json") {
 			continue
 		}
-		sess, ok := flow.readRegistered(filepath.Join(dir, e.Name()), table, curBin)
-		if !ok {
+		sess, err := flow.readRegistered(filepath.Join(dir, e.Name()), table, curBin)
+		if err != nil {
+			return nil, err
+		}
+		if sess.ClaudePID == 0 {
 			continue
 		}
 		seenClaude[sess.ClaudePID] = true
 		sessions = append(sessions, sess)
 	}
-	return sessions
+	return sessions, nil
 }
 
-func (flow *liveSessions) readRegistered(path string, table ops.ProcTable, curBin string) (LiveSession, bool) {
+func (flow *liveSessions) readRegistered(path string, table ops.ProcTable, curBin string) (LiveSession, error) {
 	l := flow.env
 	raw, err := paths.ReadRegularFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return LiveSession{}, nil
+	}
 	if err != nil {
-		return LiveSession{}, false
+		return LiveSession{}, err
 	}
 	var rec sessionRecord
-	if json.Unmarshal(raw, &rec) != nil || rec.RelayPID <= 0 || rec.ClaudePID <= 0 {
-		return LiveSession{}, false
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return LiveSession{}, fmt.Errorf("decode %s: %w", path, err)
+	}
+	if rec.RelayPID <= 0 || rec.ClaudePID <= 0 {
+		return LiveSession{}, fmt.Errorf("invalid session record %s: expected positive relay and Claude PIDs", path)
 	}
 	if !ops.IsRelayChild(table, rec.RelayPID, rec.ClaudePID) {
-		return LiveSession{}, false
+		return LiveSession{}, nil
 	}
 	sess := LiveSession{
 		SessionID: rec.SessionID,
@@ -283,7 +306,7 @@ func (flow *liveSessions) readRegistered(path string, table ops.ProcTable, curBi
 		applyClaudeSessionDetails(&sess, cs)
 	}
 	sess.Outdated = isSessionOutdated(sess.Version, sess.Binary, l.version, curBin, sess.CanReload)
-	return sess, true
+	return sess, nil
 }
 
 func applyClaudeSessionDetails(sess *LiveSession, cs claudeSessionFile) {
@@ -418,13 +441,22 @@ func (flow *liveSessions) sessions(args []string) int {
 		flow.env.err("usage: " + usageLine("sessions"))
 		return 2
 	}
-	report := flow.discoverSessions()
+	report, err := flow.discoverSessions()
+	if err != nil {
+		flow.env.err("cannot list sessions: " + err.Error())
+		return 1
+	}
 	if asJSON {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetEscapeHTML(false)
 		_ = enc.Encode(report)
 		return 0
 	}
+	flow.printSessions(report)
+	return 0
+}
+
+func (flow *liveSessions) printSessions(report SessionsReport) {
 	if report.Daemon.Running {
 		ver := report.Daemon.Version
 		if ver == "" {
@@ -438,7 +470,7 @@ func (flow *liveSessions) sessions(args []string) int {
 	}
 	if len(report.Sessions) == 0 {
 		fmt.Println(flow.env.colors.dim + "No running ccmorph sessions." + flow.env.colors.reset)
-		return 0
+		return
 	}
 	for _, s := range report.Sessions {
 		prof := s.Profile
@@ -466,7 +498,6 @@ func (flow *liveSessions) sessions(args []string) int {
 		}
 		fmt.Printf("%-12s %-20s %-8s %s  %s\n", prof, ver, status, id, label)
 	}
-	return 0
 }
 
 // reload is `ccmorph reload <session-id|relay-id> [--if-idle] [--json]`:
@@ -546,7 +577,11 @@ func (flow *launchController) reload(args []string) int {
 }
 
 func (flow *liveSessions) reloadTarget(routes *adapterSession, target string, ifIdle bool) *LiveSession {
-	report := flow.discoverSessions()
+	report, err := flow.discoverSessions()
+	if err != nil {
+		flow.env.err("cannot list sessions: " + err.Error())
+		return nil
+	}
 	match := findLiveSession(report.Sessions, target)
 	if match == nil {
 		flow.env.err("no live ccmorph session matching '" + target + "'")

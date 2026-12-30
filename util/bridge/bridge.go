@@ -76,7 +76,7 @@ func bridgeStart(args []string, out, errw io.Writer, hooks GatewayHooks) int {
 	if s := pendingSignal(sig); s != nil {
 		return signalExitCode(s)
 	}
-	port, err := pickPort()
+	port, err := FreePort()
 	if err != nil {
 		return 1
 	}
@@ -172,9 +172,9 @@ func startClipBridge(_ BridgeDriver, l bridgeLaunch) int {
 		os.RemoveAll(tmp)
 		return fail(err.Error())
 	}
-	internal, err := pickPort()
+	internal, err := FreePort()
 	for err == nil && internal == port {
-		internal, err = pickPort()
+		internal, err = FreePort()
 	}
 	if err != nil {
 		os.RemoveAll(tmp)
@@ -689,7 +689,8 @@ func waitGone(pid int, d time.Duration) bool {
 	return false
 }
 
-func pickPort() (int, error) {
+// FreePort asks the kernel for an available IPv4 loopback port.
+func FreePort() (int, error) {
 	l, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		return 0, err

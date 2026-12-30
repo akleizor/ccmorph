@@ -9,14 +9,16 @@ import (
 	"testing"
 
 	pidstate "github.com/akleizor/ccmorph/util/proc"
+
+	"github.com/akleizor/ccmorph/util/bridge"
 )
 
 func TestPortReservationAndTokenHelpers(t *testing.T) {
 	t.Parallel()
 
-	p, err := freePort()
+	p, err := bridge.FreePort()
 	if err != nil || p <= 0 {
-		t.Fatalf("freePort() = (%d, %v)", p, err)
+		t.Fatalf("bridge.FreePort() = (%d, %v)", p, err)
 	}
 	fd, err := reservePort(p)
 	if err != nil {

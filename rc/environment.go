@@ -11,21 +11,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/modelid"
 	"github.com/akleizor/ccmorph/util/proc"
 	"github.com/akleizor/ccmorph/util/wire"
 )
-
-// ProxyEnvKeys returns the caller proxy environment keys stripped from RC
-// sessions (whose only proxy is the edge proxy) while preserved for adapter
-// launches.
-func ProxyEnvKeys() []string {
-	return []string{
-		"HTTP_PROXY", "http_proxy",
-		"HTTPS_PROXY", "https_proxy",
-		"ALL_PROXY", "all_proxy",
-	}
-}
 
 // RouteEnvKeys returns the behavioral endpoint flags carried from a route
 // profile into an RC session and exported via CCMORPH_EDGE_ROUTE_ENV so nested
@@ -73,7 +63,7 @@ func isRouteEnvKey(key string) bool {
 }
 
 func isProxyEnvKey(key string) bool {
-	return slices.Contains(ProxyEnvKeys(), key)
+	return slices.Contains(profile.ProxyEnv(), key)
 }
 
 // CoreResult holds the captured output of one ccmorph-core invocation.
@@ -195,7 +185,7 @@ func (s *EnvSession) runCore(ctx context.Context, timeout time.Duration, argv0 s
 
 // StripEnv returns ccmorph's backend/credential key list (read once per
 // EnvSession from `ccmorph _backend_env` with CCMORPH_DOCTOR_READONLY=1 so
-// profile/envkeys.go remains the sole owner) plus ProxyEnvKeys.
+// profile/envkeys.go remains the sole owner) plus the proxy URL keys.
 func (s *EnvSession) StripEnv(ctx context.Context) ([]string, error) {
 	if s.stripLoaded {
 		return slices.Clone(s.stripKeys), nil
@@ -214,7 +204,7 @@ func (s *EnvSession) StripEnv(ctx context.Context) ([]string, error) {
 	if res.ExitCode != 0 || len(names) == 0 {
 		return nil, fmt.Errorf("ccmorph _backend_env failed: %s", strings.TrimSpace(res.Stderr))
 	}
-	names = append(names, ProxyEnvKeys()...)
+	names = append(names, profile.ProxyEnv()...)
 	s.stripKeys = names
 	s.stripLoaded = true
 	return slices.Clone(names), nil
@@ -254,7 +244,7 @@ func (s *EnvSession) ResolveRoute(ctx context.Context, profileName string) (map[
 }
 
 // AdapterEnv filters base by removing backend/credential keys from StripEnv
-// while preserving ProxyEnvKeys so the adapter dials through the caller's proxy.
+// while preserving proxy URL keys so the adapter dials through the caller's proxy.
 func (s *EnvSession) AdapterEnv(ctx context.Context, base map[string]string) (map[string]string, error) {
 	strip, err := s.StripEnv(ctx)
 	if err != nil {
@@ -264,7 +254,7 @@ func (s *EnvSession) AdapterEnv(ctx context.Context, base map[string]string) (ma
 }
 
 // BuildAdapterEnv is the pure filter behind AdapterEnv: removes keys in
-// stripKeys unless the key is in ProxyEnvKeys.
+// stripKeys unless the key is a proxy URL key.
 func BuildAdapterEnv(base map[string]string, stripKeys []string) map[string]string {
 	stripSet := make(map[string]struct{}, len(stripKeys))
 	for _, k := range stripKeys {

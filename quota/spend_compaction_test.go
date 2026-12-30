@@ -129,7 +129,7 @@ func TestQuotaSpendArchiveMixedStoreTotals(t *testing.T) {
 
 func TestQuotaSpendAutomaticallyCompactsOneClosedDay(t *testing.T) {
 	useClock(t, time.Date(2026, 10, 21, 0, 30, 0, 0, time.FixedZone("east", 8*60*60)))
-	compactUsage = autoCompact
+	compactUsage = shim.CompactUsage
 	state := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", state)
 	usage := filepath.Join(state, "ccmorph", "usage")
@@ -444,7 +444,7 @@ func TestQuotaSpendUnreadableLeftoverFolderAnswersFromArchive(t *testing.T) {
 // month still answers, and the refusal does not block the days after it.
 func TestQuotaSpendAutoCompactionLogsFailure(t *testing.T) {
 	useClock(t, time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC))
-	compactUsage = autoCompact
+	compactUsage = shim.CompactUsage
 	state := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", state)
 	usage := filepath.Join(state, "ccmorph", "usage")

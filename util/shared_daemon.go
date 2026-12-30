@@ -32,6 +32,8 @@ func (d SharedDaemon) UsersPath() string { return d.State + ".users" }
 // returned mutex, even if the users lock fails. A bridge samples existing
 // holders before taking its own shared lock.
 func (d SharedDaemon) Acquire(ctx context.Context, checkHolders bool) (mu, users *os.File, held bool, err error) {
+	ctx, cancel := boundedLockContext(ctx)
+	defer cancel()
 	mu, err = lockFileContext(ctx, d.MutexPath(), syscall.LOCK_EX)
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("could not lock %s: %w", d.MutexPath(), err)
@@ -77,8 +79,14 @@ func (d *SharedDaemon) ReleaseContext(ctx context.Context, endMarker, last func(
 // ArgvOf reads pid's argv with its argument boundaries from the kernel.
 func ArgvOf(pid int) ([]string, bool) { return argvOf(pid) }
 
-func LockFile(path string, how int) (*os.File, error) {
-	return paths.OpenLockedFile(path, os.O_CREATE|os.O_RDWR, how)
+func boundedLockContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, ok := ctx.Deadline(); ok {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, paths.LockWait)
 }
 
 func lockFileContext(ctx context.Context, path string, how int) (*os.File, error) {
@@ -90,7 +98,7 @@ func lockFileContext(ctx context.Context, path string, how int) (*os.File, error
 // lock: flock is per open file, so our lock would answer yes. A lock file that
 // cannot be read is held: doubt cannot justify stopping or replacing a daemon.
 func OthersHold(path string) bool {
-	f, err := LockFile(path, syscall.LOCK_EX|syscall.LOCK_NB)
+	f, err := paths.OpenLockedFile(path, os.O_CREATE|os.O_RDWR, syscall.LOCK_EX|syscall.LOCK_NB)
 	if err != nil {
 		return true
 	}
@@ -107,15 +115,14 @@ func SameFile(f *os.File, path string) bool {
 	return err1 == nil && err2 == nil && os.SameFile(fi1, fi2)
 }
 
-func LockInstanceUsers(dir, path string) *os.File {
+// LockInstanceUsers takes an optional instance lock without recreating its directory.
+func LockInstanceUsers(ctx context.Context, path string) *os.File {
 	if path == "" {
 		return nil
 	}
-	fi, err := os.Stat(dir)
-	if err != nil || !fi.IsDir() {
-		return nil
-	}
-	f, _ := LockFile(path, syscall.LOCK_SH)
+	ctx, cancel := boundedLockContext(ctx)
+	defer cancel()
+	f, _ := lockFileContext(ctx, path, syscall.LOCK_SH)
 	return f
 }
 
@@ -185,7 +192,9 @@ func routeHold(args []string, in io.Reader, out, errw io.Writer) int {
 		return 2
 	}
 	watch := len(args) > 1
-	f, err := LockFile(args[0], syscall.LOCK_SH)
+	ctx, cancel := context.WithTimeout(context.Background(), paths.LockWait)
+	defer cancel()
+	f, err := lockFileContext(ctx, args[0], syscall.LOCK_SH)
 	if err != nil {
 		return 1
 	}
@@ -193,9 +202,13 @@ func routeHold(args []string, in io.Reader, out, errw io.Writer) int {
 	// Optional per-bridge holder lock (passed via env so argv stays identical
 	// for #408/#1022 ownership checks).
 	path := os.Getenv("CCMORPH_BRIDGE_HOLDERS")
-	if ih := LockInstanceUsers(filepath.Dir(path), path); ih != nil {
+	if ih := LockInstanceUsers(ctx, path); ih != nil {
 		defer ih.Close()
 	}
+	if ctx.Err() != nil {
+		return 1
+	}
+	cancel()
 	c := make(chan os.Signal, 1)
 	signal.Notify(c, proc.TermSignals()...)
 	defer signal.Stop(c)

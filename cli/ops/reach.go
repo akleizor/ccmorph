@@ -141,12 +141,14 @@ func hostPort(endpoint string) (host, port string) {
 }
 
 func reachProgressAfter() time.Duration {
-	return min(envDuration("CCMORPH_REACH_PROGRESS", 1), time.Second)
+	return min(wire.EnvDuration("CCMORPH_REACH_PROGRESS", 1), time.Second)
 }
 
 const reachDefaultBound = 5 * time.Second
 
-func reachBound() time.Duration { return min(envDuration("CCMORPH_REACH_BOUND", 5), reachDefaultBound) }
+func reachBound() time.Duration {
+	return min(wire.EnvDuration("CCMORPH_REACH_BOUND", 5), reachDefaultBound)
+}
 
 func reachRetryWindow(left, bound time.Duration) time.Duration {
 	if left <= 0 {
@@ -159,13 +161,6 @@ func reachRetryWindow(left, bound time.Duration) time.Duration {
 }
 
 const reachGrace = time.Second
-
-func envDuration(name string, def float64) time.Duration {
-	if d, err := wire.EnvSeconds(os.Getenv, name, def); err == nil {
-		return d
-	}
-	return time.Duration(def * float64(time.Second))
-}
 
 // ReachBoundSeconds is the give-up bound in whole seconds, for the progress
 // line that says how long the wait can last.

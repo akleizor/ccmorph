@@ -100,7 +100,6 @@ func TestServerTransportBlackHoledPooledConnRecovers(t *testing.T) {
 	defer upstream.Close()
 
 	s := NewServer("https://upstream.test")
-	s.transport.Stall = 250 * time.Millisecond
 	s.setClients()
 	defer s.CloseIdleConnections()
 
@@ -133,13 +132,15 @@ func TestServerTransportBlackHoledPooledConnRecovers(t *testing.T) {
 		t.Fatalf("warmup request = %d, want 200", code)
 	}
 	drop.Store(true)
+	s.transport.Stall = 250 * time.Millisecond
 	if code := call(); code != http.StatusGatewayTimeout {
 		t.Fatalf("black-holed request = %d, want 504", code)
 	}
+	s.transport.Stall = 0
 	if code := call(); code != http.StatusOK {
 		t.Fatalf("recovery request = %d, want 200", code)
 	}
 	if got := dials.Load(); got != 2 {
-		t.Fatalf("dials = %d, want 2 (dead HTTP/1.1 conn discarded on stall)", got)
+		t.Fatalf("dials = %d, want 2 (dead HTTP/2 conn discarded on stall)", got)
 	}
 }

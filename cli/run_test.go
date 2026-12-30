@@ -68,6 +68,7 @@ func TestPluginDirsNeverInheritsTheRouterPlugin(t *testing.T) {
 	t.Setenv("CCMORPH_STATE_DIR", t.TempDir())
 	tmp := t.TempDir()
 	lib := filepath.Join(tmp, "lib")
+	l := runtimeEnv{dir: os.Getenv("CCMORPH_STATE_DIR"), libDir: lib}
 	own := filepath.Join(tmp, "share", "claude-plugin")
 	routerDir := filepath.Join(tmp, "share", "claude-plugin-router")
 	if err := router.SetEnabled(true); err != nil {
@@ -80,16 +81,16 @@ func TestPluginDirsNeverInheritsTheRouterPlugin(t *testing.T) {
 	})
 	t.Setenv("CLAUDE_CODE_PLUGIN_DIRS", "/opt/other/plugin:"+routerDir)
 	t.Setenv(router.WorkerEnv, "1")
-	if got, want := pluginDirs(lib), "/opt/other/plugin:"+own; got != want {
+	if got, want := l.pluginDirs(), "/opt/other/plugin:"+own; got != want {
 		t.Fatalf("a worker must not inherit the router plugin: got %q, want %q", got, want)
 	}
 	t.Setenv(router.WorkerEnv, "")
-	got := pluginDirs(lib)
+	got := l.pluginDirs()
 	if want := "/opt/other/plugin:" + own + ":" + routerDir; got != want {
 		t.Fatalf("a non-worker must name the router plugin exactly once: got %q, want %q", got, want)
 	}
 	t.Setenv("CLAUDE_CODE_PLUGIN_DIRS", got)
-	if again := pluginDirs(lib); strings.Count(again, routerDir) != 1 {
+	if again := l.pluginDirs(); strings.Count(again, routerDir) != 1 {
 		t.Fatalf("a second ccmorph run layer must not duplicate the router plugin: got %q", again)
 	}
 }

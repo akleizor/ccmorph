@@ -655,6 +655,8 @@ func internalForwardTarget(target *types.Func, pkg *types.Package) bool {
 // Pin both ends so an unrelated alias cannot inherit a seam exemption.
 func forwardingTestSeam(v *types.Var, target *types.Func) bool {
 	switch strings.TrimPrefix(v.Pkg().Path(), guardModulePrefix) + "." + v.Name() {
+	case "adapter.freePortFn":
+		return target.FullName() == guardModulePrefix+"util/bridge.FreePort"
 	case "cli.probeDaemon":
 		return target.FullName() == guardModulePrefix+"util/daemonclient.ProbeDaemonHealth"
 	case "cli.probeListing":

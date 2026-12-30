@@ -154,12 +154,12 @@ func TestProfileHelpersAndSharedDaemon(t *testing.T) {
 	}
 	mu.Close()
 	users.Close()
-	if f := LockInstanceUsers(dir, filepath.Join(dir, "inst.users")); f == nil {
+	if f := LockInstanceUsers(t.Context(), filepath.Join(dir, "inst.users")); f == nil {
 		t.Fatal("LockInstanceUsers returned nil for existing dir")
 	} else {
 		f.Close()
 	}
-	if f := LockInstanceUsers(filepath.Join(dir, "no-such-dir"), filepath.Join(dir, "no-such-dir", "x")); f != nil {
+	if f := LockInstanceUsers(t.Context(), filepath.Join(dir, "no-such-dir", "x")); f != nil {
 		f.Close()
 		t.Fatal("LockInstanceUsers accepted missing dir")
 	}

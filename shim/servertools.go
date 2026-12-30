@@ -124,14 +124,15 @@ func filterServerToolBlocks(p *ordjson.Obj, drop func(*ordjson.Obj) bool) bool {
 		}
 		changed = true
 		if len(kept) == 0 {
-			kept = []any{serverToolPlaceholder()}
+			kept = []any{PlaceholderTextBlock()}
 		}
 		msg.Set("content", kept)
 	}
 	return changed
 }
 
-func serverToolPlaceholder() *ordjson.Obj {
+// PlaceholderTextBlock keeps a turn from becoming empty after filtering.
+func PlaceholderTextBlock() *ordjson.Obj {
 	o := ordjson.New()
 	o.Set("type", "text")
 	o.Set("text", ".")

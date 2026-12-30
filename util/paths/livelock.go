@@ -14,17 +14,25 @@ import (
 // util's RemoveLive, which never creates and never waits, shares the path,
 // the inode recheck and the retry bound.
 
+// LocksDir names the directory for profile locks.
+func LocksDir(configDir string) string { return filepath.Join(configDir, ".locks") }
+
+// LockFilePath names a file in the profile lock directory.
+func LockFilePath(configDir, filename string) string {
+	return filepath.Join(LocksDir(configDir), filename)
+}
+
 // LiveLockPath names a profile's live lock: a launch holds it shared while
 // its session runs, and a setup, fold or projection takes it exclusive to
 // write (#185, #205). profiles is the profiles directory; the locks live in
 // .locks beside it.
 func LiveLockPath(profiles, name string) string {
-	return filepath.Join(filepath.Dir(profiles), ".locks", name+".live")
+	return LockFilePath(filepath.Dir(profiles), name+".live")
 }
 
 // WriterLockPath names the lock that serializes changes to a profile's conf.
 func WriterLockPath(configDir, name string) string {
-	return filepath.Join(configDir, ".locks", name+".lock")
+	return LockFilePath(configDir, name+".lock")
 }
 
 // LockWait bounds the wait for per-profile file locks on the launch path

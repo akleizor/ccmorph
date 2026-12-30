@@ -114,15 +114,6 @@ func (run *adapterRun) abortAfter(d time.Duration, message string) func() {
 	return func() { t.Stop() }
 }
 
-func freePort() (int, error) {
-	l, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
-	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port, nil
-}
-
 // loopbackListenerExists is true when something would answer a connection to
 // this endpoint. A bind-table probe cannot ask that question (macOS lets a
 // specific bind succeed right over a wildcard listener); connecting does.

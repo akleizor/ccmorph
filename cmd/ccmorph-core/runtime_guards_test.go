@@ -237,7 +237,7 @@ func isAllowedBlockingFileOpen(filename, pkgName, fnName string, call *ast.CallE
 		})
 		return safe
 	}
-	if pkgName == "io/fs" || pkgName == "os.Root" {
+	if pkgName == "io/fs" || pkgName == "io/ioutil" || pkgName == "os.Root" {
 		return false
 	}
 	switch fnName {
@@ -295,6 +295,9 @@ func blockingOpenTarget(id *ast.Ident, info *types.Info) (pkgName, fnName string
 	if guardMember(id, info, "io/fs") == "ReadFile" {
 		return "io/fs", "ReadFile"
 	}
+	if name := guardMember(id, info, "io/ioutil"); name == "ReadFile" || name == "WriteFile" {
+		return "io/ioutil", name
+	}
 	if fn, ok := info.Uses[id].(*types.Func); ok && fn.Pkg() != nil && fn.Pkg().Path() == "os" {
 		if recv := fn.Signature().Recv(); recv != nil && strings.HasSuffix(recv.Type().String(), "os.Root") {
 			switch fn.Name() {
@@ -350,6 +353,7 @@ func TestNoBlockingStateFileOpens(t *testing.T) {
 	assertGuardFixture(t, "util/paths/other.go", `package sample
 import (
 	"io/fs"
+	"io/ioutil"
 	"os"
 	"syscall"
 )
@@ -376,31 +380,36 @@ func probe(d, p string) {
 	_, _ = fs.ReadFile(os.DirFS(d), p)
 	r, _ := os.OpenRoot(d)
 	_, _ = r.Open(p)
+	_, _ = ioutil.ReadFile(p)
 }
-`, scanBlockingStateFileOpens, 7, 8, 9, 14, 15, 17, 18, 22, 23, 24, 27, 27, 28, 29)
+`, scanBlockingStateFileOpens, 8, 9, 10, 15, 16, 18, 19, 23, 24, 25, 28, 28, 29, 30, 31)
 }
 
-func exprHasLockFlags(expr ast.Expr, info *types.Info) (hasEx, hasNB bool) {
+func exprHasNonBlockingOrUnlock(expr ast.Expr, info *types.Info) bool {
+	var safe bool
 	ast.Inspect(expr, func(n ast.Node) bool {
 		id, ok := n.(*ast.Ident)
 		if !ok {
 			return true
 		}
 		switch guardMember(id, info, "syscall") {
-		case "LOCK_EX":
-			hasEx = true
-		case "LOCK_NB":
-			hasNB = true
+		case "LOCK_NB", "LOCK_UN":
+			safe = true
 		}
-		return !(hasEx && hasNB)
+		return !safe
 	})
-	return hasEx, hasNB
+	return safe
 }
 
-func isUnboundedContextExpr(expr ast.Expr, info *types.Info) bool {
+func isUnboundedContextExpr(expr ast.Expr, info *types.Info, unboundedVars map[types.Object]bool) bool {
 	expr = ast.Unparen(expr)
-	if id, ok := expr.(*ast.Ident); ok && id.Name == "nil" {
-		return true
+	if id, ok := expr.(*ast.Ident); ok {
+		if id.Name == "nil" {
+			return true
+		}
+		if obj := info.Uses[id]; obj != nil && unboundedVars[obj] {
+			return true
+		}
 	}
 	if call, ok := expr.(*ast.CallExpr); ok {
 		name := guardMember(guardIdent(call.Fun), info, "context")
@@ -409,15 +418,44 @@ func isUnboundedContextExpr(expr ast.Expr, info *types.Info) bool {
 	return false
 }
 
+func collectUnboundedCtxVars(f *ast.File, info *types.Info) map[types.Object]bool {
+	unbounded := map[types.Object]bool{}
+	record := func(id *ast.Ident, rhs ast.Expr) {
+		if obj := info.ObjectOf(id); obj != nil && isUnboundedContextExpr(rhs, info, unbounded) {
+			unbounded[obj] = true
+		}
+	}
+	ast.Inspect(f, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.AssignStmt:
+			for i, lhs := range node.Lhs {
+				if id, ok := lhs.(*ast.Ident); ok && i < len(node.Rhs) {
+					record(id, node.Rhs[i])
+				}
+			}
+		case *ast.ValueSpec:
+			for i, id := range node.Names {
+				if i < len(node.Values) {
+					record(id, node.Values[i])
+				}
+			}
+		}
+		return true
+	})
+	return unbounded
+}
+
 func scanUnboundedLaunchLocks(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
 	var findings []string
 	const pathsPkg = "github.com/akleizor/ccmorph/util/paths"
+	const utilPkg = "github.com/akleizor/ccmorph/util"
 	for _, f := range files {
 		filename := fset.PositionFor(f.Pos(), false).Filename
 		if filename == "util/paths/flock.go" || filename == "util/paths/livelock.go" ||
 			filename == "util/paths/usagestore.go" || strings.HasPrefix(filename, "cmd/testdata/") {
 			continue
 		}
+		unboundedVars := collectUnboundedCtxVars(f, info)
 		ast.Inspect(f, func(n ast.Node) bool {
 			call, ok := n.(*ast.CallExpr)
 			if !ok {
@@ -425,35 +463,33 @@ func scanUnboundedLaunchLocks(fset *token.FileSet, files []*ast.File, pkg *types
 			}
 			id := guardIdent(call.Fun)
 			if guardMember(id, info, "syscall") == "Flock" && len(call.Args) >= 2 {
-				if ex, nb := exprHasLockFlags(call.Args[1], info); ex && !nb {
-					findings = append(findings, fmt.Sprintf("%s: unbounded blocking syscall.Flock(LOCK_EX); use util/paths.FlockWithin or OpenLockedFileContext with a deadline", fset.PositionFor(call.Pos(), false)))
+				if !exprHasNonBlockingOrUnlock(call.Args[1], info) {
+					findings = append(findings, fmt.Sprintf("%s: unbounded blocking syscall.Flock; use util/paths.FlockWithin, OpenLockedFileContext with a deadline, LOCK_NB, or LOCK_UN", fset.PositionFor(call.Pos(), false)))
+				}
+				return true
+			}
+			if guardMember(id, info, utilPkg) == "LockFile" && len(call.Args) >= 2 {
+				if !exprHasNonBlockingOrUnlock(call.Args[1], info) {
+					findings = append(findings, fmt.Sprintf("%s: unbounded blocking util.LockFile; pass a deadline context or LOCK_NB", fset.PositionFor(call.Pos(), false)))
 				}
 				return true
 			}
 			switch guardMember(id, info, pathsPkg) {
 			case "FlockFile":
-				if len(call.Args) >= 2 {
-					if ex, nb := exprHasLockFlags(call.Args[1], info); ex && !nb {
-						findings = append(findings, fmt.Sprintf("%s: unbounded blocking paths.FlockFile(LOCK_EX); use paths.FlockWithin or LOCK_NB", fset.PositionFor(call.Pos(), false)))
-					}
+				if len(call.Args) >= 2 && !exprHasNonBlockingOrUnlock(call.Args[1], info) {
+					findings = append(findings, fmt.Sprintf("%s: unbounded blocking paths.FlockFile; use paths.FlockWithin, LOCK_NB, or LOCK_UN", fset.PositionFor(call.Pos(), false)))
 				}
 			case "OpenLockedFile":
-				if len(call.Args) >= 3 {
-					if ex, nb := exprHasLockFlags(call.Args[2], info); ex && !nb {
-						findings = append(findings, fmt.Sprintf("%s: unbounded blocking paths.OpenLockedFile(LOCK_EX); use paths.OpenLockedFileContext with a deadline or LOCK_NB", fset.PositionFor(call.Pos(), false)))
-					}
+				if len(call.Args) >= 3 && !exprHasNonBlockingOrUnlock(call.Args[2], info) {
+					findings = append(findings, fmt.Sprintf("%s: unbounded blocking paths.OpenLockedFile; use paths.OpenLockedFileContext with a deadline or LOCK_NB", fset.PositionFor(call.Pos(), false)))
 				}
 			case "OpenLockedFileContext":
-				if len(call.Args) >= 4 && isUnboundedContextExpr(call.Args[0], info) {
-					if ex, nb := exprHasLockFlags(call.Args[3], info); ex && !nb {
-						findings = append(findings, fmt.Sprintf("%s: paths.OpenLockedFileContext with unbounded context; pass a deadline context or LOCK_NB", fset.PositionFor(call.Pos(), false)))
-					}
+				if len(call.Args) >= 4 && isUnboundedContextExpr(call.Args[0], info, unboundedVars) && !exprHasNonBlockingOrUnlock(call.Args[3], info) {
+					findings = append(findings, fmt.Sprintf("%s: paths.OpenLockedFileContext with unbounded context; pass a deadline context or LOCK_NB", fset.PositionFor(call.Pos(), false)))
 				}
 			case "FlockContext":
-				if len(call.Args) >= 3 && isUnboundedContextExpr(call.Args[0], info) {
-					if ex, nb := exprHasLockFlags(call.Args[2], info); ex && !nb {
-						findings = append(findings, fmt.Sprintf("%s: paths.FlockContext with unbounded context; pass a deadline context or LOCK_NB", fset.PositionFor(call.Pos(), false)))
-					}
+				if len(call.Args) >= 3 && isUnboundedContextExpr(call.Args[0], info, unboundedVars) && !exprHasNonBlockingOrUnlock(call.Args[2], info) {
+					findings = append(findings, fmt.Sprintf("%s: paths.FlockContext with unbounded context; pass a deadline context or LOCK_NB", fset.PositionFor(call.Pos(), false)))
 				}
 			}
 			return true
@@ -473,14 +509,21 @@ import (
 	"github.com/akleizor/ccmorph/util/paths"
 )
 func probe(ctx context.Context, f *os.File, p string) {
+	how := syscall.LOCK_EX
+	bg := context.Background()
 	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
 	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 	_ = paths.FlockFile(int(f.Fd()), syscall.LOCK_EX)
+	_ = paths.FlockFile(int(f.Fd()), syscall.LOCK_SH)
+	_ = paths.FlockFile(int(f.Fd()), how)
+	_ = paths.FlockFile(int(f.Fd()), syscall.LOCK_UN)
 	_ = paths.FlockFile(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 	_, _ = paths.OpenLockedFile(p, os.O_CREATE|os.O_RDWR, syscall.LOCK_EX)
 	_, _ = paths.OpenLockedFile(p, os.O_CREATE|os.O_RDWR, syscall.LOCK_EX|syscall.LOCK_NB)
 	_, _ = paths.OpenLockedFileContext(context.Background(), p, os.O_CREATE|os.O_RDWR, syscall.LOCK_EX)
+	_, _ = paths.OpenLockedFileContext(bg, p, os.O_CREATE|os.O_RDWR, how)
+	_, _ = paths.OpenLockedFileContext(nil, p, os.O_CREATE|os.O_RDWR, how)
 	_, _ = paths.OpenLockedFileContext(ctx, p, os.O_CREATE|os.O_RDWR, syscall.LOCK_EX)
 }
-`, scanUnboundedLaunchLocks, 9, 11, 13, 15)
+`, scanUnboundedLaunchLocks, 11, 13, 14, 15, 18, 20, 21, 22)
 }

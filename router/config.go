@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -71,14 +72,34 @@ type benchmarkSources struct {
 	BenchmarksURL  string `json:"benchmarks_url,omitempty"`
 }
 
-func ConfigPath() string      { return filepath.Join(paths.ProfileRoot(), "router.json") }
-func data(name string) string { return filepath.Join(paths.StateDir(), "router", name) }
-func LoadConfig() (Config, error) {
-	var c Config
-	err := read(ConfigPath(), &c)
-	return c, err
+func configPath(dir string) string { return filepath.Join(dir, "router.json") }
+func ConfigPath() string           { return configPath(paths.ProfileRoot()) }
+func data(name string) string      { return filepath.Join(paths.StateDir(), "router", name) }
+func LoadConfig() (Config, error)  { return loadConfig(ConfigPath()) }
+
+func loadConfig(path string) (Config, error) {
+	raw, err := paths.ReadRegularFile(path)
+	if errors.Is(err, os.ErrNotExist) && !paths.Lexists(path) {
+		return Config{}, nil
+	}
+	if err != nil {
+		return Config{}, fmt.Errorf("read router configuration %s: %w", path, err)
+	}
+	var c *Config
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return Config{}, fmt.Errorf("decode %s: %w", path, err)
+	}
+	if c == nil {
+		return Config{}, fmt.Errorf("decode %s: expected a JSON object", path)
+	}
+	return *c, nil
 }
-func Enabled() bool { c, err := LoadConfig(); return err == nil && c.Enabled }
+
+// Enabled reports whether routing is opted in. An absent config is disabled.
+func Enabled(stateDir string) (bool, error) {
+	c, err := loadConfig(configPath(stateDir))
+	return c.Enabled, err
+}
 func SetEnabled(on bool) error {
 	return update(ConfigPath(), func(m map[string]any) error { m["enabled"] = on; return nil })
 }

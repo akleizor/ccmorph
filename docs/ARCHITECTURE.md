@@ -502,10 +502,12 @@ and the existing piped configuration sequence retain their behavior.
 
 `add` offers profile types and discovered providers, then only the corresponding
 sign-in fields. `config` separates model/effort from connection editing.
-Model rows come from `valueRows` (`cli/config.go`): API-key endpoints advertise their own
-models; subscription/token profiles use Claude aliases; provider profiles reuse
-saved rows. Model discovery failure still permits keeping the current default or
-entering a custom ID. No versioned model catalogue is embedded in the UI.
+The picker builds model choices in `(*configFlow).valueRows` (`cli/menus.go`).
+For API-key profiles, `GwModels` (`cli/ops/model_listing.go`) builds rows from
+the endpoint's model listing. Subscription/token profiles use Claude aliases;
+provider profiles reuse saved rows. If discovery fails, you can still keep the
+current default or enter a custom ID. No versioned model catalogue is embedded
+in the UI.
 Cancellation writes no pending configuration. Claude Code's native `/model`
 menu remains vendor-owned; ccmorph supplies supported configuration only.
 
@@ -1236,7 +1238,7 @@ and the upstream and read the `reasoning` object.
 `ccmorph router on` enables an optional module, disabled by default, that
 decides where a session's subagent work runs. `router/` holds it; `router.json`
 beside the profiles holds its settings, and `enabled` is the switch. Off, a
-launch is unchanged: `pluginDirs` (`cli/run.go`) adds
+launch is unchanged: `pluginDirs` (`cli/run_args.go`) adds
 `share/claude-plugin-router` to `CLAUDE_CODE_PLUGIN_DIRS` only while `enabled`
 is true, so no hook, no proxy wiring, and no routing state exist when off. A
 delegated worker (`CCMORPH_ROUTER_WORKER=1`) never loads it, so a worker cannot

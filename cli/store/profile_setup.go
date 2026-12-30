@@ -162,7 +162,7 @@ func setupUpgradeLive(profiles, name string, live *os.File, serialized bool, log
 			_, still := liveFDs[lock]
 			liveMu.Unlock()
 			if rem <= 0 && still {
-				paths.FlockFile(int(live.Fd()), syscall.LOCK_SH) // back to live, for claude
+				paths.FlockWithin(live, syscall.LOCK_SH) // back to live, for claude
 			}
 		}
 	}
@@ -261,7 +261,7 @@ func ValidateSharedLinks(dir string) error {
 			return err
 		}
 	}
-	return nil
+	return promptHistoryCollision(filepath.Join(dir, "history.jsonl"))
 }
 
 func sharedLinkRefusal(src, link, item string) error {
@@ -370,7 +370,25 @@ func migrateSetupShare(src, link, item, name string, log func(string), fail func
 	return true
 }
 
+func promptHistoryCollision(path string) error {
+	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("shared 'history.jsonl' collision at '%s'; nothing moved — reconcile through its owning tool", path)
+	}
+	return nil
+}
+
 func setupPromptHistory(hSrc, hLink, name string, log, errf func(string), fail func(string) bool) bool {
+	if err := promptHistoryCollision(hLink); err != nil {
+		errf(err.Error())
+		return fail("could not share history for '" + name + "'")
+	}
 	// Prompt history: the profile's records merge into the shared file,
 	// chronologically, and the profile links at it (#177). Never while a
 	// session lives — the file it appends to must not change under it.
@@ -381,12 +399,9 @@ func setupPromptHistory(hSrc, hLink, name string, log, errf func(string), fail f
 			f.Close()
 		}
 	}
-	if paths.IsFile(hSrc) || (paths.Lexists(hLink) && !paths.IsDir(hLink)) {
+	if paths.IsFile(hSrc) || paths.Lexists(hLink) {
 		switch {
 		case paths.IsSymlink(hLink) && resolved(hLink) == resolved(hSrc):
-		case paths.IsDir(hLink):
-			errf("shared 'history.jsonl' collision at '" + hLink + "'; nothing moved — reconcile through its owning tool")
-			return fail("could not share history for '" + name + "'")
 		case !paths.Lexists(hLink):
 			if os.Symlink(hSrc, hLink) != nil {
 				return fail("could not share history for '" + name + "'")

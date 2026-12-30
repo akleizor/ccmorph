@@ -144,15 +144,6 @@ func foreignThinking(signature string) bool {
 	return signature == wire.AgyThoughtSignature || strings.HasPrefix(signature, wire.CliproxyReasoningPrefix)
 }
 
-// placeholderBlock is a turn's content when every block was removed: neither
-// API accepts an empty message, and a text placeholder keeps the turn's place.
-func placeholderBlock() *ordjson.Obj {
-	o := ordjson.New()
-	o.Set("type", "text")
-	o.Set("text", ".")
-	return o
-}
-
 // stripThinking removes reasoning blocks from assistant turns and reports
 // whether it changed one. all=false removes only blocks whose signature is a
 // known foreign marker — what the first-party account needs, since it must keep

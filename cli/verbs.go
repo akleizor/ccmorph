@@ -119,7 +119,7 @@ func (flow *verbCLI) auxiliaryVerb(verb string, args []string) int {
 		return (&contextProjector{env: env}).quota(args)
 	case "_plugin_dirs":
 		// Launchers that exec Claude themselves take the session's plugin path here.
-		fmt.Println(pluginDirs(env.libDir))
+		fmt.Println(env.pluginDirs())
 		return 0
 	case "router":
 		return router.Main(args, os.Stdin, os.Stdout, os.Stderr, (&contextProjector{env: env}).quotaInput)
@@ -359,10 +359,7 @@ func (flow *verbCLI) list(args []string) int {
 	// reads the same here as it does in the picker — a provider profile with
 	// no saved model says Browser login, and a private one carries the mark.
 	// What stays list's own is the paint, via kindColour below.
-	// One validated resolve names the default: a stale or invalid pointer
-	// marks no row and stays off stderr, so the listing itself is still the
-	// answer (#1208).
-	active, _ := flow.env.profiles.resolveDefault()
+	active, activeErr := flow.env.profiles.resolveDefault()
 	descs, skipped := (&configFlow{env: flow.env}).describeProfiles(active, nil, nil)
 	for _, d := range descs {
 		settings := flow.env.profileLayer(d.name)
@@ -393,7 +390,9 @@ func (flow *verbCLI) list(args []string) int {
 	// With profiles to run and no live default among them, say so and name the
 	// repair: the screen people read for "which runs by default?" must never
 	// stay silent about it (#1208). A truly empty home keeps its add line above.
-	if len(descs) > 0 && active == "" {
+	if activeErr != nil && !errors.Is(activeErr, os.ErrNotExist) {
+		fmt.Printf("default is unreadable (%s) — %v\n", filepath.Join(flow.env.dir, "active"), activeErr)
+	} else if len(descs) > 0 && active == "" {
 		fmt.Println(flow.env.colors.dim + "no default set — ccmorph use <name>" + flow.env.colors.reset)
 	}
 	return 0

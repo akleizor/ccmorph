@@ -228,7 +228,7 @@ func filterMessageBlocksPrefix(p *ordjson.Obj, limit int, assistantOnly bool, dr
 		}
 		changed = true
 		if len(kept) == 0 {
-			kept = []any{placeholderBlock()}
+			kept = []any{shim.PlaceholderTextBlock()}
 		}
 		msg.Set("content", kept)
 	}

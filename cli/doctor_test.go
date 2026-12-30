@@ -468,6 +468,13 @@ func TestDoctorRefusesUnsafeLaunchStateAudit56(t *testing.T) {
 		{"profiles", "garbage"},
 		{"run/daemon.start.lock", "fifo"},
 		{"run/daemon.start.lock", "link"},
+		{"run", "garbage"},
+		{".locks", "link"},
+		{"profiles/demo/history.jsonl", "directory"},
+		{"profiles/demo/history.jsonl", "fifo"},
+		{"router.json", "garbage"},
+		{"router.json", "mode-000"},
+		{"router.json", "fifo"},
 	} {
 		t.Run(tc.path+"/"+tc.kind, func(t *testing.T) {
 			t.Setenv("HOME", t.TempDir())
@@ -482,18 +489,7 @@ func TestDoctorRefusesUnsafeLaunchStateAudit56(t *testing.T) {
 			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 				t.Fatal(err)
 			}
-			var err error
-			switch tc.kind {
-			case "fifo":
-				err = syscall.Mkfifo(path, 0o600)
-			case "garbage":
-				err = os.WriteFile(path, []byte("{"), 0o600)
-			case "link":
-				err = os.Symlink(filepath.Join(t.TempDir(), "missing"), path)
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
+			writeDoctorBlocker(t, path, tc.kind)
 			out, rc := doctorOutput(t, l, "demo")
 			if rc != 1 || !strings.Contains(out, "FAIL") || !strings.Contains(out, path) || strings.Contains(out, "OK ready") {
 				t.Fatalf("doctor should fail and name %s: rc=%d stdout=%q", path, rc, out)
@@ -501,24 +497,73 @@ func TestDoctorRefusesUnsafeLaunchStateAudit56(t *testing.T) {
 			if !paths.Lexists(path) || paths.Lexists(paths.LiveLockPath(l.profileDirs, "demo")) != (tc.path == ".locks/demo.live") {
 				t.Fatal("doctor modified the profile state")
 			}
-			if tc.path == "profiles" && !strings.Contains(out, "remove "+path+" so the first launch can create the profile home: ccmorph run demo") {
-				t.Fatalf("doctor omitted the profile home remedy: %s", out)
-			}
-			if tc.path == "demo.conf" {
-				_, stderr, rc := capturePrepareOutput(t, func() int { return l.dispatch([]string{"run", "demo"}) })
-				want := path + " is not a regular file"
-				if rc != 1 || !strings.Contains(stderr, want) || !strings.Contains(out, want) {
-					t.Fatalf("run and doctor must identify the invalid config: rc=%d stderr=%q doctor=%q", rc, stderr, out)
-				}
-			}
-			if tc.path == "sub.conf" {
-				verb := "run"
-				_, stderr, rc := capturePrepareOutput(t, func() int { return l.dispatch([]string{verb, "demo"}) })
-				if rc != 1 || !strings.Contains(stderr, path) || !strings.Contains(stderr, "replace it with a regular file") {
-					t.Fatalf("%s should name the rejected symlink and remedy: rc=%d stderr=%q", verb, rc, stderr)
-				}
-			}
+			assertDoctorBlockerRemedy(t, l, tc.path, path, out)
+			assertDoctorLaunchBlocker(t, l, tc.path, path, out)
 		})
+	}
+}
+
+func writeDoctorBlocker(t *testing.T, path, kind string) {
+	t.Helper()
+	var err error
+	switch kind {
+	case "fifo":
+		err = syscall.Mkfifo(path, 0o600)
+	case "garbage":
+		err = os.WriteFile(path, []byte("{"), 0o600)
+	case "directory":
+		err = os.Mkdir(path, 0o700)
+	case "mode-000":
+		if os.Geteuid() == 0 {
+			t.Skip("root can read mode-000 files")
+		}
+		err = os.WriteFile(path, []byte(`{"enabled":true}`), 0)
+	case "link", "symlink":
+		err = os.Symlink(filepath.Join(t.TempDir(), "missing"), path)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertDoctorBlockerRemedy(t *testing.T, l *launcher, relative, path, out string) {
+	t.Helper()
+	switch relative {
+	case "run", ".locks":
+		if !strings.Contains(out, "remove it so ccmorph can create") {
+			t.Fatalf("doctor omitted the directory remedy: %s", out)
+		}
+	case "profiles/demo/history.jsonl":
+		want := "shared 'history.jsonl' collision at '" + path + "'; nothing moved — reconcile through its owning tool"
+		if !strings.Contains(out, want) {
+			t.Fatalf("doctor omitted the history collision: %s", out)
+		}
+	case "router.json":
+		stderr := captureStderr(t, func() { _, _ = l.controller().resolveLaunch("demo", false, false, nil) })
+		if !strings.Contains(stderr, "router disabled:") || !strings.Contains(stderr, path) {
+			t.Fatalf("launch omitted the router config warning: %s", stderr)
+		}
+	}
+	if relative == "profiles" && !strings.Contains(out, "remove "+path+" so the first launch can create the profile home: ccmorph run demo") {
+		t.Fatalf("doctor omitted the profile home remedy: %s", out)
+	}
+}
+
+func assertDoctorLaunchBlocker(t *testing.T, l *launcher, relative, path, out string) {
+	t.Helper()
+	if relative == "demo.conf" {
+		_, stderr, rc := capturePrepareOutput(t, func() int { return l.dispatch([]string{"run", "demo"}) })
+		want := path + " is not a regular file"
+		if rc != 1 || !strings.Contains(stderr, want) || !strings.Contains(out, want) {
+			t.Fatalf("run and doctor must identify the invalid config: rc=%d stderr=%q doctor=%q", rc, stderr, out)
+		}
+	}
+	if relative == "sub.conf" {
+		verb := "run"
+		_, stderr, rc := capturePrepareOutput(t, func() int { return l.dispatch([]string{verb, "demo"}) })
+		if rc != 1 || !strings.Contains(stderr, path) || !strings.Contains(stderr, "replace it with a regular file") {
+			t.Fatalf("%s should name the rejected symlink and remedy: rc=%d stderr=%q", verb, rc, stderr)
+		}
 	}
 }
 
@@ -748,23 +793,7 @@ func TestDoctorAndRunRejectAnUnreadableDefaultAudit57(t *testing.T) {
 		t.Run(tc.kind, func(t *testing.T) {
 			l := testLauncher(t)
 			active := filepath.Join(l.dir, "active")
-			var err error
-			switch tc.kind {
-			case "mode-000":
-				if os.Geteuid() == 0 {
-					t.Skip("root can read mode-000 files")
-				}
-				err = os.WriteFile(active, []byte("demo\n"), 0)
-			case "fifo":
-				err = syscall.Mkfifo(active, 0o600)
-			case "directory":
-				err = os.Mkdir(active, 0o700)
-			case "symlink":
-				err = os.Symlink(filepath.Join(l.dir, "missing"), active)
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
+			writeDoctorBlocker(t, active, tc.kind)
 			out, doctorRC := doctorOutput(t, l, "")
 			_, stderr, runRC := capturePrepareOutput(t, func() int { return l.dispatch([]string{"run"}) })
 			for _, msg := range []string{out, stderr} {
@@ -775,16 +804,26 @@ func TestDoctorAndRunRejectAnUnreadableDefaultAudit57(t *testing.T) {
 			if doctorRC != 1 || runRC != 1 {
 				t.Fatalf("unusable default must fail: doctor=%d run=%d", doctorRC, runRC)
 			}
+			extraWrite(t, l.conf("other"), "type=sub\n", 0o600)
+			listing, stderr, rc := capturePrepareOutput(t, func() int { return l.verbs().list(nil) })
+			if rc != 0 || !strings.Contains(listing, "default is unreadable ("+active+")") || strings.Contains(listing, "no default set") {
+				t.Fatalf("list must name the unreadable default: rc=%d stdout=%q stderr=%q", rc, listing, stderr)
+			}
 			if tc.kind == "symlink" {
-				out, _ := doctorOutput(t, l, "demo")
-				_, stderr, _ := capturePrepareOutput(t, func() int { return l.dispatch([]string{"run", "demo"}) })
-				for _, msg := range []string{out, stderr} {
-					if strings.Contains(msg, active) || !strings.Contains(msg, "no profile 'demo'") {
-						t.Fatalf("an explicit name must bypass active and reach profile validation: %s", msg)
-					}
-				}
+				assertNamedLaunchBypassesActive(t, l, active)
 			}
 		})
+	}
+}
+
+func assertNamedLaunchBypassesActive(t *testing.T, l *launcher, active string) {
+	t.Helper()
+	out, _ := doctorOutput(t, l, "demo")
+	_, stderr, _ := capturePrepareOutput(t, func() int { return l.dispatch([]string{"run", "demo"}) })
+	for _, msg := range []string{out, stderr} {
+		if strings.Contains(msg, active) || !strings.Contains(msg, "no profile 'demo'") {
+			t.Fatalf("an explicit name must bypass active and reach profile validation: %s", msg)
+		}
 	}
 }
 

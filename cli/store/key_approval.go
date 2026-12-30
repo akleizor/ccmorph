@@ -183,7 +183,7 @@ func updateKeyApproval(doc *ordjson.Obj, path, tail string) (bool, error) {
 // Claude Code itself stores in plain text (#299, promise 5).
 func approvalMarker(profiles, name, key string) string {
 	sum := sha256.Sum256([]byte(keyTail(key)))
-	return filepath.Join(filepath.Dir(profiles), ".locks", name+".approve-"+hex.EncodeToString(sum[:8]))
+	return paths.LockFilePath(filepath.Dir(profiles), name+".approve-"+hex.EncodeToString(sum[:8]))
 }
 
 // SaveApproval keeps an approval that cannot be recorded now — the profile's
@@ -229,7 +229,7 @@ func DropApprovals(profiles, name string) {
 	if !profile.ValidName(name) {
 		return
 	}
-	dir := filepath.Join(filepath.Dir(profiles), ".locks")
+	dir := paths.LocksDir(filepath.Dir(profiles))
 	ents, err := os.ReadDir(dir)
 	if err != nil {
 		return

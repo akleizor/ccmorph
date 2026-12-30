@@ -298,9 +298,13 @@ def test_every_reader_of_the_default_pointer_reaches_one_verdict(tmp_path, conte
     if verdict == 'live':
         assert solo.lstrip().startswith('*'), listed.stdout
         assert DEFAULT_HINT not in listed.stdout, listed.stdout
-    else:
+    elif verdict == 'absent':
         assert not solo.lstrip().startswith('*'), listed.stdout
         assert listed.stdout.count(DEFAULT_HINT) == 1, listed.stdout
+    else:
+        assert not solo.lstrip().startswith('*'), listed.stdout
+        assert 'default is unreadable' in listed.stdout, listed.stdout
+        assert str(pointer) in listed.stdout, listed.stdout
     assert listed.stderr == '', listed.stderr
 
     # Bare `use` reports the live name, the absent summary, or a refusal on
@@ -365,7 +369,8 @@ def test_a_symlinked_default_pointer_never_blocks_list_or_a_named_run(box, targe
     assert listed.returncode == 0, listed.stderr
     solo = next(line for line in listed.stdout.splitlines() if ' solo (' in line)
     assert not solo.lstrip().startswith('*'), listed.stdout
-    assert listed.stdout.count(DEFAULT_HINT) == 1, listed.stdout
+    assert 'default is unreadable' in listed.stdout, listed.stdout
+    assert str(pointer) in listed.stdout, listed.stdout
     assert listed.stderr == '', listed.stderr
 
     bare = box.run('use')

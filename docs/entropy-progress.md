@@ -7,8 +7,9 @@ in [docs/adr/README.md](adr/README.md).
 ## Current map
 
 - **Entry:** `bin/ccmorph` (symlink to `libexec/ccmorph-core`).
-  `cmd/ccmorph-core/main.go` holds the one subcommand switch and wires runtime
-  dependencies explicitly at startup (zero package `init()` registrations).
+  The `commands` map in `cmd/ccmorph-core/main.go` holds the core subcommand
+  handlers. The entry point wires runtime dependencies explicitly at startup
+  (zero package `init()` registrations).
 - **Package graph:** acyclic, tier-checked by `.go-arch-lint.yml`
   (`make boundaries`), with `TestArchLintGrantsAreMinimal` failing on any
   unused dependency grant. See [ADR 0001](adr/0001-leaf-packages-own-shared-rules.md).

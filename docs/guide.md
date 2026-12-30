@@ -163,8 +163,11 @@ ccmorph doctor
 
 With no profiles yet, `doctor` reports the machine instead of a profile:
 the version, `claude`, `fzf`, `cliproxyapi`, and whether
-`ccmorph` is on your `PATH`. It changes nothing, and fails only when a required
-tool is missing or too old. After you add a profile, `ccmorph doctor <profile>`
+`ccmorph` is on your `PATH`. The check is read-only. It can fail if `claude`
+is not executable on your `PATH`, the state directory is unusable, or a
+daemon runtime file is obstructed (for example, a regular file at
+`run/daemon.sock` or an unusable `run/daemon.start.lock`).
+After you add a profile, `ccmorph doctor <profile>`
 checks that profile, including whether its token or API key is accepted. A
 Claude-account sign-in is checked the same way where Claude Code keeps it in
 the profile home; where it does not (on macOS the item can be in the keychain),

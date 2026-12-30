@@ -128,6 +128,12 @@ func AcquireBridge(ctx context.Context, root, name, coreVersion string, start fu
 		return nil, false, err
 	}
 	if reused {
+		b.instanceUsers = util.LockInstanceUsers(ctx, BridgeHoldersPath(b.TmpDir))
+		if err := ctx.Err(); err != nil {
+			b.closeInstanceUsers()
+			users.Close()
+			return nil, false, err
+		}
 		return b, true, nil
 	}
 	if err := ctx.Err(); err != nil {
@@ -142,27 +148,23 @@ func AcquireBridge(ctx context.Context, root, name, coreVersion string, start fu
 		}
 		return nil, false, ErrBridgeNotStarted
 	}
+	return b.publishStartedBridge(ctx, root, stateDir, name, base, pid, port, key, tmp, replacePID, replaceTmp, users)
+}
+
+func (b *SharedBridge) publishStartedBridge(ctx context.Context, root, stateDir, name, base, pid, port, key, tmp, replacePID, replaceTmp string, users *os.File) (*SharedBridge, bool, error) {
+	b.PID, b.Port, b.Key, b.TmpDir = pid, port, key, tmp
+	b.instanceUsers = util.LockInstanceUsers(ctx, BridgeHoldersPath(tmp))
 	if err := ctx.Err(); err != nil {
-		// Context cancelled right after start() returned a fresh bridge: stop it
-		// before returning so no unrecorded bridge survives on this auth dir.
+		b.closeInstanceUsers()
 		n, _ := strconv.Atoi(pid)
 		bridgeStop(n, tmp, filepath.Join(root, name))
 		users.Close()
 		return nil, false, err
 	}
-	return b.publishStartedBridge(root, stateDir, name, base, pid, port, key, tmp, replacePID, replaceTmp, users)
-}
-
-func (b *SharedBridge) publishStartedBridge(root, stateDir, name, base, pid, port, key, tmp, replacePID, replaceTmp string, users *os.File) (*SharedBridge, bool, error) {
-	b.PID, b.Port, b.Key, b.TmpDir = pid, port, key, tmp
-	b.instanceUsers = util.LockInstanceUsers(tmp, BridgeHoldersPath(tmp))
 	if werr := b.WriteRecord(pid, port, key, tmp); werr != nil {
 		// A bridge nobody recorded must not outlive the launch: the next launch
 		// would find no handle and start a second on the same auth dir.
-		if b.instanceUsers != nil {
-			b.instanceUsers.Close()
-			b.instanceUsers = nil
-		}
+		b.closeInstanceUsers()
 		n, _ := strconv.Atoi(pid)
 		bridgeStop(n, tmp, filepath.Join(root, name))
 		if replacePID != "" {
@@ -221,7 +223,6 @@ func (b *SharedBridge) reuseRecordedBridge(stateDir, name, coreVersion string, h
 	// in-flight holders and self-retires even if the launcher dies.
 	if !stale {
 		b.PID, b.Port, b.Key, b.TmpDir = pid, port, key, tmp
-		b.instanceUsers = util.LockInstanceUsers(tmp, BridgeHoldersPath(tmp))
 		return true, "", "", nil
 	}
 	if driver.lifecycle.replaceBeforeStart {
@@ -328,15 +329,19 @@ func recordNames(path, tmp string) bool {
 	return len(f) == 4 && f[3] == tmp
 }
 
+func (b *SharedBridge) closeInstanceUsers() {
+	if b.instanceUsers != nil {
+		b.instanceUsers.Close()
+		b.instanceUsers = nil
+	}
+}
+
 // ReleaseContext ends this session's use with a cancellable mutex wait.
 func (b *SharedBridge) ReleaseContext(ctx context.Context, authDir string) {
 	if b == nil || b.Users == nil {
 		return
 	}
-	if b.instanceUsers != nil {
-		b.instanceUsers.Close()
-		b.instanceUsers = nil
-	}
+	b.closeInstanceUsers()
 	b.SharedDaemon.ReleaseContext(ctx, nil, func() { b.releaseLast(authDir) })
 }
 

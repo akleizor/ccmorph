@@ -152,7 +152,6 @@ func tagsOf(h http.Header) taskTags {
 
 const (
 	eofRetryNeedle = "unexpected EOF"
-	eofRetryPath   = "/v1/messages"
 	eofRetries     = 1
 	// Transport retry, on only with --retry-transport. The adapter sets it when
 	// the shim fronts a provider directly; behind the translator, its
@@ -882,7 +881,7 @@ func (a *relayAttempts) retryResponse(x *relayFlow) bool {
 		if a.retrying {
 			failed = shouldRetryResp(resp) && !a.nonRetryable
 		} else {
-			failed = !RetryForbidden(resp.Header) && strings.HasSuffix(x.rq.path, eofRetryPath) &&
+			failed = !RetryForbidden(resp.Header) && strings.HasSuffix(x.rq.path, pathMessages) &&
 				resp.StatusCode == 500 && bytes.Contains(a.data, []byte(eofRetryNeedle))
 		}
 	}
@@ -1147,13 +1146,14 @@ func (x *relayFlow) open() (*upstream, error) {
 
 func (t *serverTransport) watchStall(ctx context.Context, cancel context.CancelCauseFunc) (context.Context, *time.Timer, *atomic.Bool) {
 	var wrote atomic.Bool
-	if t.Stall <= 0 {
+	stall := t.Stall
+	if stall <= 0 {
 		return ctx, nil, &wrote
 	}
-	timer := time.AfterFunc(t.Stall, func() { cancel(errStall) })
+	timer := time.AfterFunc(stall, func() { cancel(errStall) })
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-		WroteRequest:         func(httptrace.WroteRequestInfo) { wrote.Store(true); timer.Reset(t.Stall) },
-		GotFirstResponseByte: func() { timer.Reset(t.Stall) },
+		WroteRequest:         func(httptrace.WroteRequestInfo) { wrote.Store(true); timer.Reset(stall) },
+		GotFirstResponseByte: func() { timer.Reset(stall) },
 	})
 	return ctx, timer, &wrote
 }

@@ -10,7 +10,7 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/akleizor/ccmorph/util"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 func TestBridgeDriverCapabilities(t *testing.T) {
@@ -89,7 +89,7 @@ func TestAcquireBridgeKeepsHeldAgyBridgeWithMissingScratch(t *testing.T) {
 	probeAgyCore = func(string) (string, bool) { return "0.6.37|1|abc", true }
 
 	// Session A holds .users: Session B must join oldPID, NOT supersede it.
-	holder, err := util.LockFile(files[2], syscall.LOCK_SH)
+	holder, err := paths.OpenLockedFile(files[2], os.O_CREATE|os.O_RDWR, syscall.LOCK_SH|syscall.LOCK_NB)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +147,7 @@ func TestAcquireBridgeHandlesProviderDriverChange(t *testing.T) {
 	probeBridge = func(string, string) bool { return true }
 
 	// While held by another session, refuse cleanly instead of joining the wrong daemon.
-	holder, err := util.LockFile(files[2], syscall.LOCK_SH)
+	holder, err := paths.OpenLockedFile(files[2], os.O_CREATE|os.O_RDWR, syscall.LOCK_SH|syscall.LOCK_NB)
 	if err != nil {
 		t.Fatal(err)
 	}

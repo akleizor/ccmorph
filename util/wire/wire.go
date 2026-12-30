@@ -95,6 +95,14 @@ func ValidAttemptTag(s string) bool { return attemptTagRE.MatchString(s) }
 // multiplication, like any other unusable value.
 const maxEnvSeconds = math.MaxInt64 / int64(time.Second)
 
+// EnvDuration reads an environment timeout in seconds, keeping def on invalid input.
+func EnvDuration(name string, def float64) time.Duration {
+	if d, err := EnvSeconds(os.Getenv, name, def); err == nil {
+		return d
+	}
+	return time.Duration(def * float64(time.Second))
+}
+
 // EnvSeconds reads a number of seconds from getenv(name) and returns it as a
 // duration. The value may be whole or fractional ("0.5", "1e3"); an unset or
 // empty variable yields def seconds. Anything else is refused with an error

@@ -18,7 +18,6 @@ import (
 	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/profile"
-	"github.com/akleizor/ccmorph/router"
 	"github.com/akleizor/ccmorph/shim"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/bridge"
@@ -83,9 +82,8 @@ type launchPlan struct {
 	isProvider   bool // the profile's route is a provider bridge
 	tag          string
 
-	opensSession bool // the argv opens a session: neither a Claude subcommand nor a print-and-exit printout
-
-	reachWhy string // why the gateway could not be reached, in plain words; "" when it answered or was not asked (#260)
+	routerEnabled bool
+	opensSession  bool // the argv opens a session: neither a Claude subcommand nor a print-and-exit printout
 
 	relayFile string   // the hop relay this pass owns and must clean up
 	common    []string // env every pass carries
@@ -98,6 +96,7 @@ type launchPlanModel struct {
 	launchID      string // the model this launch carries; empty when the argv names it
 	defaultID     string // the profile's saved default
 	askedID       string // what the person asked to run, before a send ID replaced it
+	reachWhy      string // why the gateway could not be reached, in plain words; "" when it answered or was not asked (#260)
 	resumeCarried bool   // the resumed session's model became the default
 }
 
@@ -135,10 +134,11 @@ func (flow *launchController) resolveLaunch(name string, interactive, native boo
 	if rc != 0 {
 		return nil, rc
 	}
+	p.routerEnabled = flow.env.launchRouterEnabled()
 	if rc := planner.validateLaunchTicket(p); rc != 0 {
 		return nil, rc
 	}
-	p.reachWhy, rc = planner.prepareLaunchRoute(p, route)
+	p.model.reachWhy, rc = planner.prepareLaunchRoute(p, route)
 	if rc != 0 {
 		return nil, rc
 	}
@@ -147,7 +147,7 @@ func (flow *launchController) resolveLaunch(name string, interactive, native boo
 		return nil, rc
 	}
 	p = planner.resolveLaunchModel(p, route.routed)
-	p.relayFile, p.common, rc = (relayFlow{session: flow.session}).allocateLaunchRelay(p.name, p.flags.Minimal)
+	p.relayFile, p.common, rc = (relayFlow{session: flow.session}).allocateLaunchRelay(p.name, p.flags.Minimal, p.routerEnabled)
 	if rc != 0 {
 		return nil, rc
 	}
@@ -354,7 +354,7 @@ func (lp launchPlanner) validateLaunchTicket(p launchPlan) int {
 		if l.routes.adapter.ticket.Remaining > 0 {
 			refreshOwnedPrices("any")
 		}
-	} else if l.routes.adapter.ticket != nil && (!opensSession || !needsAdapter || router.Enabled() || os.Getenv("CCMORPH_EDGE_ROUTE_ENV") != "") {
+	} else if l.routes.adapter.ticket != nil && (!opensSession || !needsAdapter || p.routerEnabled || os.Getenv("CCMORPH_EDGE_ROUTE_ENV") != "") {
 		l.env.err("a guarded launch requires a shim-fronted gateway session without the agent router or Remote Control edge routing; select that route or relaunch without the budget knobs")
 		return 1
 	}
@@ -475,7 +475,7 @@ func shouldPromptLaunchModel(p launchPlan, unserved string, keyRefused bool) boo
 	if p.model.defaultID != "" && unserved == "" {
 		return false
 	}
-	return p.reachWhy == "" && !keyRefused && isTTY(0) && isTTY(2)
+	return p.model.reachWhy == "" && !keyRefused && isTTY(0) && isTTY(2)
 }
 
 func (lp launchPlanner) chooseLaunchModel(p launchPlan, route launchRoute, interactive bool) (launchPlan, int) {
@@ -497,7 +497,7 @@ func (lp launchPlanner) chooseLaunchModel(p launchPlan, route launchRoute, inter
 		// The gateway was just named unreachable and has no list to pick from:
 		// the launch ends on that cause and the route check, never a second copy
 		// of the sentence and never the saved model -i was asked to replace (#260).
-		if p.reachWhy != "" {
+		if p.model.reachWhy != "" {
 			fmt.Fprintf(os.Stderr, "  Check the route: ccmorph doctor %s\n", name)
 			return p, 1
 		}
@@ -586,7 +586,7 @@ func (lp launchPlanner) applySendID(p launchPlan, explicit, defaultModel, launch
 	return explicit, defaultModel, launchModel
 }
 
-func (rf relayFlow) allocateLaunchRelay(name string, minimal bool) (string, []string, int) {
+func (rf relayFlow) allocateLaunchRelay(name string, minimal, routerEnabled bool) (string, []string, int) {
 	l := rf.session
 	now := time.Now()
 	relayID := fmt.Sprintf("%d.%d_%06d.%d", l.env.launcherPID, now.Unix(), now.Nanosecond()/1000, rand.IntN(32768))
@@ -601,10 +601,9 @@ func (rf relayFlow) allocateLaunchRelay(name string, minimal bool) (string, []st
 	} else {
 		l.env.log("launch profile=<none> relay_id=" + relayID)
 	}
-	plugins := pluginDirs(l.env.libDir)
+	plugins := sessionPluginDirs(l.env.libDir, routerEnabled && l.routes.adapter.ticket == nil)
 	if l.routes.adapter.ticket != nil {
 		relayID = ""
-		plugins = sessionPluginDirs(l.env.libDir, false)
 	}
 	// --bare and --safe-mode explicitly disable customizations and plugins:
 	// strip ccmorph's own plugins and router hooks (even if inherited from a
@@ -825,7 +824,7 @@ func (rp runtimePrep) projectLaunchPicker(p launchPlan, base, key string) int {
 		// route never speaks the pass ends naming it, in the class a caller
 		// can tell from a crash — never with the picker's config message.
 		if !l.routes.awaitListing(name, base, key) {
-			l.env.err(listingFailureWhy(name, profile.RedactURL(base), 0, p.reachWhy))
+			l.env.err(listingFailureWhy(name, profile.RedactURL(base), 0, p.model.reachWhy))
 			fmt.Fprintf(os.Stderr, "  Check the route: ccmorph doctor %s\n", name)
 			return util.RCGatewayDown
 		}
@@ -909,7 +908,7 @@ func (rp runtimePrep) finishNamedRuntime(p launchPlan, penv []string) ([]string,
 	}
 	setLayers := rp.selectedTuningLayers()
 	if rp.needsAgentProxy(p) {
-		penv = l.proxy.agentProxyEnv(name, penv)
+		penv = l.proxy.agentProxyEnv(name, penv, p.routerEnabled)
 		if penv == nil {
 			return nil, discardLaunchRelay(p)
 		}

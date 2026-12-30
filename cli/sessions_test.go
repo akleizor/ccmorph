@@ -442,6 +442,54 @@ func TestSessionsShowsDaemonVersionAndOutdatedMarker(t *testing.T) {
 	}
 }
 
+func TestSessionsRejectsUnreadableRegistry(t *testing.T) {
+	for _, tc := range []struct{ path, kind, reason string }{
+		{"sessions", "mode-000", "permission denied"},
+		{"sessions/record.json", "mode-000", "permission denied"},
+		{"sessions/record.json", "fifo", "not a regular file"},
+		{"sessions/record.json", "malformed", "decode"},
+	} {
+		t.Run(tc.path+"/"+tc.kind, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			l := testLauncher(t)
+			path := filepath.Join(l.dir, tc.path)
+			if err := os.Mkdir(filepath.Join(l.dir, "sessions"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			prepareSessionRegistryBlocker(t, l.dir, path, tc.kind)
+			for _, args := range [][]string{nil, {"--json"}} {
+				stdout, stderr, rc := capturePrepareOutput(t, func() int { return l.verbs().sessions(args) })
+				if rc != 1 || stdout != "" || !strings.Contains(stderr, path) || !strings.Contains(stderr, tc.reason) {
+					t.Errorf("sessions %v: rc=%d stdout=%q stderr=%q; want error naming %s", args, rc, stdout, stderr, path)
+				}
+			}
+		})
+	}
+}
+
+func prepareSessionRegistryBlocker(t *testing.T, dir, path, kind string) {
+	t.Helper()
+	var err error
+	switch kind {
+	case "mode-000":
+		if os.Geteuid() == 0 {
+			t.Skip("root can read mode-000 paths")
+		}
+		if filepath.Dir(path) != dir {
+			extraWrite(t, path, `{"relay_pid":1,"claude_pid":2}`, 0o600)
+		}
+		err = os.Chmod(path, 0)
+		t.Cleanup(func() { _ = os.Chmod(path, 0o700) })
+	case "fifo":
+		err = syscall.Mkfifo(path, 0o600)
+	case "malformed":
+		extraWrite(t, path, "{", 0o600)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSessionsWithoutDaemonReportsNone(t *testing.T) {
 	dir := t.TempDir()
 	withProbeDaemon(t, daemonclient.DaemonHealth{}, errors.New("connect: no such file or directory"))

@@ -125,7 +125,7 @@ func removeLive(profiles, name string, afterOpen, beforeLinkRemove func()) error
 // held lock file is the race it closes. The leading dot keeps it apart from
 // every <name>.live and <name>.lock: a profile name never starts with one.
 func liveRemovalGuardPath(profiles string) string {
-	return filepath.Join(filepath.Dir(profiles), ".locks", ".live-removal")
+	return paths.LockFilePath(filepath.Dir(profiles), ".live-removal")
 }
 
 // guardLiveRemoval takes the removal guard, waiting for a removal under way to

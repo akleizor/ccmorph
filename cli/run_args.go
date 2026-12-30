@@ -176,11 +176,20 @@ func yesNo(b bool) string {
 // router's Agent hooks only while it is on and never in its own workers. A worker inherits the parent session's value, which names the
 // router plugin there, so the inherited entries are filtered first: the guard
 // below owns that entry alone.
-func pluginDirs(libDir string) string {
-	return sessionPluginDirs(libDir, os.Getenv(router.WorkerEnv) != "1" && router.Enabled())
+func (l *runtimeEnv) pluginDirs() string {
+	return sessionPluginDirs(l.libDir, l.launchRouterEnabled())
+}
+
+func (l *runtimeEnv) launchRouterEnabled() bool {
+	on, err := router.Enabled(l.dir)
+	if err != nil {
+		l.warn("router disabled: " + err.Error())
+	}
+	return on
 }
 
 func sessionPluginDirs(libDir string, withRouter bool) string {
+	withRouter = withRouter && os.Getenv(router.WorkerEnv) != "1"
 	share := filepath.Join(filepath.Dir(libDir), "share")
 	dirs := prefixed(withoutOwn(os.Getenv("CLAUDE_CODE_PLUGIN_DIRS"), share)) + filepath.Join(share, "claude-plugin")
 	if withRouter {

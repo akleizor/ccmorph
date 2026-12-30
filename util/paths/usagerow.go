@@ -88,7 +88,7 @@ func NonFiniteTo(b []byte, replacement string) []byte {
 	out := make([]byte, 0, len(b))
 	for i := 0; i < len(b); {
 		if b[i] == '"' {
-			e := scanJSONString(b, i)
+			e := ScanJSONString(b, i)
 			out = append(out, b[i:e]...)
 			i = e
 			continue
@@ -110,8 +110,9 @@ func NonFiniteTo(b []byte, replacement string) []byte {
 	return out
 }
 
-// scanJSONString returns the index just past the string that opens at b[i].
-func scanJSONString(b []byte, i int) int {
+// ScanJSONString returns the index just past the string that opens at b[i],
+// or len(b) if it is unterminated. It skips escapes without validating them.
+func ScanJSONString(b []byte, i int) int {
 	for j := i + 1; j < len(b); j++ {
 		switch b[j] {
 		case '\\':

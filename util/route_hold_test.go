@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
@@ -238,7 +239,7 @@ func TestAwaitHold(t *testing.T) {
 func TestHoldProcWaitsOutAHolderThatLocksLate(t *testing.T) {
 	t.Parallel()
 	users := filepath.Join(t.TempDir(), ".p.bridge.users")
-	f, err := LockFile(users, syscall.LOCK_EX)
+	f, err := paths.OpenLockedFile(users, os.O_CREATE|os.O_RDWR, syscall.LOCK_EX|syscall.LOCK_NB)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -464,6 +464,74 @@ func TestReleaseCleansUpAfterABridgeThatIsGone(t *testing.T) {
 
 // AcquireBridge creates a missing root directory (0700) so an agy-only state
 // home that never ran cliproxyapi's providerLogin can start its bridge (#1238).
+func TestAcquireBridgeHonorsDeadlineOnContendedLocks(t *testing.T) {
+	for _, name := range []string{"profile mutex", "profile users", "instance users"} {
+		t.Run(name, func(t *testing.T) {
+			root, tmp := t.TempDir(), t.TempDir()
+			d := bridgeDaemon(root, "p")
+			path := map[string]string{
+				"profile mutex": d.MutexPath(), "profile users": d.UsersPath(),
+				"instance users": BridgeHoldersPath(tmp),
+			}[name]
+			peer, err := paths.OpenLockedFile(path, os.O_CREATE|os.O_RDWR, syscall.LOCK_EX|syscall.LOCK_NB)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer peer.Close()
+
+			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+			defer cancel()
+			started := false
+			done := make(chan error, 1)
+			go func() {
+				b, ok, err := AcquireBridge(ctx, root, "p", "", func() (string, string, string, string, bool) {
+					started = true
+					return "0", "4100", "k", tmp, true
+				})
+				if b != nil || ok {
+					done <- fmt.Errorf("returned a bridge despite the contended %s lock", name)
+					return
+				}
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.DeadlineExceeded) || started != (name == "instance users") {
+					t.Fatalf("AcquireBridge started=%v, error=%v; want deadline on %s", started, err, name)
+				}
+			case <-time.After(time.Second):
+				peer.Close()
+				<-done
+				t.Fatalf("AcquireBridge waited past its deadline for %s", name)
+			}
+		})
+	}
+}
+
+func TestRouteHoldRefusesContendedUsersLock(t *testing.T) {
+	users := filepath.Join(t.TempDir(), "bridge.users")
+	peer, err := paths.OpenLockedFile(users, os.O_CREATE|os.O_RDWR, syscall.LOCK_EX|syscall.LOCK_NB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+
+	done := make(chan int, 1)
+	go func() {
+		done <- util.MainWithVerbs([]string{"route-hold", users, "--exit-on-stdin-eof"}, strings.NewReader(""), io.Discard, io.Discard, nil)
+	}()
+	select {
+	case code := <-done:
+		if code != 1 {
+			t.Fatalf("route-hold exit = %d, want 1 while the users file is locked", code)
+		}
+	case <-time.After(2 * paths.LockWait):
+		peer.Close()
+		<-done
+		t.Fatal("route-hold waited past its lock budget")
+	}
+}
+
 func TestAcquireBridgeCreatesMissingRoot(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "auth")
 	stubProbe(t, func(port, key string) bool { return port == "4100" && key == "k" })
@@ -544,7 +612,7 @@ func TestRetireRouteNeverSignalsAPidNotRunningTheBridge(t *testing.T) {
 		if err := os.WriteFile(record, []byte(want), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		peer, err := util.LockFile(bridgeDaemon(root, "p").MutexPath(), syscall.LOCK_EX)
+		peer, err := paths.OpenLockedFile(bridgeDaemon(root, "p").MutexPath(), os.O_CREATE|os.O_RDWR, syscall.LOCK_EX|syscall.LOCK_NB)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1250,7 +1318,7 @@ func TestAcquireBridgeReplacesStaleAgyServe(t *testing.T) {
 
 		// Simulate an older session still holding .agy.bridge.users.
 		files := BridgeFiles(root, "agy")
-		oldHolder, err := util.LockFile(files[2], syscall.LOCK_SH)
+		oldHolder, err := paths.OpenLockedFile(files[2], os.O_CREATE|os.O_RDWR, syscall.LOCK_SH|syscall.LOCK_NB)
 		if err != nil {
 			t.Fatal(err)
 		}

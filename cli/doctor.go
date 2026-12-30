@@ -16,6 +16,7 @@ import (
 	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/cli/ui"
 	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/router"
 	"github.com/akleizor/ccmorph/settingscompose"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/bridge"
@@ -84,11 +85,20 @@ func (flow *doctorRunner) diagnose(name string, verbose bool) int {
 	if !flow.reportDaemonFiles() {
 		return 1
 	}
+	if _, err := router.Enabled(flow.env.dir); err != nil {
+		printStatus("FAIL", err.Error()+"; restore a readable router configuration")
+		return 1
+	}
 	return flow.diagnoseProfile(name, verbose)
 }
 
 // reportDaemonFiles checks the paths serve needs without starting or locking it.
 func (flow *doctorRunner) reportDaemonFiles() bool {
+	runDir := daemonclient.DaemonRunDir(flow.env.dir)
+	if paths.Lexists(runDir) && !paths.IsDir(runDir) {
+		printStatus("FAIL", "daemon runtime directory: "+runDir+" is not a directory; remove it so ccmorph can create the daemon runtime directory")
+		return false
+	}
 	ok := true
 	sock := daemonclient.DaemonSocketPath(flow.env.dir)
 	if paths.Lexists(sock) {
@@ -317,13 +327,23 @@ func (d *doctorDiagnosis) reportProfileFiles() {
 			d.report("FAIL", "profile state: "+err.Error(), "restore a readable JSON object at "+path)
 		}
 	}
-	for _, path := range []string{paths.LiveLockPath(d.env.profileDirs, d.name), paths.WriterLockPath(d.env.dir, d.name)} {
+	d.reportProfileLocks()
+	if err := store.ValidateSharedLinks(d.home); err != nil {
+		d.report("FAIL", "shared store: "+err.Error(), "fix the shared store link")
+	}
+}
+
+func (d *doctorDiagnosis) reportProfileLocks() {
+	l := d.env
+	dir := paths.LocksDir(l.dir)
+	if paths.Lexists(dir) && !paths.IsDir(dir) {
+		d.report("FAIL", "profile locks: "+dir+" is not a directory", "remove it so ccmorph can create the profile lock directory")
+		return
+	}
+	for _, path := range []string{paths.LiveLockPath(l.profileDirs, d.name), paths.WriterLockPath(l.dir, d.name)} {
 		if err := checkProfileLock(path); err != nil {
 			d.report("FAIL", "profile lock: "+err.Error(), "remove what blocks "+path)
 		}
-	}
-	if err := store.ValidateSharedLinks(d.home); err != nil {
-		d.report("FAIL", "shared store: "+err.Error(), "fix the shared store link")
 	}
 }
 

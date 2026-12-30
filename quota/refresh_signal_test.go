@@ -96,21 +96,32 @@ func waitGone(t *testing.T, what string, probe func() proc.State) {
 	}
 }
 
+// refreshTestDeadline lets the fixture expire only after its process tree is ready.
+type refreshTestDeadline struct {
+	context.Context
+	expired chan struct{}
+}
+
+func (d refreshTestDeadline) Done() <-chan struct{} { return d.expired }
+
+func (d refreshTestDeadline) Err() error {
+	select {
+	case <-d.expired:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
 func runRefreshInterrupted(t *testing.T, sig syscall.Signal, leaderIgnoresTerm bool, want error) {
 	t.Helper()
 	mark := t.TempDir()
 	fakeRefreshCLI(t, mark, leaderIgnoresTerm)
 
-	ctx := context.Background()
+	ctx := t.Context()
+	expired := make(chan struct{})
 	if sig == 0 {
-		// No seam into the production refreshTimeout: the timeout path is
-		// reached through the caller's own tighter budget, which the refresh
-		// inherits, and the leader then ignores SIGTERM so the real 2s grace
-		// is what ends the run. Only this test pays that wall clock; the
-		// signal tests end on TERM, which the leader takes and exits on.
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, 300*time.Millisecond)
-		defer cancel()
+		ctx = refreshTestDeadline{Context: ctx, expired: expired}
 	}
 
 	errCh := make(chan error, 1)
@@ -125,10 +136,10 @@ func runRefreshInterrupted(t *testing.T, sig syscall.Signal, leaderIgnoresTerm b
 		t.Fatal(err)
 	}
 
-	if sig != 0 {
-		if err := syscall.Kill(os.Getpid(), sig); err != nil {
-			t.Fatal(err)
-		}
+	if sig == 0 {
+		close(expired)
+	} else if err := syscall.Kill(os.Getpid(), sig); err != nil {
+		t.Fatal(err)
 	}
 
 	select {

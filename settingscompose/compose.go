@@ -181,7 +181,7 @@ func takeLiveLock(profileDir string, held *os.File, wait time.Duration) (func(),
 			}
 			return nil, fmt.Errorf("%s: %w", path, errLiveBusy)
 		}
-		return func() { _ = paths.FlockFile(int(held.Fd()), syscall.LOCK_SH) }, nil
+		return func() { _ = paths.FlockWithin(held, syscall.LOCK_SH) }, nil
 	}
 	f, err := paths.TakeLiveWithin(path, syscall.LOCK_EX, wait, nil, nil)
 	if errors.Is(err, paths.ErrLiveHeld) {

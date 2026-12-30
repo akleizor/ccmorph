@@ -160,7 +160,7 @@ func scanTopMember(data []byte, i int) (key string, vs, ve, next int, ok bool) {
 	if data[i] != '"' {
 		return "", 0, 0, 0, false
 	}
-	ke := scanString(data, i)
+	ke := paths.ScanJSONString(data, i)
 	if ke >= len(data) || data[ke-1] != '"' {
 		return "", 0, 0, 0, false
 	}

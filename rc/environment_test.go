@@ -54,7 +54,7 @@ func TestEnvStripEnvCachesPerSessionAndFiltersTokens(t *testing.T) {
 	if gotReadonly != "1" {
 		t.Fatalf("CCMORPH_DOCTOR_READONLY = %q, want 1", gotReadonly)
 	}
-	want := append([]string{"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_BASE_URL"}, ProxyEnvKeys()...)
+	want := append([]string{"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_BASE_URL"}, profile.ProxyEnv()...)
 	if !slices.Equal(keys1, want) {
 		t.Fatalf("keys = %v, want %v", keys1, want)
 	}

@@ -369,14 +369,31 @@ func TestDaemonAcquireLeaseNativeAndFailureCases(t *testing.T) {
 	})
 }
 
+type leaseProgressWriter struct {
+	bytes.Buffer
+	waiting chan struct{}
+}
+
+func (w *leaseProgressWriter) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte("(5s)")) {
+		close(w.waiting)
+	}
+	return w.Buffer.Write(p)
+}
+
 func TestDaemonAcquireLeaseSlowStartProgress(t *testing.T) {
 	saved := leaseProgressTick
 	leaseProgressTick = 12 * time.Millisecond
 	t.Cleanup(func() { leaseProgressTick = saved })
 
+	progress := leaseProgressWriter{waiting: make(chan struct{})}
 	state := t.TempDir()
 	stop := startFakeDaemonUnixServer(t, state, func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(85 * time.Millisecond)
+		select {
+		case <-progress.waiting:
+		case <-r.Context().Done():
+			return
+		}
 		w.Header().Set("Content-Type", "application/x-ndjson")
 		_ = json.NewEncoder(w).Encode(LeaseResponse{OK: true, PID: os.Getpid(), Port: "46789"})
 		if fl, ok := w.(http.Flusher); ok {
@@ -386,14 +403,15 @@ func TestDaemonAcquireLeaseSlowStartProgress(t *testing.T) {
 	})
 	defer stop()
 
-	var errBuf bytes.Buffer
-	lease, ok := AcquireDaemonLeaseContext(context.Background(), "", "", state, filepath.Join(state, "profiles"), "gw", "claude-sonnet-5-5[1m]", "session", 16, &errBuf)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	lease, ok := AcquireDaemonLeaseContext(ctx, "", "", state, filepath.Join(state, "profiles"), "gw", "claude-sonnet-5-5[1m]", "session", 16, &progress)
 	if !ok {
-		t.Fatalf("slow-start AcquireDaemonLease failed: %q", errBuf.String())
+		t.Fatalf("slow-start AcquireDaemonLease failed: %q", progress.String())
 	}
 	lease.Close()
 
-	got := errBuf.String()
+	got := progress.String()
 	if !strings.Contains(got, "ccmorph: Starting adapter for 'gw (claude-sonnet-5-5)'…\n") {
 		t.Fatalf("missing 1s starting progress line (with bare model): %q", got)
 	}

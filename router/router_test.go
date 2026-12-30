@@ -15,12 +15,62 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/akleizor/ccmorph/quota"
 	"github.com/akleizor/ccmorph/util/paths"
 )
+
+func TestEnabledReportsDamagedConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, reason string
+		on                 bool
+	}{
+		{name: "missing"},
+		{name: "enabled", body: `{"enabled":true}`, on: true},
+		{name: "disabled", body: `{"enabled":false}`},
+		{name: "malformed", body: "{", reason: "decode"},
+		{name: "null", body: "null", reason: "expected a JSON object"},
+		{name: "mode-000", body: `{"enabled":true}`, reason: "permission denied"},
+		{name: "fifo", reason: "not a regular file"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "router.json")
+			prepareRouterConfig(t, path, tc.name, tc.body)
+			on, err := Enabled(dir)
+			if on != tc.on || (err != nil) != (tc.reason != "") {
+				t.Fatalf("Enabled = %t, %v; want %t, %q", on, err, tc.on, tc.reason)
+			}
+			if err != nil && (!strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), tc.reason)) {
+				t.Fatalf("error must name %s and %q: %v", path, tc.reason, err)
+			}
+		})
+	}
+}
+
+func prepareRouterConfig(t *testing.T, path, name, body string) {
+	t.Helper()
+	var err error
+	switch name {
+	case "missing":
+		return
+	case "fifo":
+		err = syscall.Mkfifo(path, 0o600)
+	case "mode-000":
+		if os.Geteuid() == 0 {
+			t.Skip("root can read mode-000 files")
+		}
+		err = os.WriteFile(path, []byte(body), 0)
+	default:
+		err = os.WriteFile(path, []byte(body), 0o600)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}
 
 func runCLI(t *testing.T, want int, args ...string) string {
 	t.Helper()
@@ -46,7 +96,7 @@ func TestCommands(t *testing.T) {
 	runCLI(t, 0, "set", "free", "--class", "free", "--reserved")
 	runCLI(t, 0, "set", "--ruler", "code:mid=alpha", "--ruler", "writing=beta", "--classifier", "other:lite")
 	c, err := LoadConfig()
-	if err != nil || !Enabled() || !c.Profiles["free"].Reserved || c.Profiles["free"].Class != "free" || c.Rulers["code:mid"] != "alpha" || c.Rulers["writing"] != "beta" || c.Classifier.Model != "lite" {
+	if err != nil || !c.Enabled || !c.Profiles["free"].Reserved || c.Profiles["free"].Class != "free" || c.Rulers["code:mid"] != "alpha" || c.Rulers["writing"] != "beta" || c.Classifier.Model != "lite" {
 		t.Fatalf("saved config: %+v %v", c, err)
 	}
 	runCLI(t, 0, "set", "--classifier", "off")

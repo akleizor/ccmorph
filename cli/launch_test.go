@@ -3325,7 +3325,7 @@ func TestMeteredLaunchRequiresPrivateGateway(t *testing.T) {
 	defer up.Close()
 	l := &launcher{dir: t.TempDir(), launcherPID: os.Getpid(), adapter: adapterState{ticket: &budget.TicketBudget{Reserve: 1}}}
 	defer l.stopHelpers()
-	env := l.runner().proxy.agentProxyEnv("gw", []string{"ANTHROPIC_BASE_URL=" + up.URL})
+	env := l.runner().proxy.agentProxyEnv("gw", []string{"ANTHROPIC_BASE_URL=" + up.URL}, false)
 	base, _ := wire.EnvGet(env, "ANTHROPIC_BASE_URL")
 	if base == up.URL || !strings.HasPrefix(base, "http://127.0.0.1:") {
 		t.Fatal(base)
@@ -3339,7 +3339,7 @@ func TestMeteredLaunchRequiresPrivateGateway(t *testing.T) {
 		t.Fatalf("status=%d hits=%d", resp.StatusCode, hits.Load())
 	}
 	t.Setenv("NO_PROXY", "*")
-	env = l.runner().proxy.agentProxyEnv("native", nil)
+	env = l.runner().proxy.agentProxyEnv("native", nil, false)
 	if addr, _ := wire.EnvGet(env, "HTTPS_PROXY"); !strings.HasPrefix(addr, "http://127.0.0.1:") {
 		t.Fatal("missing native proxy")
 	}
@@ -3351,7 +3351,7 @@ func TestMeteredLaunchRequiresPrivateGateway(t *testing.T) {
 	if err := os.WriteFile(l.dir, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if l.runner().proxy.agentProxyEnv("native", []string{"A=1"}) != nil {
+	if l.runner().proxy.agentProxyEnv("native", []string{"A=1"}, false) != nil {
 		t.Fatal("proxy failure allowed unguarded session")
 	}
 }
@@ -3402,7 +3402,7 @@ func TestMeteredLaunchSuppressesRouterAndAllowsProviderBridge(t *testing.T) {
 		launcherPID: os.Getpid(),
 		adapter:     adapterState{ticket: &budget.TicketBudget{Remaining: 1000, Reserve: 1}, guardedStop: func() {}},
 	}
-	env := l.runner().proxy.agentProxyEnv("gw", []string{"ANTHROPIC_BASE_URL=http://127.0.0.1:19999"})
+	env := l.runner().proxy.agentProxyEnv("gw", []string{"ANTHROPIC_BASE_URL=http://127.0.0.1:19999"}, true)
 	if got, _ := wire.EnvGet(env, "ANTHROPIC_BASE_URL"); got != "http://127.0.0.1:19999" {
 		t.Fatalf("metered gateway with guarded adapter should not wrap in router agentproxy, got %q", got)
 	}
