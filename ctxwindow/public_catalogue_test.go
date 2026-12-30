@@ -31,6 +31,8 @@ func TestCatalogueLookupPublicFallbacks(t *testing.T) {
 	}{
 		{name: "exact before owner", model: "EXACT", owner: "VeNdOr", replies: map[string]string{or: openRouter}, wantURLs: []string{or}, want: 16000},
 		{name: "qualified exact before repo", model: repo, replies: map[string]string{or: openRouter}, wantURLs: []string{or}, want: 200000},
+		{name: "tagged openrouter fallback", model: repo + ":free", replies: map[string]string{or: openRouter}, wantURLs: []string{or}, want: 200000},
+		{name: "tagged repo fallback", model: repo + ":auto", replies: map[string]string{hf: `{"max_position_embeddings":65536}`}, wantURLs: []string{or, hf}, want: 65536},
 		{name: "owner before ambiguous leaf", model: "CONFLICTED", owner: "vEnDoR", replies: map[string]string{or: openRouter}, wantURLs: []string{or}, want: 64000},
 		{name: "unique case folded leaf", model: "uNIque", replies: map[string]string{or: openRouter}, wantURLs: []string{or}, want: 96000},
 		{name: "same-length leaf", model: "agreed", replies: map[string]string{or: openRouter}, wantURLs: []string{or}, want: 100000},

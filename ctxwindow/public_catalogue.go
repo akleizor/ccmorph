@@ -33,6 +33,16 @@ func (c *Cache) openRouterWindow(ctx context.Context, model, owner string, timeo
 		}
 	}
 	model = strings.ToLower(model)
+	if n := c.lookupOpenRouter(model, owner); n > 0 {
+		return n
+	}
+	if base, _, hasTag := strings.Cut(model, ":"); hasTag && base != "" {
+		return c.lookupOpenRouter(base, owner)
+	}
+	return 0
+}
+
+func (c *Cache) lookupOpenRouter(model, owner string) int64 {
 	if n, ok := c.openrouter[model]; ok {
 		return max(0, n)
 	}
@@ -59,6 +69,9 @@ func isRepoSegment(s string) bool {
 }
 
 func (c *Cache) repoWindow(ctx context.Context, model string, timeout time.Duration) int64 {
+	if base, _, hasTag := strings.Cut(model, ":"); hasTag {
+		model = base
+	}
 	org, repo, hasSlash := strings.Cut(model, "/")
 	if !hasSlash || !isRepoSegment(org) || !isRepoSegment(repo) {
 		return 0

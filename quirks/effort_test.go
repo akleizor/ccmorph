@@ -24,6 +24,9 @@ func TestEffortClamp(t *testing.T) {
 		{"use higher when no lower is listed", "low", `invalid effort "low"; expected one of "medium", "high"`, "medium"},
 		{"only parse the allowed list", "max", "effort `max` is unsupported; supported values: [`low`, `medium`]; high is unavailable", "medium"},
 		{"prefer any lower level", "xhigh", "effort: Input should be 'low' or 'max'", "low"},
+		{"openai param with supported values are and", "max", `{"error":{"message":"Invalid value: 'xhigh'. Supported values are: 'low', 'medium', and 'high'.","param":"reasoning_effort"}}`, "high"},
+		{"openai param translated max without list", "max", `{"error":{"message":"Invalid value: 'xhigh'.","param":"reasoning_effort"}}`, "high"},
+		{"top-level param is not one of", "xhigh", `{"param":"reasoning_effort","message":"'xhigh' is not one of ['low', 'high']"}`, "high"},
 		{"generic max", "max", "invalid effort value", "xhigh"},
 		{"generic xhigh", "xhigh", "invalid effort value", "high"},
 		{"generic high", "high", "invalid effort value", "medium"},
@@ -81,6 +84,8 @@ func TestEffortStrip(t *testing.T) {
 		{"first inner", `{"model":"m","output_config":{"effort":"xhigh", "format":"json"}}`, `output_config.effort: extra inputs are not permitted`, `{"model":"m","output_config":{ "format":"json"}}`},
 		{"middle inner", `{"model":"m","output_config":{"a":{"x":1}, "effort":"xhigh", "format":"json"}}`, `reasoning_effort is not supported`, `{"model":"m","output_config":{"a":{"x":1}, "format":"json"}}`},
 		{"last inner", `{"model":"m","output_config":{"format":"json", "\u0065ffort":"xhigh"}}`, `reasoning_effort is not supported`, `{"model":"m","output_config":{"format":"json"}}`},
+		{"openai unrecognized request argument", `{"model":"m",` + cfg + `}`, `{"error":{"message":"Unrecognized request argument supplied: reasoning_effort","param":"reasoning_effort"}}`, `{"model":"m"}`},
+		{"openai param unsupported", `{"model":"m",` + cfg + `}`, `{"error":{"message":"Unsupported parameter: 'reasoning_effort' is not supported with this model.","param":"reasoning_effort"}}`, `{"model":"m"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, _ := build("", "")
