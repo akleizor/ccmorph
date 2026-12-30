@@ -325,11 +325,33 @@ func (flow sessionHistory) carrySessionFor(id, dst string, sanitizeForeignThinki
 	return carrySessionSidecar(strings.TrimSuffix(f, ".jsonl"), filepath.Join(dir, id))
 }
 
+// sameLinkLocation reports whether src and dst refer to the same directory
+// entry after resolving symlinked ancestors (such as ~/.claude ->
+// /Volumes/.../.claude). Symlinking dst to src in that case creates an ELOOP
+// self-link.
+func sameLinkLocation(src, dst string) bool {
+	if filepath.Base(src) != filepath.Base(dst) {
+		return false
+	}
+	srcDir, err := filepath.EvalSymlinks(filepath.Dir(src))
+	if err != nil {
+		return false
+	}
+	dstDir, err := filepath.EvalSymlinks(filepath.Dir(dst))
+	if err != nil {
+		return false
+	}
+	return srcDir == dstDir
+}
+
 func carryTranscript(src, dst string, sanitize bool) error {
 	if sanitize {
 		if wrote, err := writeSanitizedTranscript(src, dst); wrote || err != nil {
 			return err
 		}
+	}
+	if sameLinkLocation(src, dst) {
+		return nil
 	}
 	if paths.IsSymlink(dst) {
 		if err := os.Remove(dst); err != nil {
@@ -342,6 +364,9 @@ func carryTranscript(src, dst string, sanitize bool) error {
 func carrySessionSidecar(src, dst string) error {
 	if err := os.MkdirAll(src, 0o777); err != nil {
 		return err
+	}
+	if sameLinkLocation(src, dst) {
+		return nil
 	}
 	if _, err := os.Lstat(dst); err != nil {
 		if os.IsNotExist(err) {

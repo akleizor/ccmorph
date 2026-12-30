@@ -318,6 +318,12 @@ func TestHookPrePolicyDecisions(t *testing.T) {
 			wantDeny: true, wantSubstr: "tier ceiling",
 		},
 		{
+			name:     "deny-explicit-model-includes-pin-hint",
+			cfg:      Config{Enabled: true},
+			input:    map[string]any{"prompt": "do work", "model": "claude-opus-4-6"},
+			wantDeny: true, wantSubstr: "@ccmorph <profile>/<model>",
+		},
+		{
 			name:        "deny-frontmatter-advisor-only",
 			cfg:         Config{Enabled: true, AdvisorOnly: []string{"sonnet"}},
 			frontmatter: [2]string{"reviewer", `"claude-sonnet-4-6" # pinned`},

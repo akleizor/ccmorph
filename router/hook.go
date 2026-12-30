@@ -211,6 +211,9 @@ func (rt routerRuntime) pre(c Config, ev event) (object, error) {
 	}
 	d, err := rt.resolve(context.Background(), c, &r)
 	if err != nil {
+		if !r.mode.fullPin && (r.model != "" || r.profile != "") {
+			return nil, fmt.Errorf("%w (for an explicit model pin, leave model unset and put '@ccmorph <profile>/<model>' on line 1 of prompt)", err)
+		}
 		return nil, err
 	}
 	o := d.Pick

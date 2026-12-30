@@ -292,6 +292,49 @@ func TestCarryResumeWarnsOnUnwritableHistoryAudit56(t *testing.T) {
 	}
 }
 
+func TestCarryTranscriptAndSidecarSkipSamePhysicalPath(t *testing.T) {
+	backing := realTempDir(t)
+	realProj := filepath.Join(backing, "home", ".claude", "projects", "-proj")
+	if err := os.MkdirAll(realProj, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	aliasHome := filepath.Join(backing, "alias")
+	if err := os.MkdirAll(aliasHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(backing, "home", ".claude"), filepath.Join(aliasHome, ".claude")); err != nil {
+		t.Fatal(err)
+	}
+	const id = "selflink-guard"
+	src := filepath.Join(realProj, id+".jsonl")
+	dst := filepath.Join(aliasHome, ".claude", "projects", "-proj", id+".jsonl")
+	if err := os.WriteFile(src, []byte("{\"type\":\"assistant\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := carryTranscript(src, dst, false); err != nil {
+		t.Fatalf("carryTranscript same physical path: %v", err)
+	}
+	info, err := os.Lstat(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("carryTranscript replaced real file with symlink")
+	}
+	srcSidecar := filepath.Join(realProj, id)
+	dstSidecar := filepath.Join(aliasHome, ".claude", "projects", "-proj", id)
+	if err := carrySessionSidecar(srcSidecar, dstSidecar); err != nil {
+		t.Fatalf("carrySessionSidecar same physical path: %v", err)
+	}
+	sInfo, err := os.Lstat(dstSidecar)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sInfo.IsDir() || sInfo.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("carrySessionSidecar created symlink instead of keeping dir: mode=%v", sInfo.Mode())
+	}
+}
+
 func TestSessionFileDeduplicatesLinkedStoresP21(t *testing.T) {
 	root := realTempDir(t)
 	home := filepath.Join(root, "home[1]")
