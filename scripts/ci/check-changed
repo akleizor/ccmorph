@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Fast pre-push check for `make check`.
+
+`make check` is a lightweight local check: fast static checks plus only the
+tests touched by the branch's change against origin/main (and the working
+tree). It never expands the full gate; `make gate` is the full suite, and
+`make test` delegates to it so the rig shim can offload the gate.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+RELATED_TESTS = (
+    "tests/gate_worker_budget_test.py",
+    "tests/repo_layout_test.py",
+    "tests/docs_claims_test.py",
+)
+
+
+def _git(root: Path, *args: str) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", *args], cwd=root, capture_output=True, text=True)
+    except OSError:
+        return ""
+    return proc.stdout if proc.returncode == 0 else ""
+
+
+def changed_paths(root: Path) -> list[str]:
+    base = ""
+    for ref in ("origin/main", "main"):
+        base = _git(root, "merge-base", "HEAD", ref).strip()
+        if base:
+            break
+    if not base:
+        base = _git(root, "rev-parse", "--verify", "HEAD").strip()
+    paths: set[str] = set()
+    if base:
+        for line in _git(root, "diff", "--name-only", "--diff-filter=ACMR", base).splitlines():
+            if line.strip():
+                paths.add(line.strip())
+    for line in _git(root, "ls-files", "--others", "--exclude-standard").splitlines():
+        if line.strip():
+            paths.add(line.strip())
+    return sorted(p for p in paths if (root / p).is_file())
+
+
+def _cpu_count() -> int:
+    raw = os.environ.get("CCMORPH_GATE_CPUS", "").strip()
+    if raw.isdigit() and int(raw) >= 1:
+        return int(raw)
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        return max(1, os.cpu_count() or 1)
+
+
+def _go_packages(root: Path, changed: list[str]) -> list[str]:
+    packages: set[str] = set()
+    for path in changed:
+        if not path.endswith(".go"):
+            continue
+        directory = Path(path).parent.as_posix()
+        if directory == ".":
+            packages.add(".")
+        elif (root / directory).is_dir():
+            packages.add("./" + directory)
+    return sorted(packages)
+
+
+def _python_tests(root: Path, changed: list[str]) -> list[str]:
+    tests: set[str] = set()
+    for path in changed:
+        if not path.startswith("tests/") or not path.endswith(".py"):
+            continue
+        name = Path(path).name
+        if name == "timeout_verdict_test.py" and not os.environ.get("CCMORPH_TIMEOUT_REPRO"):
+            continue
+        if name.startswith("test_") or name.endswith("_test.py"):
+            if (root / path).is_file():
+                tests.add(path)
+    if any(path in ("Makefile", "pyproject.toml") or path.startswith("scripts/ci/")
+           for path in changed):
+        for candidate in RELATED_TESTS:
+            if (root / candidate).is_file():
+                tests.add(candidate)
+    return sorted(tests)
+
+
+def _python_source(root: Path, path: str) -> bool:
+    if path.endswith(".py"):
+        return True
+    if not path.startswith("scripts/ci/"):
+        return False
+    try:
+        with (root / path).open("rb") as handle:
+            first = handle.readline(200)
+    except OSError:
+        return False
+    return first.startswith(b"#!") and b"python" in first
+
+
+def plan(root: Path, changed: list[str], cpus: int | None = None) -> list[dict]:
+    cpus = max(1, cpus if cpus is not None else _cpu_count())
+    steps: list[dict] = [
+        {"name": "gofmt", "argv": ["gofmt", "-l", "."], "env": {}},
+    ]
+    for path in changed:
+        if _python_source(root, path) and (root / path).is_file():
+            steps.append({
+                "name": f"py_compile {path}",
+                "argv": [sys.executable, "-m", "py_compile", path],
+                "env": {},
+            })
+    for path in changed:
+        if path.endswith(".zsh") and (root / path).is_file():
+            steps.append({
+                "name": f"zsh -n {path}",
+                "argv": ["zsh", "-n", path],
+                "env": {},
+            })
+    packages = _go_packages(root, changed)
+    if packages:
+        workers = max(1, min(len(packages), cpus))
+        steps.append({
+            "name": "go test touched packages",
+            "argv": ["go", "test", "-count=1", "-p", str(workers), *packages],
+            "env": {},
+        })
+    tests = _python_tests(root, changed)
+    if tests:
+        workers = 0 if len(tests) == 1 else max(1, min(len(tests), cpus))
+        steps.append({
+            "name": "pytest touched tests",
+            "argv": [
+                "uv", "run", "python", "-m", "pytest", "-q",
+                "-n", str(workers), *tests,
+            ],
+            "env": {"CCMORPH_LIB_DIR": str(root / "lib")},
+        })
+    return steps
+
+
+def _gofmt_path() -> str:
+    go = shutil.which("go")
+    if go:
+        proc = subprocess.run([go, "env", "GOROOT"], capture_output=True, text=True)
+        if proc.returncode == 0:
+            candidate = Path(proc.stdout.strip()) / "bin" / "gofmt"
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+    return shutil.which("gofmt") or "gofmt"
+
+
+def _format_step(step: dict) -> str:
+    prefix = "".join(f"{key}={shlex.quote(value)} " for key, value in step["env"].items())
+    return prefix + shlex.join(step["argv"])
+
+
+def run_steps(root: Path, steps: list[dict]) -> int:
+    for step in steps:
+        argv = list(step["argv"])
+        if step["name"] == "gofmt":
+            argv[0] = _gofmt_path()
+        env = os.environ.copy()
+        env.update(step["env"])
+        print(f"+ {_format_step(step)}", flush=True)
+        try:
+            if step["name"] == "gofmt":
+                proc = subprocess.run(
+                    argv, cwd=root, env=env, capture_output=True, text=True)
+                if proc.returncode != 0:
+                    sys.stderr.write(proc.stderr)
+                    return proc.returncode
+                if proc.stdout.strip():
+                    print("these files are not gofmt-clean:")
+                    print(proc.stdout.rstrip())
+                    return 1
+            else:
+                proc = subprocess.run(argv, cwd=root, env=env)
+                if proc.returncode != 0:
+                    return proc.returncode
+        except FileNotFoundError as exc:
+            print(f"check-changed: missing tool: {exc}", file=sys.stderr)
+            return 127
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="check-changed")
+    parser.add_argument("--root", default=str(ROOT), help="repository root")
+    parser.add_argument("--dry-run", action="store_true", help="print the planned checks")
+    args = parser.parse_args(argv)
+    root = Path(args.root).resolve()
+    changed = changed_paths(root)
+    steps = plan(root, changed)
+    if args.dry_run:
+        for step in steps:
+            print(_format_step(step))
+        return 0
+    print(f"check: {len(changed)} changed path(s), {len(steps)} check(s)", flush=True)
+    return run_steps(root, steps)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

@@ -17,6 +17,7 @@
 
 SHELL := /bin/sh
 VERSION := $(shell sed -n 's/^const Version = "\(.*\)"$$/\1/p' cli/version.go)
+GOFMT ?= $(shell go env GOROOT)/bin/gofmt
 TAG := v$(VERSION)
 # The one name both release guards read for main (check-version, tag-on-main).
 MAIN_REF := refs/remotes/origin/main
@@ -108,10 +109,13 @@ test-harness:
 	  { cmp -s "$$stage/ccmorph-test-core" libexec/ccmorph-test-core 2>/dev/null || \
 	    mv -f "$$stage/ccmorph-test-core" libexec/ccmorph-test-core; }
 
-test: gate
+test:
+	@make gate
 
-# The Hive repo contract's fast pre-push check: this repo's whole gate is the fast check (~1 minute at once on a quiet host).
-check: gate
+# The Hive repo contract's fast pre-push check: cheap static checks plus only
+# the tests touched by this branch's change; the full suite stays `make test`.
+check:
+	@scripts/ci/check-changed
 
 # The suite runs a second time under umask 077, which catches mode-vs-umask
 # fixture tests by name: os.WriteFile filters the mode it asks for through the
@@ -124,16 +128,17 @@ check: gate
 # And once more under the env a live ccmorph session itself carries, so a test
 # that reads the session's ANTHROPIC_BASE_URL or https_proxy fails on the dev
 # machine that runs it from inside a session, not only on that machine (#973).
-# `make gate` runs gate-py and test-go at the same time, and each test-go pass
-# spawns a Go test/compile pool. scripts/ci/gate-budget is the single budget:
-# it splits host cores between pytest-xdist and Go when the two overlap, then
-# splits the Go share across the six variants so `variants x (workers - 1 + -p)`
-# never exceeds it. Build checks run first inside that Go share so their go run
-# builds never overlap the suites. CCMORPH_GATE_CPUS overrides detection (dry
-# runs and tests).
+# `make gate` runs gate-py, gate-launch and test-go at the same time, and each
+# test-go pass spawns a Go test/compile pool. scripts/ci/gate-budget is the
+# single budget: it splits host cores between pytest-xdist, the zsh suite
+# shards and Go when they overlap, then splits the Go share across the six
+# variants so `variants x (workers - 1 + -p)` never exceeds it. Build checks
+# run first inside that Go share so their go run builds never overlap the
+# suites. CCMORPH_GATE_CPUS overrides detection (dry runs and tests).
 GATE_BUDGET := scripts/ci/gate-budget
 GATE_CPUS ?= $(shell $(GATE_BUDGET) --cpus)
 GATE_PY_WORKERS ?= $(shell $(GATE_BUDGET) --mode gate --cpus-count $(GATE_CPUS) --get py)
+GATE_ZSH_JOBS ?= $(shell $(GATE_BUDGET) --mode gate --cpus-count $(GATE_CPUS) --get zsh)
 GATE_GO_BUDGET ?= $(shell $(GATE_BUDGET) --mode gate --cpus-count $(GATE_CPUS) --get go)
 # test-go standalone gets the whole host; gate passes its Go share as TEST_GO_BUDGET.
 TEST_GO_BUDGET ?= $(GATE_CPUS)
@@ -155,7 +160,7 @@ test-go-race:
 	@$(call GOTEST_RUN,go test -race -count=1 $(RACE_PKGS) && go test -race -tags ccmorph_test_harness -count=1 ./cli); [ $$rc -eq 0 ] || exit $$rc
 
 test-go-vet:
-	@unformatted=$$(gofmt -l .); if [ -n "$$unformatted" ]; then echo "these files are not gofmt-clean:"; printf '%s\n' "$$unformatted"; printf '%s\n' "$$unformatted" | xargs gofmt -d; exit 1; fi
+	@gofmt="$(GOFMT)"; unformatted=$$($$gofmt -l .); if [ -n "$$unformatted" ]; then echo "these files are not gofmt-clean:"; printf '%s\n' "$$unformatted"; printf '%s\n' "$$unformatted" | xargs "$$gofmt" -d; exit 1; fi
 	go vet -p $(TEST_GO_BUDGET) ./...
 	go build -p $(TEST_GO_BUDGET) ./...
 	go vet -p $(TEST_GO_BUDGET) -tags ccmorph_test_harness ./...
@@ -199,10 +204,10 @@ test-go-legacyhome:
 # minute at once on a quiet host. Never chain the suites.
 gate: shim check-psgrace
 	@$(MAKE) --no-print-directory -j1 GATE_GO_BUDGET=$(GATE_GO_BUDGET) boundaries deadcode check-coverage
-	@$(MAKE) -j6 GATE_PY_WORKERS=$(GATE_PY_WORKERS) TEST_GO_BUDGET=$(GATE_GO_BUDGET) gate-launch gate-configure gate-py test-go
+	@$(MAKE) -j6 GATE_PY_WORKERS=$(GATE_PY_WORKERS) TEST_GO_BUDGET=$(GATE_GO_BUDGET) GATE_ZSH_JOBS=$(GATE_ZSH_JOBS) gate-launch gate-configure gate-py test-go
 
 gate-launch: test-harness
-	@zsh tests/ccmorph_test.zsh
+	@CCMORPH_TEST_JOBS=$(GATE_ZSH_JOBS) zsh tests/ccmorph_test.zsh
 
 gate-configure: test-harness
 	@zsh tests/cli_configure_test.zsh

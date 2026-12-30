@@ -60,11 +60,11 @@ def test_low_core_floors_keep_every_worker_count_positive(cpus):
     assert variants >= 1 and workers >= 1 and p >= 1
 
 
-def _make_dry_run(target, cpus):
-    env = step_subprocess_env(CCMORPH_GATE_CPUS=str(cpus))
+def _make_dry_run(target, cpus, extra_env=None):
+    env = step_subprocess_env(CCMORPH_GATE_CPUS=str(cpus), **(extra_env or {}))
     for var in (
-        "GATE_CPUS", "GATE_PY_WORKERS", "GATE_GO_BUDGET", "TEST_GO_BUDGET",
-        "GATE_GO_VARIANTS", "GATE_GO_WORKERS", "GATE_GO_P",
+        "GATE_CPUS", "GATE_PY_WORKERS", "GATE_ZSH_JOBS", "GATE_GO_BUDGET",
+        "TEST_GO_BUDGET", "GATE_GO_VARIANTS", "GATE_GO_WORKERS", "GATE_GO_P",
         "MAKEFLAGS", "MFLAGS", "MAKELEVEL", "GNUMAKEFLAGS",
     ):
         env.pop(var, None)
@@ -407,3 +407,130 @@ def test_conftest_rejects_invalid_pytest_worker_cap(monkeypatch):
     monkeypatch.setenv("CCMORPH_PYTEST_WORKERS", "0")
     with pytest.raises(pytest.UsageError):
         conftest.pytest_cmdline_main(_FakeConfig())
+
+
+@pytest.mark.parametrize("cpus", [18, 8, 4, 3])
+def test_make_gate_dry_run_bounds_zsh_shards_within_host_cores(cpus):
+    out = _make_dry_run("gate", cpus)
+    budget = _budget_module()
+    expected_zsh = budget.gate_zsh_budget(cpus)
+    zsh_jobs = int(_find(
+        r"CCMORPH_TEST_JOBS=(\d+)\s+zsh tests/ccmorph_test\.zsh",
+        out, "gate-launch zsh shard bound").group(1))
+    assert zsh_jobs == expected_zsh and zsh_jobs >= 1
+
+    gate_line = next((line for line in out.splitlines()
+                      if "GATE_PY_WORKERS=" in line and "TEST_GO_BUDGET=" in line), "")
+    budget_match = re.search(r"GATE_PY_WORKERS=(\d+) TEST_GO_BUDGET=(\d+)", gate_line)
+    assert budget_match, f"gate worker budget missing: {gate_line}"
+    gate_py_workers, gate_go_budget = (int(budget_match.group(i)) for i in (1, 2))
+    expected_py, expected_go = budget.gate_budget(cpus)
+    assert (gate_py_workers, gate_go_budget) == (expected_py, expected_go)
+
+    go_line = _find(
+        r"--no-print-directory -j(\d+) GATE_GO_WORKERS=(\d+) GATE_GO_P=(\d+) test-go-default",
+        out, "test-go recursive make line")
+    variants, workers, go_p = (int(go_line.group(i)) for i in (1, 2, 3))
+    go_concurrency = variants * (workers - 1 + go_p)
+    assert gate_py_workers + go_concurrency + zsh_jobs <= cpus, (
+        f"make gate on {cpus} cores schedules {gate_py_workers} pytest + "
+        f"{go_concurrency} Go + {zsh_jobs} zsh shards")
+
+
+@pytest.mark.parametrize("cpus", [1, 2, 3, 4, 8, 18])
+def test_gate_zsh_budget_is_positive(cpus):
+    budget = _budget_module()
+    zsh = budget.gate_zsh_budget(cpus)
+    assert zsh >= 1
+    py, go = budget.gate_budget(cpus)
+    assert py >= 1 and go >= 1
+    if cpus >= 3:
+        assert py + zsh + go <= cpus
+
+
+@pytest.mark.parametrize("cpus", [18, 4])
+def test_make_check_dry_run_is_lightweight_and_does_not_launch_gate(cpus):
+    out = _make_dry_run("check", cpus)
+    assert "scripts/ci/check-changed" in out
+    for forbidden in (
+        "test-go-variant", "gate-py", "GATE_PY_WORKERS=", "GATE_GO_WORKERS=",
+        "TEST_GO_BUDGET=", "CCMORPH_PYTEST_WORKERS=", "boundaries", "deadcode",
+    ):
+        assert forbidden not in out, f"make check expands the full gate: {forbidden}\n{out}"
+
+
+def test_make_check_dry_run_stays_lightweight_with_rig_holding():
+    out = _make_dry_run("check", 18, {"RIG_HOLDING": "1"})
+    assert "scripts/ci/check-changed" in out
+    assert "test-go-variant" not in out and "gate-py" not in out
+
+
+def test_make_test_delegates_to_rig_offloadable_gate():
+    out = _make_dry_run("test", 18)
+    lines = [line.strip() for line in out.splitlines() if line.strip()]
+    assert "make gate" in lines, f"make test must delegate through the shim: {lines}"
+    assert not any(
+        token in line
+        for line in lines
+        for token in ("test-go-variant", "gate-py", "GATE_PY_WORKERS=", "boundaries")
+    ), f"make test ran the gate locally instead of delegating: {lines}"
+
+
+def test_check_changed_plan_with_no_changes_keeps_fast_static_check(tmp_path):
+    mod = load_script(ROOT / "scripts" / "ci" / "check-changed", "check_changed_under_test")
+    steps = mod.plan(tmp_path, [])
+    assert [step["name"] for step in steps] == ["gofmt"]
+    assert steps[0]["argv"] == ["gofmt", "-l", "."]
+
+
+def test_check_changed_plan_runs_static_checks_and_only_touched_tests(tmp_path):
+    root = tmp_path
+    (root / "util").mkdir()
+    (root / "util" / "x.go").write_text("package util\n")
+    (root / "tests").mkdir()
+    (root / "tests" / "demo_test.py").write_text("")
+    (root / "tests" / "gate_worker_budget_test.py").write_text("")
+    (root / "Makefile").write_text("")
+    mod = load_script(ROOT / "scripts" / "ci" / "check-changed", "check_changed_under_test")
+    steps = mod.plan(root, ["util/x.go", "tests/demo_test.py", "Makefile"])
+    commands = [step["argv"] for step in steps]
+
+    assert any(argv and "gofmt" in argv[0] for argv in commands), commands
+    go_steps = [argv for argv in commands if argv[:2] == ["go", "test"]]
+    assert go_steps, commands
+    assert "./util" in go_steps[0]
+    assert "-p" in go_steps[0]
+
+    pytest_steps = [argv for argv in commands if "pytest" in " ".join(argv)]
+    assert pytest_steps, commands
+    pytest_argv = pytest_steps[0]
+    assert "tests/demo_test.py" in pytest_argv
+    assert "tests/gate_worker_budget_test.py" in pytest_argv
+    assert "tests/" not in pytest_argv
+    assert "-n" in pytest_argv
+    n = int(pytest_argv[pytest_argv.index("-n") + 1])
+    assert n >= 0 and n <= max(1, os.cpu_count() or 1)
+
+
+def test_check_changed_dry_run_never_runs_commands(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "util").mkdir()
+    (repo / "util" / "x.go").write_text("package util\n")
+    (repo / "tests").mkdir()
+    (repo / "tests" / "demo_test.py").write_text("")
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.invalid"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "base"], cwd=repo, check=True)
+    (repo / "tests" / "demo_test.py").write_text("# changed\n")
+    (repo / "util" / "x.go").write_text("package util\n// changed\n")
+
+    proc = subprocess.run(
+        [str(ROOT / "scripts" / "ci" / "check-changed"), "--root", str(repo), "--dry-run"],
+        cwd=repo, capture_output=True, text=True, timeout=HANG_TIMEOUT)
+    assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+    assert "go test" in proc.stdout and "./util" in proc.stdout
+    assert "tests/demo_test.py" in proc.stdout
+    assert "gate-py" not in proc.stdout and "test-go-variant" not in proc.stdout

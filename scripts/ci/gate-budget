@@ -40,11 +40,17 @@ def host_cpus() -> int:
     return max(1, n)
 
 
+def gate_zsh_budget(cpus: int) -> int:
+    """zsh suite shards for one `make gate`."""
+    return max(1, max(1, int(cpus)) // 3)
+
+
 def gate_budget(cpus: int) -> tuple[int, int]:
     """(pytest xdist workers, Go test/compile workers) for one `make gate`."""
     cpus = max(1, int(cpus))
     py = max(1, cpus // 3)
-    go = max(1, cpus - py)
+    zsh = gate_zsh_budget(cpus)
+    go = max(1, cpus - py - zsh)
     return py, go
 
 
@@ -64,16 +70,17 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--mode", choices=("gate",), help="gate split mode")
     ap.add_argument("--budget", type=int, help="Go test/compile worker budget")
     ap.add_argument("--cpus-count", type=int, help="host core count (for tests; default detected)")
-    ap.add_argument("--get", choices=("py", "go", "variants", "workers", "p"))
+    ap.add_argument("--get", choices=("py", "zsh", "go", "variants", "workers", "p"))
     args = ap.parse_args(argv)
     cpus = args.cpus_count if args.cpus_count is not None else host_cpus()
     if args.cpus:
         print(cpus)
         return 0
     if args.mode == "gate":
-        py, go = gate_budget(cpus)
-        if args.get in ("py", "go"):
-            print(py if args.get == "py" else go)
+        if args.get in ("py", "zsh", "go"):
+            py, go = gate_budget(cpus)
+            values = {"py": py, "zsh": gate_zsh_budget(cpus), "go": go}
+            print(values[args.get])
             return 0
     if args.budget is not None:
         variants, workers, p = test_go_budget(args.budget)
@@ -81,7 +88,7 @@ def main(argv: list[str]) -> int:
         if args.get in values:
             print(values[args.get])
             return 0
-    ap.error("select --cpus, --mode gate --get py|go, or --budget N --get variants|workers|p")
+    ap.error("select --cpus, --mode gate --get py|zsh|go, or --budget N --get variants|workers|p")
     return 2
 
 
