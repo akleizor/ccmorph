@@ -1267,7 +1267,7 @@ func writeReceipt(t *testing.T, path, responseID, turn, stamp string, cost float
 // A flat row the move leaves in place is still its turn: the day folder of its
 // mtime already holds another row under the same name — a recycled id whose
 // other row was sharded first — and the move's contract says the flat one
-// stays and a reader reads the top level too (#514, shim/report.go).
+// stays and a reader reads the top level too (#514, shim/usagearchive.go).
 func TestQuotaSpendCountsAFlatRowTheMoveLeavesInPlace(t *testing.T) {
 	useClock(t, time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC))
 	state := t.TempDir()

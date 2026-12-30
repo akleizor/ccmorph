@@ -88,3 +88,31 @@ func TestKind26MaskingContract(t *testing.T) {
 		})
 	}
 }
+
+// A phone or credential learned in an earlier turn cannot hide part of an ID
+// in a later turn. A full UUID explicitly assigned as a credential still masks.
+func TestMaskKnownValuesLeaveIDsIntact(t *testing.T) {
+	phone := "138001" + "38000"
+	chunk := "a04d1e9c722b"
+	uuid := "b48f20af-4a30-4796-bba0-a" + phone
+	hash := "8fa04d1e9c722b61" + chunk + "f17e4dd6"
+	for _, tc := range []struct{ name, learn, plain string }{
+		{"phone-in-uuid", "call " + phone + " today", uuid},
+		{"phone-under-id-field", "call " + phone + " today", "trace_id=" + phone},
+		{"credential-in-hash", "postgres://app:" + chunk + "@db/x", "sha: " + hash},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := testMasker(t, "")
+			if got := maskOne(t, m, tc.learn); !placeholderRE.MatchString(got) {
+				t.Fatalf("test value was not learned: %q", got)
+			}
+			if got := maskOne(t, m, tc.plain); got != tc.plain {
+				t.Fatalf("learned value damaged %q: %q", tc.plain, got)
+			}
+		})
+	}
+	got := maskOne(t, testMasker(t, ""), "API_KEY="+uuid)
+	if g := placeholderRE.FindStringSubmatch(got); len(g) != 3 || g[1] != "SECRET" || got != "API_KEY="+g[0] {
+		t.Fatalf("explicit credential was not masked whole: %q", got)
+	}
+}

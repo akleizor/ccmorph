@@ -1,35 +1,10 @@
 #!/usr/bin/env python3
-"""One damaged store, four readers, one answer (#654, #804).
+"""Quota, export and compaction agree on damaged usage stores (#654, #804).
 
-The store's rules — which rows merge, which rows are skipped, which damage is
-a refusal — were hand-spelled per reader, and the #642 landing let them
-disagree: one store answered three month totals, or died on a day another
-reader reported. This fixture carries every kind of damage the writers create
-(a zero-byte row, a truncated row, a NaN-cost overlay pair, an orphan index
-beside its folder, and unreadable files: the root-owned store lock one sudo'd
-compaction leaves, which every reader opens, and a stray file in a day folder
-that is no receipt), runs each reader on its own copy,
-and requires the same priced total and the same unpriced count from all
-three. It is the kind-catch for the next store-format change: a reader that
-gains a private rule fails here instead of in a person's month.
-
-A receipt that is still there but cannot be read — mode 0, or a FIFO left
-under a receipt's name — is the damage no reader can price, so the second test
-adds one to the same store and asks all three for the same answer: each skips
-it, names it, and totals every other receipt — $9.00 and one unpriced turn,
-the same as without it — never a wait on the FIFO's open. Each keeps its own
-exit: the report is a reading and goes on (exit 0, the pre-#537 reading); quota
-(#545) and the export (#583) still fail the run, quota carrying the total of
-the rest beside its reason and the export writing nothing over the export
-already there. A receipt gone between listing and read is the store's own
-relocation, which all three skip.
-
-The compactor is the fourth reader of the same fixture (#804): it reaches the
-store through its own paths — a recovery read wrapped around the archive
-reader — so it gains damage under the archive names, a FIFO at a closed day's
-`<day>.jsonl.idx` that no windowed reader's window holds, and a closed archived
-day whose folder holds a receipt as a bare JSON scalar. It must not hang, must
-not lose a row, and every reader must still answer the fixture's one answer.
+Quota and export name unreadable receipts without hanging or losing the
+readable total. Quota carries the total alongside its error; export leaves
+its previous output untouched. Compaction must diagnose damage under the
+archive names without hanging or losing a row.
 """
 import datetime as dt
 import hashlib
@@ -48,9 +23,7 @@ pytestmark = needs_shim
 
 EXPORTER = pathlib.Path(__file__).resolve().parent.parent / "share/usage-export"
 
-# One instant for every fixture row, so every reader's window (quota's month,
-# report's seven days, the export's whole history) holds the same rows on any
-# calendar day the test runs.
+# One instant for every fixture row, shared by quota and export.
 NOW = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
 STAMP = NOW.strftime("%Y-%m-%dT%H:%M:%SZ")
 TODAY = NOW.strftime("%Y-%m-%d")
@@ -147,10 +120,6 @@ def quota(root):
     return done, entry
 
 
-def report(root):
-    return run([str(CORE), "shim", "report", "--days", "7"], root)
-
-
 def export(tmp_path, root):
     usage = root / "ccmorph" / "usage"
     return run([str(EXPORTER), "--source", str(usage),
@@ -163,29 +132,21 @@ def compact(root):
 
 def add_fifo_archive_index(usage):
     """A closed day named only by a FIFO at `<day>.jsonl.idx`: the folder is
-    there and empty, no `<day>.jsonl` beside it. The day is the day before
-    min(quota's own month first, the report window's first): quota names its
-    window from a local midnight stepped as an instant, so the bound comes
-    from support.store_month_first — a UTC-calendar month is a different
-    window east or west of UTC — and the report opens its window's first day
-    too, so the day stands one clear day below each; the compactor still
-    folds it, as it folds every closed day, and the export — which owns
-    every day — answers rows={} from its empty folder without opening the
-    index. Every guarded store read answers `not a regular file` for it; the
-    recovery read 8b74a030 kept raw opens the name directly, which is the
-    hang (#804). Returns the day's name."""
-    day = min(store_month_first(NOW), (NOW - dt.timedelta(days=7)).date()) - dt.timedelta(days=1)
+    there and empty, with no archive beside it. The day is closed and outside
+    quota's local-month window. Export reads the empty folder without opening
+    its index; compaction must refuse the FIFO without waiting (#804)."""
+    day = min(store_month_first(NOW) - dt.timedelta(days=1), NOW.date() - dt.timedelta(days=2))
     (usage / day.isoformat()).mkdir()
     os.mkfifo(usage / (day.isoformat() + ".jsonl.idx"), 0o600)
     return day.isoformat()
 
 
-def test_all_three_readers_agree_on_a_damaged_store(tmp_path):
+def test_quota_and_export_agree_on_a_damaged_store(tmp_path):
     """Zero-byte and truncated rows are skipped, the NaN overlay is the one turn
     its archived twin names (unpriced, not two turns), the orphan index answers
     from its folder, and the lock no reader can open is cleared or bypassed:
     $9.00 priced and one unpriced turn everywhere."""
-    roots = {name: tmp_path / name for name in ("quota", "report", "export")}
+    roots = {name: tmp_path / name for name in ("quota", "export")}
     for root in roots.values():
         usage = build_store(root)
         if os.geteuid() != 0:
@@ -197,11 +158,6 @@ def test_all_three_readers_agree_on_a_damaged_store(tmp_path):
     assert (entry["spend"]["month_usd"], entry["spend"]["month_turns"],
             entry["spend"]["unpriced_turns"]) == (9, 3, 1), entry
 
-    done = report(roots["report"])
-    assert done.returncode == 0, done.stdout + done.stderr
-    assert "total spend $9.00" in done.stdout, done.stdout
-    assert "unknown spend 1 rows" in done.stdout, done.stdout
-
     done = export(tmp_path, roots["export"])
     assert done.returncode == 0, done.stdout + done.stderr
     assert "Exported 2 turns" in done.stdout, done.stdout
@@ -210,14 +166,14 @@ def test_all_three_readers_agree_on_a_damaged_store(tmp_path):
 
 
 @pytest.mark.parametrize("damage", ["mode-0", "fifo"])
-def test_all_three_readers_agree_on_an_unreadable_receipt(tmp_path, damage):
-    """The same damaged store plus one receipt this run cannot read: quota,
-    report and the export each skip it, name it, and give the same total of
+def test_quota_and_export_agree_on_an_unreadable_receipt(tmp_path, damage):
+    """The same damaged store plus one receipt this run cannot read: quota and
+    the export each skip it, name it, and give the same total of
     every other receipt — $9.00 and one unpriced turn — as plain words, never a
     traceback, never a hang."""
     if damage == "mode-0" and os.geteuid() == 0:
         pytest.skip("root reads mode-0 receipts")
-    roots = {name: tmp_path / name for name in ("quota", "report", "export")}
+    roots = {name: tmp_path / name for name in ("quota", "export")}
     for root in roots.values():
         usage = build_store(root)
         unreadable = usage / TODAY / "unreadable.json"
@@ -233,13 +189,6 @@ def test_all_three_readers_agree_on_an_unreadable_receipt(tmp_path, damage):
             entry["spend"]["unpriced_turns"], entry["spend"]["unreadable_receipts"]) == (9, 3, 1, 1), entry
     assert re.search("not readable", entry["error"]) and "unreadable.json" in entry["error"], entry
 
-    done = report(roots["report"])
-    assert done.returncode == 0, done.stdout + done.stderr
-    assert "total spend $9.00" in done.stdout, done.stdout
-    assert "unknown spend 1 rows" in done.stdout, done.stdout
-    assert "not readable 1 receipt(s), skipped" in done.stdout, done.stdout
-    assert "unreadable.json: " in done.stderr, done.stderr
-
     done = export(tmp_path, roots["export"])
     assert done.returncode == 1, done.stdout + done.stderr
     assert "the gateway billed, $9.00" in done.stdout, done.stdout
@@ -252,14 +201,14 @@ def test_all_three_readers_agree_on_an_unreadable_receipt(tmp_path, damage):
 @pytest.mark.parametrize("damage", ["none", "mode-0"])
 def test_a_response_under_two_names_counts_by_its_day_copy_in_every_reader(tmp_path, damage):
     """A response the store holds under two names — a flat copy a move left and
-    its day folder's — counts once, by the day folder's copy, in quota, the
-    report and the export alike. Skipping an unrelated receipt this run cannot
+    its day folder's — counts once, by the day folder's copy, in quota and
+    the export alike. Skipping an unrelated receipt this run cannot
     read must not change which copy counts: the readable total stays $9.00 and
     one unpriced turn, the same as without it (#654). The flat name sorts
     before any day name, so a reader that counts in name order is caught."""
     if damage == "mode-0" and os.geteuid() == 0:
         pytest.skip("root reads mode-0 receipts")
-    roots = {name: tmp_path / name for name in ("quota", "report", "export")}
+    roots = {name: tmp_path / name for name in ("quota", "export")}
     for root in roots.values():
         usage = build_store(root)
         # The same response and turn as the day folder's good1.json ($5), at $1.
@@ -275,35 +224,30 @@ def test_a_response_under_two_names_counts_by_its_day_copy_in_every_reader(tmp_p
     assert (entry["spend"]["month_usd"], entry["spend"]["month_turns"],
             entry["spend"]["unpriced_turns"]) == (9, 3, 1), entry
 
-    done = report(roots["report"])
-    assert done.returncode == 0, done.stdout + done.stderr
-    assert "total spend $9.00" in done.stdout, done.stdout
-    assert "unknown spend 1 rows" in done.stdout, done.stdout
-
     done = export(tmp_path, roots["export"])
     assert done.returncode == failed, done.stdout + done.stderr
     assert "the gateway billed, $9.00" in done.stdout, done.stdout
     assert "1 turn unpriced" in done.stdout, done.stdout
 
 
-def test_all_four_readers_agree_on_a_fifo_archive_index(tmp_path):
+def test_fifo_archive_index_does_not_lose_usage(tmp_path):
     """The same damaged store plus a damage under the archive names: a FIFO at a
     closed day's `<day>.jsonl.idx`, no archive, an empty folder. The day is
-    outside every reader's window, so quota, the report and the export answer
+    outside quota's window; quota and export answer
     the fixture's $9.00 and one unpriced turn exactly as without it; the
     compactor — the store reader this fixture has never run — reaches it on its
     every-closed-day walk, and must name it as damage and leave it whole rather
     than block in the recovery read while it holds the store's exclusive lock
     (#804). The compacted store still answers $9.00: the compaction lost no row.
     """
-    roots = {name: tmp_path / name for name in ("quota", "report", "export", "compact")}
+    roots = {name: tmp_path / name for name in ("quota", "export", "compact")}
     for name, root in roots.items():
         usage = build_store(root)
         day = add_fifo_archive_index(usage)  # same instant for every copy: same day
         if name == "compact":
             # usage-compact is the store's exclusive writer: a lock it cannot
             # open ends its run before its walk starts (the no-lock reading
-            # that lets the three readers go on is not a compaction), so the
+            # that lets quota and export go on is not a compaction), so the
             # compactor's copy is the one whose lock it can open. Every other
             # byte of the fixture stands.
             (usage / ".move.lock").chmod(0o600)
@@ -312,11 +256,6 @@ def test_all_four_readers_agree_on_a_fifo_archive_index(tmp_path):
     assert done.returncode == 0, done.stdout + done.stderr
     assert (entry["spend"]["month_usd"], entry["spend"]["month_turns"],
             entry["spend"]["unpriced_turns"]) == (9, 3, 1), entry
-
-    done = report(roots["report"])
-    assert done.returncode == 0, done.stdout + done.stderr
-    assert "total spend $9.00" in done.stdout, done.stdout
-    assert "unknown spend 1 rows" in done.stdout, done.stdout
 
     done = export(tmp_path, roots["export"])
     assert done.returncode == 0, done.stdout + done.stderr
@@ -331,25 +270,24 @@ def test_all_four_readers_agree_on_a_fifo_archive_index(tmp_path):
     assert "compacted 0 usage day(s)" in done.stdout, done.stdout
     assert (usage / str(day)).is_dir() and (usage / f"{day}.jsonl.idx").exists(), "the day was not left whole"
     assert not (usage / f"{day}.jsonl").exists(), "a damaged day was published over"
-    done = report(roots["compact"])
+    done = export(tmp_path, roots["compact"])
     assert done.returncode == 0, done.stdout + done.stderr
-    assert "total spend $9.00" in done.stdout, done.stdout  # no priced row lost to the walk...
-    assert "unknown spend 1 rows" in done.stdout, done.stdout  # ...and no unpriced row either
+    assert "the gateway billed, $9.00" in done.stdout, done.stdout
+    assert "1 turn unpriced" in done.stdout, done.stdout
 
 
-def test_all_four_readers_agree_on_a_scalar_archived_row(tmp_path):
+def test_scalar_overlay_does_not_hide_the_archived_receipt(tmp_path):
     """A closed archived day whose folder still holds `scalar.json` as a bare
     JSON `true` while its archive names it: the Go readers answer the pair "not
     one turn — keep both", count the archived row, and file the unreadable one
     under usage-dropped/; the export mirrored the merge by hand and called
-    `.get()` on the scalar (#804). The report, the export and the compactor
-    all own the closed day and answer its one archived turn — $4.00 — with no
-    traceback, whether or not a compaction ran first; quota answers its own
+    `.get()` on the scalar (#804). Export shows the one archived turn ($4.00)
+    before and after compaction; quota answers its own
     month, which covers the day or not by the same local-midnight step its
     reader takes (support.store_month_first), so both sides of the boundary
     are asserted rather than skipped."""
     day = (NOW - dt.timedelta(days=3)).strftime("%Y-%m-%d")
-    roots = {name: tmp_path / name for name in ("quota", "report", "export", "compact")}
+    roots = {name: tmp_path / name for name in ("quota", "export", "compact")}
     for root in roots.values():
         usage = root / "ccmorph" / "usage"
         folder = usage / day
@@ -367,11 +305,6 @@ def test_all_four_readers_agree_on_a_scalar_archived_row(tmp_path):
     assert (entry["spend"]["month_usd"], entry["spend"]["month_turns"],
             entry["spend"]["unpriced_turns"]) == ((4, 1, 0) if in_month else (0, 0, 0)), (entry, in_month)
 
-    done = report(roots["report"])
-    assert done.returncode == 0, done.stdout + done.stderr
-    assert "total spend $4.00" in done.stdout, done.stdout
-    assert "unknown spend 0 rows" in done.stdout, done.stdout  # the scalar is no unknown-spend row
-
     done = export(tmp_path, roots["export"])
     assert done.returncode == 0, done.stdout + done.stderr
     assert "the gateway billed, $4.00" in done.stdout, done.stdout
@@ -383,7 +316,7 @@ def test_all_four_readers_agree_on_a_scalar_archived_row(tmp_path):
     assert "compacted 1 usage day(s)" in done.stdout, done.stdout
     kept = list((roots["compact"] / "ccmorph" / "usage-dropped" / day).glob("*-scalar.json"))
     assert kept and kept[0].read_text().strip() == "true", "the unreadable row's bytes were not kept"
-    done = report(roots["compact"])
+    done = export(tmp_path, roots["compact"])
     assert done.returncode == 0, done.stdout + done.stderr
-    assert "total spend $4.00" in done.stdout, done.stdout  # the archived row survived its day
-    assert "unknown spend 0 rows" in done.stdout, done.stdout  # the filed scalar stayed out of every count
+    assert "the gateway billed, $4.00" in done.stdout, done.stdout
+    assert "0 turns unpriced" in done.stdout, done.stdout

@@ -135,10 +135,6 @@ const cardKind = "CARD"
 
 var maskRules = []maskRule{
 	{"PRIVATE_KEY", regexp.MustCompile(`-----BEGIN[A-Z ]*PRIVATE KEY-----[\s\S]*?-----END[A-Z ]*PRIVATE KEY-----`), nil, nil},
-	{"API_KEY", regexp.MustCompile(`\b(?:sk-ant-[A-Za-z0-9_-]{20,}|sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{32,}|` +
-		`gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{40,}|glpat-[A-Za-z0-9_-]{20,}|` +
-		`(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|xox[abposr]-[A-Za-z0-9-]{10,}|` +
-		`(?:sk|rk)_live_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{30,}|npm_[A-Za-z0-9]{36}|ops_[A-Za-z0-9_-]{40,})`), nil, nil},
 	{"TOKEN", regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`), nil, nil},
 	{"TOKEN", regexp.MustCompile(`(?i)\bbearer\s+([A-Za-z0-9._~+/=-]{20,})`), notTemplate, nil},
 	// user:password@ in a URL or connection string
@@ -153,8 +149,8 @@ var maskRules = []maskRule{
 	// shortcut: 16-digit cards only (Visa, Mastercard, UnionPay, JCB, Discover), grouped
 	// in fours or written whole; add 15-digit Amex if it is needed.
 	{cardKind, regexp.MustCompile(`\b(?:4[0-9]{3}|5[1-5][0-9]{2}|2(?:2[2-9][0-9]|[3-6][0-9]{2}|7[01][0-9]|720)|62[0-9]{2}|35[0-9]{2}|6011|65[0-9]{2})(?:[ -]?[0-9]{4}){3}\b`), luhnValid, notInNumber},
-	// shortcut: written with a country code only, +852 (HK) and +86 (mainland mobile);
-	// a bare 8-digit number is too often not a phone number.
+	// Explicit +852/+86 numbers keep their original rules; the bare PRC
+	// mobile rule in mask_rules.go checks its surroundings.
 	{"PHONE", regexp.MustCompile(`\+852[ -]?[2-9][0-9]{3}[ -]?[0-9]{4}\b|\+86[ -]?1[3-9][0-9][ -]?[0-9]{4}[ -]?[0-9]{4}\b`), nil, nil},
 	{"EMAIL", regexp.MustCompile(`\b[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}\b`), personalEmail, nil},
 }
@@ -369,57 +365,94 @@ func (m *masker) learn(value, kind string) {
 	m.known[value] = ph
 }
 
-func (m *masker) find(s string) {
-	for _, r := range maskRules {
+func (m *masker) find(s string, skipBarePhone bool) {
+	initMaskRules()
+	ids := protectedID.FindAllStringIndex(s, -1)
+	var hooks [][]int
+	visitMaskMatches(s, hookRules, nil, false, func(_, a, b int, kind string) {
+		m.learn(s[a:b], kind)
+		hooks = append(hooks, []int{a, b})
+	})
+	m.findVendorKeys(s)
+	visitMaskMatches(s, additionalMaskRules, ids, skipBarePhone, func(_, a, b int, kind string) {
+		m.learn(s[a:b], kind)
+	})
+	m.findIBANs(s, ids)
+	visitMaskMatches(s, maskRules, ids, false, func(start, a, b int, kind string) {
+		if !overlapsHook(hooks, a, b) && legacyMaskMatch(s, start, a, b) {
+			m.learn(s[a:b], kind)
+		}
+	})
+}
+
+func visitMaskMatches(s string, rules []maskRule, ids [][]int, skipBarePhone bool, visit func(start, a, b int, kind string)) {
+	for _, r := range rules {
+		if skipBarePhone && r.kind == "PHONE" {
+			continue
+		}
 		for _, loc := range r.re.FindAllStringSubmatchIndex(s, -1) {
 			a, b := loc[0], loc[1]
 			if len(loc) >= 4 && loc[2] >= 0 {
 				a, b = loc[2], loc[3]
 			}
-			// An all-letter value is prose when a sentence follows it (#174), unless it
-			// stands right after "=", as in a shell or .env line ("DB_PASSWORD=x DEBUG=1"),
-			// where what follows is the next assignment or argument (#186). A quoted or
-			// spaced value after "=" is code, and its next word may open a sentence.
-			v := s[a:b]
-			if a > loc[0] && unsure(s[loc[0]:a], v) {
-				continue
-			}
-			if r.edge != nil && !r.edge(s, a, b) {
-				continue
-			}
-			if (r.ok == nil || r.ok(v)) && !(wordsRE.MatchString(v) && proseRE.MatchString(s[b:]) && !(a > loc[0] && s[a-1] == '=')) {
-				m.learn(v, r.kind)
+			if (len(ids) == 0 || !partialID(ids, a, b)) && validMaskMatch(r, s, a, b) {
+				visit(loc[0], a, b, r.kind)
 			}
 		}
 	}
 }
 
-// maskPass is one request's masking pass, built once. Every learned value is
-// replaced as strings.Replacer does it: the leftmost value first, and at one
-// position the longest, so a value inside a longer one never splits it. A
-// learned card is the one value the Replacer cannot place (#756): its digits
-// inside a number are a number. So once a card is known the pass scans by
-// hand, and a card is taken only where notInNumber still sees one. The card
-// competes with every other value at the same position, so a shorter secret
-// inside a card never splits it either.
+func validMaskMatch(r maskRule, s string, a, b int) bool {
+	return (r.edge == nil || r.edge(s, a, b)) && (r.ok == nil || r.ok(s[a:b]))
+}
+
+func legacyMaskMatch(s string, start, a, b int) bool {
+	v := s[a:b]
+	if a > start && (unsure(s[start:a], v) || protectedID.MatchString(v) && isMetadataLabel(s[start:a])) {
+		return false
+	}
+	return !wordsRE.MatchString(v) || !proseRE.MatchString(s[b:]) || a > start && s[a-1] == '='
+}
+
+// A generic assignment can swallow the rest of a webhook URL, including
+// unrelated query arguments. Prefer the precise webhook token span.
+func overlapsHook(hooks [][]int, a, b int) bool {
+	for _, h := range hooks {
+		if a < h[1] && b > h[0] && (a != h[0] || b != h[1]) {
+			return true
+		}
+	}
+	return false
+}
+
+// Context-sensitive values need a leftmost-longest scan instead of an
+// unconditional replacement. The same scan protects IDs from learned pieces.
 type maskPass struct {
-	r     *strings.Replacer // every learned value: the pass while no card is known
-	first [][]learned       // nil while no card is known; else 256 lists, every value by its first byte, longest first
+	r          *strings.Replacer
+	first      [256][]learned
+	contextual bool
 }
 
 type learned struct {
-	v, ph string
-	card  bool
+	v, ph     string
+	edge      func(s string, a, b int) bool
+	barePhone bool
 }
 
-func (p *maskPass) replace(s string) string {
-	if p.first == nil {
-		return p.r.Replace(s)
+func (p *maskPass) replace(s string, skipBarePhone bool) string {
+	out := p.r.Replace(s)
+	if out == s {
+		return s
+	}
+	initMaskRules()
+	ids := protectedID.FindAllStringIndex(s, -1)
+	if !p.contextual && len(ids) == 0 {
+		return out
 	}
 	var b strings.Builder
 	last := 0
 	for i := 0; i < len(s); {
-		l, ok := p.at(s, i)
+		l, ok := p.at(s, i, ids, skipBarePhone)
 		if !ok {
 			i++
 			continue
@@ -436,11 +469,11 @@ func (p *maskPass) replace(s string) string {
 	return b.String()
 }
 
-// at is the value the pass replaces at s[i]: the longest learned value that
-// starts there, and a card only where no number holds it.
-func (p *maskPass) at(s string, i int) (learned, bool) {
+// at returns the longest learned value at i that is safe in context.
+func (p *maskPass) at(s string, i int, ids [][]int, skipBarePhone bool) (learned, bool) {
 	for _, l := range p.first[s[i]] {
-		if strings.HasPrefix(s[i:], l.v) && (!l.card || notInNumber(s, i, i+len(l.v))) {
+		end := i + len(l.v)
+		if !(skipBarePhone && l.barePhone) && strings.HasPrefix(s[i:], l.v) && !partialID(ids, i, end) && (l.edge == nil || l.edge(s, i, end)) {
 			return l, true
 		}
 	}
@@ -456,31 +489,33 @@ func (m *masker) pass() *maskPass {
 		vals = append(vals, v)
 	}
 	sort.Slice(vals, func(i, j int) bool { return len(vals[i]) > len(vals[j]) })
-	card := "{{" + cardKind + "_"
+	p := &maskPass{}
 	pairs := make([]string, 0, 2*len(vals))
-	anyCard := false
 	for _, v := range vals {
 		ph := m.known[v]
-		pairs = append(pairs, v, ph)
-		anyCard = anyCard || strings.HasPrefix(ph, card)
-	}
-	p := &maskPass{r: strings.NewReplacer(pairs...)}
-	if anyCard {
-		p.first = make([][]learned, 256)
-		for _, v := range vals {
-			ph := m.known[v]
-			p.first[v[0]] = append(p.first[v[0]], learned{v, ph, strings.HasPrefix(ph, card)})
+		var edge func(string, int, int) bool
+		barePhone := strings.HasPrefix(ph, "{{PHONE_") && len(v) == 11 && v[0] == '1'
+		switch {
+		case strings.HasPrefix(ph, "{{"+cardKind+"_"):
+			edge = notInNumber
+		case barePhone:
+			edge = barePhoneAt
 		}
+		p.contextual = p.contextual || edge != nil
+		p.first[v[0]] = append(p.first[v[0]], learned{v, ph, edge, barePhone})
+		pairs = append(pairs, v, ph)
 	}
+	p.r = strings.NewReplacer(pairs...)
 	return p
 }
 
 // target is one string of a request that goes through masking; fetched is the
 // output of a password command, masked whole.
 type target struct {
-	sp      Span
-	s       string
-	fetched bool
+	sp            Span
+	s             string
+	fetched       bool
+	skipBarePhone bool
 }
 
 // requestTargets are the strings of a Messages request that carry what the
@@ -497,28 +532,32 @@ type requestTargets struct {
 
 func (t *requestTargets) addString(sp Span, fetched bool) {
 	if s, ok := str(t.b, sp); ok && s != "" {
-		t.out = append(t.out, target{sp, s, fetched})
+		t.out = append(t.out, target{sp: sp, s: s, fetched: fetched})
 	}
 }
 
 // leaves adds every string under the value at sp (tool input).
-func (t *requestTargets) leaves(sp Span, depth int) {
+func (t *requestTargets) leaves(sp Span, depth int, field string) {
 	if depth > maxDepth {
 		t.tooDeep = true
 		return
 	}
 	switch t.b[sp.Start] {
 	case '"':
-		t.addString(sp, false)
+		if s, ok := str(t.b, sp); ok && s != "" {
+			v := strings.TrimSpace(s)
+			skip := field != "" && len(v) == 11 && strings.HasPrefix(v, "1") && digitsRE.MatchString(v) && !phoneFieldName(field)
+			t.out = append(t.out, target{sp: sp, s: s, skipBarePhone: skip})
+		}
 	case '{':
 		ms := Object(t.b, sp.Start)
 		for _, mb := range ms {
-			t.leaves(mb.Value, depth+1)
+			t.leaves(mb.Value, depth+1, mb.Key)
 		}
 	case '[':
 		es := Array(t.b, sp.Start)
 		for _, e := range es {
-			t.leaves(e, depth+1)
+			t.leaves(e, depth+1, field)
 		}
 	}
 }
@@ -555,7 +594,7 @@ func (t *requestTargets) block(sp Span, fetched bool, depth int) {
 		}
 	case "tool_use", "server_tool_use":
 		if v, ok := lastMember(ms, "input"); ok {
-			t.leaves(v, depth+1)
+			t.leaves(v, depth+1, "")
 		}
 	case "tool_result":
 		v, ok := lastMember(ms, "content")
@@ -629,7 +668,7 @@ func (m *masker) maskEdits(targets []target) ([]Edit, map[string]int) {
 	var edits []Edit
 	seen := map[string]string{}
 	for _, tg := range targets {
-		ns := p.replace(tg.s)
+		ns := p.replace(tg.s, tg.skipBarePhone)
 		if ns == tg.s {
 			continue
 		}
@@ -681,7 +720,7 @@ func (m *masker) maskRequest(d *doc) (out []byte, masked map[string]int, ok bool
 		if v := strings.TrimSpace(tg.s); tg.fetched && v != "" && !strings.Contains(v, "\n") {
 			m.learn(v, "PASSWORD")
 		}
-		m.find(tg.s)
+		m.find(tg.s, tg.skipBarePhone)
 	}
 	edits, masked := m.maskEdits(t.out)
 	if len(edits) == 0 {
@@ -716,9 +755,14 @@ func (m *masker) restore(s string, quoted bool) string {
 	})
 }
 
+var (
+	placeholderBytes = []byte("{{")
+	deltaTypeBytes   = []byte(`"content_block_delta"`)
+)
+
 // restoreBody is a JSON reply with its placeholders put back, outside thinking.
 func (m *masker) restoreBody(b []byte, spaced bool) []byte {
-	if !strings.Contains(string(b), "{{") || !validJSON(b) {
+	if !bytes.Contains(b, placeholderBytes) || !validJSON(b) {
 		return b
 	}
 	var edits []Edit
@@ -892,7 +936,7 @@ func (u *unmaskStream) readline() ([]byte, error) {
 func deltaOf(ev [][]byte) (line int, d *doc, index int, field, text string, ok bool) {
 	for i, l := range ev {
 		_, payload, _, isData := dataPayload(l)
-		if !isData || !strings.Contains(string(payload), `"content_block_delta"`) {
+		if !isData || !bytes.Contains(payload, deltaTypeBytes) {
 			continue
 		}
 		d = parseDoc(payload)

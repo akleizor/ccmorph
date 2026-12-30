@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -437,7 +436,7 @@ func TestCompactUsageLockAndLateWriter(t *testing.T) {
 	}
 }
 
-func TestReportMixedArchiveKeepsDistinctNoIDRows(t *testing.T) {
+func TestMixedArchiveKeepsDistinctNoIDRows(t *testing.T) {
 	base := stateHome(t)
 	day := time.Now().UTC().AddDate(0, 0, -3).Format(paths.DayLayout)
 	raw := `{"timestamp":"` + day + `T10:00:00+00:00","usage":{"cost":7}}`
@@ -449,8 +448,8 @@ func TestReportMixedArchiveKeepsDistinctNoIDRows(t *testing.T) {
 	}
 	seedCompactRow(t, base, day, "a.json", raw, 20) // A verified copy whose unlink was interrupted.
 	seedCompactRow(t, base, day, "c.json", raw, 20) // Equal bytes under a distinct original name stay distinct.
-	if out := reportOutput(t, 7); !strings.Contains(out, "total spend $21.00") {
-		t.Fatal(out)
+	if got, err := readUsageDay(filepath.Join(base, day)); err != nil || len(got) != 3 {
+		t.Fatalf("merged day = %v, %v; want three distinct receipts", got, err)
 	}
 }
 
@@ -466,16 +465,13 @@ func TestCompactUsageKeepsHardlinkedLegacyRowCount(t *testing.T) {
 	if n, err := CompactUsage(base, time.Now(), 1); err != nil || n != 0 {
 		t.Fatalf("linked day should stay live: %d %v", n, err)
 	}
-	if out := reportOutput(t, 7); !strings.Contains(out, "total spend $7.00") {
-		t.Fatalf("one legacy receipt counted twice: %s", out)
+	flat, err := os.Stat(filepath.Join(base, "a.json"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	// No report move resolves the legacy alias: the linked day stays live and
-	// every reader keeps counting it once.
-	if n, err := CompactUsage(base, time.Now(), 1); err != nil || n != 0 {
-		t.Fatalf("linked day compacted after report: %d %v", n, err)
-	}
-	if out := reportOutput(t, 7); !strings.Contains(out, "total spend $7.00") {
-		t.Fatalf("compaction changed the legacy receipt count: %s", out)
+	live, err := os.Stat(filepath.Join(base, day, "a.json"))
+	if err != nil || !os.SameFile(flat, live) {
+		t.Fatalf("compaction did not preserve the hardlink: %v", err)
 	}
 }
 
@@ -501,8 +497,8 @@ func TestArchiveAndFlatDistinctNoIDReceiptsStayDistinct(t *testing.T) {
 	if _, err := CompactUsage(base, time.Now(), 1); err != nil {
 		t.Fatal(err)
 	}
-	if out := reportOutput(t, 7); !strings.Contains(out, "total spend $14.00") {
-		t.Fatalf("distinct no-id receipts collapsed: %s", out)
+	if got, err := ReadUsageWindow(base, day, day, nil); err != nil || len(got) != 2 {
+		t.Fatalf("distinct no-id receipts collapsed: %q, %v", got, err)
 	}
 }
 
@@ -533,64 +529,6 @@ func TestTranscriptRecordIgnoresForeignArchiveDamage(t *testing.T) {
 	}
 	if n := recordTranscript(context.Background(), "sub", "", path); n != 0 {
 		t.Fatalf("second pass reread a passed response: %d rows", n)
-	}
-}
-
-// A receipt still there that this run cannot read — mode 0, or a FIFO left
-// under a receipt's name — is skipped and named, and the report goes on with
-// the total of every other row, the reading every build before #537 gave: quota
-// and the export skip and name the same receipt and give the same total, so
-// the three readers agree (#654). The FIFO is refused, never waited on. report
-// can exit through die, so it runs in a child of this test binary.
-func TestReportNamesAnUnreadableRowFile(t *testing.T) {
-	if os.Getenv("CCMORPH_TEST_REPORT_CHILD") == "1" {
-		report(7)
-		return
-	}
-	if os.Geteuid() == 0 {
-		t.Skip("root reads files with mode 0")
-	}
-	base := stateHome(t)
-	day := time.Now().UTC().Format(paths.DayLayout)
-	stamp := day + "T00:00:00+00:00"
-	seedCompactRow(t, base, day, "ok.json", `{"timestamp":"`+stamp+`","usage":{"cost":7}}`, 10)
-	seedCompactRow(t, base, day, "locked.json", `{"timestamp":"`+stamp+`","usage":{"cost":9}}`, 10)
-	path := filepath.Join(base, day, "locked.json")
-	if err := os.Chmod(path, 0); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Chmod(path, 0o600) })
-	if err := syscall.Mkfifo(filepath.Join(base, day, "unusable.json"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.Command(os.Args[0], "-test.run=^TestReportNamesAnUnreadableRowFile$")
-	cmd.Env = append(os.Environ(), "CCMORPH_TEST_REPORT_CHILD=1")
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	var err error
-	select {
-	case err = <-done:
-	case <-time.After(30 * time.Second):
-		cmd.Process.Kill()
-		t.Fatal("the report waited on a FIFO under a receipt's name")
-	}
-	if err != nil {
-		t.Fatalf("an unreadable receipt stopped the report: %v\n%s%s", err, stdout.String(), stderr.String())
-	}
-	for _, want := range []string{"locked.json: permission denied", "unusable.json: not a regular file"} {
-		if !strings.Contains(stderr.String(), want) {
-			t.Fatalf("missing %q: %s", want, stderr.String())
-		}
-	}
-	for _, want := range []string{"total spend $7.00", "not readable 2 receipt(s), skipped"} {
-		if !strings.Contains(stdout.String(), want) {
-			t.Fatalf("missing %q: %s", want, stdout.String())
-		}
 	}
 }
 
@@ -641,11 +579,11 @@ func TestUsageStoreReadLockRefusesExclusiveHolder(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer held.Close()
-	if lock, err := paths.TryUsageStoreReadLock(base); err == nil || lock != nil {
+	if lock, err := paths.UsageStoreLockWithin(base, false, 0); err == nil || lock != nil {
 		t.Fatalf("exclusive holder did not refuse reader: %v %v", lock, err)
 	}
 	held.Close()
-	lock, err := paths.TryUsageStoreReadLock(base)
+	lock, err := paths.UsageStoreLockWithin(base, false, 0)
 	if err != nil || lock == nil {
 		t.Fatalf("released store unreadable: %v %v", lock, err)
 	}
@@ -737,12 +675,12 @@ func TestArchiveReaderRejectsBadMetadata(t *testing.T) {
 	}
 }
 
-// One merge rule, three readers (#654): a live row whose cost Python wrote as
+// The store merge rule (#654): a live row whose cost Python wrote as
 // the NaN token is the same turn as its archived priced sibling. The newer
 // row wins and the turn is unknown spend — never the archived row's dollars
 // beside a phantom, which is what a reader that decoded the pair with
 // encoding/json (which refuses the token) saw instead.
-func TestReportNonFiniteOverlayCountsUnknownNotDollars(t *testing.T) {
+func TestArchiveReaderKeepsNewerNonFiniteOverlay(t *testing.T) {
 	base := stateHome(t)
 	day := time.Now().UTC().AddDate(0, 0, -3).Format(paths.DayLayout)
 	seedCompactRow(t, base, day, "a.json",
@@ -752,8 +690,8 @@ func TestReportNonFiniteOverlayCountsUnknownNotDollars(t *testing.T) {
 	}
 	seedCompactRow(t, base, day, "a.json",
 		`{"response_id":"r","turn_id":"t","timestamp":"`+day+`T10:00:00Z","usage":{"cost":NaN,"input_tokens":10},"complete":true}`, 20)
-	if out := reportOutput(t, 7); !strings.Contains(out, "total spend $0.00") {
-		t.Fatalf("a damaged price reached the total: %s", out)
+	if got, err := ReadUsageWindow(base, day, day, nil); err != nil || len(got) != 1 || !bytes.Contains(got[0], []byte(`"cost":NaN`)) {
+		t.Fatalf("newer overlay did not replace the archived receipt: %q, %v", got, err)
 	}
 }
 
@@ -953,7 +891,7 @@ func TestCompactUsageBackgroundSingletonAndCooldown(t *testing.T) {
 
 	// Holding .compact.lock prevents both UsageCompactMain and compactUsageBackground from running.
 	seedCompactRow(t, base, "2026-11-14", "closed.json", `{"response_id":"c","turn_id":"t","usage":{"cost":1}}`, 10)
-	lock, err := tryLockFile(filepath.Join(base, ".compact.lock"), true)
+	lock, err := tryLockFile(filepath.Join(base, ".compact.lock"))
 	if err != nil {
 		t.Fatalf("initial lock failed: %v", err)
 	}

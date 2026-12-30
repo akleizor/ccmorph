@@ -118,8 +118,6 @@ const (
 	mappedFromHeader = "x-ccmorph-mapped-from"
 )
 
-var outcomes = []string{"accepted", "rejected", "escalated", "parked"}
-
 type taskTags struct {
 	task    *string
 	attempt int

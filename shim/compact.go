@@ -159,6 +159,18 @@ func hasUncompactedClosedDays(base string, now time.Time) bool {
 	return false
 }
 
+// MoveFlatRowsAsync starts closed-day compaction in the background at shim
+// and adapter startup. .compact.lock serializes runs (#513).
+func MoveFlatRowsAsync() {
+	go CompactUsageBackground()
+}
+
+// tryLockFile takes an exclusive, non-blocking flock on path. The kernel drops
+// the lock when its process exits, so a crashed holder leaves no lock behind.
+func tryLockFile(path string) (*os.File, error) {
+	return paths.OpenLockedFile(path, os.O_RDWR|os.O_CREATE, syscall.LOCK_EX|syscall.LOCK_NB)
+}
+
 const compactCooldown = 5 * time.Minute
 
 // CompactUsageBackground drains closed UTC day folders in the default usage
@@ -174,7 +186,7 @@ func compactUsageBackground(base string, now time.Time) {
 	if !paths.Exists(base) {
 		return
 	}
-	lock, err := tryLockFile(filepath.Join(base, ".compact.lock"), true)
+	lock, err := tryLockFile(filepath.Join(base, ".compact.lock"))
 	if err != nil {
 		return
 	}
@@ -225,7 +237,7 @@ func UsageCompactMain(args []string, stdout, stderr io.Writer) int {
 	}
 	base := usageBase()
 	if paths.Exists(base) {
-		lock, err := tryLockFile(filepath.Join(base, ".compact.lock"), true)
+		lock, err := tryLockFile(filepath.Join(base, ".compact.lock"))
 		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
 			fmt.Fprintln(stdout, "compacted 0 usage day(s)")
 			return 0

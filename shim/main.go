@@ -108,40 +108,9 @@ func Listen(h Hooks, o Options, getenv func(string) string) (*http.Server, net.L
 
 var pidRE = regexp.MustCompile(`^[0-9]+$`)
 
-// Main is the shim's command line: `<port> <target> [flags]`, or the report,
-// outcome subcommands. The caller supplies its Hooks.
+// Main runs the shim server with the supplied Hooks.
 func Main(h Hooks) int {
-	argv := os.Args
-	if len(argv) > 1 {
-		switch argv[1] {
-		case "report":
-			rest := argv[2:]
-			days := -1.0
-			if len(rest) == 0 {
-				days = 1
-			} else if len(rest) == 2 && rest[0] == "--days" {
-				if f, err := strconv.ParseFloat(strings.TrimSpace(rest[1]), 64); err == nil {
-					days = f
-				}
-			}
-			if !(days > 0) {
-				return fail(fmt.Sprintf("usage: %s report [--days N]", argv[0]))
-			}
-			if err := report(days); err != nil {
-				return fail(err.Error())
-			}
-			return 0
-		case "outcome":
-			if len(argv) != 4 {
-				return fail(fmt.Sprintf("usage: %s outcome <task> accepted|rejected|escalated|parked", argv[0]))
-			}
-			if err := recordOutcome(argv[2], argv[3]); err != nil {
-				return fail(err.Error())
-			}
-			return 0
-		}
-	}
-	return runShim(h, argv)
+	return runShim(h, os.Args)
 }
 
 func runShim(h Hooks, argv []string) int {
@@ -192,8 +161,7 @@ func runShim(h Hooks, argv []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), proc.TermSignals()...)
 	defer stop()
 	parentGone := watchShimParent(ctx, parentPID)
-	// Every shim start runs closed-day compaction in the background, so it
-	// never waits on a manual report (#513).
+	// Every shim start runs closed-day compaction in the background (#513).
 	MoveFlatRowsAsync()
 	fmt.Printf("shim :%d -> %s\n", ln.Addr().(*net.TCPAddr).Port, options.Target)
 	result := make(chan error, 1)

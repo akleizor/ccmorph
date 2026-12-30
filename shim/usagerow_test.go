@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -515,225 +514,8 @@ func TestARecycledIdOfTheSameProfileDoesNotSwallowTheRow(t *testing.T) {
 	}
 }
 
-// reportOutput is what the report prints for the window, captured from stdout.
-func reportOutput(t *testing.T, days float64) string {
-	t.Helper()
-	old := os.Stdout
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	os.Stdout = w
-	done := make(chan string, 1)
-	go func() {
-		var b strings.Builder
-		io.Copy(&b, r)
-		done <- b.String()
-	}()
-	report(days)
-	os.Stdout = old
-	w.Close()
-	out := <-done
-	r.Close()
-	return out
-}
-
-// A windowed report reads the day folders its window touches and the rows a
-// pre-shard store still holds flat, never a folder outside the window: the day
-// folder is the index that keeps a time-window read from opening every row ever
-// written (#227).
-func TestAWindowedReportReadsTheDayFoldersItTouches(t *testing.T) {
-	dir := stateHome(t)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now().UTC()
-	row := func(name, folder, task string, stamped time.Time, cost string) {
-		t.Helper()
-		if err := os.MkdirAll(filepath.Join(dir, folder), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		raw := `{"response_id":"` + name + `"`
-		if task != "" {
-			raw += `,"task":"` + task + `"`
-		}
-		raw += `,"served_model":"sonnet-x","timestamp":"` +
-			stamped.Format(time.RFC3339Nano) + `","usage":{"input_tokens":5,"cost":` + cost +
-			`},"complete":true}`
-		if err := os.WriteFile(filepath.Join(dir, folder, name+".json"), []byte(raw), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	today, old := now.Format("2006-01-02"), now.AddDate(0, 0, -3).Format("2006-01-02")
-	row("sharded", today, "", now.Add(-30*time.Minute), "2") // in the window, in its day folder
-	row("flat", "", "", now.Add(-20*time.Minute), "3")       // in the window, still flat
-	row("before", old, "", now.Add(-72*time.Hour), "5")
-	if out := reportOutput(t, 1); !strings.Contains(out, "total spend $5.00") {
-		t.Fatalf("the report did not read its window's day folders beside the flat rows: %s", out)
-	}
-	// A task named by a verdict in the window keeps its whole-task cost: its
-	// row before the window lives in an older folder, and the task read still
-	// reaches it while a run with no verdict opens only its window.
-	row("task-old", old, "t", now.Add(-72*time.Hour), "5")
-	row("task-new", today, "t", now.Add(-20*time.Minute), "1")
-	outcomes := `{"task":"t","outcome":"accepted","timestamp":"` + now.Format(time.RFC3339) + `"}` + "\n"
-	if err := os.WriteFile(filepath.Join(paths.StateDir(), "outcomes.jsonl"), []byte(outcomes), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if out := reportOutput(t, 1); !strings.Contains(out, "  accepted 1  $6.00/task") {
-		t.Fatalf("a task report lost the task's pre-window usage: %s", out)
-	}
-}
-
-// A response the store holds under two names (the flat copy and the day
-// folder's, left by a move that stopped halfway) is one response: the report
-// counts it once, while a recycled id's other turn at the same stamp is still
-// its own response (#298).
-func TestAResponseInBothStoresIsCountedOnce(t *testing.T) {
-	dir := stateHome(t)
-	now := time.Now().UTC()
-	today := filepath.Join(dir, now.Format("2006-01-02"))
-	if err := os.MkdirAll(today, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	stamp := now.Add(-30 * time.Minute).Format(time.RFC3339Nano)
-	body := func(turn, cost string) []byte {
-		return []byte(`{"schema":1,"response_id":"resp_1","turn_id":"` + turn + `","served_model":"sonnet-x","timestamp":"` +
-			stamp + `","usage":{"input_tokens":5,"cost":` + cost + `},"complete":true}`)
-	}
-	for _, path := range []string{filepath.Join(dir, "resp_1.json"), filepath.Join(today, "resp_1.json")} {
-		if err := os.WriteFile(path, body("turn_a", "2"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := os.WriteFile(filepath.Join(today, "resp_1.turn_b.json"), body("turn_b", "3"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if out := reportOutput(t, 1); !strings.Contains(out, "total spend $5.00") {
-		t.Fatalf("a response in both stores was not counted exactly once: %s", out)
-	}
-}
-
-// A move after the flat listing but before the flat open leaves the row
-// available under its day name (#537).
-func TestAReportDoesNotLoseARowAMoveRelocates(t *testing.T) {
-	dir, flat, day, rt := reportRelocationFixture(t, `"response_id":"resp_1",`)
-	files := flatRowFiles(dir)
-	relocateReportRow(t, flat, day)
-	rows := readReportFlatRows(files, rejectUnreadableReportRow(t))
-	rt.readReportDays(dir, rt.since, rejectUnreadableReportRow(t))
-	rt.countReportFlatRows(rows)
-	if rt.total != 7 {
-		t.Fatalf("total spend $%.2f after move between listing and open, want $7.00 (#537)", rt.total)
-	}
-}
-
-// A move after the flat open makes both reads see the id-less row. The two
-// names are hardlinks to the same file, so the report counts it once (#537).
-func TestAReportCountsOnceARowAMoveRelocatesAfterItsRead(t *testing.T) {
-	dir, flat, day, rt := reportRelocationFixture(t, "")
-	noteUnreadable := rejectUnreadableReportRow(t)
-	rows := readReportFlatRows(flatRowFiles(dir), noteUnreadable)
-	if len(rows) != 1 {
-		t.Fatalf("read %d flat rows before move, want 1", len(rows))
-	}
-	relocateReportRow(t, flat, day)
-	rt.readReportDays(dir, rt.since, noteUnreadable)
-	if rt.total != 7 {
-		t.Fatalf("total spend $%.2f from the day copy, want $7.00", rt.total)
-	}
-	rt.countReportFlatRows(rows)
-	if rt.total != 7 {
-		t.Fatalf("total spend $%.2f after reading both names, want $7.00 (#537)", rt.total)
-	}
-}
-
-func reportRelocationFixture(t *testing.T, responseIDField string) (dir, flat, day string, rt *reportTotals) {
-	t.Helper()
-	dir = t.TempDir()
-	now := time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC)
-	stamp := now.Add(-30 * time.Minute).Format(time.RFC3339Nano)
-	flat = filepath.Join(dir, "resp_1.json")
-	day = filepath.Join(dir, now.Format("2006-01-02"), "resp_1.json")
-	body := `{` + responseIDField + `"served_model":"sonnet-x","timestamp":"` + stamp +
-		`","usage":{"input_tokens":5,"cost":7},"complete":true}`
-	if err := os.WriteFile(flat, []byte(body), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return dir, flat, day, newReportTotals(now.Add(-24*time.Hour), now)
-}
-
-func relocateReportRow(t *testing.T, flat, day string) {
-	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(day), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Link(flat, day); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(flat); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func rejectUnreadableReportRow(t *testing.T) func(string, error) {
-	return func(path string, err error) {
-		t.Helper()
-		t.Fatalf("unexpected unreadable report row %s: %v", path, err)
-	}
-}
-
-// Two row files with no response id and byte-identical contents are two rows,
-// not one: the report names an id-less row by the file it read, and only the
-// move's two names for one row — hardlinks — share a file (#537).
-func TestAReportCountsIdlessTwinRowFilesApart(t *testing.T) {
-	dir := stateHome(t)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	stamp := time.Now().UTC().Add(-30 * time.Minute).Format(time.RFC3339Nano)
-	body := `{"served_model":"sonnet-x","timestamp":"` + stamp +
-		`","usage":{"input_tokens":5,"cost":7},"complete":true}`
-	for _, name := range []string{"a.json", "b.json"} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if out := reportOutput(t, 1); !strings.Contains(out, "total spend $14.00") {
-		t.Fatalf("two id-less row files with the same bytes were not counted apart: %s", out)
-	}
-}
-
-// The report's by-model column strips the window marker with the one strip
-// every surface gives a model id: a row served under the marker's other case
-// — which an exact TrimSuffix kept — is the bare id's line, so the same saved
-// model is one model wherever it is named (#539).
-func TestTheReportsModelColumnStripsTheMarkersOtherCase(t *testing.T) {
-	dir := stateHome(t)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	stamp := time.Now().UTC().Add(-30 * time.Minute).Format(time.RFC3339Nano)
-	raw := `{"response_id":"m1","served_model":"claude-opus-5-5[1M]","timestamp":"` +
-		stamp + `","usage":{"input_tokens":5,"cost":2},"complete":true}`
-	if err := os.WriteFile(filepath.Join(dir, "m1.json"), []byte(raw), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	out := reportOutput(t, 1)
-	if !strings.Contains(out, "  claude-opus-5-5  $2.00") || strings.Contains(out, "[1M]") {
-		t.Fatalf("the by-model column did not strip the marker's other case: %s", out)
-	}
-}
-
-// looseDayRows is the test oracle for the store's loose day rows, read
-// through the report's live reader rather than a copy of its rules: every
-// folder paths.DayNames — the store's one day walk, which the report and
-// quota reads take too — lists for the window [since, now] (a zero since
-// reads every day folder) is read by readUsageDay, and each row whose bytes
-// came from a folder file, not the day's hash-bound archive, is named. The
-// walk's window and calendar rule decide the folders; readUsageDay decides
-// which loose files are rows and which — like the atomic writer's in-flight
-// tmp — it never reads. Nothing here filters a second time.
+// looseDayRows names each receipt the day reader took from a live file rather
+// than an archive, for the day folders paths.DayNames lists in [since, now].
 func looseDayRows(t *testing.T, base string, since, now time.Time) []string {
 	t.Helper()
 	first, last := since.UTC().Format(paths.DayLayout), now.UTC().Format(paths.DayLayout)
@@ -786,8 +568,7 @@ func TestAWindowedReadTakesTheFlatRowsAndTheDayFoldersItTouches(t *testing.T) {
 
 // A folder named the way a day folder is named, but for no calendar date —
 // 2026 has no February 30th — is not the store's day. The window's real days
-// sit either side of such a name, and the report's walk rules it out the way
-// quota's does: one day-name rule answers both (#546).
+// sit either side of such a name. The shared day-name rule excludes it (#546).
 func TestAWindowedReadRulesOutAFolderThatIsNoCalendarDate(t *testing.T) {
 	base := t.TempDir()
 	write := func(name string) string {
@@ -814,8 +595,7 @@ func TestAWindowedReadRulesOutAFolderThatIsNoCalendarDate(t *testing.T) {
 
 // When another turn holds the primary name, the relaying adapter's row for this
 // response lands in a spill — a name the hook cannot derive from the id. The
-// hook must still find it, or the response is counted twice and the report sums
-// both rows.
+// hook must still find it, or readers count the response twice.
 func TestAReplyTheAdapterSpilledIsNotWrittenAgain(t *testing.T) {
 	dir := stateHome(t)
 	seedOwnedPrices(t, dir, "anthropic", map[string]price{"claude-opus-5-5": {Input: 4, Output: 20}})
@@ -850,15 +630,12 @@ func TestAReplyTheAdapterSpilledIsNotWrittenAgain(t *testing.T) {
 	if got := len(rows(t, dir)); got != 2 {
 		t.Fatalf("cause: the store holds one row per writer instead of one per response, because the hook did not find the adapter's spill. fix: read the writer's primary, current and legacy spill names and dedupe by request identity, never by profile or a time window. observed rows: %v; want 2", rows(t, dir))
 	}
-	if out := reportOutput(t, 3650); !strings.Contains(out, "over 2 rows") {
-		t.Fatalf("cause: the same response is stored twice, so the report sums both rows. fix: make the hook find the writer's spill by request identity and merge by bucket, so one row holds the response. report output: %s", out)
-	}
 }
 
 // A build before #633 named a spill by the hash of the joined <response
 // id>.<turn id> key, a name no reader of the new shape can derive. A re-read of
 // that response must still find the row the old build spilled, or the hook
-// writes its own and every report and quota sums the response twice (2026-11-17).
+// writes its own and readers count the response twice (2026-11-17).
 func TestAReplySpilledBeforeTheRenameIsStillFound(t *testing.T) {
 	dir := stateHome(t)
 	seedOwnedPrices(t, dir, "anthropic", map[string]price{"claude-opus-5-5": {Input: 4, Output: 20}})
@@ -889,9 +666,6 @@ func TestAReplySpilledBeforeTheRenameIsStillFound(t *testing.T) {
 	}
 	if got := len(rows(t, dir)); got != 2 {
 		t.Fatalf("cause: a reply spilled under the pre-#633 name was not found, so the hook wrote a second row beside it. fix: read the writer's primary, current and legacy spill names and merge by request identity, archived rows included. observed rows: %v; want 2", rows(t, dir))
-	}
-	if out := reportOutput(t, 3650); !strings.Contains(out, "over 2 rows") {
-		t.Fatalf("cause: the same response is stored under an old and a new spill name, so the report sums both rows. fix: have the reader find the pre-#633 spill by request identity and merge by bucket. report output: %s", out)
 	}
 }
 
@@ -928,9 +702,6 @@ func TestAReplySpilledBeforeTheRenameWithEscapedIDIsStillFound(t *testing.T) {
 	}
 	if got := len(rows(t, dir)); got != 2 {
 		t.Fatalf("cause: a writer-escaped historical spill was not found, so the hook wrote a second row beside it. observed rows: %v; want 2", rows(t, dir))
-	}
-	if out := reportOutput(t, 3650); !strings.Contains(out, "over 2 rows") {
-		t.Fatalf("the report summed the escaped historical spill twice: %s", out)
 	}
 }
 
@@ -1109,7 +880,7 @@ func TestWriteUsageRowRedirectsEscapedResponseID(t *testing.T) {
 // build before #633 wrote is still spelled under the joined key's hash there,
 // and the relay's turn is not the reader's to name. The held+miss scan must
 // still find it by the response id the row carries, or a re-read writes a
-// second row and every report sums the response twice (2026-11-17).
+// second row and readers count the response twice (2026-11-17).
 func TestAnOldSpillInAnArchivedDayIsStillFound(t *testing.T) {
 	dir := stateHome(t)
 	seedOwnedPrices(t, dir, "anthropic", map[string]price{"claude-opus-5-5": {Input: 4, Output: 20}})
@@ -1153,9 +924,6 @@ func TestAnOldSpillInAnArchivedDayIsStillFound(t *testing.T) {
 	}
 	if after, err := os.ReadFile(archive); err != nil || string(before) != string(after) {
 		t.Fatalf("cause: the hook re-wrote or re-filed an archived row it should only read. fix: leave the hash-verified archive untouched; find the response there by request identity instead of writing a new row. archive read: %v", err)
-	}
-	if out := reportOutput(t, 3650); !strings.Contains(out, "over 2 rows") {
-		t.Fatalf("cause: the same response is held in the archive and a second row, so the report sums both. fix: find the archived spill by request identity and merge by bucket. report output: %s", out)
 	}
 }
 

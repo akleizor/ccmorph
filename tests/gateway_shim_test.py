@@ -1040,25 +1040,6 @@ class UsageSidecarTest(unittest.TestCase):
         self.assertEqual(sorted(str(r["task"]) for r in self.rows().values()), ["None", "None", "ok"])
 
 
-    def test_outcome_appends_a_row_keyed_by_task(self):
-        env = dict(os.environ, XDG_STATE_HOME=str(self.state))
-        for result in ("accepted", "parked"):
-            subprocess.run([*SHIM, "outcome", "issue-42", result], env=env, check=True, timeout=HANG_TIMEOUT)
-        bad = subprocess.run([*SHIM, "outcome", "/etc/x", "accepted"], env=env,
-                             capture_output=True, timeout=HANG_TIMEOUT)
-        self.assertNotEqual(bad.returncode, 0)
-        bad = subprocess.run([*SHIM, "outcome", "t", "great"], env=env, capture_output=True, timeout=HANG_TIMEOUT)
-        self.assertNotEqual(bad.returncode, 0)
-        # #210: "$" also matches before a trailing newline, so this used to append a row.
-        bad = subprocess.run([*SHIM, "outcome", "x\n", "accepted"], env=env,
-                             capture_output=True, timeout=HANG_TIMEOUT)
-        self.assertNotEqual(bad.returncode, 0)
-        self.assertIn(b"usage:", bad.stderr)
-        lines = [json.loads(x) for x in (self.state / "ccmorph" / "outcomes.jsonl").read_text().splitlines()]
-        self.assertEqual([(x["task"], x["outcome"]) for x in lines],
-                         [("issue-42", "accepted"), ("issue-42", "parked")])
-
-
 if __name__ == "__main__":
     unittest.main()
 

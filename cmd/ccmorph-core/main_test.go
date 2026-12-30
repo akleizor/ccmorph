@@ -176,7 +176,7 @@ func TestMainCommandsReturnExitCodes(t *testing.T) {
 		{"tether", "--help", 2}, {"settings-compose", "--bogus", 2}, {"launch", "--bogus", 1},
 		{"ccmorph", "--version", 1}, {"cli", "", 2}, {"util", "unknown-test-verb", 2},
 		{"usage-row", "--bogus", 2}, {"usage-compact", "--bogus", 2},
-		{"shim", "report", 0}, {"quota", "--bogus", 2}, {"usage-export", "--help", 0},
+		{"shim", "--help", 1}, {"quota", "--bogus", 2}, {"usage-export", "--help", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			isolateCoreEnvironment(t)
@@ -203,7 +203,7 @@ func TestShimRejectsInvalidQuirks(t *testing.T) {
 	t.Setenv("CCMORPH_QUIRKS", "")
 	t.Setenv("CCMORPH_AFFINITY_HEADER", "not a header")
 	var errw bytes.Buffer
-	if got := shimRun([]string{"report"}, &errw); got != 1 || !strings.HasPrefix(errw.String(), "shim: CCMORPH_AFFINITY_HEADER must be a header name") {
+	if got := shimRun([]string{"0", "http://127.0.0.1"}, &errw); got != 1 || !strings.HasPrefix(errw.String(), "shim: CCMORPH_AFFINITY_HEADER must be a header name") {
 		t.Errorf("invalid shim affinity header = (%d, %q), want exit 1 and header diagnostic", got, &errw)
 	}
 }

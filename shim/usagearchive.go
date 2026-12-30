@@ -3,6 +3,7 @@ package shim
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,10 +17,6 @@ import (
 type storedUsageRow struct {
 	paths.UsageArchiveRow
 	file fileID
-}
-
-func readUsageDayNotingUncached(dir string, unreadable func(path string, err error)) ([]storedUsageRow, error) {
-	return readUsageDayNotesOnRead(dir, false, unreadable, nil, nil)
 }
 
 func readUsageDayNotesOnRead(dir string, memoize bool, unreadable func(path string, err error), moved func(path string), onRead func(string)) ([]storedUsageRow, error) {
@@ -78,7 +75,7 @@ func noteRowReadErr(path string, err error, unreadable func(path string, err err
 }
 
 func mergeArchivedRows(rows map[string]storedUsageRow, archived []paths.UsageArchiveRow, archivePath string) {
-	for i, row := range archived {
+	for _, row := range archived {
 		key := row.Name
 		if live, ok := rows[key]; ok {
 			if paths.SameNamedRows(live.Data, row.Data) {
@@ -89,7 +86,7 @@ func mergeArchivedRows(rows map[string]storedUsageRow, archived []paths.UsageArc
 				key += paths.ArchiveCopySuffix
 			}
 		}
-		rows[key] = storedUsageRow{UsageArchiveRow: row, file: fileID{archive: archivePath, line: i + 1}}
+		rows[key] = storedUsageRow{UsageArchiveRow: row, file: fileID{archive: archivePath}}
 	}
 }
 
@@ -144,7 +141,7 @@ func usageRowsNamedWith(dir string, names []string, onRead func(string)) ([]stor
 		// The archive's names are strictly ordered (ReadUsageArchive verifies it).
 		at := sort.Search(len(archived), func(i int) bool { return archived[i].Name >= name })
 		if at < len(archived) && archived[at].Name == name {
-			kept := storedUsageRow{UsageArchiveRow: archived[at], file: fileID{archive: archivePath, line: at + 1}}
+			kept := storedUsageRow{UsageArchiveRow: archived[at], file: fileID{archive: archivePath}}
 			if row == nil || (paths.SameNamedRows(row.Data, kept.Data) && row.MTimeNS < kept.MTimeNS) {
 				row = &kept
 			}
@@ -342,7 +339,7 @@ type ReceiptNotes struct {
 }
 
 // ReadUsageWindow is every receipt the store holds in its flat top level and in
-// the UTC days [first, last], read the way the report reads them: the flat
+// the UTC days [first, last]: the flat
 // receipts first, then each day's live folder merged with its archive by the
 // store's one merge rule. The rows come back day folders first
 // and flat last, the order quota's month read counts them in, so a response
@@ -353,8 +350,7 @@ type ReceiptNotes struct {
 // folder that cannot be listed and searched — unless its hash-verified archive
 // answers the day alone — or an archive
 // that does not verify. quota answers from it when its cached read could not
-// see every receipt, so a month with an unreadable receipt is the total the
-// report and the export give (#654). The caller holds the store's shared lock.
+// see every receipt (#654). The caller holds the store's shared lock.
 func ReadUsageWindow(base, first, last string, unreadable func(path string, err error)) ([][]byte, error) {
 	receipts, err := ReadUsageReceipts(base, first, last, ReceiptNotes{Unreadable: unreadable})
 	if err != nil {
@@ -369,8 +365,7 @@ func ReadUsageWindow(base, first, last string, unreadable func(path string, err 
 
 // ReadUsageReceipts is ReadUsageWindow with each receipt's path, and with the
 // receipts that moved mid-read told to notes.Moved. share/usage-export reads
-// the store through it, so the export, the report and quota walk one store the
-// one way.
+// the store through it, using the same walk as quota.
 func ReadUsageReceipts(base, first, last string, notes ReceiptNotes) ([]UsageReceipt, error) {
 	var out []UsageReceipt
 	err := VisitUsageReceipts(base, first, last, notes, func(row UsageReceipt) error {
@@ -430,6 +425,41 @@ func visitUsageReceiptsWith(base, first, last string, notes ReceiptNotes, memoiz
 		}
 	}
 	return nil
+}
+
+// flatRowFiles is the rows a pre-shard build left at the top level of the
+// store, so a reader always reads the top level too. Anything else at the top
+// level — a day folder, the atomic writer's in-flight tmp — is not a row. The
+// rows come back in name order: ReadDir's order is name order, and this
+// listing passes it on as it found it (#546).
+func flatRowFiles(base string) []string {
+	entries, _ := os.ReadDir(base)
+	var out []string
+	for _, e := range entries {
+		if !e.IsDir() && paths.IsReceiptName(e.Name()) {
+			out = append(out, filepath.Join(base, e.Name()))
+		}
+	}
+	return out
+}
+
+type fileID struct {
+	archive string
+	mtimeNS int64
+}
+
+// readRowFileWith reads bytes and modification time through one regular-file open.
+func readRowFileWith(path string, onRead func(path string)) ([]byte, fileID, error) {
+	if onRead != nil {
+		onRead(path)
+	}
+	f, info, err := paths.OpenRegular(path)
+	if err != nil {
+		return nil, fileID{}, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(f)
+	return data, fileID{mtimeNS: info.ModTime().UnixNano()}, err
 }
 
 func readFlatReceiptsWith(base string, moved func(string), unreadable func(string, error), onRead func(string)) []UsageReceipt {

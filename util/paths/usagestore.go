@@ -109,11 +109,6 @@ func DayNames(base, first, last string) []string {
 	return days
 }
 
-// TryUsageStoreReadLock refuses a busy store instead of waiting to print a report.
-func TryUsageStoreReadLock(base string) (*os.File, error) {
-	return usageStoreLock(base, false, true)
-}
-
 // UsageLockWait bounds every hot path's wait for usage/.move.lock: a
 // statusline, a Stop hook and an export answer or refuse; none queues behind a
 // compaction's exclusive hold across minutes of I/O (INTENT 8).
@@ -129,7 +124,7 @@ var ErrUsageStoreBusy = fmt.Errorf("usage store busy: %w", syscall.EWOULDBLOCK)
 func UsageStoreLockWithin(base string, exclusive bool, wait time.Duration) (*os.File, error) {
 	deadline := time.Now().Add(wait)
 	for {
-		f, err := usageStoreLock(base, exclusive, true)
+		f, err := usageStoreLock(base, exclusive)
 		if err == nil || f != nil {
 			return f, nil
 		}
@@ -143,18 +138,15 @@ func UsageStoreLockWithin(base string, exclusive bool, wait time.Duration) (*os.
 	}
 }
 
-func usageStoreLock(base string, exclusive, nonblocking bool) (*os.File, error) {
+func usageStoreLock(base string, exclusive bool) (*os.File, error) {
 	lockPath := filepath.Join(base, ".move.lock")
 	f, err := openUsageLock(lockPath, exclusive)
 	if err != nil || f == nil {
 		return f, err
 	}
-	op := syscall.LOCK_SH
+	op := syscall.LOCK_SH | syscall.LOCK_NB
 	if exclusive {
-		op = syscall.LOCK_EX
-	}
-	if nonblocking {
-		op |= syscall.LOCK_NB
+		op = syscall.LOCK_EX | syscall.LOCK_NB
 	}
 	for {
 		err = syscall.Flock(int(f.Fd()), op)
@@ -325,8 +317,8 @@ func callerRows(rows []UsageArchiveRow) []UsageArchiveRow {
 // A successful generation is remembered by both files' identity, so an
 // unchanged archive costs a stat rather than a read (#559); the memo is
 // success-only and its identity includes ctime, so a rewrite is read again
-// (#635). Callers hold a shared lock from UsageStoreLockWithin or
-// TryUsageStoreReadLock across their folder/archive snapshot.
+// (#635). Callers hold a shared lock from UsageStoreLockWithin across their
+// folder/archive snapshot.
 // Neither file present returns nil, nil; incomplete or mismatched generations
 // return no rows and an error.
 func ReadUsageArchive(dayPath string) ([]UsageArchiveRow, error) {
