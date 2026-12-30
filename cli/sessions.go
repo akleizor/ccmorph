@@ -548,7 +548,7 @@ func (flow *launchController) reload(args []string) int {
 		flow.env.err("session '" + target + "' ended before reload started")
 		return 1
 	}
-	relayFile := filepath.Join(flow.env.dir, ".reswitch."+match.RelayID)
+	relayFile := filepath.Join(flow.env.dir, paths.ReswitchPrefix+match.RelayID)
 	if atomicWrite(relayFile, signal+"\n") != nil {
 		flow.env.log("reload FAILED to write relay session=" + match.SessionID + " relay_id=" + match.RelayID)
 		flow.env.err("could not queue reload")

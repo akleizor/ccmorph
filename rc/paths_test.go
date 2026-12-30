@@ -357,12 +357,12 @@ func TestPathsOverrideDotDotFollowsSymlink(t *testing.T) {
 		if got, want := daemonclient.DaemonSocketPath(rcRoot), daemonclient.DaemonSocketPath(cliRoot); got != want {
 			t.Fatalf("RC socket %q != CLI socket %q", got, want)
 		}
-		if got, want := daemonclient.DaemonRunDir(rcRoot), daemonclient.DaemonRunDir(cliRoot); got != want {
-			t.Fatalf("DaemonRunDir(%q)=%q != %q", rcRoot, got, want)
+		if got, want := paths.RunDir(rcRoot), paths.RunDir(cliRoot); got != want {
+			t.Fatalf("RunDir(%q)=%q != %q", rcRoot, got, want)
 		}
 	}
-	if got, want := daemonclient.DaemonRunDir(joinWithoutCleaning(linkDotDot, "state")), daemonclient.DaemonRunDir(filepath.Join(wantReal, "state")); got != want {
-		t.Fatalf("DaemonRunDir(symlink/..)=%q != %q", got, want)
+	if got, want := paths.RunDir(joinWithoutCleaning(linkDotDot, "state")), paths.RunDir(filepath.Join(wantReal, "state")); got != want {
+		t.Fatalf("RunDir(symlink/..)=%q != %q", got, want)
 	}
 
 	// Real folder names with trailing spaces must stay distinct from their

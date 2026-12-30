@@ -50,14 +50,13 @@ var gcProcessScan = psOutput
 // live state on a guess (#189).
 // Refresh scratch dirs belong to a one-shot cliproxyapi run. Reap them after
 // a minute only if owned by this user and no live command names the config.
-// Launch-settings overlays and provider bridge dirs carry
-// credentials, so they go after 12h unless a live process still names them;
-// the process table is read only when something is old, at most once for the
-// view and relay sweeps and once for the scratch and launch artifacts.
-func GCStale(state, profiles, tmp string, bridgeLive func(lines []string, dir string) bool) {
+// Provider bridge dirs carry credentials, so they go after 12h unless a
+// live process still names them. The process table is read only when
+// something is old: at most once for views and relays and once for scratch dirs.
+func GCStale(state, _, tmp string, bridgeLive func(lines []string, dir string) bool) {
 	g := gcSweep{now: time.Now()}
 	g.reapLauncherRecords(state)
-	c := collectGCCandidates(state, profiles, tmp)
+	c := collectGCCandidates(state, tmp)
 	g.reapSessionFiles(c.envs)
 	// A session-end record is consumed the instant its launcher's claude exits;
 	// a minute-old one belongs to a launcher that died before it could read it.
@@ -94,9 +93,9 @@ func (g *gcSweep) holds(pid int, since time.Time) bool {
 }
 
 func (g *gcSweep) reapLauncherRecords(state string) {
-	relays, _ := filepath.Glob(filepath.Join(paths.GlobQuote(state), ".reswitch.*"))
+	relays, _ := filepath.Glob(filepath.Join(paths.GlobQuote(state), paths.ReswitchPrefix+"*"))
 	for _, f := range relays {
-		g.reapLauncherRecord(f, strings.TrimPrefix(filepath.Base(f), ".reswitch."))
+		g.reapLauncherRecord(f, strings.TrimPrefix(filepath.Base(f), paths.ReswitchPrefix))
 	}
 
 	// Live session registry files (<state>/sessions/<relay_id>.json) follow the
@@ -139,42 +138,40 @@ func (g *gcSweep) reapLauncherRecord(f, stem string) {
 }
 
 type gcCandidates struct {
-	overlays, bridges, envs, ends, views, refreshes, agentRuns []string
+	bridges, envs, ends, views, refreshes, agentRuns []string
 }
 
-func collectGCCandidates(state, profiles, tmp string) gcCandidates {
+func collectGCCandidates(state, tmp string) gcCandidates {
 	var c gcCandidates
-	c.overlays, _ = filepath.Glob(filepath.Join(paths.GlobQuote(profiles), "*", "cache", "launch-settings.*"))
 	ents, _ := os.ReadDir(tmp)
 	bridgePrefix := "ccmorph-bridge-" + strconv.Itoa(os.Getuid()) + "-"
 	for _, e := range ents {
 		switch n := e.Name(); {
-		case strings.HasPrefix(n, "ccmorph-launch-settings."):
-			c.overlays = append(c.overlays, filepath.Join(tmp, n))
 		case strings.HasPrefix(n, bridgePrefix):
 			c.bridges = append(c.bridges, filepath.Join(tmp, n))
-		case strings.HasPrefix(n, "ccmorph-session-env."):
+		case strings.HasPrefix(n, paths.SessionEnvPrefix):
 			c.envs = append(c.envs, filepath.Join(tmp, n))
-		case strings.HasPrefix(n, "ccmorph-session-end."):
+		case strings.HasPrefix(n, paths.SessionEndPrefix):
 			c.ends = append(c.ends, filepath.Join(tmp, n))
-		case strings.HasPrefix(n, "ccmorph-private."):
+		case strings.HasPrefix(n, paths.PrivateViewPrefix):
 			c.views = append(c.views, filepath.Join(tmp, n))
-		case strings.HasPrefix(n, "ccmorph-refresh-"):
+		case strings.HasPrefix(n, paths.RefreshDirPrefix):
 			c.refreshes = append(c.refreshes, filepath.Join(tmp, n))
 		}
 	}
 	// The run dir is read by name, never globbed: a state dir can hold glob
 	// metacharacters (#113), and the env file and the private view land there
 	// when TMPDIR cannot be written (#140).
-	if run, err := os.ReadDir(filepath.Join(state, "run")); err == nil {
+	runDir := paths.RunDir(state)
+	if run, err := os.ReadDir(runDir); err == nil {
 		for _, e := range run {
 			switch n := e.Name(); {
-			case strings.HasPrefix(n, "ccmorph-session-env."):
-				c.envs = append(c.envs, filepath.Join(state, "run", n))
-			case strings.HasPrefix(n, "ccmorph-private."):
-				c.views = append(c.views, filepath.Join(state, "run", n))
-			case strings.HasPrefix(n, "agent-proxy."):
-				c.agentRuns = append(c.agentRuns, filepath.Join(state, "run", n))
+			case strings.HasPrefix(n, paths.SessionEnvPrefix):
+				c.envs = append(c.envs, filepath.Join(runDir, n))
+			case strings.HasPrefix(n, paths.PrivateViewPrefix):
+				c.views = append(c.views, filepath.Join(runDir, n))
+			case strings.HasPrefix(n, paths.AgentProxyRunPrefix):
+				c.agentRuns = append(c.agentRuns, filepath.Join(runDir, n))
 			}
 		}
 	}
@@ -251,7 +248,7 @@ func (g *gcSweep) staleRefreshDir(d string) bool {
 // keeps the dir: the sweep never takes live state on a guess (#189).
 func (g *gcSweep) reapAgentRuns(agentRuns []string) {
 	for _, d := range agentRuns {
-		pid, err := strconv.Atoi(strings.TrimPrefix(filepath.Base(d), "agent-proxy."))
+		pid, err := strconv.Atoi(strings.TrimPrefix(filepath.Base(d), paths.AgentProxyRunPrefix))
 		if err == nil && pid > 0 && paths.IsDir(d) && g.old(d, time.Minute) && proc.Probe(pid) == proc.Gone {
 			_ = os.RemoveAll(d)
 		}
@@ -268,11 +265,6 @@ func (g *gcSweep) reapLaunchArtifacts(c gcCandidates, bridgeLive func([]string, 
 			scanned = true
 		}
 		return known
-	}
-	for _, f := range c.overlays {
-		if paths.IsFile(f) && g.old(f, 12*time.Hour) && scanOnce() && !(live != "" && strings.Contains(live, f)) {
-			_ = os.Remove(f)
-		}
 	}
 	g.reapRefreshDirs(c.refreshes, func(d string) bool {
 		return scanOnce() && !strings.Contains(live, filepath.Join(d, "config.yaml"))

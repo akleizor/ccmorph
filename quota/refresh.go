@@ -53,7 +53,7 @@ var refreshAuthDir = func(parent context.Context, dir string) error {
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, refreshTimeout)
 	defer cancel()
-	tmp, err := os.MkdirTemp("", "ccmorph-refresh-")
+	tmp, err := os.MkdirTemp("", paths.RefreshDirPrefix)
 	if err != nil {
 		return err
 	}

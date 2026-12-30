@@ -243,7 +243,7 @@ func dropCacheScope(node any) bool {
 			changed = dropCacheScope(item) || changed
 		}
 	case *ordjson.Obj:
-		if cc := child(n, "cache_control"); cc != nil && del(cc, "scope") {
+		if cc := child(n, "cache_control"); cc != nil && cc.Delete("scope") {
 			changed = true
 		}
 		if c, ok := field(n, "content").([]any); ok {

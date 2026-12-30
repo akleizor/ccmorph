@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -97,8 +98,13 @@ func TestDaemonPathsAndLongSocketFallback(t *testing.T) {
 	if err := os.MkdirAll(deep, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("TMPDIR", "/tmp/ccmd-first")
 	sock := DaemonSocketPath(deep)
-	if len(sock) > maxUnixSockPathLen || !strings.Contains(filepath.Base(sock), "ccmd-") {
+	t.Setenv("TMPDIR", "/tmp/ccmd-second")
+	if got := DaemonSocketPath(deep); got != sock {
+		t.Fatalf("DaemonSocketPath changed across TMPDIR values: %q, %q", sock, got)
+	}
+	if len(sock) > maxUnixSockPathLen || filepath.Dir(sock) != "/tmp" || !strings.HasPrefix(filepath.Base(sock), fmt.Sprintf("ccmd-%d-", os.Geteuid())) {
 		t.Fatalf("deep DaemonSocketPath=%q (len %d)", sock, len(sock))
 	}
 	// A nonexistent leaf under a symlinked parent must produce the exact same
@@ -427,7 +433,7 @@ func TestEnsureDaemonRunningSupervisedRestartAndStaleDrain(t *testing.T) {
 		t.Cleanup(func() { supervisedRestartGrace = saved })
 
 		state := t.TempDir()
-		if err := os.MkdirAll(DaemonRunDir(state), 0o700); err != nil {
+		if err := os.MkdirAll(paths.RunDir(state), 0o700); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(DaemonSupervisedPath(state), []byte("99999\n"), 0o600); err != nil {

@@ -167,7 +167,7 @@ func sanitizeToolChoice(p *ordjson.Obj) bool {
 	if len(names) > 0 && typ == "any" {
 		return false
 	}
-	return objDel(p, "tool_choice")
+	return p.Delete("tool_choice")
 }
 
 func objField(o *ordjson.Obj, k string) any {
@@ -191,14 +191,6 @@ func objList(o *ordjson.Obj, k string) []any {
 	v, _ := o.Get(k)
 	l, _ := v.([]any)
 	return l
-}
-
-func objDel(o *ordjson.Obj, k string) bool {
-	if !o.Has(k) {
-		return false
-	}
-	o.Delete(k)
-	return true
 }
 
 // dropServerTools rewrites body without its Anthropic server tools when a

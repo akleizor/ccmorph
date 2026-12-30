@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -103,6 +104,30 @@ func TestFlockContextBeforeWaiting(t *testing.T) {
 			if err := FlockContext(tc.ctx, -1, syscall.LOCK_EX); !errors.Is(err, tc.want) {
 				t.Errorf("FlockContext(%s, -1, LOCK_EX) = %v, want %v", tc.name, err, tc.want)
 			}
+		})
+	}
+}
+
+func TestOpenLockedFileContextBoundsDeadlineFreeAcquire(t *testing.T) {
+	for _, name := range []string{"background", "cancelable"} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "file.lock")
+			openTestLock(t, path)
+			synctest.Test(t, func(t *testing.T) {
+				ctx := context.Background()
+				if name == "cancelable" {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithCancel(ctx)
+					defer cancel()
+				}
+				f, err := OpenLockedFileContext(ctx, path, os.O_RDWR, syscall.LOCK_EX)
+				if f != nil {
+					f.Close()
+				}
+				if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), path) {
+					t.Fatalf("contended lock: file=%v err=%v, want deadline error naming %s", f, err, path)
+				}
+			})
 		})
 	}
 }

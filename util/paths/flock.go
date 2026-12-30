@@ -3,6 +3,7 @@ package paths
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"syscall"
 	"time"
@@ -34,10 +35,18 @@ func flockContended(err error) bool {
 }
 
 // FlockContext applies how to fd, polling a contended lock until acquired or
-// ctx is canceled. An explicit LOCK_NB or a non-cancellable context uses FlockFile.
+// ctx ends. A blocking acquire without a deadline waits at most LockWait.
 func FlockContext(ctx context.Context, fd, how int) error {
-	if ctx == nil || ctx.Done() == nil || how&syscall.LOCK_NB != 0 {
+	if how&(syscall.LOCK_NB|syscall.LOCK_UN) != 0 {
 		return FlockFile(fd, how)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, LockWait)
+		defer cancel()
 	}
 	var tick *time.Ticker
 	defer func() {
@@ -75,7 +84,7 @@ func OpenLockedFileContext(ctx context.Context, path string, flags, how int) (*o
 	}
 	if err := FlockContext(ctx, int(f.Fd()), how); err != nil {
 		f.Close()
-		return nil, err
+		return nil, fmt.Errorf("lock %s: %w", path, err)
 	}
 	return f, nil
 }

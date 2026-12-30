@@ -1509,7 +1509,9 @@ func TestNonStreamResponseRowAndUnwritableState(t *testing.T) {
 func TestOutcomeAndReport(t *testing.T) {
 	state := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", state)
-	recordOutcome("issue-42", "accepted")
+	if err := recordOutcome("issue-42", "accepted"); err != nil {
+		t.Fatal(err)
+	}
 	b, _ := os.ReadFile(filepath.Join(state, "ccmorph", "outcomes.jsonl"))
 	if !regexp.MustCompile(`^\{"task":"issue-42","outcome":"accepted","timestamp":"[^"]+\+00:00"\}\n$`).Match(b) {
 		t.Fatal(string(b))
@@ -1521,6 +1523,18 @@ func TestOutcomeAndReport(t *testing.T) {
 		if parseTimeRow(in) {
 			t.Fatal(in)
 		}
+	}
+}
+
+func TestRecordOutcomeRefusesUnwritableLog(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	logPath := filepath.Join(state, "ccmorph", "outcomes.jsonl")
+	if err := os.MkdirAll(logPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordOutcome("issue-42", "accepted"); err == nil || !strings.Contains(err.Error(), logPath) {
+		t.Fatalf("recordOutcome error = %v, want refusal naming %s", err, logPath)
 	}
 }
 

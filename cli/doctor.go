@@ -85,40 +85,70 @@ func (flow *doctorRunner) diagnose(name string, verbose bool) int {
 	if !flow.reportDaemonFiles() {
 		return 1
 	}
-	if _, err := router.Enabled(flow.env.dir); err != nil {
-		printStatus("FAIL", err.Error()+"; restore a readable router configuration")
-		return 1
-	}
+	flow.reportRouter()
 	return flow.diagnoseProfile(name, verbose)
+}
+
+func (flow *doctorRunner) reportRouter() {
+	if _, err := router.Enabled(flow.env.dir); err != nil {
+		printStatus("WARN", "router: "+err.Error()+"; routing is disabled until restored")
+	}
 }
 
 // reportDaemonFiles checks the paths serve needs without starting or locking it.
 func (flow *doctorRunner) reportDaemonFiles() bool {
-	runDir := daemonclient.DaemonRunDir(flow.env.dir)
-	if paths.Lexists(runDir) && !paths.IsDir(runDir) {
-		printStatus("FAIL", "daemon runtime directory: "+runDir+" is not a directory; remove it so ccmorph can create the daemon runtime directory")
+	state := flow.env.dir
+	runDir := paths.RunDir(state)
+	fi, err := os.Lstat(runDir)
+	if err == nil {
+		if !fi.IsDir() {
+			printStatus("FAIL", "daemon runtime directory: "+runDir+" is not a directory; remove it so ccmorph can create the daemon runtime directory")
+			return false
+		}
+		err = checkWritableDir(runDir)
+	} else if errors.Is(err, os.ErrNotExist) {
+		err = nil
+	}
+	if err != nil {
+		printStatus("FAIL", "daemon runtime directory: "+runDir+" is not accessible ("+err.Error()+"); restore read/write/execute permissions")
 		return false
 	}
-	ok := true
-	sock := daemonclient.DaemonSocketPath(flow.env.dir)
-	if paths.Lexists(sock) {
-		fi, err := os.Lstat(sock)
-		if err != nil || fi.Mode()&os.ModeSocket == 0 {
-			printStatus("FAIL", "daemon socket: "+sock+" is not a usable Unix socket; remove or relocate the obstruction")
-			ok = false
-		}
+	socketOK := reportDaemonSocket(daemonclient.DaemonSocketPath(state))
+	lockOK := reportDaemonLock(daemonclient.DaemonLockPath(state))
+	return socketOK && lockOK
+}
+
+func checkWritableDir(dir string) error {
+	f, err := paths.OpenDir(dir)
+	if err != nil {
+		return err
 	}
-	lock := daemonclient.DaemonLockPath(flow.env.dir)
-	if paths.Lexists(lock) {
-		f, err := paths.OpenRegularFile(lock, os.O_RDWR, 0)
-		if err != nil {
-			printStatus("FAIL", "daemon startup lock: "+err.Error()+"; restore read/write access or remove the obstruction with serve stopped")
-			ok = false
-		} else {
-			f.Close()
-		}
+	f.Close()
+	const writeSearch = 0x3 // W_OK | X_OK
+	return syscall.Access(dir, writeSearch)
+}
+
+func reportDaemonSocket(path string) bool {
+	fi, err := os.Lstat(path)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return true
+	case err != nil:
+		printStatus("FAIL", "daemon socket: "+path+" cannot be inspected ("+err.Error()+"); restore access")
+	case fi.Mode()&os.ModeSocket == 0:
+		printStatus("FAIL", "daemon socket: "+path+" is not a usable Unix socket; remove or relocate the obstruction")
+	default:
+		return true
 	}
-	return ok
+	return false
+}
+
+func reportDaemonLock(path string) bool {
+	if err := checkOptionalRegularFile(path, os.O_RDWR); err != nil {
+		printStatus("FAIL", "daemon startup lock: "+err.Error()+"; restore read/write access or remove the obstruction with serve stopped")
+		return false
+	}
+	return true
 }
 
 func (flow *doctorRunner) diagnoseProfile(name string, verbose bool) int {
@@ -336,25 +366,42 @@ func (d *doctorDiagnosis) reportProfileFiles() {
 func (d *doctorDiagnosis) reportProfileLocks() {
 	l := d.env
 	dir := paths.LocksDir(l.dir)
-	if paths.Lexists(dir) && !paths.IsDir(dir) {
-		d.report("FAIL", "profile locks: "+dir+" is not a directory", "remove it so ccmorph can create the profile lock directory")
+	fi, err := os.Lstat(dir)
+	if err == nil {
+		if !fi.IsDir() {
+			d.report("FAIL", "profile locks: "+dir+" is not a directory", "remove it so ccmorph can create the profile lock directory")
+			return
+		}
+		err = checkWritableDir(dir)
+	} else if errors.Is(err, os.ErrNotExist) {
+		err = nil
+	}
+	if err != nil {
+		d.report("FAIL", "profile locks: "+dir+" is not accessible ("+err.Error()+")", "restore read/write/execute permissions on "+dir)
 		return
 	}
-	for _, path := range []string{paths.LiveLockPath(l.profileDirs, d.name), paths.WriterLockPath(l.dir, d.name)} {
-		if err := checkProfileLock(path); err != nil {
-			d.report("FAIL", "profile lock: "+err.Error(), "remove what blocks "+path)
+	live := paths.LiveLockPath(l.profileDirs, d.name)
+	if err := checkOptionalRegularFile(live, os.O_WRONLY|syscall.O_NOFOLLOW); err != nil {
+		d.report("FAIL", "profile lock: "+err.Error(), "remove what blocks "+live)
+	}
+	writer := paths.WriterLockPath(l.dir, d.name)
+	if err := checkOptionalRegularFile(writer, os.O_WRONLY|syscall.O_NOFOLLOW); err != nil {
+		if store.ProfileOK(l.profileDirs, d.name) && store.ProvisionOK(l.profileDirs, d.name, d.typ) {
+			printStatus("WARN", "profile lock: "+err.Error()+" (affects set/rm/setup; remove what blocks "+writer+")")
+		} else {
+			d.report("FAIL", "profile lock: "+err.Error(), "remove what blocks "+writer)
 		}
 	}
 }
 
-func checkProfileLock(path string) error {
+func checkOptionalRegularFile(path string, flags int) error {
 	if _, err := os.Lstat(path); err != nil {
 		if errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
 			return nil
 		}
 		return err
 	}
-	f, err := paths.OpenRegularFile(path, os.O_WRONLY|syscall.O_NOFOLLOW, 0)
+	f, err := paths.OpenRegularFile(path, flags, 0)
 	if err != nil {
 		return err
 	}
@@ -369,13 +416,32 @@ func (d *doctorDiagnosis) reportSettings() {
 	d.savedModel = l.profiles.accountModel(name)
 	model, tierMissing := d.resolveModel()
 	d.model = model
-	broken := d.reportSettingsFiles(settings)
+	cacheBlocked := d.reportSettingsLock()
+	broken := d.reportSettingsFiles(settings, cacheBlocked)
 	d.reportEffectiveDefaults(broken)
 	if tierMissing != "" {
 		// Launch's own refusal (adapterModel), in its words: the alias, where it
 		// came from, and the one command that picks a served model (#475, #862).
 		d.report("FAIL", "model: "+ops.UnservedTier(name, tierMissing, profileGuard{env: l}.modelOrigin(name), nil), ops.UnservedTierFix(name))
 	}
+}
+
+// reportSettingsLock reports whether a cache directory obstruction was found.
+func (d *doctorDiagnosis) reportSettingsLock() bool {
+	lockPath := settingscompose.LockPath(d.home)
+	cacheDir := filepath.Dir(lockPath)
+	fi, err := os.Lstat(cacheDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	if err != nil || !fi.IsDir() || checkWritableDir(cacheDir) != nil {
+		printStatus("WARN", "profile settings lock: "+cacheDir+" is not a writable directory — launch cannot refresh settings.json; remove or fix "+cacheDir)
+		return true
+	}
+	if err := checkOptionalRegularFile(lockPath, os.O_RDWR|syscall.O_NOFOLLOW); err != nil {
+		printStatus("WARN", "profile settings lock: "+lockPath+" cannot be opened ("+err.Error()+") — launch cannot refresh settings.json; remove what blocks "+lockPath)
+	}
+	return false
 }
 
 func (d *doctorDiagnosis) resolveModel() (model, tierMissing string) {
@@ -399,10 +465,15 @@ func (d *doctorDiagnosis) resolveModel() (model, tierMissing string) {
 	return model, tierMissing
 }
 
-func (d *doctorDiagnosis) reportSettingsFiles(settings string) bool {
+func (d *doctorDiagnosis) reportSettingsFiles(settings string, cacheBlocked bool) bool {
 	broken, layerPresent := false, false
 	generated := filepath.Join(d.home, settingscompose.GeneratedFile)
-	for _, path := range []string{d.env.canonical(), settings, filepath.Join(d.home, settingscompose.BaseFile), generated, filepath.Join(d.home, settingscompose.PolicyFile)} {
+	base := filepath.Join(d.home, settingscompose.BaseFile)
+	for _, path := range []string{d.env.canonical(), settings, base, generated, filepath.Join(d.home, settingscompose.PolicyFile)} {
+		// Do not count a base made unreachable by the already-reported cache blocker twice.
+		if cacheBlocked && path == base && !paths.Lexists(base) {
+			continue
+		}
 		err := checkDoctorSettings(path, path == settings || path == generated)
 		if errors.Is(err, os.ErrNotExist) && !paths.Lexists(path) {
 			continue

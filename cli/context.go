@@ -447,8 +447,10 @@ func (cp contextPlanner) projectContextSettings(name string, acwArg, penv []stri
 				l.err(err.Error())
 				return false
 			}
+			l.warn("'" + name + "': using previously generated settings")
+		} else {
+			l.warn("'" + name + "': could not generate settings; starting without generated settings")
 		}
-		l.warn("'" + name + "': using previously generated settings")
 	}
 	return true
 }

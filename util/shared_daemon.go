@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -209,9 +208,8 @@ func routeHold(args []string, in io.Reader, out, errw io.Writer) int {
 		return 1
 	}
 	cancel()
-	c := make(chan os.Signal, 1)
-	signal.Notify(c, proc.TermSignals()...)
-	defer signal.Stop(c)
+	c, stopSignals := proc.WatchTermSignals()
+	defer stopSignals()
 	fmt.Fprint(out, "1") // the hold has landed
 	if !watch {
 		<-c

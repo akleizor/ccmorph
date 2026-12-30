@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/signal"
 	"strings"
 	"time"
 
@@ -136,9 +135,8 @@ func serveIO(serverCfg ServerConfig, args []string, stdout, stderr io.Writer, st
 		fmt.Fprintf(stderr, format+"\n", a...)
 	}
 	serverCfg.Supervised, serverCfg.Logf = true, logf
-	sig := make(chan os.Signal, 2)
-	signal.Notify(sig, proc.TermSignals()...)
-	defer signal.Stop(sig)
+	sig, stopSignals := proc.WatchTermSignals()
+	defer stopSignals()
 
 	ds := NewServer(serverCfg)
 	defer ds.Close()

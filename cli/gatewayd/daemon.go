@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -343,7 +342,7 @@ func (d *Server) ensureIdleDaemonArmed() {
 // already owns the socket, StartControl returns nil without clobbering it so
 // multiple `ccmorph serve` instances on one state dir coexist cleanly.
 func (d *Server) StartControl() error {
-	if err := os.MkdirAll(daemonclient.DaemonRunDir(d.stateDir), 0o700); err != nil {
+	if err := os.MkdirAll(paths.RunDir(d.stateDir), 0o700); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(d.control.sockPath), 0o700); err != nil {
@@ -910,9 +909,8 @@ func RunDaemon(args []string, coreVersion string) int {
 	if *idleSec > 0 {
 		ds.control.idleDaemon = time.Duration(*idleSec) * time.Second
 	}
-	sig := make(chan os.Signal, 2)
-	signal.Notify(sig, proc.TermSignals()...)
-	defer signal.Stop(sig)
+	sig, stopSignals := proc.WatchTermSignals()
+	defer stopSignals()
 
 	if err := ds.StartControl(); err != nil {
 		fmt.Fprintf(os.Stderr, "ccmorph-daemon: %v\n", err)

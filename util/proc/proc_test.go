@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"os/signal"
 	"runtime"
 	"slices"
 	"strings"
@@ -251,6 +252,29 @@ func TestTermSignalsReturnsFreshCopyOfFourSignals(t *testing.T) {
 	got[0] = nil
 	if TermSignals()[0] != syscall.SIGHUP {
 		t.Fatal("mutating returned slice affected TermSignals()")
+	}
+}
+
+func TestWatchTermSignals(t *testing.T) {
+	// Keep this process alive if the watcher fails to subscribe.
+	guard := make(chan os.Signal, 1)
+	signal.Notify(guard, syscall.SIGTERM)
+	defer signal.Stop(guard)
+	sigs, stop := WatchTermSignals()
+	defer stop()
+	if cap(sigs) != 4 {
+		t.Fatalf("signal buffer = %d, want 4", cap(sigs))
+	}
+	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-sigs:
+		if got != syscall.SIGTERM {
+			t.Fatalf("signal = %v, want SIGTERM", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("watcher did not deliver SIGTERM")
 	}
 }
 

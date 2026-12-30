@@ -30,7 +30,8 @@ in [docs/adr/README.md](adr/README.md).
     `TestNoExportedMutableHooks`, `TestProtocolLiteralsSingleOwner`,
     `TestHTTPTransportsUseExtraCAs`, `TestHTTPServersUseBoundedShutdown`,
     `TestHTTPServersHandleServeErrors`, `TestRootEnvVarsOwnedByPaths`,
-    `TestNoTestOnlyProductionSymbols`, `TestBridgeLayoutSingleOwner`
+    `TestNoTestOnlyProductionSymbols`, `TestBridgeLayoutSingleOwner`,
+    `TestRuntimeLayoutSingleOwner`
   - `cmd/ccmorph-core/process_guards_test.go`:
     `TestTermSignalsSingleOwner`, `TestBoundedCmdSingleOwner`,
     `TestHardExitSingleOwner`, `TestIsolatedCommandsDrainGroup`,

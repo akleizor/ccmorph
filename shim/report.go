@@ -34,9 +34,12 @@ func recordOutcome(task, result string) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	f.WriteString(row)
-	return nil
+	_, werr := f.WriteString(row)
+	cerr := f.Close()
+	if werr != nil {
+		return werr
+	}
+	return cerr
 }
 
 var isoLayouts = []string{

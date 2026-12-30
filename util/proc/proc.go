@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"os/signal"
 	"syscall"
 	"time"
 )
@@ -18,6 +19,13 @@ import (
 // and temporary state are cleaned up on terminal close, Ctrl-C, SIGTERM, or Ctrl-\.
 func TermSignals() []os.Signal {
 	return []os.Signal{syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT, syscall.SIGQUIT}
+}
+
+// WatchTermSignals subscribes to termination signals until stop is called.
+func WatchTermSignals() (sigs chan os.Signal, stop func()) {
+	sigs = make(chan os.Signal, 4)
+	signal.Notify(sigs, TermSignals()...)
+	return sigs, func() { signal.Stop(sigs) }
 }
 
 // State is what kill(pid, 0) can tell about a pid.

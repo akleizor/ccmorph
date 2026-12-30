@@ -172,7 +172,7 @@ func switchHopSession(l hopFlow, name, current, session, relay string, f map[str
 		l.env.err("the Claude Code this hop ran from is gone, so nothing was switched")
 		return 1
 	}
-	file := filepath.Join(l.env.dir, ".reswitch."+relay)
+	file := filepath.Join(l.env.dir, paths.ReswitchPrefix+relay)
 	if atomicWrite(file, signal+"\n") != nil {
 		l.env.log("hop FAILED to write relay target=" + name + " relay_id=" + relay)
 		l.env.err("could not queue switch")
@@ -196,7 +196,7 @@ func privateViewProfile(cfg string) string {
 	if cfg == "" {
 		return ""
 	}
-	if root := filepath.Base(filepath.Dir(cfg)); strings.HasPrefix(root, "ccmorph-private.") {
+	if root := filepath.Base(filepath.Dir(cfg)); strings.HasPrefix(root, paths.PrivateViewPrefix) {
 		return filepath.Base(cfg)
 	}
 	return ""

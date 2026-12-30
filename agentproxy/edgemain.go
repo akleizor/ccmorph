@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/url"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -82,9 +81,8 @@ func EdgeMain(args []string, coreVersion string, stdout, stderr io.Writer) int {
 		return fail("%v", err)
 	}
 	done := make(chan struct{})
-	sig := make(chan os.Signal, 2)
-	signal.Notify(sig, proc.TermSignals()...)
-	defer signal.Stop(sig)
+	sig, stopSignals := proc.WatchTermSignals()
+	defer stopSignals()
 	e.Run(done, func() { sig <- syscall.SIGTERM })
 	// The launcher waits for this line, not for the port: an old proxy still
 	// on a fixed port answers there while this one could not bind it. A proxy

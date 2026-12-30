@@ -152,8 +152,11 @@ func backup(profileDir string, content []byte) {
 	}
 }
 
+// LockPath names the settings projection lock for a profile.
+func LockPath(profileDir string) string { return join(profileDir, lockFile) }
+
 func locked(profileDir string, fn func()) {
-	path := join(profileDir, lockFile)
+	path := LockPath(profileDir)
 	require(os.MkdirAll(filepath.Dir(path), 0o700))
 	f, err := paths.OpenRegularFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	require(err)

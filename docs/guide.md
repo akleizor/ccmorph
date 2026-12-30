@@ -164,11 +164,14 @@ ccmorph doctor
 With no profiles yet, `doctor` reports the machine instead of a profile:
 the version, `claude`, `fzf`, `cliproxyapi`, and whether
 `ccmorph` is on your `PATH`. The check is read-only. It can fail if `claude`
-is not executable on your `PATH`, the state directory is unusable, or a
-daemon runtime file is obstructed (for example, a regular file at
+is not executable on your `PATH`, the state directory or `run/` directory is
+unusable, or a daemon runtime file is obstructed (for example, a regular file at
 `run/daemon.sock` or an unusable `run/daemon.start.lock`).
 After you add a profile, `ccmorph doctor <profile>`
-checks that profile, including whether its token or API key is accepted. A
+checks that profile, including its profile locks, shared-store links, settings,
+and whether its token or API key is accepted. Non-blocking issues (a stale
+daemon binary, an unusable `router.json`, or an obstructed
+`cache/.settings.lock`) print `WARN` lines without failing a launchable profile. A
 Claude-account sign-in is checked the same way where Claude Code keeps it in
 the profile home; where it does not (on macOS the item can be in the keychain),
 the report says the sign-in was not checked rather than vouching for it. Its

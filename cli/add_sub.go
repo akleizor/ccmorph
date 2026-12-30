@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
 	"strings"
 
@@ -39,16 +38,6 @@ func (flow *addWizard) requireClaude(recovery string) bool {
 		return false
 	}
 	return true
-}
-
-// armSignInSignals keeps SIGHUP, SIGTERM, SIGINT and SIGQUIT from killing this
-// process while a sign-in flow sets up its profile dir and waits on a child
-// (GH-649, GH-837). Forwarded through runWithForwardedSignals, the child exits
-// first so the caller's rollback cleans up any half-made profile or temp state.
-func armSignInSignals() (<-chan os.Signal, func()) {
-	sigs := make(chan os.Signal, 4)
-	signal.Notify(sigs, proc.TermSignals()...)
-	return sigs, func() { signal.Stop(sigs) }
 }
 
 func signalPending(sigs <-chan os.Signal) bool {
@@ -106,7 +95,7 @@ func (flow *addWizard) addSub(name string) int {
 		// this flow, so it leaves nothing that needs the rollback below.
 		return 1
 	}
-	sigs, stopSigs := armSignInSignals()
+	sigs, stopSigs := proc.WatchTermSignals()
 	defer stopSigs()
 	if signalPending(sigs) {
 		return 1
@@ -146,7 +135,7 @@ func (flow *addWizard) subLogin(name string, f map[string]string) int {
 	if !flow.requireClaude(claudeInstallStep + ", then run: ccmorph login " + name) {
 		return 1
 	}
-	sigs, stopSigs := armSignInSignals()
+	sigs, stopSigs := proc.WatchTermSignals()
 	defer stopSigs()
 	if signalPending(sigs) {
 		return 1

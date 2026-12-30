@@ -4289,3 +4289,107 @@ func leak(bridgeDir string) []string {
 }
 `, scanBridgeLayoutTokens, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20)
 }
+
+var runtimeLayoutTokens = []string{
+	".reswitch.",
+	"ccmorph-private.",
+	"ccmorph-session-env.",
+	"ccmorph-session-end.",
+	"agent-proxy.",
+	"ccmorph-refresh-",
+	".move.lock",
+}
+
+func isRuntimeLayoutValue(s string) bool {
+	for _, tok := range runtimeLayoutTokens {
+		if strings.Contains(s, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func exprUsesOwnerConst(expr ast.Expr, info *types.Info, ownerPkg string) bool {
+	found := false
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok {
+			if c, ok := info.Uses[id].(*types.Const); ok && c.Pkg() != nil && c.Pkg().Path() == ownerPkg {
+				found = true
+			}
+		}
+		return !found
+	})
+	return found
+}
+
+func scanRuntimeLayoutTokens(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
+	const pathsPkg = guardModulePrefix + "util/paths"
+	if pkg.Path() == pathsPkg || strings.Contains(pkg.Path(), "/cmd/testdata/") {
+		return nil
+	}
+	var findings []string
+	seen := map[token.Pos]bool{}
+	record := func(pos token.Pos, v string) {
+		if !seen[pos] {
+			seen[pos] = true
+			findings = append(findings, fmt.Sprintf("%s: runtime layout token %q belongs in %s", fset.PositionFor(pos, false), v, pathsPkg))
+		}
+	}
+	for _, f := range files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			if call, ok := n.(*ast.CallExpr); ok {
+				if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+					if fn, ok := info.Uses[sel.Sel].(*types.Func); ok && fn.Pkg() != nil && fn.Pkg().Path() == "path/filepath" && fn.Name() == "Join" {
+						for _, arg := range call.Args {
+							if tv, ok := info.Types[arg]; ok && tv.Value != nil && tv.Value.Kind() == constant.String && constant.StringVal(tv.Value) == "run" {
+								record(arg.Pos(), "run")
+							}
+						}
+					}
+				}
+			}
+			if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+				if s, err := strconv.Unquote(lit.Value); err == nil && isRuntimeLayoutValue(s) {
+					record(lit.Pos(), s)
+				}
+				return true
+			}
+			if expr, ok := n.(ast.Expr); ok && !exprUsesOwnerConst(expr, info, pathsPkg) {
+				if tv, ok := info.Types[expr]; ok && tv.Value != nil && tv.Value.Kind() == constant.String {
+					if s := constant.StringVal(tv.Value); isRuntimeLayoutValue(s) {
+						record(expr.Pos(), s)
+					}
+				}
+			}
+			return true
+		})
+	}
+	return findings
+}
+
+func TestRuntimeLayoutSingleOwner(t *testing.T) {
+	t.Parallel()
+	walkTypedPackages(t, scanRuntimeLayoutTokens)
+	assertGuardFixture(t, "other/layout.go", `package sample
+import (
+	"path/filepath"
+	"github.com/akleizor/ccmorph/util/paths"
+)
+const hidden = ".re" + "switch."
+func leak(state string) []string {
+	return []string{
+		filepath.Join(state, "run"),
+		".reswitch.123",
+		"ccmorph-private.",
+		"ccmorph-session-env.",
+		"ccmorph-session-end.",
+		"agent-proxy.99",
+		"ccmorph-refresh-",
+		".move.lock",
+		hidden,
+		paths.ReswitchPrefix + "*",
+		"unrelated",
+	}
+}
+`, scanRuntimeLayoutTokens, 6, 9, 10, 11, 12, 13, 14, 15, 16, 17)
+}

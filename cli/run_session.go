@@ -48,7 +48,7 @@ var recordOwner = os.Geteuid
 // device at its name is refused without being followed or waited on, and so is
 // a file another account wrote or group and others can write (#410).
 func readEndedSession(pid int) string {
-	f := filepath.Join(tmpDir(), "ccmorph-session-end."+strconv.Itoa(pid))
+	f := filepath.Join(tmpDir(), paths.SessionEndPrefix+strconv.Itoa(pid))
 	b, ok := paths.ReadPrivateRegular(f, endedRecordMax, recordOwner())
 	if !ok {
 		return ""
@@ -75,7 +75,7 @@ func readEndedSession(pid int) string {
 // CLAUDE_CONFIG_DIR entries, when the caller knows them (a profile's env may
 // override the store Claude Code writes to).
 func readEndedTranscript(pid int, profileDirs string, configDirs ...string) string {
-	f := filepath.Join(tmpDir(), "ccmorph-session-end."+strconv.Itoa(pid)+".json")
+	f := filepath.Join(tmpDir(), paths.SessionEndPrefix+strconv.Itoa(pid)+".json")
 	b, ok := paths.ReadPrivateRegular(f, endedRecordMax, recordOwner())
 	if !ok {
 		return ""

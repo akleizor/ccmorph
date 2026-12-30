@@ -190,7 +190,7 @@ func (flow *proxySession) startAgentHop(o agentproxy.Options, extra string) (*ag
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	h := &agentHop{
-		run:    filepath.Join(flow.env.dir, "run", "agent-proxy."+strconv.Itoa(flow.env.launcherPID)),
+		run:    filepath.Join(paths.RunDir(flow.env.dir), paths.AgentProxyRunPrefix+strconv.Itoa(flow.env.launcherPID)),
 		stopCh: make(chan struct{}),
 		ctx:    ctx,
 		cancel: cancel,
@@ -276,16 +276,6 @@ func (h *agentHop) writeBashEnvLocked() (string, error) {
 	})
 }
 
-func (h *agentHop) stopCtx() context.Context {
-	h.mu.Lock()
-	ctx := h.ctx
-	h.mu.Unlock()
-	if ctx != nil {
-		return ctx
-	}
-	return context.Background()
-}
-
 func (h *agentHop) isStopped() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -325,7 +315,7 @@ func (h *agentHop) originRefresher(l *adapterSession, name string, initial *url.
 		if lease != nil && !lease.Dead() && (stale == nil || cur.Host != stale.Host) {
 			return cur, nil
 		}
-		newLease, ok := daemonclient.AcquireDaemonLeaseContext(h.stopCtx(), daemonCore(l.env.libexec), Version, l.env.dir, l.env.profileDirs, name, model, daemonclient.RoleSession, pid, io.Discard)
+		newLease, ok := daemonclient.AcquireDaemonLeaseContext(agentproxy.ContextOrBackground(&h.mu, &h.ctx), daemonCore(l.env.libexec), Version, l.env.dir, l.env.profileDirs, name, model, daemonclient.RoleSession, pid, io.Discard)
 		if !ok || newLease.Port == "" {
 			newLease.Close()
 			return nil, fmt.Errorf("adapter for %s did not restart", name)

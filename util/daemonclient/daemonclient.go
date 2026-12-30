@@ -132,30 +132,25 @@ func AmbientProxyFingerprint() string {
 	return hex.EncodeToString(h.Sum(nil)[:8])
 }
 
-// DaemonRunDir returns the daemon's runtime directory under stateDir.
-func DaemonRunDir(stateDir string) string {
-	return filepath.Join(paths.AnchorPath(stateDir), "run")
-}
-
 // DaemonRecordPath returns the daemon descriptor path under stateDir.
 func DaemonRecordPath(stateDir string) string {
-	return filepath.Join(DaemonRunDir(stateDir), "daemon.json")
+	return filepath.Join(paths.RunDir(stateDir), "daemon.json")
 }
 
 // DaemonLockPath returns the daemon startup lock path under stateDir.
 func DaemonLockPath(stateDir string) string {
-	return filepath.Join(DaemonRunDir(stateDir), "daemon.start.lock")
+	return filepath.Join(paths.RunDir(stateDir), "daemon.start.lock")
 }
 
 // DaemonLogPath returns the auto-spawned daemon log path under stateDir.
 func DaemonLogPath(stateDir string) string {
-	return filepath.Join(DaemonRunDir(stateDir), "daemon.log")
+	return filepath.Join(paths.RunDir(stateDir), "daemon.log")
 }
 
 // DaemonSupervisedPath returns the marker path recording that a supervised
 // `ccmorph serve` owns the daemon socket.
 func DaemonSupervisedPath(stateDir string) string {
-	return filepath.Join(DaemonRunDir(stateDir), "daemon.supervised")
+	return filepath.Join(paths.RunDir(stateDir), "daemon.supervised")
 }
 
 // resolveStateDir canonicalizes p even when leaf directories do not exist yet,
@@ -176,17 +171,13 @@ func resolveStateDir(p string) string {
 // test temp directories.
 func DaemonSocketPath(stateDir string) string {
 	real := resolveStateDir(stateDir)
-	direct := filepath.Join(real, "run", "daemon.sock")
+	direct := filepath.Join(paths.RunDir(real), "daemon.sock")
 	if len(direct) <= maxUnixSockPathLen {
 		return direct
 	}
 	sum := sha256.Sum256([]byte(real))
 	tag := hex.EncodeToString(sum[:8])
-	inTmp := filepath.Join(os.TempDir(), "ccmd-"+tag+".sock")
-	if len(inTmp) <= maxUnixSockPathLen {
-		return inTmp
-	}
-	return filepath.Join("/tmp", "ccmd-"+tag+".sock")
+	return filepath.Join("/tmp", fmt.Sprintf("ccmd-%d-%s.sock", os.Geteuid(), tag))
 }
 
 // DaemonLease is one held lease on a profile served by the single daemon.
@@ -437,7 +428,7 @@ func lockStartupContext(ctx context.Context, stateDir string) (*os.File, func(),
 	if err := ctx.Err(); err != nil {
 		return nil, nil, fmt.Errorf("%s: %w", lockPath, err)
 	}
-	if err := os.MkdirAll(DaemonRunDir(stateDir), 0o700); err != nil {
+	if err := os.MkdirAll(paths.RunDir(stateDir), 0o700); err != nil {
 		return nil, nil, err
 	}
 	lf, err := paths.OpenLockedFileContext(ctx, lockPath, os.O_CREATE|os.O_RDWR, syscall.LOCK_EX)

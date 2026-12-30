@@ -12,7 +12,6 @@ import socket
 import socketserver
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -32,10 +31,7 @@ def daemon_socket_path(state_dir: str) -> str:
     if len(direct) <= MAX_UNIX_SOCK_LEN:
         return direct
     tag = hashlib.sha256(real.encode("utf-8")).digest()[:8].hex()
-    in_tmp = os.path.join(tempfile.gettempdir(), f"ccmd-{tag}.sock")
-    if len(in_tmp) <= MAX_UNIX_SOCK_LEN:
-        return in_tmp
-    return f"/tmp/ccmd-{tag}.sock"
+    return f"/tmp/ccmd-{os.geteuid()}-{tag}.sock"
 
 
 def binary_identity(core_path: str, version: str) -> str:

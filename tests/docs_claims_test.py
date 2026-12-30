@@ -165,7 +165,7 @@ def test_architecture_names_the_daemon_startup_lock():
     source = (ROOT / "util/daemonclient/daemonclient.go").read_text(encoding="utf-8")
     lock = re.search(
         r"^func DaemonLockPath\([^\n]*\) string \{\s*"
-        r'return filepath\.Join\(DaemonRunDir\(stateDir\),\s*"([^"/]+)"\)\s*\}',
+        r'return filepath\.Join\(paths\.RunDir\(stateDir\),\s*"([^"/]+)"\)\s*\}',
         source, re.M,
     )
     assert lock, "Could not extract the startup lock filename from DaemonLockPath"

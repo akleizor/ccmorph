@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"os/signal"
 	"regexp"
 	"strconv"
 	"strings"
@@ -190,9 +189,8 @@ func (t uiTheme) searchFZF(fzf, prompt string, rows []string) (string, int) {
 	cmd.Stderr = os.Stderr
 	var outBuf bytes.Buffer
 	cmd.Stdout = &outBuf
-	sigs := make(chan os.Signal, 4)
-	signal.Notify(sigs, proc.TermSignals()...)
-	defer signal.Stop(sigs)
+	sigs, stop := proc.WatchTermSignals()
+	defer stop()
 	if err := cmd.Start(); err != nil {
 		t.cancelled()
 		if ttyGone(os.Stdin) {
@@ -331,7 +329,7 @@ func InputShown(prompt string, secret bool, shown func(string) string) (string, 
 	}
 	// Signals and raw mode before the prompt: a key typed the moment it shows
 	// must not reach a cooked terminal or kill the process unrestored.
-	sigs, stop := watchInputSignals()
+	sigs, stop := proc.WatchTermSignals()
 	defer stop()
 	restore, err := rawTTY(os.Stdin)
 	if err != nil {
@@ -437,12 +435,6 @@ func drainEscapeSeq(k *keys, sigs <-chan os.Signal) int {
 			return 0
 		}
 	}
-}
-
-func watchInputSignals() (chan os.Signal, func()) {
-	sigs := make(chan os.Signal, 4)
-	signal.Notify(sigs, proc.TermSignals()...)
-	return sigs, func() { signal.Stop(sigs) }
 }
 
 func (t uiTheme) paintPrompt(prompt, hint string, columns int, fold bool, input []byte) int {

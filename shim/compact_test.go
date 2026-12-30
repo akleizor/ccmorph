@@ -409,10 +409,11 @@ func TestCompactUsageLockAndLateWriter(t *testing.T) {
 	if err := u.write(r); err != nil {
 		t.Fatal(err)
 	}
-	lock, err := paths.UsageStoreLockWithin(base, false, 10*time.Second)
+	lock, err := paths.UsageStoreLockWithin(base, true, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { lock.Close() })
 	if n, err := CompactUsage(base, time.Now(), 1); err != nil || n != 0 {
 		t.Fatalf("lock ignored: %d %v", n, err)
 	}
@@ -1006,5 +1007,31 @@ func TestCompactUsageDoesNotPinArchiveInGlobalMemo(t *testing.T) {
 	}
 	if loads != 1 {
 		t.Fatalf("post-compaction ReadUsageArchive loads = %d, want 1 (compaction must not populate memo)", loads)
+	}
+}
+
+func TestCompactUsageRefusesInvalidStoreLock(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		makeLock func(string) error
+	}{
+		{"FIFO", func(path string) error { return syscall.Mkfifo(path, 0o600) }},
+		{"directory", func(path string) error { return os.Mkdir(path, 0o700) }},
+		{"mode 000", func(path string) error { return os.WriteFile(path, nil, 0) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "mode 000" && os.Geteuid() == 0 {
+				t.Skip("root can open mode-000 files")
+			}
+			base := t.TempDir()
+			seedCompactRow(t, base, "2026-11-14", "a.json", `{"response_id":"a","turn_id":"t"}`, 10)
+			lock := filepath.Join(base, ".move.lock")
+			if err := tc.makeLock(lock); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := CompactUsage(base, compactNow, 1); n != 0 || err == nil || !strings.Contains(err.Error(), lock) {
+				t.Fatalf("CompactUsage = (%d, %v), want no compaction and an error naming %s", n, err, lock)
+			}
+		})
 	}
 }

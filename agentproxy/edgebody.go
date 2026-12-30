@@ -273,7 +273,7 @@ func slimPayload(payload *ordjson.Obj, shrink shrinker) bool {
 		content = list(msg, "content")
 	}
 	if kind == "assistant" {
-		if del(payload, "wire_tool_inputs") {
+		if payload.Delete("wire_tool_inputs") {
 			changed = true
 		}
 		for _, b := range content {
@@ -301,7 +301,7 @@ func slimControlResponse(payload *ordjson.Obj) bool {
 	changed := false
 	for _, key := range []string{"commands", "agents"} {
 		for _, item := range list(listing, key) {
-			if m, ok := item.(*ordjson.Obj); ok && del(m, "description") {
+			if m, ok := item.(*ordjson.Obj); ok && m.Delete("description") {
 				changed = true
 			}
 		}
@@ -331,7 +331,7 @@ func slimUserPayload(payload *ordjson.Obj, content []any, shrink shrinker) bool 
 	switch r := field(payload, "tool_use_result").(type) {
 	case *ordjson.Obj:
 		for _, k := range duplicateOutput {
-			if del(r, k) {
+			if r.Delete(k) {
 				changed = true
 			}
 		}

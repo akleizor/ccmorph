@@ -81,12 +81,13 @@ func (h *edgeHandoff) init(e *Edge) {
 	}
 }
 
-func (h *edgeHandoff) stopCtx() context.Context {
-	h.mu.Lock()
-	ctx := h.ctx
-	h.mu.Unlock()
-	if ctx != nil {
-		return ctx
+// ContextOrBackground reads the context guarded by mu, defaulting to Background.
+func ContextOrBackground(mu *sync.Mutex, ctx *context.Context) context.Context {
+	mu.Lock()
+	current := *ctx
+	mu.Unlock()
+	if current != nil {
+		return current
 	}
 	return context.Background()
 }
@@ -114,7 +115,7 @@ func (h *edgeHandoff) acquireRouteLease(e *Edge) (string, error) {
 	if e.Daemon != nil {
 		model = e.Daemon.Model
 	}
-	upstream, l, err := h.acquireLease(h.stopCtx(), "", model)
+	upstream, l, err := h.acquireLease(ContextOrBackground(&h.mu, &h.ctx), "", model)
 	if err != nil {
 		return "", err
 	}
@@ -342,7 +343,7 @@ func (h *edgeHandoff) acceptMovedHandoff(e *Edge, profile, hand, taken string) {
 		os.Link(taken, hand) // another edge's, moved by a race: back, unless a newer stands
 		return
 	}
-	ep, l, err := h.resolveHandoff(h.stopCtx(), profile, ep)
+	ep, l, err := h.resolveHandoff(ContextOrBackground(&h.mu, &h.ctx), profile, ep)
 	if err != nil {
 		e.logf("handoff %s: %v", profile, err)
 		return

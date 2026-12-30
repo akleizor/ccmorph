@@ -29,10 +29,3 @@ func list(o *ordjson.Obj, k string) []any {
 }
 
 // del removes k; false when it was not there.
-func del(o *ordjson.Obj, k string) bool {
-	if !o.Has(k) {
-		return false
-	}
-	o.Delete(k)
-	return true
-}

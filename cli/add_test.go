@@ -14,6 +14,7 @@ import (
 	"github.com/akleizor/ccmorph/adapter"
 	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/cli/ui"
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // Issue #1210: every provider-login row says which method it uses before the
@@ -208,7 +209,7 @@ const handoffForwardDeadline = 60 * time.Second
 func TestHandSignInSignalsReachTheChildNotTheParent(t *testing.T) {
 	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT} {
 		t.Run(sig.String(), func(t *testing.T) {
-			sigs, stopSigs := armSignInSignals()
+			sigs, stopSigs := proc.WatchTermSignals()
 			defer stopSigs()
 			cmd := exec.Command("/bin/sh", "-c", "printf x; exec sleep 300")
 			stdout, err := cmd.StdoutPipe()

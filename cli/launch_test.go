@@ -29,6 +29,7 @@ import (
 	"github.com/akleizor/ccmorph/cli/ops"
 	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/profile"
+	"github.com/akleizor/ccmorph/settingscompose"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/bridge"
 	"github.com/akleizor/ccmorph/util/budget"
@@ -3353,6 +3354,51 @@ func TestMeteredLaunchRequiresPrivateGateway(t *testing.T) {
 	}
 	if l.runner().proxy.agentProxyEnv("native", []string{"A=1"}, false) != nil {
 		t.Fatal("proxy failure allowed unguarded session")
+	}
+}
+
+func TestLaunchProjectionFallbackAudit57And59(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		usable     bool
+	}{
+		{"missing", "", true}, {"valid", `{}`, true}, {"garbage", `{`, false},
+		{"empty", "", false}, {"null", `null`, false}, {"array", `[]`, false}, {"fifo", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := testLauncher(t)
+			extraWrite(t, l.conf("demo"), "type=sub\nemail=fixture@example.test\n", 0o600)
+			home := filepath.Join(l.profileDirs, "demo")
+			if err := os.MkdirAll(settingscompose.LockPath(home), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			extraWrite(t, filepath.Join(home, settingscompose.LayerFile), `{}`, 0o600)
+			gen := filepath.Join(home, settingscompose.GeneratedFile)
+			switch tc.name {
+			case "missing":
+			case "fifo":
+				if err := syscall.Mkfifo(gen, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				extraWrite(t, gen, tc.body, 0o600)
+			}
+			var ok bool
+			_, stderr, _ := capturePrepareOutput(t, func() int {
+				ok = (contextPlanner{env: l.runtimeEnv()}).projectContextSettings("demo", nil, nil, false, contextProjection{})
+				return 0
+			})
+			want := gen
+			switch tc.name {
+			case "missing":
+				want = "starting without generated settings"
+			case "valid":
+				want = "using previously generated settings"
+			}
+			if ok != tc.usable || !strings.Contains(stderr, want) {
+				t.Fatalf("unexpected fallback result: ok=%t, want %q in %q", ok, want, stderr)
+			}
+		})
 	}
 }
 

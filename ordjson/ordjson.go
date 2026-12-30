@@ -42,17 +42,18 @@ func (o *Obj) Set(k string, v any) {
 }
 
 // Delete removes k.
-func (o *Obj) Delete(k string) {
+func (o *Obj) Delete(k string) bool {
 	if _, ok := o.m[k]; !ok {
-		return
+		return false
 	}
 	delete(o.m, k)
 	for i, key := range o.keys {
 		if key == k {
 			o.keys = append(o.keys[:i:i], o.keys[i+1:]...)
-			return
+			break
 		}
 	}
+	return true
 }
 
 // Keys returns the keys in order.

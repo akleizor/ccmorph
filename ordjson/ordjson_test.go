@@ -17,7 +17,9 @@ func TestRoundTripKeepsKeyOrderAndNumbers(t *testing.T) {
 	o := v.(*Obj)
 	o.Set("z", "new")
 	o.Set("n", 2)
-	o.Delete("a")
+	if !o.Delete("a") {
+		t.Fatal("Delete reported an existing key as absent")
+	}
 	if got := string(Marshal(o, false)); got != `{"z":"new","m":true,"n":2}` {
 		t.Fatalf("got %s", got)
 	}
@@ -181,7 +183,9 @@ func TestObjAccessorsAndMarshalEdges(t *testing.T) {
 	o.Set("b", 2)
 	o.Set("a", 1)
 	o.Set("b", 20)
-	o.Delete("missing")
+	if o.Delete("missing") {
+		t.Fatal("Delete reported removing an absent key")
+	}
 
 	if o.Len() != 2 {
 		t.Fatalf("Len() = %d, want 2", o.Len())

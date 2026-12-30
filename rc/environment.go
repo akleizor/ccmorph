@@ -47,15 +47,7 @@ func ModelEnvKeys() []string {
 }
 
 func isModelEnvKey(key string) bool {
-	if key == "ANTHROPIC_SMALL_FAST_MODEL" || key == "CLAUDE_CODE_SUBAGENT_MODEL" {
-		return true
-	}
-	for _, tier := range modelid.TierWords() {
-		if key == modelid.TierEnvKey(tier) {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(ModelEnvKeys(), key)
 }
 
 func isRouteEnvKey(key string) bool {

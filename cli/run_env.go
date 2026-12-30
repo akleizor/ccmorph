@@ -364,7 +364,7 @@ func (flow *sessionState) runClaude(env, args []string) int {
 	// The helper's own key names the run/ root the env file above already used; the
 	// private view falls back there when TMPDIR cannot be written (#140). The helper
 	// unsets it, so neither claude nor its children ever see it.
-	cmd.Env = append(os.Environ(), "CCMORPH_NOTICE="+flow.run.notice, "_CCMORPH_RUN_DIR="+filepath.Join(flow.env.dir, "run"))
+	cmd.Env = append(os.Environ(), "CCMORPH_NOTICE="+flow.run.notice, "_CCMORPH_RUN_DIR="+paths.RunDir(flow.env.dir))
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	flow.mu.Lock()
 	if flow.routes.adapter.ctx != nil && flow.routes.adapter.ctx.Err() != nil {
@@ -435,7 +435,7 @@ func (flow *sessionState) writeActiveSessionRecord(env []string, configDir strin
 // writeEnvFile writes the NUL-joined launch env to a fresh 0600 file in dir
 // (dir "" is TMPDIR). A value can span lines (ANTHROPIC_CUSTOM_HEADERS).
 func writeEnvFile(dir string, env []string) (string, error) {
-	f, err := os.CreateTemp(dir, "ccmorph-session-env.")
+	f, err := os.CreateTemp(dir, paths.SessionEnvPrefix)
 	if err != nil {
 		return "", err
 	}
@@ -462,7 +462,7 @@ func (flow *sessionState) writeSessionEnv(env []string) (string, error) {
 	if err == nil || flow.env.dir == "" {
 		return path, err
 	}
-	run := filepath.Join(flow.env.dir, "run")
+	run := paths.RunDir(flow.env.dir)
 	if mkErr := os.MkdirAll(run, 0o700); mkErr != nil {
 		return "", err
 	}

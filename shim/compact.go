@@ -108,9 +108,12 @@ func CompactUsageWithin(base string, now time.Time, limit int, budget CompactBud
 		if budget.spent() {
 			break
 		}
-		lock, lerr := tryLockFile(filepath.Join(base, ".move.lock"), true)
-		if lerr != nil {
+		lock, lerr := paths.UsageStoreLockWithin(base, true, 0)
+		if errors.Is(lerr, paths.ErrUsageStoreBusy) {
 			break
+		}
+		if lerr != nil {
+			return count, lerr
 		}
 		changed, err := compactDay(filepath.Join(base, entry.Name()), budget)
 		_ = lock.Close()

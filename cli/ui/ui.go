@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"time"
 	"unicode"
+
+	"github.com/akleizor/ccmorph/util/proc"
 )
 
 // The terminal UI that lib/ccmorph-ui.zsh was: ROWS are ID<TAB>label[<TAB>description];
@@ -381,7 +383,7 @@ func (k *keys) menuKey(stop, winch <-chan os.Signal) (int, int) {
 }
 
 func (t uiTheme) pickKeys(prompt string, rows []menuRow, numbered, dumb bool) (string, int, bool) {
-	sigs, stop := watchInputSignals()
+	sigs, stop := proc.WatchTermSignals()
 	defer stop()
 	winch := make(chan os.Signal, 4)
 	signal.Notify(winch, syscall.SIGWINCH)

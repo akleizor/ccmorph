@@ -6,8 +6,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/akleizor/ccmorph/agentproxy"
@@ -290,6 +292,31 @@ func TestSwitchLockAndTicketCancelOnContext(t *testing.T) {
 			}
 		case <-time.After(2 * time.Second):
 			t.Fatal("TakeTicket ignored context cancellation while .inference.lock was held")
+		}
+	})
+}
+
+func TestWordLockBoundsDeadlineFreeAcquire(t *testing.T) {
+	word := agentproxy.InferencePath(t.TempDir())
+	lockPath, _, err := wordPaths(word)
+	if err != nil {
+		t.Fatal(err)
+	}
+	holder, err := openFlock(context.Background(), lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseFlock(holder)
+
+	ctx, stop := launcherSignalContext()
+	defer stop()
+	synctest.Test(t, func(t *testing.T) {
+		err := withWordLock(ctx, word, func(string) error {
+			t.Fatal("entered word lock while holder was active")
+			return nil
+		})
+		if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), lockPath) {
+			t.Fatalf("withWordLock error = %v, want deadline error naming %s", err, lockPath)
 		}
 	})
 }

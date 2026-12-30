@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/constant"
@@ -9,9 +11,13 @@ import (
 	"go/types"
 	"io/fs"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 func repoRoot(t *testing.T) string {
@@ -412,8 +418,13 @@ func isUnboundedContextExpr(expr ast.Expr, info *types.Info, unboundedVars map[t
 		}
 	}
 	if call, ok := expr.(*ast.CallExpr); ok {
-		name := guardMember(guardIdent(call.Fun), info, "context")
-		return name == "Background" || name == "TODO"
+		fn := guardIdent(call.Fun)
+		if name := guardMember(fn, info, "context"); name == "Background" || name == "TODO" || name == "WithCancel" {
+			return true
+		}
+		if guardMember(fn, info, "os/signal") == "NotifyContext" {
+			return true
+		}
 	}
 	return false
 }
@@ -448,7 +459,6 @@ func collectUnboundedCtxVars(f *ast.File, info *types.Info) map[types.Object]boo
 func scanUnboundedLaunchLocks(fset *token.FileSet, files []*ast.File, pkg *types.Package, info *types.Info) []string {
 	var findings []string
 	const pathsPkg = "github.com/akleizor/ccmorph/util/paths"
-	const utilPkg = "github.com/akleizor/ccmorph/util"
 	for _, f := range files {
 		filename := fset.PositionFor(f.Pos(), false).Filename
 		if filename == "util/paths/flock.go" || filename == "util/paths/livelock.go" ||
@@ -465,12 +475,6 @@ func scanUnboundedLaunchLocks(fset *token.FileSet, files []*ast.File, pkg *types
 			if guardMember(id, info, "syscall") == "Flock" && len(call.Args) >= 2 {
 				if !exprHasNonBlockingOrUnlock(call.Args[1], info) {
 					findings = append(findings, fmt.Sprintf("%s: unbounded blocking syscall.Flock; use util/paths.FlockWithin, OpenLockedFileContext with a deadline, LOCK_NB, or LOCK_UN", fset.PositionFor(call.Pos(), false)))
-				}
-				return true
-			}
-			if guardMember(id, info, utilPkg) == "LockFile" && len(call.Args) >= 2 {
-				if !exprHasNonBlockingOrUnlock(call.Args[1], info) {
-					findings = append(findings, fmt.Sprintf("%s: unbounded blocking util.LockFile; pass a deadline context or LOCK_NB", fset.PositionFor(call.Pos(), false)))
 				}
 				return true
 			}
@@ -505,12 +509,17 @@ func TestNoUnboundedLaunchLocks(t *testing.T) {
 import (
 	"context"
 	"os"
+	"os/signal"
 	"syscall"
 	"github.com/akleizor/ccmorph/util/paths"
 )
 func probe(ctx context.Context, f *os.File, p string) {
 	how := syscall.LOCK_EX
 	bg := context.Background()
+	cctx, cancel := context.WithCancel(bg)
+	sctx, stop := signal.NotifyContext(bg, syscall.SIGINT)
+	defer cancel()
+	defer stop()
 	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
 	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 	_ = paths.FlockFile(int(f.Fd()), syscall.LOCK_EX)
@@ -522,8 +531,26 @@ func probe(ctx context.Context, f *os.File, p string) {
 	_, _ = paths.OpenLockedFile(p, os.O_CREATE|os.O_RDWR, syscall.LOCK_EX|syscall.LOCK_NB)
 	_, _ = paths.OpenLockedFileContext(context.Background(), p, os.O_CREATE|os.O_RDWR, syscall.LOCK_EX)
 	_, _ = paths.OpenLockedFileContext(bg, p, os.O_CREATE|os.O_RDWR, how)
+	_, _ = paths.OpenLockedFileContext(cctx, p, os.O_CREATE|os.O_RDWR, syscall.LOCK_EX)
+	_, _ = paths.OpenLockedFileContext(sctx, p, os.O_CREATE|os.O_RDWR, syscall.LOCK_EX)
 	_, _ = paths.OpenLockedFileContext(nil, p, os.O_CREATE|os.O_RDWR, how)
 	_, _ = paths.OpenLockedFileContext(ctx, p, os.O_CREATE|os.O_RDWR, syscall.LOCK_EX)
 }
-`, scanUnboundedLaunchLocks, 11, 13, 14, 15, 18, 20, 21, 22)
+`, scanUnboundedLaunchLocks, 16, 18, 19, 20, 23, 25, 26, 27, 28, 29)
+
+	// Poka-yoke runtime guarantee: even when a caller passes a deadline-free
+	// context (including signal.NotifyContext or WithCancel), paths' lock
+	// helpers enforce LockWait so an unbounded wait cannot be written.
+	lockPath := filepath.Join(t.TempDir(), "held.lock")
+	holder, err := paths.OpenLockedFile(lockPath, os.O_CREATE|os.O_RDWR, syscall.LOCK_EX|syscall.LOCK_NB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { holder.Close() })
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT)
+	t.Cleanup(stop)
+	_, err = paths.OpenLockedFileContext(sigCtx, lockPath, os.O_CREATE|os.O_RDWR, syscall.LOCK_EX)
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), lockPath) {
+		t.Fatalf("OpenLockedFileContext(signal.NotifyContext) = %v, want DeadlineExceeded naming %s", err, lockPath)
+	}
 }

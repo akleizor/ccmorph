@@ -13157,7 +13157,7 @@ test_a_launch_survives_a_settings_projection_it_cannot_write() {
     'gateway base URL must still reach Claude' || rc=1
   assert_contains "$actual" 'MODEL_ENV=bootstrap-model' \
     'the launch model must still reach Claude' || rc=1
-  assert_contains "$err" 'previously generated settings' \
+  assert_contains "$err" 'without generated settings' \
     'the degraded launch must say so' || rc=1
 
   rm -rf "$test_home"

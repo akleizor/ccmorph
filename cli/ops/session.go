@@ -257,19 +257,19 @@ func privateSession(bin string, args []string, runDir string, say func(), errw i
 }
 
 func makePrivateSessionRoot(runDir string) (string, error) {
-	tmp, err := os.MkdirTemp(os.Getenv("TMPDIR"), "ccmorph-private.")
+	tmp, err := os.MkdirTemp(os.Getenv("TMPDIR"), paths.PrivateViewPrefix)
 	if err == nil {
 		return tmp, nil
 	}
 	// runDir is the root the launch env file already fell back to (#112);
 	// without it a private session cannot start (#140).
 	if runDir == "" {
-		runDir = filepath.Join(paths.ProfileRoot(), "run")
+		runDir = paths.RunDir(paths.ProfileRoot())
 	}
 	if mkErr := os.MkdirAll(runDir, 0o700); mkErr != nil {
 		return "", err
 	}
-	return os.MkdirTemp(runDir, "ccmorph-private.")
+	return os.MkdirTemp(runDir, paths.PrivateViewPrefix)
 }
 
 func writePrivateSessionOwner(tmp string, pid int) {

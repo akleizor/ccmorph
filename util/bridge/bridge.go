@@ -16,7 +16,6 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -47,9 +46,8 @@ func bridgeStart(args []string, out, errw io.Writer, hooks GatewayHooks) int {
 	if len(args) != 4 {
 		return 2
 	}
-	sig := make(chan os.Signal, 4)
-	signal.Notify(sig, proc.TermSignals()...)
-	defer signal.Stop(sig)
+	sig, stopSignals := proc.WatchTermSignals()
+	defer stopSignals()
 	if s := pendingSignal(sig); s != nil {
 		return signalExitCode(s)
 	}
@@ -207,9 +205,8 @@ func serveBridge(profile string, cmd *exec.Cmd, port int, key, tmp, logPath stri
 	sig <-chan os.Signal, ready func() bool, cleanup func(pid int), out, errw io.Writer) int {
 	fail := func(msg string) int { fmt.Fprintln(errw, "ccmorph: "+msg); return 1 }
 	if sig == nil {
-		owned := make(chan os.Signal, 2)
-		signal.Notify(owned, proc.TermSignals()...)
-		defer signal.Stop(owned)
+		owned, stopSignals := proc.WatchTermSignals()
+		defer stopSignals()
 		sig = owned
 	}
 	if s := pendingSignal(sig); s != nil {

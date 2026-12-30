@@ -273,7 +273,7 @@ func (flow *addWizard) providerLogin(name, provider string) bool {
 		return true
 	}
 	fmt.Println(flow.env.colors.dim + providerSignInNotice(flow.env.dir, provider) + " — Ctrl-C to cancel." + flow.env.colors.reset)
-	sigs, stopSigs := armSignInSignals()
+	sigs, stopSigs := proc.WatchTermSignals()
 	defer stopSigs()
 	if signalPending(sigs) {
 		return false

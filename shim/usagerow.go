@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -83,9 +82,8 @@ func UsageRowMain(args []string, stdin io.Reader) int {
 		TranscriptPath string `json:"transcript_path"`
 		HookEventName  string `json:"hook_event_name"`
 	}
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, proc.TermSignals()...)
-	defer signal.Stop(sigCh)
+	sigCh, stopSignals := proc.WatchTermSignals()
+	defer stopSignals()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

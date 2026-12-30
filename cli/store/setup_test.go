@@ -15,6 +15,72 @@ import (
 	"github.com/akleizor/ccmorph/util/paths"
 )
 
+func TestSetupNamesCanonicalSkillsObstructionAudit59(t *testing.T) {
+	for _, tc := range []struct {
+		name, validation, setup string
+		block                   func(string) error
+	}{
+		{"file", "is not a directory", syscall.ENOTDIR.Error(), func(path string) error { return os.WriteFile(path, nil, 0o600) }},
+		{"fifo", "is not a directory", syscall.ENOTDIR.Error(), func(path string) error { return syscall.Mkfifo(path, 0o600) }},
+		{"dangling symlink", "is a dangling symlink", syscall.EEXIST.Error(), func(path string) error { return os.Symlink(path+".missing", path) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			profiles := filepath.Join(t.TempDir(), "profiles")
+			t.Cleanup(func() { ReleaseLive(profiles, "demo") })
+			canonical := paths.ClaudeHome()
+			if err := os.MkdirAll(canonical, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(canonical, "skills")
+			if err := tc.block(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := ValidateSharedLinks(filepath.Join(profiles, "demo")); err == nil || !strings.Contains(err.Error(), path+"' "+tc.validation) {
+				t.Fatalf("shared-links validation: %v", err)
+			}
+			var message string
+			ok := SetupProfile(profiles, "demo", "sub", func(string) {}, func(msg string) { message = msg })
+			if ok || !strings.Contains(message, "cannot prepare shared 'skills' at '"+path+"'") || !strings.Contains(message, tc.setup) {
+				t.Fatalf("setup ok=%t, error=%q", ok, message)
+			}
+		})
+	}
+}
+
+func TestProvisionedProfileRejectsCanonicalHistoryCollisionAudit59(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		block func(string) error
+	}{
+		{"directory", func(path string) error { return os.Mkdir(path, 0o700) }},
+		{"fifo", func(path string) error { return syscall.Mkfifo(path, 0o600) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			profiles := filepath.Join(t.TempDir(), "profiles")
+			t.Cleanup(func() { ReleaseLive(profiles, "demo") })
+			var messages []string
+			setup := func() bool {
+				return SetupProfile(profiles, "demo", "apikey", func(string) {}, func(msg string) { messages = append(messages, msg) })
+			}
+			if !setup() || !ProfileOK(profiles, "demo") {
+				t.Fatalf("initial setup failed: %v", messages)
+			}
+			path := filepath.Join(paths.ClaudeHome(), "history.jsonl")
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.block(path); err != nil {
+				t.Fatal(err)
+			}
+			if ProfileOK(profiles, "demo") || setup() || !strings.Contains(strings.Join(messages, "\n"), "shared 'history.jsonl' collision") {
+				t.Fatalf("damaged shared history should require and refuse setup: %v", messages)
+			}
+		})
+	}
+}
+
 // ~/.claude is Claude Code's: provisioning links the shared layer into the
 // profile and creates the shared dirs, but never changes that directory's mode.
 func TestSetupProfileLeavesTheNativeClaudeDirModeAlone(t *testing.T) {

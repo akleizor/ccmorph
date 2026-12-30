@@ -1369,7 +1369,7 @@ func TestDaemonControlLockInheritsWithoutDeadlockAndSerializes(t *testing.T) {
 	t.Run("inherited_fd_no_deadlock", func(t *testing.T) {
 		state := t.TempDir()
 		profiles := filepath.Join(state, "profiles")
-		testNoError(t, os.MkdirAll(daemonclient.DaemonRunDir(state), 0o700))
+		testNoError(t, os.MkdirAll(paths.RunDir(state), 0o700))
 		lockPath := daemonclient.DaemonLockPath(state)
 		parentLF, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 		testNoError(t, err)
@@ -1409,7 +1409,7 @@ func TestDaemonControlLockInheritsWithoutDeadlockAndSerializes(t *testing.T) {
 	t.Run("concurrent_start_control_serializes", func(t *testing.T) {
 		state := t.TempDir()
 		profiles := filepath.Join(state, "profiles")
-		testNoError(t, os.MkdirAll(daemonclient.DaemonRunDir(state), 0o700))
+		testNoError(t, os.MkdirAll(paths.RunDir(state), 0o700))
 		lockPath := daemonclient.DaemonLockPath(state)
 		holder, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 		testNoError(t, err)

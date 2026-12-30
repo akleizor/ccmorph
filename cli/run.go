@@ -590,7 +590,7 @@ func (rf relayFlow) allocateLaunchRelay(name string, minimal, routerEnabled bool
 	l := rf.session
 	now := time.Now()
 	relayID := fmt.Sprintf("%d.%d_%06d.%d", l.env.launcherPID, now.Unix(), now.Nanosecond()/1000, rand.IntN(32768))
-	relayFile := filepath.Join(l.env.dir, ".reswitch."+relayID)
+	relayFile := filepath.Join(l.env.dir, paths.ReswitchPrefix+relayID)
 	util.GCStale(l.env.dir, l.env.profileDirs, tmpDir(), bridge.LinesNameBridge(l.env.dir))
 	if err := os.Remove(relayFile); err != nil && !os.IsNotExist(err) {
 		return "", nil, 1

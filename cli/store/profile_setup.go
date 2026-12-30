@@ -39,7 +39,7 @@ func ProfileOK(profiles, name string) bool {
 	// shared file passes (#177, #185: a missing shared file is not provisioned
 	// either — setup creates it, and skipping the check left the history
 	// per-profile forever on a home claude only ever runs through ccmorph).
-	if h := canonical + "/history.jsonl"; !paths.Exists(h) || !linkResolvesTo(dir+"/history.jsonl", h) {
+	if h := canonical + "/history.jsonl"; !paths.IsFile(h) || !linkResolvesTo(dir+"/history.jsonl", h) {
 		return false
 	}
 	return true
@@ -202,8 +202,8 @@ func setupHistoryBusy(dir, name string, serialized bool, lockErr error, exclusiv
 }
 
 func setupSharedDirs(dir, canonical, name string, log func(string), fail func(string) bool) (map[string]bool, bool) {
-	if os.MkdirAll(dir, 0o777) != nil {
-		return nil, fail("cannot create profile '" + name + "'")
+	if err := os.MkdirAll(dir, 0o777); err != nil {
+		return nil, fail("cannot create profile '" + name + "' at '" + dir + "': " + err.Error())
 	}
 	// #185: a shared history store may sit on a volume that is not mounted —
 	// ~/.claude/projects as a link to another disk. Its absence is logged and
@@ -212,9 +212,9 @@ func setupSharedDirs(dir, canonical, name string, log func(string), fail func(st
 	unreachable := map[string]bool{}
 	for _, d := range sharedDirs {
 		src := canonical + "/" + d
-		if os.MkdirAll(src, 0o777) != nil {
+		if err := os.MkdirAll(src, 0o777); err != nil {
 			if !historyShares[d] {
-				return nil, fail("cannot create profile '" + name + "'")
+				return nil, fail("cannot prepare shared '" + d + "' at '" + src + "' for '" + name + "': " + err.Error())
 			}
 			unreachable[d] = true
 			log("shared '" + d + "' at '" + src + "' cannot be reached; profile '" + name + "' stays on its own '" + d + "'")
@@ -255,6 +255,13 @@ func ValidateSharedLinks(dir string) error {
 	if paths.IsSymlink(canonical) {
 		return fmt.Errorf("refusing symlinked shared store %s", canonical)
 	}
+	for _, d := range sharedDirs {
+		if !historyShares[d] {
+			if err := validateSharedDir(d, filepath.Join(canonical, d)); err != nil {
+				return err
+			}
+		}
+	}
 	for _, item := range append(append([]string{}, sharedDirs...), sharedFiles...) {
 		link, src := filepath.Join(dir, item), filepath.Join(canonical, item)
 		if err := sharedLinkRefusal(src, link, item); err != nil {
@@ -262,6 +269,19 @@ func ValidateSharedLinks(dir string) error {
 		}
 	}
 	return promptHistoryCollision(filepath.Join(dir, "history.jsonl"))
+}
+
+func validateSharedDir(name, path string) error {
+	fi, err := os.Stat(path)
+	switch {
+	case err == nil && !fi.IsDir():
+		return fmt.Errorf("shared '%s' at '%s' is not a directory", name, path)
+	case err != nil && !errors.Is(err, os.ErrNotExist):
+		return fmt.Errorf("shared '%s' at '%s': %w", name, path, err)
+	case errors.Is(err, os.ErrNotExist) && paths.Lexists(path):
+		return fmt.Errorf("shared '%s' at '%s' is a dangling symlink", name, path)
+	}
+	return nil
 }
 
 func sharedLinkRefusal(src, link, item string) error {

@@ -21,7 +21,7 @@ func TestRawInputSignalRestoreHelper(t *testing.T) {
 		os.Exit(2)
 	}
 
-	sigs, stop := watchInputSignals()
+	sigs, stop := proc.WatchTermSignals()
 	_ = os.WriteFile(readyFile, []byte("ready\n"), 0o600)
 	_, rc := readKeyLine(readKeys(), sigs, false, os.Stderr)
 	restore()

@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/akleizor/ccmorph/adapter"
+	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/settingscompose"
 	"github.com/akleizor/ccmorph/util"
 	"github.com/akleizor/ccmorph/util/bridge"
@@ -472,9 +473,6 @@ func TestDoctorRefusesUnsafeLaunchStateAudit56(t *testing.T) {
 		{".locks", "link"},
 		{"profiles/demo/history.jsonl", "directory"},
 		{"profiles/demo/history.jsonl", "fifo"},
-		{"router.json", "garbage"},
-		{"router.json", "mode-000"},
-		{"router.json", "fifo"},
 	} {
 		t.Run(tc.path+"/"+tc.kind, func(t *testing.T) {
 			t.Setenv("HOME", t.TempDir())
@@ -497,9 +495,122 @@ func TestDoctorRefusesUnsafeLaunchStateAudit56(t *testing.T) {
 			if !paths.Lexists(path) || paths.Lexists(paths.LiveLockPath(l.profileDirs, "demo")) != (tc.path == ".locks/demo.live") {
 				t.Fatal("doctor modified the profile state")
 			}
-			assertDoctorBlockerRemedy(t, l, tc.path, path, out)
+			assertDoctorBlockerRemedy(t, tc.path, path, out)
 			assertDoctorLaunchBlocker(t, l, tc.path, path, out)
 		})
+	}
+}
+
+func audit59DoctorLauncher(t *testing.T) *launcher {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	bin := t.TempDir()
+	for _, command := range []string{"claude", "cliproxyapi"} {
+		extraWrite(t, filepath.Join(bin, command), "#!/bin/sh\nexit 0\n", 0o700)
+	}
+	t.Setenv("PATH", bin)
+	l := testLauncher(t)
+	extraWrite(t, l.conf("demo"), "type=provider\nprovider=antigravity\n", 0o600)
+	if err := os.MkdirAll(filepath.Join(l.dir, "auth", "demo"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return l
+}
+
+func TestDoctorRejectsInaccessibleRuntimeDirectoriesAudit59(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory mode permissions")
+	}
+	for _, relative := range []string{"run", ".locks"} {
+		for _, mode := range []os.FileMode{0, 0o500} {
+			t.Run(relative+"/"+mode.String(), func(t *testing.T) {
+				l := audit59DoctorLauncher(t)
+				dir := filepath.Join(l.dir, relative)
+				if err := os.Mkdir(dir, mode); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+				assertAudit59Doctor(t, l, 1, dir+" is not accessible", "restore read/write/execute permissions")
+			})
+		}
+	}
+}
+
+func TestDoctorRejectsCanonicalSkillsBlockersAudit59(t *testing.T) {
+	for _, kind := range []string{"garbage", "fifo", "link"} {
+		t.Run(kind, func(t *testing.T) {
+			l := audit59DoctorLauncher(t)
+			path := filepath.Join(paths.ClaudeHome(), "skills")
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			writeDoctorBlocker(t, path, kind)
+			assertAudit59Doctor(t, l, 1, "FAIL shared store: shared 'skills' at '"+path+"'")
+		})
+	}
+}
+
+func TestDoctorWarnsAboutBrokenRouterAudit59(t *testing.T) {
+	for _, kind := range []string{"garbage", "mode-000", "fifo"} {
+		t.Run(kind, func(t *testing.T) {
+			l := audit59DoctorLauncher(t)
+			path := filepath.Join(l.dir, "router.json")
+			writeDoctorBlocker(t, path, kind)
+			assertAudit59Doctor(t, l, 0, "WARN router: ", path, "routing is disabled until restored", "INFO profile home:")
+			stderr := captureStderr(t, func() { _, _ = l.controller().resolveLaunch("demo", false, false, nil) })
+			if !strings.Contains(stderr, "router disabled:") || !strings.Contains(stderr, path) {
+				t.Fatalf("launch omitted the router config warning: %s", stderr)
+			}
+		})
+	}
+}
+
+func TestDoctorWarnsAboutSettingsLockAudit59(t *testing.T) {
+	for _, tc := range []struct{ place, kind, reason string }{
+		{"cache", "garbage", "is not a writable directory"},
+		{"lock", "directory", "cannot be opened"},
+		{"lock", "fifo", "cannot be opened"},
+		{"lock", "link", "cannot be opened"},
+	} {
+		t.Run(tc.place+"/"+tc.kind, func(t *testing.T) {
+			l := audit59DoctorLauncher(t)
+			path := settingscompose.LockPath(filepath.Join(l.profileDirs, "demo"))
+			if tc.place == "cache" {
+				path = filepath.Dir(path)
+			}
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			writeDoctorBlocker(t, path, tc.kind)
+			assertAudit59Doctor(t, l, 0, "WARN profile settings lock: "+path+" "+tc.reason, "launch cannot refresh settings.json")
+		})
+	}
+}
+
+func TestDoctorWriterLockWarningOnProvisionedProfileAudit59(t *testing.T) {
+	l := audit59DoctorLauncher(t)
+	t.Cleanup(func() { store.ReleaseLive(l.profileDirs, "demo") })
+	if !store.SetupProfile(l.profileDirs, "demo", "provider", func(msg string) { t.Log(msg) }, func(msg string) { t.Error(msg) }) {
+		t.Fatal("could not provision profile")
+	}
+	path := paths.WriterLockPath(l.dir, "demo")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	writeDoctorBlocker(t, path, "fifo")
+	assertAudit59Doctor(t, l, 0, "WARN profile lock:", "affects set/rm/setup; remove what blocks "+path)
+}
+
+func assertAudit59Doctor(t *testing.T, l *launcher, wantRC int, want ...string) {
+	t.Helper()
+	out, rc := doctorOutput(t, l, "demo")
+	if rc != wantRC || strings.Contains(out, "OK ready:") != (wantRC == 0) {
+		t.Fatalf("doctor rc=%d (want %d):\n%s", rc, wantRC, out)
+	}
+	for _, row := range want {
+		if !strings.Contains(out, row) {
+			t.Errorf("doctor omitted %q:\n%s", row, out)
+		}
 	}
 }
 
@@ -526,7 +637,7 @@ func writeDoctorBlocker(t *testing.T, path, kind string) {
 	}
 }
 
-func assertDoctorBlockerRemedy(t *testing.T, l *launcher, relative, path, out string) {
+func assertDoctorBlockerRemedy(t *testing.T, relative, path, out string) {
 	t.Helper()
 	switch relative {
 	case "run", ".locks":
@@ -537,11 +648,6 @@ func assertDoctorBlockerRemedy(t *testing.T, l *launcher, relative, path, out st
 		want := "shared 'history.jsonl' collision at '" + path + "'; nothing moved — reconcile through its owning tool"
 		if !strings.Contains(out, want) {
 			t.Fatalf("doctor omitted the history collision: %s", out)
-		}
-	case "router.json":
-		stderr := captureStderr(t, func() { _, _ = l.controller().resolveLaunch("demo", false, false, nil) })
-		if !strings.Contains(stderr, "router disabled:") || !strings.Contains(stderr, path) {
-			t.Fatalf("launch omitted the router config warning: %s", stderr)
 		}
 	}
 	if relative == "profiles" && !strings.Contains(out, "remove "+path+" so the first launch can create the profile home: ccmorph run demo") {

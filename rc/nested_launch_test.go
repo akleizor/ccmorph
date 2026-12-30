@@ -263,15 +263,26 @@ func nestedAdapterLib(t *testing.T, root, core, state string) string {
 		t.Fatal(err)
 	}
 	quote := paths.ShellSingleQuote
+	sock := daemonclient.DaemonSocketPath(state)
+	// The Python fixture predates the long-path socket fallback. Pass the
+	// production path so the fixture exercises the lease, not its naming.
+	const daemonStub = `
+import sys
+sys.path.insert(0, sys.argv.pop(1))
+import fake_daemon
+sock = sys.argv.pop(1)
+fake_daemon.daemon_socket_path = lambda _state: sock
+raise SystemExit(fake_daemon.main())
+`
 	stub := fmt.Sprintf(`#!/bin/sh
 case "$1" in
   adapter) echo PORT=1; exec /bin/cat %s ;;
-  daemon) shift; exec python3 -I %s "$0" %s "$@" ;;
+  daemon) shift; exec python3 -I -B -c %s %s %s "$0" %s "$@" ;;
   *) exec %s "$@" ;;
 esac
-`, quote(hold), quote(filepath.Join(root, "tests", "fake_daemon.py")), quote(core), quote(core))
+`, quote(hold), quote(daemonStub), quote(filepath.Join(root, "tests")), quote(sock), quote(core), quote(core))
 	nestedWrite(t, filepath.Join(libexec, "ccmorph-core"), stub, 0o700)
-	t.Cleanup(func() { _ = daemonclient.SendDaemonDrain(daemonclient.DaemonSocketPath(state)) })
+	t.Cleanup(func() { _ = daemonclient.SendDaemonDrain(sock) })
 	return filepath.Join(install, "lib")
 }
 
