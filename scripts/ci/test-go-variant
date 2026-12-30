@@ -26,6 +26,52 @@ def _reset_signals() -> None:
     signal.signal(signal.SIGQUIT, signal.SIG_DFL)
 
 
+def _host_cpus() -> int:
+    raw = os.environ.get("CCMORPH_GATE_CPUS", "").strip()
+    if raw:
+        try:
+            n = int(raw)
+        except ValueError:
+            raise SystemExit(f"test-go-variant: invalid CCMORPH_GATE_CPUS={raw!r}") from None
+        if n < 1:
+            raise SystemExit(f"test-go-variant: CCMORPH_GATE_CPUS must be >= 1, got {raw!r}")
+        return n
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError, NotImplementedError):
+        return max(1, os.cpu_count() or 4)
+
+
+def _positive_env_int(name: str) -> int | None:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        raise SystemExit(f"test-go-variant: invalid {name}={raw!r}") from None
+    if value < 1:
+        raise SystemExit(f"test-go-variant: {name} must be >= 1, got {raw!r}")
+    return value
+
+
+def _limits() -> tuple[int, int, int]:
+    """(host cpus, worker-pool cap, go test -p) bounded to the host by default.
+
+    A single ran variant's worst case is workers - 1 + p: the `other packages`
+    job occupies one worker slot while launching p `go test` processes, and
+    `go test -c -p p` compiles with p workers.  `make gate` passes the smaller
+    per-variant share through CCMORPH_GO_WORKERS / CCMORPH_GO_P; both override
+    the defaults and still floor at one."""
+    cpus = _host_cpus()
+    p_env = _positive_env_int("CCMORPH_GO_P")
+    p = min(p_env if p_env is not None else min(8, cpus), cpus)
+    max_workers = max(1, cpus - (p - 1))
+    w_env = _positive_env_int("CCMORPH_GO_WORKERS")
+    workers = max(1, min(w_env if w_env is not None else max_workers, max_workers))
+    return cpus, workers, p
+
+
 def _run(cmd: list[str], cwd: str) -> tuple[int, str]:
     proc = subprocess.run(
         cmd,
@@ -69,9 +115,9 @@ def _other_pkgs(root: str) -> tuple[int, list[str], str]:
     return 0, [p for p in out.splitlines() if p and not p.endswith(suffixes)], ""
 
 
-def _other_cmd(flags: list[str], pkgs: list[str]) -> list[str]:
+def _other_cmd(flags: list[str], pkgs: list[str], p: int) -> list[str]:
     # Overlap sleep/HTTP-bound packages beyond GOMAXPROCS (e.g. 3-core macOS runners).
-    return ["go", "test", "-p", "8", *flags, *pkgs]
+    return ["go", "test", "-p", str(p), *flags, *pkgs]
 
 
 def _prebuilt_other_bins(prebuilt_dir: str, root: str) -> list[tuple[str, str]]:
@@ -97,6 +143,7 @@ def _prebuilt_other_bins(prebuilt_dir: str, root: str) -> list[tuple[str, str]]:
 def main() -> int:
     root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
     shards = int(os.environ.get("CCMORPH_GO_SHARDS") or os.environ.get("CCMORPH_UTIL_SHARDS") or "4")
+    _, workers_cap, go_p = _limits()
     mode, job_idx, job_total = _parse_job_shard()
     flags = sys.argv[1:]
     binflags = [f"-test.{f.lstrip('-')}" for f in flags]
@@ -110,7 +157,7 @@ def main() -> int:
             if not owned_bins:
                 return 0
             rc = 0
-            with ThreadPoolExecutor(max_workers=min(8, len(owned_bins))) as pool:
+            with ThreadPoolExecutor(max_workers=max(1, min(workers_cap, len(owned_bins)))) as pool:
                 futs = [
                     (
                         f"== {rel}",
@@ -140,7 +187,7 @@ def main() -> int:
             other_pkgs = [p for i, p in enumerate(other_pkgs) if i % job_total == job_idx]
         if not other_pkgs:
             return 0
-        rc, out = _run(_other_cmd(flags, other_pkgs), root)
+        rc, out = _run(_other_cmd(flags, other_pkgs, go_p), root)
         print("== other packages")
         if out:
             sys.stdout.write(out)
@@ -170,30 +217,26 @@ def main() -> int:
                 to_compile.append(pkg)
 
         other_pkgs: list[str] = []
-        if to_compile or need_other:
-            # Compile sharded test binaries sequentially so `go test -c` uses all cores per binary
-            # and shares GOCACHE across packages instead of duplicating cold compiles concurrently.
-            list_fut = None
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                if need_other:
-                    list_fut = pool.submit(_other_pkgs, root)
-                for pkg in to_compile:
-                    rc, out = _run(["go", "test", "-c", "-ldflags=-s -w", f"./{pkg}", "-o", bin_paths[pkg]], root)
-                    if rc != 0:
-                        sys.stdout.write(out)
-                        return rc
-                if list_fut is not None:
-                    rc, other_pkgs, out = list_fut.result()
-                    if rc != 0:
-                        sys.stdout.write(out)
-                        return rc
+        # Compile sharded test binaries sequentially inside the variant's -p
+        # share, sharing GOCACHE across packages; package discovery runs after
+        # the loop so its go list process never overlaps a compile.
+        for pkg in to_compile:
+            rc, out = _run(["go", "test", "-c", "-p", str(go_p), "-ldflags=-s -w", f"./{pkg}", "-o", bin_paths[pkg]], root)
+            if rc != 0:
+                sys.stdout.write(out)
+                return rc
+        if need_other:
+            rc, other_pkgs, out = _other_pkgs(root)
+            if rc != 0:
+                sys.stdout.write(out)
+                return rc
 
         jobs: list[tuple[str, list[str], str]] = []
         if need_other and other_pkgs:
             if other_total > 1:
                 other_pkgs = [p for i, p in enumerate(other_pkgs) if i % other_total == other_idx]
             if other_pkgs:
-                jobs.append(("== other packages", _other_cmd(flags, other_pkgs), root))
+                jobs.append(("== other packages", _other_cmd(flags, other_pkgs, go_p), root))
         for i, (rel, binary) in enumerate(prebuilt_other):
             if i % job_total == job_idx:
                 jobs.append((
@@ -202,7 +245,7 @@ def main() -> int:
                     os.path.join(root, rel) if rel != "." else root,
                 ))
 
-        with ThreadPoolExecutor(max_workers=len(active_pkgs)) as pool:
+        with ThreadPoolExecutor(max_workers=max(1, min(len(active_pkgs), workers_cap))) as pool:
             listed = {
                 pkg: pool.submit(
                     _run,
@@ -241,7 +284,7 @@ def main() -> int:
             code, out = _run(cmd, cwd)
             return code, out, time.monotonic() - t0
 
-        workers = min(len(jobs), 18)
+        workers = max(1, min(len(jobs), workers_cap))
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futs = [(label, pool.submit(_run_timed, cmd, cwd)) for label, cmd, cwd in jobs]
             for label, fut in futs:
