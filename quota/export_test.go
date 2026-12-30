@@ -93,11 +93,11 @@ func TestTaskSpendUSDPrefilterMatchesExactTaskOnly(t *testing.T) {
 	store := filepath.Join(state, "ccmorph", "usage", "2026-10-16")
 	// Matching compact receipt, duplicate response_id, pretty-printed receipt,
 	// unicode-escaped task tag, partial superstring ("rebuild"), unrelated task
-	// whose response_id embeds "build", and non-finite non-cost field.
+	// whose response_id embeds "build", and extra metadata.
 	rows := map[string]string{
 		"match-compact.json": `{"schema":1,"response_id":"r1","response_model":"claude-opus-5-5","timestamp":"2026-10-16T01:00:00Z","profile":"p","complete":true,"task":"build","usage":{"input_tokens":5,"cost":0.25}}`,
 		"match-dup.json":     `{"schema":1,"response_id":"r1","response_model":"claude-opus-5-5","timestamp":"2026-10-16T01:00:00Z","profile":"p","complete":true,"task":"build","usage":{"input_tokens":5,"cost":0.25}}`,
-		"match-pretty.json":  `{"schema":1,"response_id":"r2","response_model":"claude-opus-5-5","timestamp":"2026-10-16T02:00:00Z","profile":"p","complete":true,"task": "build","extra":NaN,"usage":{"input_tokens":5,"cost":0.50}}`,
+		"match-pretty.json":  `{"schema":1,"response_id":"r2","response_model":"claude-opus-5-5","timestamp":"2026-10-16T02:00:00Z","profile":"p","complete":true,"task": "build","extra":null,"usage":{"input_tokens":5,"cost":0.50}}`,
 		"match-unicode.json": `{"schema":1,"response_id":"r3","response_model":"claude-opus-5-5","timestamp":"2026-10-16T03:00:00Z","profile":"p","complete":true,"task":"\u0062uild","usage":{"input_tokens":5,"cost":0.10}}`,
 		"other-super.json":   `{"schema":1,"response_id":"r4","response_model":"claude-opus-5-5","timestamp":"2026-10-16T04:00:00Z","profile":"p","complete":true,"task":"rebuild","usage":{"input_tokens":5,"cost":9.00}}`,
 		"other-needle.json":  `{"schema":1,"response_id":"task-build-id","response_model":"claude-opus-5-5","timestamp":"2026-10-16T05:00:00Z","profile":"p","complete":true,"task":"other","usage":{"input_tokens":5,"cost":8.00}}`,
@@ -176,17 +176,6 @@ func TestExportPricesATurnByQuotasRule(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-// A bare NaN token is a damaged price, counted unpriced, never left for ccusage.
-func TestExportCountsANonFiniteCostUnpriced(t *testing.T) {
-	tmp := t.TempDir()
-	store := filepath.Join(tmp, "usage")
-	writeSpendFixture(t, filepath.Join(store, "a.json"), exportReceiptJSON("r", "2026-10-16T01:00:00Z", `{"cost":NaN}`))
-	stats, err := exportOnce(t, store, filepath.Join(tmp, "out"))
-	if err != nil || stats.Unpriced != 1 || stats.Rows != 0 {
-		t.Fatalf("stats = %+v, err = %v", stats, err)
 	}
 }
 

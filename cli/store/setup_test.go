@@ -284,7 +284,7 @@ func TestSetupLeavesABusyProfileOnItsOwnHistory(t *testing.T) {
 	var notes, errs []string
 	log, errf := func(s string) { notes = append(notes, s) }, func(m string) { errs = append(errs, m) }
 	before := inodeOf(t, projects)
-	if !SetupProfile(profiles, "p", "proxy", log, errf) {
+	if !SetupProfile(profiles, "p", "apikey", log, errf) {
 		t.Fatalf("a busy profile must still launch: %v", errs)
 	}
 	if fi, err := os.Lstat(projects); err != nil || fi.Mode()&os.ModeSymlink != 0 {
@@ -326,7 +326,7 @@ func TestSetupKeepsTheProfileOnItsOwnHistoryWhenTheStoreIsUnmounted(t *testing.T
 			mustWrite(t, filepath.Join(projects, "slug/s1.jsonl"), "session one\n")
 		}
 		var notes, errs []string
-		if !SetupProfile(profiles, "p", "proxy",
+		if !SetupProfile(profiles, "p", "apikey",
 			func(s string) { notes = append(notes, s) }, func(m string) { errs = append(errs, m) }) {
 			t.Fatalf("throughStore=%v: a launch must not fail on an unmounted store: %v", throughStore, errs)
 		}
@@ -375,7 +375,7 @@ func TestSetupNeverSwapsUnderALaunchThatLostTheLock(t *testing.T) {
 	var notes, errs []string
 	log, errf := func(s string) { notes = append(notes, s) }, func(m string) { errs = append(errs, m) }
 	t.Cleanup(func() { ReleaseLive(profiles, "p") })
-	if !SetupProfile(profiles, "p", "proxy", log, errf) {
+	if !SetupProfile(profiles, "p", "apikey", log, errf) {
 		t.Fatalf("a launch sharing a live profile must still succeed: %v", errs)
 	}
 	if fi, err := os.Lstat(projects); err != nil || fi.Mode()&os.ModeSymlink != 0 {
@@ -426,7 +426,7 @@ func TestSetupMarksTheLaunchLiveEvenWhenTheSetupLockIsHeld(t *testing.T) {
 		t.Fatal(err)
 	}
 	var errs []string
-	if !SetupProfile(profiles, "p", "proxy", func(string) {}, func(m string) { errs = append(errs, m) }) {
+	if !SetupProfile(profiles, "p", "apikey", func(string) {}, func(m string) { errs = append(errs, m) }) {
 		t.Fatalf("a launch that lost the setup lock must still succeed: %v", errs)
 	}
 	if fi, err := os.Lstat(projects); err != nil || fi.Mode()&os.ModeSymlink != 0 {
@@ -457,7 +457,7 @@ func TestSetupSharesPromptHistoryOnAHomeClaudeNeverRanOn(t *testing.T) {
 	}
 	var errs []string
 	errf := func(m string) { errs = append(errs, m) }
-	if !SetupProfile(profiles, "p", "proxy", func(string) {}, errf) {
+	if !SetupProfile(profiles, "p", "apikey", func(string) {}, errf) {
 		t.Fatalf("setup failed: %v", errs)
 	}
 	// claude appends its prompt history through the profile's link.
@@ -471,7 +471,7 @@ func TestSetupSharesPromptHistoryOnAHomeClaudeNeverRanOn(t *testing.T) {
 	f.Close()
 	// The second launch: whatever the fast path says, the prompt history is shared.
 	if !ProfileOK(profiles, "p") {
-		if !SetupProfile(profiles, "p", "proxy", func(string) {}, errf) {
+		if !SetupProfile(profiles, "p", "apikey", func(string) {}, errf) {
 			t.Fatalf("second setup failed: %v", errs)
 		}
 	}
@@ -509,7 +509,7 @@ func TestHoldLiveGivesUpOnAStuckHolder(t *testing.T) {
 		t.Fatalf("a stuck holder must not be waited on past the deadline: %v", why)
 	}
 	var errs []string
-	if !SetupProfile(profiles, "p", "proxy", func(string) {}, func(m string) { errs = append(errs, m) }) {
+	if !SetupProfile(profiles, "p", "apikey", func(string) {}, func(m string) { errs = append(errs, m) }) {
 		t.Fatalf("the launch must proceed while the lock is stuck: %v", errs)
 	}
 	if fi, err := os.Lstat(projects); err != nil || fi.Mode()&os.ModeSymlink != 0 {

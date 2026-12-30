@@ -20,17 +20,17 @@ func TestReadConfUsesTheLaunchSyntax(t *testing.T) {
 		refused    bool
 		model      string
 	}{
-		{"canonical", "type=proxy\nmodel=m\n", false, "m"},
-		{"comment and blank", "# note\n\ntype=proxy\nmodel=m\n", false, "m"},
-		{"trailing space is part of the value", "type=proxy\nmodel=m \n", false, "m "},
-		{"a line without =", "type=proxy\nmodel\n", true, ""},
+		{"canonical", "type=apikey\nmodel=m\n", false, "m"},
+		{"comment and blank", "# note\n\ntype=apikey\nmodel=m\n", false, "m"},
+		{"trailing space is part of the value", "type=apikey\nmodel=m \n", false, "m "},
+		{"a line without =", "type=apikey\nmodel\n", true, ""},
 		{"a key twice", "model=a\nmodel=b\n", true, ""},
-		{"a removed key twice", "type=proxy\nmodel=m\ntransport=x\ntransport=y\n", true, ""},
-		{"a carriage return", "type=proxy\r\nmodel=m\r\n", true, ""},
-		{"an indented key", "type=proxy\n model=m\n", true, ""},
-		{"an empty key", "type=proxy\n=m\n", true, ""},
-		{"a value holding =", "type=proxy\nmodel=a=b\n", false, "a=b"},
-		{"no final newline", "type=proxy\nmodel=m", false, "m"},
+		{"an unknown key twice", "type=apikey\nmodel=m\ntransport=x\ntransport=y\n", true, ""},
+		{"a carriage return", "type=apikey\r\nmodel=m\r\n", true, ""},
+		{"an indented key", "type=apikey\n model=m\n", true, ""},
+		{"an empty key", "type=apikey\n=m\n", true, ""},
+		{"a value holding =", "type=apikey\nmodel=a=b\n", false, "a=b"},
+		{"no final newline", "type=apikey\nmodel=m", false, "m"},
 	} {
 		path := filepath.Join(t.TempDir(), "p.conf")
 		if err := os.WriteFile(path, []byte(c.text), 0o600); err != nil {

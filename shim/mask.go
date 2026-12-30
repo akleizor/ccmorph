@@ -783,7 +783,7 @@ func (m *masker) collectRestoreEdits(b []byte, i, depth int, input bool, edits *
 	}
 	switch b[i] {
 	case '"':
-		end := paths.ScanJSONString(b, i)
+		end := scanString(b, i)
 		if s, _ := StringOf(b, Span{i, end}); strings.Contains(s, "{{") {
 			if ns := m.restore(s, false); ns != s {
 				*edits = append(*edits, Edit{Start: i, End: end, IsText: true, Text: []byte(ns)})

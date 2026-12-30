@@ -157,12 +157,9 @@ func (flow *sessionState) projectPicker(name, base, key, own, tag, launch string
 }
 
 // profileEnvironment is `ccmorph _env`: the profile's launch env, after
-// provisioning its config dir and running the host's prelaunch step. notice
-// receives the removed-key lines the read raises: the launch prints them
-// where a person sees them, _env drops them — its output is the answer a
-// script reads.
-func (flow *sessionState) profileEnvironment(name string, notice func(string)) ([]string, bool) {
-	typ, env, err := util.ProfileEnv(flow.env.dir, flow.env.profileDirs, name, notice)
+// provisioning its config dir and running the host's prelaunch step.
+func (flow *sessionState) profileEnvironment(name string) ([]string, bool) {
+	typ, env, err := util.ProfileEnv(flow.env.dir, flow.env.profileDirs, name)
 	if err != nil {
 		msg := err.Error()
 		if msg == "" {

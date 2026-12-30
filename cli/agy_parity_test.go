@@ -33,8 +33,15 @@ func TestAgyModelKnown(t *testing.T) {
 		"models": map[string]int64{"claude-alpha-high": 1000000},
 		"misses": map[string]string{"claude-unsizeable": "2026-12-10"},
 	})
-	probedConf := "type=provider\nprovider=agy\ncontext_discovered=" + string(disc) + "\n"
-	if err := os.WriteFile(filepath.Join(dir, "agy.conf"), []byte(probedConf), 0o600); err != nil {
+	conf := filepath.Join(dir, "agy.conf")
+	if err := os.WriteFile(conf, []byte("type=provider\nprovider=agy\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sidecar := ctxwindow.DiscoveredPath(conf)
+	if err := os.MkdirAll(filepath.Dir(sidecar), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sidecar, disc, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	ri := routeInspector{env: l.runtimeEnv()}

@@ -123,7 +123,7 @@ func TaskSpendUSD(task string) (float64, error) {
 			receipt
 			Task string `json:"task"`
 		}
-		if json.Unmarshal(paths.NonFiniteToNull(item.Raw), &tagged) != nil || tagged.Task != task {
+		if json.Unmarshal(item.Raw, &tagged) != nil || tagged.Task != task {
 			return nil
 		}
 		row := tagged.receipt.spendRow()
@@ -307,8 +307,7 @@ func decodeKeyIndex(s string) keyIndex {
 
 func decodeRow(raw []byte) *spendRow {
 	var r receipt
-	// A Python NaN or Infinity unprices a turn rather than dropping it (#654).
-	if json.Unmarshal(paths.NonFiniteToNull(raw), &r) != nil {
+	if json.Unmarshal(raw, &r) != nil {
 		return nil
 	}
 	return r.spendRow()

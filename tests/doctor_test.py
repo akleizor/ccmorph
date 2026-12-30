@@ -925,22 +925,6 @@ def test_doctor_omits_the_adapter_line_for_an_unclassified_saved_model_issue_272
             stop()
 
 
-def test_doctor_tolerates_a_conf_that_still_declares_removed_keys(tmp_path):
-    """Removed keys (transport, forward_ip, subagent_model, lean) were removed,
-    not reserved: an old conf carrying any or all of them must still be checkable."""
-    curl = OK_STUB
-    result, _, _ = run_doctor(
-        tmp_path / "legacy",
-        "type=apikey\nbase_url=https://example.test\napi_key=k\ntransport=tunnel\n"
-        "forward_ip=192.0.2.46\nsubagent_model=legacy-subagent-model\nlean=true\n", curl)
-    assert result.returncode == 0, result.stderr
-    assert "transport= was removed" in result.stderr
-    assert "forward_ip= was removed" in result.stderr
-    assert "subagent_model= was removed" in result.stderr
-    assert "lean= was removed" in result.stderr
-    assert "gateway: reachable" in result.stdout
-
-
 def test_doctor_invalid_url_skips_request(tmp_path):
     result, _, _ = run_doctor(
         tmp_path, "type=apikey\nbase_url=https://example.test/path?token=secret\napi_key=k\n", OK_STUB)

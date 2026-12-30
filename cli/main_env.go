@@ -161,7 +161,7 @@ func (l *launchController) envVerbBody(args []string) int {
 		fmt.Fprintln(os.Stderr, "ccmorph: unknown profile '"+name+"'")
 		return 1
 	}
-	env, ok := l.session.profileEnvironment(name, func(string) {})
+	env, ok := l.session.profileEnvironment(name)
 	if !ok {
 		return 1
 	}
@@ -226,7 +226,7 @@ func (l *launchController) routeEnvBody(args []string) int {
 		}
 		return 1
 	}
-	env, ok := l.session.profileEnvironment(name, func(string) {})
+	env, ok := l.session.profileEnvironment(name)
 	if !ok || l.session.routes.prepCtx().Err() != nil {
 		return 1
 	}

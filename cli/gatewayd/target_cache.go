@@ -304,7 +304,7 @@ func (c *TargetCache) loadMetaLocked(name string, stamp ConfStamp) *metaLoad {
 	return load
 }
 
-func isGateway(typ string) bool { return typ == "apikey" || typ == "proxy" }
+func isGateway(typ string) bool { return typ == "apikey" }
 
 func (c *TargetCache) needsRefresh(e *cachedTarget, stamp ConfStamp, host string) bool {
 	if e == nil || e.stamp != stamp {

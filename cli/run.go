@@ -178,7 +178,7 @@ func (flow *launchController) resolveLaunch(name string, interactive, native boo
 		// Control edge set up for its own route reaches it, or its adapter, or claude.
 		leaveEdge(flow.env.dir)
 		var ok bool
-		p.penv, ok = flow.session.profileEnvironment(p.name, func(line string) { fmt.Fprintln(os.Stderr, line) })
+		p.penv, ok = flow.session.profileEnvironment(p.name)
 		if ok && !p.isProvider {
 			if k, present := wire.EnvGet(p.penv, "ANTHROPIC_API_KEY"); present && k != "" {
 				ok = (runtimePrep{session: flow.session}).approveLaunchKey(p, p.penv, k)

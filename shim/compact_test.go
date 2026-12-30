@@ -39,7 +39,7 @@ func TestCompactUsagePreservesBytesMetadataAndOneDayLimit(t *testing.T) {
 	base := stateHome(t)
 	for _, day := range []string{"2026-11-14", "2026-11-15", "2026-11-16", "2026-11-17"} {
 		seedCompactRow(t, base, day, "z.json", ` {"response_id":"z","turn_id":"z","n":1.00,"text":"\\n"} `, 123456789)
-		seedCompactRow(t, base, day, "a.json", `{"usage":{"cost":NaN}}`, 987654321)
+		seedCompactRow(t, base, day, "a.json", `{"usage":{"cost":null}}`, 987654321)
 	}
 	if n, err := CompactUsage(base, compactNow.In(time.FixedZone("offset", 12*3600)), 1); err != nil || n != 1 {
 		t.Fatalf("%d %v", n, err)
@@ -48,7 +48,7 @@ func TestCompactUsagePreservesBytesMetadataAndOneDayLimit(t *testing.T) {
 	if err != nil || len(rows) != 2 {
 		t.Fatalf("%v %v", rows, err)
 	}
-	want := []paths.UsageArchiveRow{{Name: "a.json", MTimeNS: 987654321, Data: []byte(`{"usage":{"cost":NaN}}`)}, {Name: "z.json", MTimeNS: 123456789, Data: []byte(` {"response_id":"z","turn_id":"z","n":1.00,"text":"\\n"} `)}}
+	want := []paths.UsageArchiveRow{{Name: "a.json", MTimeNS: 987654321, Data: []byte(`{"usage":{"cost":null}}`)}, {Name: "z.json", MTimeNS: 123456789, Data: []byte(` {"response_id":"z","turn_id":"z","n":1.00,"text":"\\n"} `)}}
 	if !reflect.DeepEqual(rows, want) {
 		t.Fatalf("raw metadata changed: %#v", rows)
 	}
@@ -672,26 +672,6 @@ func TestArchiveReaderRejectsBadMetadata(t *testing.T) {
 				t.Fatalf("partial accepted %v %v", rows, err)
 			}
 		})
-	}
-}
-
-// The store merge rule (#654): a live row whose cost Python wrote as
-// the NaN token is the same turn as its archived priced sibling. The newer
-// row wins and the turn is unknown spend — never the archived row's dollars
-// beside a phantom, which is what a reader that decoded the pair with
-// encoding/json (which refuses the token) saw instead.
-func TestArchiveReaderKeepsNewerNonFiniteOverlay(t *testing.T) {
-	base := stateHome(t)
-	day := time.Now().UTC().AddDate(0, 0, -3).Format(paths.DayLayout)
-	seedCompactRow(t, base, day, "a.json",
-		`{"response_id":"r","turn_id":"t","timestamp":"`+day+`T10:00:00Z","usage":{"cost":7,"input_tokens":10},"complete":true}`, 10)
-	if _, err := CompactUsage(base, time.Now(), 1); err != nil {
-		t.Fatal(err)
-	}
-	seedCompactRow(t, base, day, "a.json",
-		`{"response_id":"r","turn_id":"t","timestamp":"`+day+`T10:00:00Z","usage":{"cost":NaN,"input_tokens":10},"complete":true}`, 20)
-	if got, err := ReadUsageWindow(base, day, day, nil); err != nil || len(got) != 1 || !bytes.Contains(got[0], []byte(`"cost":NaN`)) {
-		t.Fatalf("newer overlay did not replace the archived receipt: %q, %v", got, err)
 	}
 }
 

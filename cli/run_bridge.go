@@ -230,7 +230,7 @@ func logOrNull(logPath string) string {
 // probe. Only sure causes refuse — nothing answered, or the key was rejected —
 // because a hop must not strand a session over a guess (#286).
 func (flow *adapterSession) routeRefusal(name string) string {
-	typ, env, err := util.ProfileEnv(flow.env.dir, flow.env.profileDirs, name, func(string) {})
+	typ, env, err := util.ProfileEnv(flow.env.dir, flow.env.profileDirs, name)
 	if err != nil || typ != "apikey" {
 		return ""
 	}

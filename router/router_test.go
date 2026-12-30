@@ -163,7 +163,7 @@ func TestRouterFlatJSON(t *testing.T) {
 }
 
 func TestClassDefaults(t *testing.T) {
-	for _, kind := range []string{"apikey", "proxy", "unknown", ""} {
+	for _, kind := range []string{"apikey", "unknown", ""} {
 		for _, class := range []string{"", "unrecognized", "api"} {
 			if got := servedClass(class, map[string]string{"type": kind}); got != "api" {
 				t.Errorf("%s/%s = %s", kind, class, got)
@@ -182,7 +182,7 @@ func TestLabelOverrideAndSevenDayRefresh(t *testing.T) {
 		io.WriteString(w, `{"answers":{"tier":{"choice":"mid"},"vision":{"choice":"no"},"image_gen":{"choice":"yes"}}}`)
 	}))
 	defer server.Close()
-	hookSetup(t, Config{Decider: &judge{URL: server.URL}, Labels: map[string]Label{"local/" + model: {ImageGen: ptr(false), Vision: ptr(true)}}}, map[string]string{"local": "type=proxy\nbase_url=https://local.test\nmodel=" + model + "\n"})
+	hookSetup(t, Config{Decider: &judge{URL: server.URL}, Labels: map[string]Label{"local/" + model: {ImageGen: ptr(false), Vision: ptr(true)}}}, map[string]string{"local": "type=apikey\nbase_url=https://local.test\nmodel=" + model + "\n"})
 	c, err := LoadConfig()
 	if err != nil {
 		t.Fatal(err)
@@ -252,7 +252,7 @@ func TestBenchmarksFromURLAndDisk(t *testing.T) {
 		io.WriteString(w, `{"models":[{"id":"claude-sonnet-5-5","eng":60},{"id":"alpha","eng":59},{"id":"beta","eng":61}]}`)
 	}))
 	defer server.Close()
-	e := hookSetup(t, Config{}, map[string]string{"low": "type=proxy\nmodel=alpha\n", "high": "type=proxy\nmodel=beta\n"})
+	e := hookSetup(t, Config{}, map[string]string{"low": "type=apikey\nmodel=alpha\n", "high": "type=apikey\nmodel=beta\n"})
 	runCLI(t, 0, "set", "--benchmarks-file", "", "--benchmarks-url", server.URL)
 	for _, args := range [][]string{{"task", "--refresh", "work"}, {"task", "work"}} {
 		if got := runCLI(t, 0, args...); !strings.Contains(got, "high · beta") {
@@ -1168,7 +1168,7 @@ func TestAdvisorOnlyMatchesModelNameNotTierAlias(t *testing.T) {
 		},
 	}
 	hookSetup(t, cfg, map[string]string{
-		"gateway": "type=proxy\nbase_url=https://gateway.test\nmodel=vendor/workhorse-1\n" +
+		"gateway": "type=apikey\nbase_url=https://gateway.test\nmodel=vendor/workhorse-1\n" +
 			"env.ANTHROPIC_DEFAULT_FABLE_MODEL=vendor/workhorse-1\n" +
 			"env.ANTHROPIC_DEFAULT_OPUS_MODEL=vendor/workhorse-1\n" +
 			"env.ANTHROPIC_DEFAULT_SONNET_MODEL=vendor/workhorse-1\n" +
@@ -1240,9 +1240,9 @@ func TestResolveSkipsDeciderForIneligibleAndBelowFloorModels(t *testing.T) {
 		},
 	}
 	hookSetup(t, cfg, map[string]string{
-		"live": "type=proxy\nbase_url=https://live.test\nmodel=eligible-model\n" +
+		"live": "type=apikey\nbase_url=https://live.test\nmodel=eligible-model\n" +
 			"discovered_models=eligible-model:128000,weak-model:128000,banned-model:128000,astra-advisor:128000\n",
-		"off": "type=proxy\nbase_url=https://off.test\nmodel=disabled-prof-model\n",
+		"off": "type=apikey\nbase_url=https://off.test\nmodel=disabled-prof-model\n",
 	})
 	req := Request{prompt: "fix bug", domain: "code", tier: "mid", mode: requestMode{preview: true}}
 	d, err := newRouterRuntime(nil).resolve(context.Background(), cfg, &req)
@@ -1260,9 +1260,9 @@ func TestResolveSkipsDeciderForIneligibleAndBelowFloorModels(t *testing.T) {
 func TestInventoryFallbackMonthSpendSinglePass(t *testing.T) {
 	cfg := Config{Enabled: true}
 	hookSetup(t, cfg, map[string]string{
-		"a": "type=proxy\nbase_url=https://a.test\nmodel=claude-sonnet-5-5\nmonthly_budget_usd=100\n",
-		"b": "type=proxy\nbase_url=https://b.test\nmodel=claude-sonnet-5-5\nmonthly_budget_usd=50\n",
-		"c": "type=proxy\nbase_url=https://c.test\nmodel=claude-sonnet-5-5\nmonthly_budget_usd=20\n",
+		"a": "type=apikey\nbase_url=https://a.test\nmodel=claude-sonnet-5-5\nmonthly_budget_usd=100\n",
+		"b": "type=apikey\nbase_url=https://b.test\nmodel=claude-sonnet-5-5\nmonthly_budget_usd=50\n",
+		"c": "type=apikey\nbase_url=https://c.test\nmodel=claude-sonnet-5-5\nmonthly_budget_usd=20\n",
 	})
 	now := time.Now()
 	usageDir := filepath.Join(paths.StateDir(), "usage")
@@ -1346,11 +1346,11 @@ func TestDispatchDryRunBenchmarkLookup(t *testing.T) {
 		solModel  = "gpt-6.2-sol"
 	)
 	confs := map[string]string{
-		"qwen":     "type=proxy\nmodel=" + qwenModel + "\n",
-		"glm":      "type=proxy\nmodel=" + glmModel + "\n",
-		"deepseek": "type=proxy\nmodel=" + dsModel + "\n",
-		"ms":       "type=proxy\nmodel=" + msModel + "\n",
-		"sol":      "type=proxy\nmodel=" + solModel + "\n",
+		"qwen":     "type=apikey\nmodel=" + qwenModel + "\n",
+		"glm":      "type=apikey\nmodel=" + glmModel + "\n",
+		"deepseek": "type=apikey\nmodel=" + dsModel + "\n",
+		"ms":       "type=apikey\nmodel=" + msModel + "\n",
+		"sol":      "type=apikey\nmodel=" + solModel + "\n",
 	}
 	labels := map[string]Label{
 		"qwen/" + qwenModel:   {Tier: "small"},

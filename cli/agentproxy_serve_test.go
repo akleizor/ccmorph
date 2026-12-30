@@ -19,7 +19,7 @@ import (
 
 func TestAgentProxyServesProvidersAndAccounts(t *testing.T) {
 	t.Parallel()
-	for typ, want := range map[string]bool{"token": true, "apikey": true, "proxy": true, "provider": true, "sub": true, "bogus": false, "": false} {
+	for typ, want := range map[string]bool{"token": true, "apikey": true, "proxy": false, "provider": true, "sub": true, "bogus": false, "": false} {
 		if got := gatewayd.ServesProfileType(typ); got != want {
 			t.Errorf("gatewayd.ServesProfileType(%q) = %v, want %v", typ, got, want)
 		}

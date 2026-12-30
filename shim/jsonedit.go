@@ -11,7 +11,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/akleizor/ccmorph/ordjson"
-	"github.com/akleizor/ccmorph/util/paths"
 )
 
 // maxDepth mirrors the nesting Python's json module survives (its recursion
@@ -45,17 +44,31 @@ func skipWS(b []byte, i int) int {
 	return i
 }
 
+// scanString returns the index just past the string that opens at b[i],
+// or len(b) if it is unterminated. It skips escapes without validating them.
+func scanString(b []byte, i int) int {
+	for j := i + 1; j < len(b); j++ {
+		switch b[j] {
+		case '\\':
+			j++
+		case '"':
+			return j + 1
+		}
+	}
+	return len(b)
+}
+
 // scanValue returns the index just past the value that starts at b[i].
 func scanValue(b []byte, i int) int {
 	switch b[i] {
 	case '"':
-		return paths.ScanJSONString(b, i)
+		return scanString(b, i)
 	case '{', '[':
 		depth := 0
 		for ; i < len(b); i++ {
 			switch b[i] {
 			case '"':
-				i = paths.ScanJSONString(b, i) - 1
+				i = scanString(b, i) - 1
 			case '{', '[':
 				depth++
 			case '}', ']':
@@ -83,7 +96,7 @@ func Object(b []byte, i int) []Member {
 	var ms []Member
 	i = skipWS(b, i+1)
 	for i < len(b) && b[i] != '}' {
-		ke := paths.ScanJSONString(b, i)
+		ke := scanString(b, i)
 		key := Unquote(b[i:ke])
 		i = skipWS(b, ke)
 		i = skipWS(b, i+1) // the colon
@@ -324,7 +337,7 @@ func (p *canonEnc) writeToken(i int, ch byte, isKey bool, top int) (next int, ok
 		p.stack = append(p.stack, frame{object: ch == '{', expectKey: true})
 		return i + 1, true
 	case '"':
-		end := paths.ScanJSONString(p.src, i)
+		end := scanString(p.src, i)
 		if isKey {
 			p.item()
 		}

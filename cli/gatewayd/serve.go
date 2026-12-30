@@ -103,7 +103,7 @@ func watchParentPIDWithStart(pid int, stop <-chan struct{}, readStart func(int) 
 }
 
 // ServeIO runs `ccmorph serve`: a multi-profile Anthropic Messages HTTP gateway
-// exposing locally configured profiles (apikey, provider, proxy, sub, token)
+// exposing locally configured profiles (apikey, provider, sub, token)
 // under /p/<profile>/<path> behind a single bearer/x-api-key token, while also
 // hosting the local Unix-socket daemon for `ccmorph run` sessions.
 func ServeIO(stateDir, profileDirs, core, coreVersion string, args []string, stdout, stderr io.Writer, stopCh <-chan struct{}) int {

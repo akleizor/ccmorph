@@ -825,7 +825,7 @@ func TestNamesResponseReadsDecodedIdentity(t *testing.T) {
 		{"writer-escaped non-ASCII id", `{"response_id":"resp_\u00e9"}`, "resp_é", true},
 		{"writer-escaped surrogate pair id", `{"response_id":"resp_\ud83d\ude00"}`, "resp_😀", true},
 		{"raw non-ASCII id", `{"response_id":"resp_é"}`, "resp_é", true},
-		{"legacy non-finite cost retains identity", `{"cost":NaN,"response_id":"resp_1","tokens":Infinity}`, "resp_1", true},
+		{"malformed JSON has no identity", `{"cost":NaN,"response_id":"resp_1","tokens":Infinity}`, "resp_1", false},
 		{"escaped key and value decode", `{"\u0072esponse_id":"resp\u005f1"}`, "resp_1", true},
 		{"a substring in another member is not an identity match", `{"response_id":"other","profile":"resp_1"}`, "resp_1", false},
 		{"a nested response_id is not the top-level identity", `{"turn":{"response_id":"resp_1"}}`, "resp_1", false},

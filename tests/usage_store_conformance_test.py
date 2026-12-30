@@ -31,8 +31,7 @@ TOMORROW = (NOW + dt.timedelta(days=1)).strftime("%Y-%m-%d")
 
 
 def receipt(response_id, turn, cost, stamp=STAMP):
-    """One row every reader counts. `cost` is written as given, so a float NaN
-    becomes the bare token the Go readers normalize and the exporter parses."""
+    """One row every reader counts, with its stored cost."""
     return {
         "schema": 1, "response_id": response_id, "turn_id": turn,
         "response_model": "claude-opus-5-5", "profile": "ledger",
@@ -52,7 +51,7 @@ def archive(root, day, rows):
     """Publish day's archive exactly as shim.writeUsageArchiveWithPrevious does:
     one JSON line per row, names sorted, and the hash that binds the index."""
     rows = sorted(rows, key=lambda row: row[0])
-    data = "".join(json.dumps(row, allow_nan=True) + "\n" for _, row in rows)
+    data = "".join(json.dumps(row, allow_nan=False) + "\n" for _, row in rows)
     write(root / (day + ".jsonl"), data)
     write(root / (day + ".jsonl.idx"), json.dumps({
         "v": 1,
@@ -71,10 +70,10 @@ def build_store(root):
     write(day / "good1.json", receipt("good1", "t-good1", 5))
     write(day / "zero.json", "")
     write(day / "trunc.json", '{"response_id":"truncated"')
-    write(day / "nan.json", receipt("nan", "t-nan", float("nan")))
+    write(day / "unpriced.json", receipt("unpriced", "t-unpriced", -1))
     archive(usage, TODAY, [
         ("good2.json", receipt("good2", "t-good2", 4)),
-        ("nan.json", receipt("nan", "t-nan", 1)),
+        ("unpriced.json", receipt("unpriced", "t-unpriced", 1)),
     ])
     # An index over no content beside its folder: the first publication died
     # between the two writes. The folder holds the day whole, so every reader
@@ -142,7 +141,7 @@ def add_fifo_archive_index(usage):
 
 
 def test_quota_and_export_agree_on_a_damaged_store(tmp_path):
-    """Zero-byte and truncated rows are skipped, the NaN overlay is the one turn
+    """Zero-byte and truncated rows are skipped, the unpriced overlay is the one turn
     its archived twin names (unpriced, not two turns), the orphan index answers
     from its folder, and the lock no reader can open is cleared or bypassed:
     $9.00 priced and one unpriced turn everywhere."""

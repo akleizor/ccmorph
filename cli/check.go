@@ -29,7 +29,7 @@ func (flow *doctorRunner) check(args []string) int {
 		return 2
 	}
 	leaveEdge(flow.env.dir)
-	typ, env, err := util.ProfileEnv(flow.env.dir, flow.env.profileDirs, name, func(string) {})
+	typ, env, err := util.ProfileEnv(flow.env.dir, flow.env.profileDirs, name)
 	if err != nil {
 		flow.env.err(err.Error())
 		return 2

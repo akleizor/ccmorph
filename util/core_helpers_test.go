@@ -88,10 +88,10 @@ func TestProfileHelpersAndSharedDaemon(t *testing.T) {
 	if len(confs) != 1 || confs[0] != good {
 		t.Fatalf("ValidConfs = %v, want [%s]", confs, good)
 	}
-	if typ, env, err := ProfileEnv(state, profiles, "good", nil); err != nil || typ != "apikey" || len(env) == 0 {
+	if typ, env, err := ProfileEnv(state, profiles, "good"); err != nil || typ != "apikey" || len(env) == 0 {
 		t.Fatalf("ProfileEnv good = %q, %d, %v", typ, len(env), err)
 	}
-	if _, _, err := ProfileEnv(state, profiles, "missing", nil); err == nil {
+	if _, _, err := ProfileEnv(state, profiles, "missing"); err == nil {
 		t.Fatal("ProfileEnv missing succeeded")
 	}
 	if runtime.GOOS == "darwin" { // ReadSigninCredentials delegates to readKeychain here, to a file elsewhere

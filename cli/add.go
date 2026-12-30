@@ -380,7 +380,7 @@ func (flow *addWizard) login(args []string) int {
 	// sign-in interrupted before that line left a refusal here that pointed
 	// away from this command, while `add` pointed at it — two repairs for one
 	// conf, and the profile was one sign-in from whole.
-	f, err := flow.env.profiles.readProfile(name, func(line string) { fmt.Fprintln(os.Stderr, line) })
+	f, err := flow.env.profiles.readProfile(name)
 	if err != nil && f["type"] != "sub" {
 		flow.env.err(err.Error())
 		return 1

@@ -286,9 +286,9 @@ func TestRealIDAndExclusionShareOneRule(t *testing.T) {
 
 // Python: model_window_test.ConfLayout.
 func TestCanonicalConfGroupsKeysKeepsCommentsAndValues(t *testing.T) {
-	messy := "context_discovered={}\n# why the shim flag\nenv.CCMORPH_RANDOM_DEVICE_ID=1\nmodel=m\napi_key=k\nmodel_defaults=1\nenv.ANTHROPIC_DEFAULT_OPUS_MODEL=o\ntype=apikey\ncontext_window.m=1000\neffort=high\n\nbase_url=https://g.invalid\n"
+	messy := "# why the shim flag\nenv.CCMORPH_RANDOM_DEVICE_ID=1\nmodel=m\napi_key=k\nmodel_defaults=1\nenv.ANTHROPIC_DEFAULT_OPUS_MODEL=o\ntype=apikey\ncontext_window.m=1000\neffort=high\n\nbase_url=https://g.invalid\n"
 	tidy := CanonicalConf(messy)
-	want := "type=apikey\nbase_url=https://g.invalid\napi_key=k\n\nmodel=m\neffort=high\nenv.ANTHROPIC_DEFAULT_OPUS_MODEL=o\n\n# why the shim flag\nenv.CCMORPH_RANDOM_DEVICE_ID=1\n\ncontext_window.m=1000\n\nmodel_defaults=1\ncontext_discovered={}\n"
+	want := "type=apikey\nbase_url=https://g.invalid\napi_key=k\n\nmodel=m\neffort=high\nenv.ANTHROPIC_DEFAULT_OPUS_MODEL=o\n\n# why the shim flag\nenv.CCMORPH_RANDOM_DEVICE_ID=1\n\ncontext_window.m=1000\n\nmodel_defaults=1\n"
 	if tidy != want {
 		t.Fatalf("got %q", tidy)
 	}
@@ -415,7 +415,7 @@ func TestResolverInputsParseTheMapAndDiscoveredDocOnceIssue485(t *testing.T) {
 	}
 	t.Setenv("MODEL_WINDOW_ENDPOINT_JSON", `[{"id":"declared","context_length":9}]`)
 	fields["model_map"] = "not json"
-	fields["context_discovered"] = "not json"
+	fields[discoveredSidecar] = "not json"
 	for i := 0; i < 10; i++ {
 		if got := in.Resolve("pinned-model"); got.Window != 123000 {
 			t.Fatalf("conf pin lost on resolve %d: %+v", i, got)

@@ -221,9 +221,7 @@ the profile's live lock: every session holds it shared for its life, and every
 whole-file rewrite ccmorph makes of the profile's `config.json` or `.claude.json`
 (a launch's provisioning, a key approval, the picker's rows, the first-run
 answers) or, by the picker, of its settings layer
-holds it exclusively from its read to its rename. A conf from before this
-split still carrying an inline `context_discovered=`
-line is read in place until the next discovery save writes the sidecar. On macOS a new
+holds it exclusively from its read to its rename. On macOS a new
 API-key profile stores its key in the login keychain (service `ccmorph`) when
 `add` saves it, and keeps the mode-`0600` conf if that fails; plain `api_key` and
 `token` values already in a conf move there on first use. The conf keeps
@@ -242,8 +240,7 @@ carry credentials and never enter history.
 
 **The key set is a contract, and the layout is one too.** Which keys a profile may
 carry is decided in `profile.Read` (`profile/profile.go`) by type — one shared list, one list
-per type, the `env.` allowlist, and the removed keys that report themselves and are
-ignored. Unknown keys and wrong-type keys refuse the profile. `profile.conf.example`
+per type, and the `env.` allowlist. Unknown keys and wrong-type keys refuse the profile. `profile.conf.example`
 is the same contract in human form: what it names must load, and every accepted key
 must appear in it, both pinned by `TestTheProfileTemplateLoadsAndDocumentsEveryAcceptedKey`.
 `ctxwindow.CanonicalConf` owns key ordering. Every writer uses it, including
@@ -277,7 +274,6 @@ Uninstall retains profile state, as before.
 | `token` | long-lived token | Anthropic |
 | `apikey` | credential presented to the selected endpoint, optional `base_url` | Anthropic or any API-key gateway |
 | `provider` | named provider sign-in and bridge | the selected provider |
-| `proxy` | legacy alias for `apikey` that requires `base_url`; use `apikey` for new API-key profiles | same as `apikey` |
 
 | Key | Applies to | Meaning |
 |---|---|---|
@@ -290,11 +286,10 @@ Uninstall retains profile state, as before.
 | `prepare_cmd` | all | Shell command run via `/bin/sh -c` on `ccmorph use` and before session launch. |
 | `model_defaults` | all | `1` marks that the profile owns its model defaults. |
 | `model_source` | all | `claude-settings` marks a saved model imported from `~/.claude/settings.json`. |
-| `context_discovered` | all | Legacy inline discovered context limits, migrated to the sidecar on the next discovery save. |
 | `email` | sub | Required account email. |
 | `token` | token | Required long-lived token from `claude setup-token`. |
 | `api_key` | apikey | Credential sent to the selected endpoint. |
-| `base_url` | apikey | Endpoint URL; omit for native Anthropic. Required for the legacy `proxy` spelling. |
+| `base_url` | apikey | Endpoint URL; omit for native Anthropic. |
 | `adapter` | apikey | `true` forces the translator; `false` forbids it. When unset, launch detects whether translation is needed. |
 | `model_map` | apikey | JSON object mapping wire model IDs to gateway model IDs in the adapter. Keys cannot end in `[1m]`. |
 | `provider` | provider | Required provider name. |
@@ -304,9 +299,6 @@ Uninstall retains profile state, as before.
 | `context_window.*` | apikey, provider | `context_window.<model>` pins a model's context limit to a positive token count, overriding discovery. |
 | `window_sources` | apikey, provider | Comma-separated shipped context-window catalogues to consult for this route. |
 | `usage_route` | sub, token, provider | `direct` disables the usage hook and its receipts without changing the upstream route. |
-
-Removed keys (`transport`, `forward_ip`, `subagent_model`, `lean`, `role`) are
-ignored with a warning. They no longer configure the launch.
 
 The live subagent-model knob is `CLAUDE_CODE_SUBAGENT_MODEL`, owned by the
 profile `.conf` as `env.` and passed in the launch environment (forces every
@@ -654,9 +646,6 @@ removes the override: there is one value, the caller's, and it is never rewritte
 `test_shipped_surface_never_names_the_transport_product` pins the boundary from
 this side: ccmorph ships no transport file, path, or even name.
 
-A conf still carrying `transport=` keeps launching: `profile.Read` prints one line
-naming the replacement and ignores the key.
-
 ## 3. The adapter
 
 Claude Code speaks exactly one dialect: Anthropic `/v1/messages`. A gateway that
@@ -818,10 +807,7 @@ the other's backend. `qwen` needs no credential at all, so it was holding the on
 key that can spend the codex account. Moving it to ollama removes that reach;
 `:<translator-port>` now serves one profile, so the shared key is no longer shared.
 
-`adapter` is valid on `apikey` and tolerated on legacy `proxy` profiles. It
-describes the endpoint's dialect, which does not depend on how the endpoint
-authenticates — and the launcher already read it for either type, so only
-validation had disagreed **[test]**.
+`adapter` is valid on `apikey` profiles and describes the endpoint's dialect.
 
 ### What the shim changes in an outbound request
 
@@ -991,8 +977,6 @@ there, `ctxwindow` falls to `MODEL_WINDOW_ENDPOINT_JSON` (the current launch's
 own endpoint listing), then to Claude Code's 200,000 default. Manual
 `context_window.<model>` overrides stay in `<name>.conf`. Discovered limits are
 stored in `profiles/<name>/models.json`, with no cross-profile registry read.
-Legacy inline `context_discovered=` entries are read in place until the next
-discovery save writes the sidecar and removes the inline entry.
 Gateway-declared sizes pass through `window-sources.json` before they are stored:
 a provider's own catalogue applies only to profiles that name it
 (`window_sources=`), scoped further by listing `owned_by`. It raises a declared size

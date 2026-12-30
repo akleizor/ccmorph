@@ -1,6 +1,6 @@
 // Package profile reads and validates one <name>.conf: the one reader the zsh
 // library and the core share. Read returns the fields as the launcher sees
-// them: keychain references resolved and the legacy `proxy` type folded.
+// them: keychain references resolved.
 package profile
 
 import (
@@ -93,15 +93,6 @@ func RepairOf(err error) string {
 	return ""
 }
 
-// Removed keys still launch: each says once what replaced it and is dropped.
-var removed = map[string]string{
-	"transport":      "transport= was removed; export HTTPS_PROXY from your bridge instead",
-	"forward_ip":     "forward_ip= was removed; the adapter no longer sends X-Forwarded-For",
-	"subagent_model": "subagent_model= was removed; it was never read",
-	"lean":           "lean= was removed; launch behavior no longer varies by it",
-	"role":           "role= was removed; pick the model with --model instead",
-}
-
 // Efforts returns the one list of effort levels, lowest to highest: the conf
 // validator, the store's set, the pickers and the help all name it, so a level
 // here is a level everywhere (#264).
@@ -133,7 +124,7 @@ var (
 	budgetRE = regexp.MustCompile(`^([0-9]+\.?[0-9]*|\.[0-9]+)$`)
 	digits   = regexp.MustCompile(`^[0-9]+$`)
 	modelID  = regexp.MustCompile(`^[A-Za-z0-9._:\[\]()@/-]+$`)
-	common   = []string{"type", "model", "model_defaults", "model_source", "private", "monthly_budget_usd", "effort", "effort.*", "context_discovered", "prepare_cmd"}
+	common   = []string{"type", "model", "model_defaults", "model_source", "private", "monthly_budget_usd", "effort", "effort.*", "prepare_cmd"}
 	perType  = map[string][]string{
 		"sub":      {"email", "usage_route"},
 		"token":    {"token", "usage_route"},
@@ -194,21 +185,20 @@ func shownName(s string) string {
 	return b.String()
 }
 
-// Read loads state/<name>.conf. warn receives one line per removed key. With
-// secure, the file is chmod 600 first, as every writing caller wants.
-func Read(state, name string, secure bool, lists Lists, warn func(string)) (map[string]string, error) {
-	return readConf(state, name, secure, lists, warn, nil)
+// Read loads state/<name>.conf. With secure, the file is chmod 600 first.
+func Read(state, name string, secure bool, lists Lists) (map[string]string, error) {
+	return readConf(state, name, secure, lists, nil)
 }
 
 // ReadForSave is Read with one save's changes applied to the fields before they
 // are checked: the conf that save will leave behind. A save that replaces a
 // value the file refuses is its own repair, so it must be judged on what it
 // writes, never on the value it overwrites (GH-839).
-func ReadForSave(state, name string, secure bool, lists Lists, warn func(string), changes map[string]string) (map[string]string, error) {
-	return readConf(state, name, secure, lists, warn, changes)
+func ReadForSave(state, name string, secure bool, lists Lists, changes map[string]string) (map[string]string, error) {
+	return readConf(state, name, secure, lists, changes)
 }
 
-func readConf(state, name string, secure bool, lists Lists, warn func(string), changes map[string]string) (map[string]string, error) {
+func readConf(state, name string, secure bool, lists Lists, changes map[string]string) (map[string]string, error) {
 	if !ValidName(name) {
 		return nil, fail("invalid profile name")
 	}
@@ -227,10 +217,6 @@ func readConf(state, name string, secure bool, lists Lists, warn func(string), c
 	}
 	fields := map[string]string{}
 	err = ParseConf(name, string(data), func(k, v string) error {
-		if msg, ok := removed[k]; ok {
-			warn("ccmorph: " + msg)
-			return nil
-		}
 		checkV := v
 		if ov, ok := changes[k]; ok {
 			checkV = ov
@@ -257,26 +243,8 @@ func readConf(state, name string, secure bool, lists Lists, warn func(string), c
 	return fields, checkType(name, fields, lists)
 }
 
-// DuplicateKeyError is the refusal a reader gives a key it kept twice: the
-// message names the key and the profile. The launch's reader gets it from
-// ParseConf itself; ctxwindow, which stores every parsed key, raises it in
-// its own callback for any repeat (GH-1090).
-func DuplicateKeyError(name, key string) error {
-	return fail("duplicate key '%s' in '%s'", key, name)
-}
-
-// ParseConf is the one line syntax of a profile conf, which every reader
-// shares: a line is empty, a '#' comment, or key=value with no carriage
-// return, a key with no whitespace, and no live key twice — a removed key
-// may repeat, because the launch warns about each of its lines and keeps no
-// value for it, so no reader can disagree on one. The callback each runs
-// once per line, in file order; the first fault, or each's own error, stops
-// the read. Repeats split by what a reader keeps: the launch refuses a key
-// it kept twice, while ctxwindow stores every parsed key, removed ones
-// included, so its callback (ctxwindow/conf.go) refuses any repeat. A launch
-// refuses a conf that breaks the syntax, so the router, the picker and the
-// windows refuse it too, rather than reading half of it (maintainer decision
-// 2026-11-29).
+// ParseConf applies the shared line syntax and rejects repeated keys. The
+// callback runs in file order, stopping at the first syntax or callback error.
 func ParseConf(name, text string, each func(k, v string) error) error {
 	seen := map[string]bool{}
 	for _, line := range strings.Split(strings.TrimSuffix(text, "\n"), "\n") {
@@ -287,8 +255,8 @@ func ParseConf(name, text string, each func(k, v string) error) error {
 		if k == "" {
 			continue
 		}
-		if _, gone := removed[k]; seen[k] && !gone {
-			return DuplicateKeyError(name, k)
+		if seen[k] {
+			return fail("duplicate key '%s' in '%s'", k, name)
 		}
 		seen[k] = true
 		if err := each(k, v); err != nil {
@@ -330,7 +298,7 @@ func ParseMonthlyBudget(v string) (float64, error) {
 func checkKey(name, k, v string, lists Lists) error {
 	switch k {
 	case "type", "email", "token", "base_url", "api_key", "model", "adapter", "tag", "provider",
-		"context_discovered", "window_sources", "usage_route":
+		"window_sources", "usage_route":
 		return nil
 	}
 	switch {
@@ -399,13 +367,6 @@ func checkEffortKey(name, k, v string) error {
 }
 
 func checkType(name string, f map[string]string, lists Lists) error {
-	if f["type"] == "proxy" {
-		// The old spelling of a key-authenticated routed endpoint, folded here once.
-		if f["base_url"] == "" {
-			return fail("proxy '%s' has no base_url", name)
-		}
-		f["type"] = "apikey"
-	}
 	switch f["type"] {
 	case "sub":
 		if f["email"] == "" {
@@ -702,7 +663,7 @@ func KindLabel(typ, provider string) string {
 		return "Claude account"
 	case "token":
 		return "Claude token"
-	case "apikey", "proxy":
+	case "apikey":
 		return "API key"
 	case "provider":
 		if provider == "" {

@@ -140,7 +140,7 @@ func (flow *contextProjector) unlistedWarning(name, model, value string) string 
 	if _, numeric := ctxwindow.ParseTokens(value); !numeric {
 		return ""
 	}
-	f, err := flow.env.profiles.readProfile(name, func(string) {})
+	f, err := flow.env.profiles.readProfile(name)
 	if err != nil {
 		return ops.SkipNotice(name, (&configFlow{env: flow.env}).repair(name, err))
 	}
@@ -216,7 +216,7 @@ func (flow *contextProjector) quota(args []string) int {
 	// same skip line a listing gives (GH-915), on stderr in both modes, so
 	// `--json` stdout stays JSON and the exit stays 0. Without it a configured
 	// profile vanished from the machine-readable report in silence.
-	loaded := (&configFlow{env: flow.env}).readProfilesParallel(names, false)
+	loaded := (&configFlow{env: flow.env}).readProfilesParallel(names)
 	for i, m := range loaded {
 		if m.err != nil {
 			say((&configFlow{env: flow.env}).skipNotice(names[i], m.err))
@@ -275,7 +275,7 @@ func (q quotaCLI) runReport(input string, asJSON bool) int {
 // quotaInput is the quota core's stdin for these profiles: one line each, the
 // secret a read needs on stdin, never in argv.
 func (flow *contextProjector) quotaInput(names []string) string {
-	return flow.quotaInputWith(names, (&configFlow{env: flow.env}).readProfilesParallel(names, false))
+	return flow.quotaInputWith(names, (&configFlow{env: flow.env}).readProfilesParallel(names))
 }
 
 func (flow *contextProjector) quotaInputWith(names []string, loaded []confMemo) string {

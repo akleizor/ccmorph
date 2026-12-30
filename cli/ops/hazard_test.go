@@ -13,7 +13,7 @@ func hazardWorld(t *testing.T, windows, settings string) (conf, set string) {
 	t.Helper()
 	dir := t.TempDir()
 	conf, set = filepath.Join(dir, "gw.conf"), filepath.Join(dir, "settings.json")
-	body := "type=proxy\n"
+	body := "type=apikey\n"
 	for _, w := range strings.Fields(windows) {
 		body += "context_window." + w + "\n"
 	}

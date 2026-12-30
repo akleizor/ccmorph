@@ -59,7 +59,7 @@ type heldBridge struct {
 
 // ServesProfileType reports whether the agent proxy can carry this sign-in type.
 func ServesProfileType(typ string) bool {
-	return typ == "token" || typ == "apikey" || typ == "proxy" || typ == "provider" || typ == "sub"
+	return typ == "token" || typ == "apikey" || typ == "provider" || typ == "sub"
 }
 
 // NativeBase fills the default Anthropic endpoint and reports whether it is native.
@@ -81,7 +81,7 @@ func BridgeGone(sb *bridge.SharedBridge) bool {
 
 // loadProfileTargetMeta reads the environment and model mapping for a profile.
 func loadProfileTargetMeta(dir, profiles, word string, stamp ConfStamp) (*CachedConfMeta, error) {
-	typ, env, err := util.ProfileEnv(dir, profiles, word, func(string) {})
+	typ, env, err := util.ProfileEnv(dir, profiles, word)
 	if err != nil {
 		return nil, err
 	}
@@ -93,7 +93,7 @@ func loadProfileTargetMeta(dir, profiles, word string, stamp ConfStamp) (*Cached
 	}
 	defaultModel, _ := wire.EnvGet(env, "ANTHROPIC_MODEL")
 	if defaultModel == "" {
-		if f, err := profile.Read(dir, word, false, profile.Defaults(), func(string) {}); err == nil {
+		if f, err := profile.Read(dir, word, false, profile.Defaults()); err == nil {
 			defaultModel = f["model"]
 		}
 	}

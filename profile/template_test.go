@@ -20,7 +20,7 @@ func TestTheProfileTemplateLoadsAndDocumentsEveryAcceptedKey(t *testing.T) {
 	}
 	dir := t.TempDir()
 	os.WriteFile(filepath.Join(dir, "tpl.conf"), tpl, 0o600)
-	f, err := Read(dir, "tpl", true, Defaults(), func(string) {})
+	f, err := Read(dir, "tpl", true, Defaults())
 	if err == nil {
 		err = Validate("tpl", f)
 	}

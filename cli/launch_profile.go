@@ -129,7 +129,7 @@ func (l *profileStore) resolveDefault() (string, error) {
 // readRaw loads the profile fields and prints an error before returning false
 // if the profile cannot be read.
 func (l *profileStore) readRaw(name string) (map[string]string, bool) {
-	f, err := l.readProfile(name, func(line string) { fmt.Fprintln(os.Stderr, line) })
+	f, err := l.readProfile(name)
 	if err != nil {
 		l.env.err(err.Error())
 		return nil, false
@@ -139,44 +139,29 @@ func (l *profileStore) readRaw(name string) (map[string]string, bool) {
 
 // readQuiet loads the profile fields without printing diagnostics.
 func (l *profileStore) readQuiet(name string) (map[string]string, bool) {
-	f, err := l.readProfile(name, func(string) {})
+	f, err := l.readProfile(name)
 	return f, err == nil
 }
 
-// confMemo is one profile's conf as this command read it: its fields, the
-// refusal a broken conf gave, and the removed-key notices it printed — held
-// until a write drops it. A command stacks several reads of one profile —
-// read, readQuiet, modelKnown, listingKnown — and all but the first are
-// answered here (GH-561). The fields can sit beside an error: profile.Read
-// returns what it parsed before checkType refused.
+// confMemo holds one profile read until a write invalidates it.
 type confMemo struct {
-	fields  map[string]string
-	err     error
-	notices []string
+	fields map[string]string
+	err    error
 }
 
-// readProfile is the profile's conf, memoized per profile: one read and parse
-// serves every readRaw, readQuiet and read a command makes. The notices replay
-// on every replayed read, worded as profile.Read words them, and the fields are
-// returned as a copy — the fresh map profile.Read hands each caller, which some
-// of them then edit.
-func (l *profileStore) readProfile(name string, warn func(string)) (map[string]string, error) {
+// readProfile returns a copy of the memoized fields so callers can edit them.
+func (l *profileStore) readProfile(name string) (map[string]string, error) {
 	m := l.cache.confReads[name]
 	if m == nil {
 		m = l.loadProfile(name)
 		l.memoProfile(name, m)
-	}
-	for _, line := range m.notices {
-		warn(line)
 	}
 	return maps.Clone(m.fields), m.err
 }
 
 func (l *profileStore) loadProfile(name string) *confMemo {
 	m := &confMemo{}
-	m.fields, m.err = profile.Read(l.env.dir, name, true, profile.Defaults(), func(line string) {
-		m.notices = append(m.notices, line)
-	})
+	m.fields, m.err = profile.Read(l.env.dir, name, true, profile.Defaults())
 	return m
 }
 

@@ -30,7 +30,7 @@ type profileDesc struct {
 
 // Workers load uncached profiles without touching the launcher memo or emitting
 // diagnostics. Callers replay diagnostics from the results in input order.
-func (flow *configFlow) readProfilesParallel(names []string, keepWarnings bool) []confMemo {
+func (flow *configFlow) readProfilesParallel(names []string) []confMemo {
 	loaded := make([]*confMemo, len(names))
 	var misses []int
 	for i, name := range names {
@@ -62,9 +62,6 @@ func (flow *configFlow) readProfilesParallel(names []string, keepWarnings bool) 
 	results := make([]confMemo, len(names))
 	for i, m := range loaded {
 		results[i] = confMemo{fields: maps.Clone(m.fields), err: m.err}
-		if keepWarnings {
-			results[i].notices = m.notices
-		}
 	}
 	return results
 }
@@ -83,11 +80,8 @@ func (flow *configFlow) describeProfiles(active string, types []string, accept f
 	var descs []profileDesc
 	skipped := 0
 	names := flow.env.profiles.confNames()
-	for i, m := range flow.readProfilesParallel(names, true) {
+	for i, m := range flow.readProfilesParallel(names) {
 		n, f, err := names[i], m.fields, m.err
-		for _, line := range m.notices {
-			say(line)
-		}
 		if err != nil {
 			// The fault line names what the skip line does not — but only for
 			// a content fault: a name the validator itself rejects is fully

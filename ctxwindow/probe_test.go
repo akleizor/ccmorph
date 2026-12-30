@@ -367,7 +367,7 @@ func TestHeldProfileLockCannotOutliveTheDeadline(t *testing.T) {
 	if code != 1 || !strings.Contains(errw.String(), "Save deadline reached") {
 		t.Fatalf("kind 16: code %d stderr %q — a held profile lock must end the save at --deadline with exit 1 and a named deadline, not block or write late; fix: poll the profile lock nonblocking against the probe's context and write nothing after expiry", code, errw.String())
 	}
-	if _, fields, _ := ReadConf(filepath.Join(dir, "gw.conf")); fields["context_discovered"] != "" {
+	if _, fields, _ := ReadConf(filepath.Join(dir, "gw.conf")); fields[discoveredSidecar] != "" {
 		t.Fatal("kind 16: a value was written past the deadline — the lock wait outlived --deadline and the save still ran; fix: cancel the nonblocking lock loop at ctx.Done and skip the write once the deadline has passed")
 	}
 }
@@ -770,7 +770,7 @@ func TestRoutedProfilesAreChosenByConfType(t *testing.T) {
 	}
 	put(t, filepath.Join(dir, "broken.conf"), "type=apikey\r\xff\n")
 	names, snaps := routedProfiles()
-	if got := strings.Join(names, ","); got != "codex,gw,old" {
+	if got := strings.Join(names, ","); got != "codex,gw" {
 		t.Fatal(got)
 	}
 	for _, n := range names {
@@ -1224,9 +1224,7 @@ func TestLaunchSizesOnlyNewModelsAndRemembersMisses(t *testing.T) {
 	put(t, conf, "type=apikey\nbase_url=https://gw.invalid\napi_key=canary\nexcluded_models=hidden-new\n")
 	_, fields, _ := ReadConf(conf)
 	route := RouteFingerprint(fields)
-	f, _ := os.OpenFile(conf, os.O_APPEND|os.O_WRONLY, 0)
-	fmt.Fprintf(f, `context_discovered={"route":%q,"models":{"known-model":123456}}`+"\n", route)
-	f.Close()
+	put(t, DiscoveredPath(conf), fmt.Sprintf(`{"route":%q,"models":{"known-model":123456}}`+"\n", route))
 	fetches := 0
 	fetchCatalogue = func(context.Context, time.Duration) obj {
 		fetches++
@@ -1292,9 +1290,7 @@ func TestSizeListingReadsTheConfOnceIssue522(t *testing.T) {
 	put(t, conf, "type=apikey\nbase_url=https://gw.invalid\napi_key=canary\nexcluded_models=hidden-new\n\n")
 	_, fields, _ := ReadConf(conf)
 	route := RouteFingerprint(fields)
-	f, _ := os.OpenFile(conf, os.O_APPEND|os.O_WRONLY, 0)
-	fmt.Fprintf(f, `context_discovered={"route":%q,"models":{"known-model":123456}}`+"\n", route)
-	f.Close()
+	put(t, DiscoveredPath(conf), fmt.Sprintf(`{"route":%q,"models":{"known-model":123456}}`+"\n", route))
 	reads := 0
 	ox := textOf
 	t.Cleanup(func() { textOf = ox })
@@ -1992,9 +1988,7 @@ func TestTheEntrySweepParsesEachSidecarOnceIssue539(t *testing.T) {
 	put(t, conf, "type=apikey\nbase_url=https://gw.invalid\napi_key=canary\nexcluded_models=hidden-new\n\n")
 	_, fields, _ := ReadConf(conf)
 	route := RouteFingerprint(fields)
-	f, _ := os.OpenFile(conf, os.O_APPEND|os.O_WRONLY, 0)
-	fmt.Fprintf(f, `context_discovered={"route":%q,"models":{"known-model":123456},"sources":{"known-model":{"source":"listing"}}}`+"\n", route)
-	f.Close()
+	put(t, DiscoveredPath(conf), fmt.Sprintf(`{"route":%q,"models":{"known-model":123456},"sources":{"known-model":{"source":"listing"}}}`+"\n", route))
 	parses := 0
 	od := discoveredDoc
 	t.Cleanup(func() { discoveredDoc = od })
@@ -2017,7 +2011,7 @@ func TestTheEntrySweepParsesEachSidecarOnceIssue539(t *testing.T) {
 // tables from DiscoveredValues, DiscoveredSources and DiscoveredMisses, each of
 // which re-runs discoveredDoc — three parses of the one record the save itself
 // read (#539 closed the sweep's parse; this closes the save's). The conf
-// carries a route-bound record with all three tables so each wrapper has a
+// sidecar carries a route-bound record with all three tables so each wrapper has a
 // parse to double.
 func TestTheSaveParsesTheSidecarOnceIssue561(t *testing.T) {
 	dir := state(t)
@@ -2025,9 +2019,7 @@ func TestTheSaveParsesTheSidecarOnceIssue561(t *testing.T) {
 	put(t, conf, "type=apikey\nbase_url=https://gw.invalid\napi_key=canary\nexcluded_models=hidden-new\n\n")
 	_, fields, _ := ReadConf(conf)
 	route := RouteFingerprint(fields)
-	f, _ := os.OpenFile(conf, os.O_APPEND|os.O_WRONLY, 0)
-	fmt.Fprintf(f, `context_discovered={"route":%q,"models":{"known-model":123456},"sources":{"known-model":{"source":"listing"}},"misses":{"missed-model":"2026-01-01"}}`+"\n", route)
-	f.Close()
+	put(t, DiscoveredPath(conf), fmt.Sprintf(`{"route":%q,"models":{"known-model":123456},"sources":{"known-model":{"source":"listing"}},"misses":{"missed-model":"2026-01-01"}}`+"\n", route))
 	parses := 0
 	od := discoveredDoc
 	t.Cleanup(func() { discoveredDoc = od })
