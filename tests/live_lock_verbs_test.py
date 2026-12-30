@@ -295,10 +295,10 @@ def test_rm_keeps_a_live_lock_a_running_launch_holds(tmp_path):
 
 
 HOLDER_GO = '''package main
-import ("fmt"; "os"; "syscall"; "github.com/akleizor/ccmorph/util/paths")
+import ("fmt"; "os"; "github.com/akleizor/ccmorph/cli/store"; "github.com/akleizor/ccmorph/util/paths")
 func main() {
  p := os.Args[1]
- f, err := paths.TakeLive(paths.LiveLockPath(p,"p"), syscall.LOCK_SH, nil, nil)
+ f, err := store.HoldLive(p,"p",nil)
  if err != nil { panic(err) }
  fmt.Println("held")
  _, _ = os.Stdin.Read(make([]byte,1))
@@ -338,7 +338,7 @@ def test_two_rm_runs_and_a_launch_never_detach_the_live_lock(tmp_path):
                _CCMORPH_LIBEXEC_DIR=str(core.parent))
     rm = [str(core), "cli", "rm", "p"]
     trace = ["strace", "-f", "-qq", "-P", str(lock), "-e", "trace=%file",
-             "-e", "inject=unlinkat:delay_enter=4s"]
+             "-e", "inject=unlinkat:delay_enter=1s"]
     with subprocess.Popen(trace + rm, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True) as first:
         first.stdin.write("y\n")
