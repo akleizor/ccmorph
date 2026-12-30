@@ -173,6 +173,9 @@ func TestCoreIdentityVersion(t *testing.T) {
 }
 
 func TestBridgePrereqProbeAndSanitize(t *testing.T) {
+	binDir := t.TempDir()
+	failOn(t, os.WriteFile(filepath.Join(binDir, "cliproxyapi"), []byte("#!/bin/sh\nexit 0\n"), 0o700))
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	for _, tc := range []struct {
 		name, want string
 		setup      func(t *testing.T, dir string)

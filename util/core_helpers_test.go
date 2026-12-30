@@ -139,3 +139,52 @@ func TestProfileHelpersAndSharedDaemon(t *testing.T) {
 		t.Fatalf("ArgvOf(self) = %v, %v", argv, ok)
 	}
 }
+
+func TestTranscriptMainRecords(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "t.jsonl")
+	body := strings.Join([]string{
+		`{"type":"assistant","keep":true}`,
+		`{"type":"assistant","isSidechain":true,"keep":true}`,
+		`{"type":"assistant","keep":false}`,
+		`{not-json`,
+		`{"type":"user","keep":true,"pad":"` + strings.Repeat("x", 70<<10) + `"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tr, ok := OpenTranscript(path)
+	if !ok {
+		t.Fatal("OpenTranscript failed")
+	}
+	defer tr.Close()
+	got := 0
+	for rec, err := range tr.MainRecords(func(b []byte) bool { return strings.Contains(string(b), `"keep":true`) }) {
+		if err != nil || rec.Obj == nil {
+			t.Fatalf("MainRecords err=%v rec=%v", err, rec)
+		}
+		got++
+	}
+	if got != 2 {
+		t.Fatalf("MainRecords count = %d, want 2", got)
+	}
+	for _, bad := range []string{"\xff\n", "[]\n"} {
+		bp := filepath.Join(t.TempDir(), "bad.jsonl")
+		if err := os.WriteFile(bp, []byte(bad), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		bt, ok := OpenTranscript(bp)
+		if !ok {
+			t.Fatal("OpenTranscript bad failed")
+		}
+		sawErr := false
+		for _, err := range bt.MainRecords(func([]byte) bool { return true }) {
+			if err != nil {
+				sawErr = true
+			}
+		}
+		bt.Close()
+		if !sawErr {
+			t.Fatalf("MainRecords(%q) expected error", bad)
+		}
+	}
+}

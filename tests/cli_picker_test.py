@@ -3197,10 +3197,11 @@ fi
         # on its own and the reap that follows the refused kill is real, which
         # is what the assertions read.
         for refusal in (PermissionError, ProcessLookupError):
+            env = self.env()
             with self.subTest(refusal=refusal.__name__), \
                     patch.object(os, 'killpg', side_effect=refusal), \
                     patch.object(subprocess.Popen, 'wait', _wait_that_times_out_once()):
-                rc, out, missed = run_pty('exit 7', self.env())
+                rc, out, missed = run_pty('exit 7', env)
                 self.assertEqual(missed, b'process did not exit', out)
                 self.assertEqual(rc, 7, out)
 
@@ -3213,9 +3214,10 @@ fi
             if _pump(master, out, 0, b'holding-the-terminal', deadline, process) is None:
                 raise AssertionError('the child never reached its read')
 
+        env = self.env()
         with patch(__name__ + '._drain', side_effect=drain_while_the_child_holds_its_terminal), \
                 patch.object(subprocess.Popen, 'wait', _wait_that_times_out_once()):
-            rc, out, missed = run_pty('print -r -- holding-the-terminal; read -r line', self.env())
+            rc, out, missed = run_pty('print -r -- holding-the-terminal; read -r line', env)
         self.assertEqual(missed, b'process did not exit', out)
         self.assertEqual(rc, -signal.SIGKILL, out)
 

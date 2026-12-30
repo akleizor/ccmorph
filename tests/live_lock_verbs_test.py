@@ -295,10 +295,10 @@ def test_rm_keeps_a_live_lock_a_running_launch_holds(tmp_path):
 
 
 HOLDER_GO = '''package main
-import ("fmt"; "os"; "github.com/akleizor/ccmorph/util"; "github.com/akleizor/ccmorph/util/paths")
+import ("fmt"; "os"; "syscall"; "github.com/akleizor/ccmorph/util/paths")
 func main() {
  p := os.Args[1]
- f, err := util.HoldLive(p,"p",nil)
+ f, err := paths.TakeLive(paths.LiveLockPath(p,"p"), syscall.LOCK_SH, nil, nil)
  if err != nil { panic(err) }
  fmt.Println("held")
  _, _ = os.Stdin.Read(make([]byte,1))

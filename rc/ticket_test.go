@@ -308,9 +308,9 @@ func TestWordLockBoundsDeadlineFreeAcquire(t *testing.T) {
 	}
 	defer releaseFlock(holder)
 
-	ctx, stop := launcherSignalContext()
-	defer stop()
 	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithCancel(context.Background())
+		defer stop()
 		err := withWordLock(ctx, word, func(string) error {
 			t.Fatal("entered word lock while holder was active")
 			return nil
