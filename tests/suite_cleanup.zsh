@@ -80,12 +80,31 @@ _ccm_test_pid_command() {
 # provably gone: a sandbox can refuse kill to a reparented child that /proc
 # still names.
 _ccm_test_pids_alive() {
-  local pid
+  (( $# )) || return 0
+  local pid st
+  local -a cand=()
   for pid in "$@"; do
-    if ! kill -0 $pid 2>/dev/null && [[ ! -e /proc/$pid ]]; then
-      continue
+    if kill -0 $pid 2>/dev/null || [[ -e /proc/$pid ]]; then
+      cand+=($pid)
     fi
-    [[ $(_ccm_test_pid_state $pid) != Z* ]] || continue
+  done
+  (( $#cand )) || return 0
+  local -A states=()
+  local -a words=()
+  local line
+  for line in ${(f)"$(ps -o pid=,stat= -p ${(j:,:)cand} 2>/dev/null)"}; do
+    words=(${=line})
+    (( $#words >= 2 )) || continue
+    states[${words[1]}]=${words[2]}
+  done
+  for pid in $cand; do
+    st=${states[$pid]:-}
+    if [[ -z $st && -r /proc/$pid/stat ]]; then
+      st=$(</proc/$pid/stat 2>/dev/null) || st=""
+      st=${st##*) }
+      st=${st%% *}
+    fi
+    [[ $st != Z* ]] || continue
     print -r -- $pid
   done
 }
@@ -93,11 +112,18 @@ _ccm_test_pids_alive() {
 # The children of pid: pgrep when it answers, else the kernel's own list.
 _ccm_test_children_of() {
   local pid=$1 raw c
+  local -i pgrep_rc=0
   local -a kids
-  raw=$(pgrep -P $pid 2>/dev/null)
+  raw=$(pgrep -P $pid 2>/dev/null) || pgrep_rc=$?
   for c in ${(f)raw}; do
     [[ $c == <-> ]] && kids+=($c)
   done
+  # pgrep exits 0 (matched) or 1 (zero children): either is an authoritative answer;
+  # only >1 means pgrep failed or was blocked by a sandbox.
+  if (( pgrep_rc <= 1 )); then
+    (( $#kids )) && print -rl -- $kids
+    return 0
+  fi
   if (( ! $#kids )) && [[ -r /proc/$pid/task/$pid/children ]]; then
     raw=$(</proc/$pid/task/$pid/children 2>/dev/null)
     for c in ${=raw}; do
@@ -141,17 +167,28 @@ except Exception:
 }
 
 _ccm_test_descendants_of() {
-  local p c depth
+  local p c depth raw
+  local -i pgrep_rc=0
   local -a frontier=("$@") found next
   for (( depth = 0; depth < 8 && $#frontier; depth++ )); do
     next=()
-    for p in $frontier; do
-      for c in ${(f)"$(_ccm_test_children_of $p)"}; do
-        [[ -n $c ]] || continue
+    pgrep_rc=0
+    raw=$(pgrep -P ${(j:,:)frontier} 2>/dev/null) || pgrep_rc=$?
+    if (( pgrep_rc <= 1 )); then
+      for c in ${(f)raw}; do
+        [[ $c == <-> ]] || continue
         found+=($c)
         next+=($c)
       done
-    done
+    else
+      for p in $frontier; do
+        for c in ${(f)"$(_ccm_test_children_of $p)"}; do
+          [[ -n $c ]] || continue
+          found+=($c)
+          next+=($c)
+        done
+      done
+    fi
     frontier=($next)
   done
   (( $#found )) && print -rl -- $found
@@ -209,21 +246,46 @@ _ccm_test_toolblind() {
 # Set _ccm_test_leaked (processes carrying one of the homes from $1 on in
 # their argv) and _ccm_test_kids (this shell's live direct children).
 _ccm_test_collect_leaks() {
-  local from=$1 i home pid
+  local from=$1 i pid
   local -a raw
   _ccm_test_leaked=()
   _ccm_test_kids=()
-  for (( i = from; i <= $#_ccm_test_homes; i++ )); do
-    home=${_ccm_test_homes[i]}
+  if (( from <= $#_ccm_test_homes )); then
+    local -a pats=()
+    local esc
+    for (( i = from; i <= $#_ccm_test_homes; i++ )); do
+      esc=${_ccm_test_homes[i]}
+      esc=${esc//\\/\\\\}
+      esc=${esc//./\\.}
+      esc=${esc//\[/\\[}
+      esc=${esc//\]/\\]}
+      esc=${esc//\(/\\(}
+      esc=${esc//\)/\\)}
+      esc=${esc//\*/\\*}
+      esc=${esc//+/\\+}
+      esc=${esc//\?/\\?}
+      esc=${esc//\{/\\{}
+      esc=${esc//\}/\\}}
+      esc=${esc//\^/\\^}
+      esc=${esc//\$/\\$}
+      esc=${esc//\|/\\|}
+      pats+=("$esc")
+    done
+    local pat
+    if (( $#pats == 1 )); then
+      pat=${pats[1]}
+    else
+      pat="(${(j:|:)pats})"
+    fi
     # A registered home can name a process the sweep runs inside: the
     # cancellation replacement (GH-1186) carries every home in its argv, so
     # its own command line answers to its own look. The sweep must never reap
     # itself -- the worker whose children it owns dies with it -- so this
     # shell's pid is not a leak, whoever's home its argv happens to spell.
-    for pid in ${(f)"$(pgrep -f -- "${home//./\\.}" 2>/dev/null)"}; do
+    for pid in ${(f)"$(pgrep -f -- "$pat" 2>/dev/null)"}; do
       [[ $pid == $$ ]] || _ccm_test_leaked+=($pid)
     done
-  done
+  fi
   # Without answerable tools the first look takes the whole tree, not only
   # the direct children: a launcher that leaves can orphan its child before
   # another look would walk it.
@@ -283,7 +345,9 @@ _ccm_test_sweep_homes() {
       tracked+=(${(f)"$(_ccm_test_descendants_of $_ccm_test_leaked $_ccm_test_kids $tracked)"})
     fi
     tracked=(${(u)tracked})
-    tracked=(${(f)"$(_ccm_test_pids_alive $tracked)"})
+    if (( ! $#_ccm_test_leaked && ! $#_ccm_test_kids && $#tracked )); then
+      tracked=(${(f)"$(_ccm_test_pids_alive $tracked)"})
+    fi
     command sleep 0.1
     _ccm_test_collect_leaks $from
   done
@@ -336,7 +400,7 @@ _ccm_test_sweep_on_exit() {
     kill -TERM "$_ccm_test_stub_pid" 2>/dev/null || true
     _ccm_test_stub_pid=""
   fi
-  if [[ -n ${_ccm_test_stub_dir:-} ]]; then
+  if [[ -n ${_ccm_test_stub_dir:-} && ${_ccm_test_stub_dir} != ${CCMORPH_TEST_SHARED_STUB_DIR:-} ]]; then
     rm -rf -- "$_ccm_test_stub_dir" 2>/dev/null || true
     _ccm_test_stub_dir=""
   fi
@@ -383,7 +447,7 @@ _ccm_test_sweep_on_signal() {
   typeset -gi _ccm_test_homes_exiting=1
   trap '' HUP INT TERM
   local -a _sweep_homes=("${_ccm_test_homes[@]}")
-  [[ -n ${_ccm_test_stub_dir:-} ]] && _sweep_homes+=("$_ccm_test_stub_dir")
+  [[ -n ${_ccm_test_stub_dir:-} && ${_ccm_test_stub_dir} != ${CCMORPH_TEST_SHARED_STUB_DIR:-} ]] && _sweep_homes+=("$_ccm_test_stub_dir")
   exec "$_ccm_test_zsh_path" -f "$_ccm_test_cleanup_script" \
     $(( 128 + $1 )) $(( _ccm_test_homes_mark + 1 )) \
     "$_ccm_test_sweep_exit_grace" "$_ccm_test_sweep_kill_grace" \

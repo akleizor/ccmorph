@@ -51,18 +51,22 @@ fi
 # The core's env-key lists, read once for every test (tests/core_helpers.zsh).
 # An empty answer refuses the run here, at the door: every sweep test iterates
 # these lists, so an empty one would run green checking nothing (#141).
-() {
-  local n v cache
-  for n v in TUNING tuning PROFILE profile LAUNCH launch BACKEND backend MODEL_MAPPING mapping; do
-    # One line, space-joined: a multi-line env value reads as extra variables to `env`.
-    export _CCM_TEST_KEYS_$n="${(j: :)${(f)"$(env -u _CCMORPH_DIR "$REPO_ROOT/libexec/ccmorph-test-core" cli main _env_keys $v)"}}"
-    cache=_CCM_TEST_KEYS_$n
-    [[ -n "${(P)cache:-}" ]] || {
-      print -u2 -- "env-key list '$v' is empty: the core answered nothing — every sweep test would iterate zero keys and pass"
-      exit 1
-    }
-  done
-}
+if [[ "${_CCM_TEST_KEYS_ROOT:-}" != "${REPO_ROOT:A}" ]] \
+  || [[ -z "${_CCM_TEST_KEYS_TUNING:-}" || -z "${_CCM_TEST_KEYS_PROFILE:-}" || -z "${_CCM_TEST_KEYS_LAUNCH:-}" || -z "${_CCM_TEST_KEYS_BACKEND:-}" || -z "${_CCM_TEST_KEYS_MODEL_MAPPING:-}" ]]; then
+  () {
+    local n v cache
+    for n v in TUNING tuning PROFILE profile LAUNCH launch BACKEND backend MODEL_MAPPING mapping; do
+      # One line, space-joined: a multi-line env value reads as extra variables to `env`.
+      export _CCM_TEST_KEYS_$n="${(j: :)${(f)"$(env -u _CCMORPH_DIR "$REPO_ROOT/libexec/ccmorph-test-core" cli main _env_keys $v)"}}"
+      cache=_CCM_TEST_KEYS_$n
+      [[ -n "${(P)cache:-}" ]] || {
+        print -u2 -- "env-key list '$v' is empty: the core answered nothing — every sweep test would iterate zero keys and pass"
+        exit 1
+      }
+    done
+    export _CCM_TEST_KEYS_ROOT="${REPO_ROOT:A}"
+  }
+fi
 # A plain (un-`-x`ed) `local` TMPDIR in this file never reaches exec'd children:
 # zsh strips the shadowed, unexported value from the environment, so the adapter
 # and the claude stub fall back to the machine's /tmp — the test's isolated-home
@@ -71,15 +75,18 @@ fi
 # evidence). Refuse at the door, like the empty env-key list above (#141): the
 # fix is the same on every line, add `-x`. The anchor keeps comments and message
 # text out of the match; only a statement line can start with `local`.
-() {
-  local bare
-  bare="$(grep -nE '^[[:space:]]*local[[:space:]]+TMPDIR=' "$SCRIPT_DIR/ccmorph_test.zsh")"
-  [[ -z "$bare" ]] || {
-    print -u2 -- "unexported TMPDIR local in ccmorph_test.zsh — a plain local never reaches exec'd children; use 'local -x TMPDIR=' (#1102):"
-    print -ru2 -- "$bare"
-    exit 1
+if [[ "${_CCM_TEST_TMPDIR_CHECKED_FILE:-}" != "${SCRIPT_DIR:A}/ccmorph_test.zsh" ]]; then
+  () {
+    local bare
+    bare="$(grep -nE '^[[:space:]]*local[[:space:]]+TMPDIR=' "$SCRIPT_DIR/ccmorph_test.zsh")"
+    [[ -z "$bare" ]] || {
+      print -u2 -- "unexported TMPDIR local in ccmorph_test.zsh — a plain local never reaches exec'd children; use 'local -x TMPDIR=' (#1102):"
+      print -ru2 -- "$bare"
+      exit 1
+    }
+    export _CCM_TEST_TMPDIR_CHECKED_FILE="${SCRIPT_DIR:A}/ccmorph_test.zsh"
   }
-}
+fi
 # The zsh text the suites read: the test harness only. The product ships no
 # zsh library.
 typeset -a _ccmorph_library=("$REPO_ROOT/tests/harness/ccmorph.sh" "$REPO_ROOT"/tests/harness/ccmorph-*.zsh(N))
@@ -110,6 +117,22 @@ typeset -gi _ccm_test_filter_hits=0
 # a hang detector sized far above any healthy duration, never a deadline. Seconds;
 # zselect counts hundredths.
 readonly CCMORPH_TEST_HANG_TIMEOUT="${CCMORPH_TEST_HANG_TIMEOUT:-120}"
+# fake_daemon defaults to 1.5s idle for standalone Python conformance tests; inside
+# this suite no test relies on a warm fake_daemon lingering across separate launches,
+# so keep the linger short and avoid 1.5-2.5s of sweep polling after every launch test.
+export CCMORPH_TEST_FAKE_DAEMON_IDLE_SECS="${CCMORPH_TEST_FAKE_DAEMON_IDLE_SECS:-0.15}"
+# Capture the compiled core version once so fake_daemon does not spawn
+# `ccmorph-core --version` on every launch (~150+ times per suite run).
+if [[ "${_CCM_TEST_CORE_VER_ROOT:-}" != "${REPO_ROOT:A}" ]]; then
+  _ccm_ver=$("$REPO_ROOT/libexec/ccmorph-core" --version 2>/dev/null) || _ccm_ver=""
+  export _CCM_TEST_CORE_VERSION="${_ccm_ver#ccmorph }"
+  export _CCM_TEST_CORE_VER_ROOT="${REPO_ROOT:A}"
+  unset _ccm_ver
+fi
+
+# Keep each shard's Go child processes from spinning up hw.ncpu OS threads
+# across 18 concurrent shards (324 threads contending on an 18-core host).
+export GOMAXPROCS="${GOMAXPROCS:-2}"
 
 # Every test builds its own scratch home, so the suite runs as N shards at once;
 # CCMORPH_TEST_JOBS=1 runs it serially. Default: every core. The shards mostly wait
@@ -130,11 +153,36 @@ if [[ -z "${CCMORPH_TEST_SHARD:-}" ]] && (( ${CCMORPH_TEST_JOBS:-$(_ccm_test_job
   fi
   typeset -i total_shards=$(( jobs * g_total ))
   typeset -a pids
-  local _ccm_tls_dir=""
+  local _ccm_tls_dir="" _ccm_mirror_root=""
+  trap '[[ -n "$_ccm_tls_dir" ]] && rm -rf -- "$_ccm_tls_dir"; [[ -n "$_ccm_mirror_root" ]] && rm -rf -- "$_ccm_mirror_root"' EXIT INT TERM
   if [[ -z "${CCMORPH_TEST_STUB_TLS_DIR:-}" ]]; then
     _ccm_tls_dir=$(mktemp -d "${ORIGINAL_TMPDIR}/ccmorph-tls.XXXXXX")
     "$ORIGINAL_PYTHON3" "$SCRIPT_DIR/httpstub.py" tls --dir "$_ccm_tls_dir" >/dev/null
     export CCMORPH_TEST_STUB_TLS_DIR="$_ccm_tls_dir"
+  fi
+  if [[ -z "${_CCM_TEST_BRIDGELESS_PATH:-}" ]]; then
+    _ccm_mirror_root=$(mktemp -d "${ORIGINAL_TMPDIR}/ccmorph-mirrors.XXXXXX")
+    () {
+      local entry name mirror
+      local -a clean_path links
+      local -i idx=0
+      for entry in "${(@s.:.)ORIGINAL_PATH}"; do
+        [[ -x "$entry/cliproxyapi" || -x "$entry/agy" ]] || { clean_path+=("$entry"); continue }
+        [[ "$entry" = /* ]] || continue
+        mirror="$_ccm_mirror_root/m$idx"
+        (( idx++ ))
+        mkdir -p "$mirror" || continue
+        links=()
+        for name in "$entry"/*(ND); do
+          [[ "${name:t}" == cliproxyapi || "${name:t}" == agy ]] && continue
+          [[ -f "$name" && -x "$name" ]] && links+=("$name")
+        done
+        (( $#links )) && ln -s "${links[@]}" "$mirror"
+        clean_path+=("$mirror")
+      done
+      export _CCM_TEST_BRIDGELESS_SRC="$ORIGINAL_PATH"
+      export _CCM_TEST_BRIDGELESS_PATH="${(j.:.)clean_path}"
+    }
   fi
   # CCMORPH_TEST_SHARD_AUTO marks this suite's own workers: an empty shard is
   # a product of the fan-out, not a selection the operator requested, so the
@@ -145,6 +193,8 @@ if [[ -z "${CCMORPH_TEST_SHARD:-}" ]] && (( ${CCMORPH_TEST_JOBS:-$(_ccm_test_job
   done
   for pid in $pids; do wait $pid || rc=1; done
   [[ -n "$_ccm_tls_dir" ]] && rm -rf -- "$_ccm_tls_dir"
+  [[ -n "$_ccm_mirror_root" ]] && rm -rf -- "$_ccm_mirror_root"
+  trap - EXIT INT TERM
   exit $rc
 fi
 
@@ -275,6 +325,12 @@ _ccm_stub_ensure() {
   if [[ -n "$_ccm_test_stub_pid" ]] && kill -0 "$_ccm_test_stub_pid" 2>/dev/null && [[ -n "$_ccm_test_stub_port" ]]; then
     return 0
   fi
+  if [[ -n "${CCMORPH_TEST_SHARED_STUB_DIR:-}" && -n "${CCMORPH_TEST_SHARED_STUB_PORT:-}" && -d "${CCMORPH_TEST_SHARED_STUB_DIR:-}" ]]; then
+    _ccm_test_stub_dir="$CCMORPH_TEST_SHARED_STUB_DIR"
+    _ccm_test_stub_port="$CCMORPH_TEST_SHARED_STUB_PORT"
+    _ccm_test_stub_tls="${CCMORPH_TEST_SHARED_STUB_TLS:-$CCMORPH_TEST_SHARED_STUB_DIR}"
+    return 0
+  fi
   _ccm_test_stub_dir=$(mktemp -d "${ORIGINAL_TMPDIR}/ccmorph-stub.XXXXXX")
   if [[ -n "${CCMORPH_TEST_STUB_TLS_DIR:-}" && -f "${CCMORPH_TEST_STUB_TLS_DIR}/ca.pem" ]]; then
     _ccm_test_stub_tls="$CCMORPH_TEST_STUB_TLS_DIR"
@@ -310,8 +366,17 @@ stub_set_rules() {
 
 stub_set_body() {
   _ccm_stub_ensure
-  local body="$1" code="${2:-200}"
-  "$ORIGINAL_PYTHON3" - "$body" "$code" "$_ccm_test_stub_dir/rules.json" <<'PY'
+  local body="$1" code="${2:-200}" escaped
+  escaped="${body//\\/\\\\}"
+  escaped="${escaped//\"/\\\"}"
+  escaped="${escaped//$'\n'/\\n}"
+  escaped="${escaped//$'\r'/\\r}"
+  escaped="${escaped//$'\t'/\\t}"
+  if [[ "$code" == <-> && "$escaped" != *[$'\001'-$'\037']* ]]; then
+    print -r -- "{\"default\":{\"status\":$code,\"body\":\"$escaped\",\"content_type\":\"application/json\"},\"hosts\":{\"models.dev\":{\"close\":true}}}" \
+      > "$_ccm_test_stub_dir/rules.json.tmp" && mv "$_ccm_test_stub_dir/rules.json.tmp" "$_ccm_test_stub_dir/rules.json"
+  else
+    "$ORIGINAL_PYTHON3" - "$body" "$code" "$_ccm_test_stub_dir/rules.json" <<'PY'
 import json, os, sys
 body, code, path = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 rules = {
@@ -323,6 +388,7 @@ with open(tmp, "w") as f:
     json.dump(rules, f)
 os.replace(tmp, path)
 PY
+  fi
   stub_online
 }
 
@@ -390,7 +456,13 @@ setup_home() {
   # other executables (#476). Called without $(...) on purpose — the mirrors
   # it registers with the sweep must land in this shell, not a subshell's
   # copy of the registry.
-  bridgeless_path "$ORIGINAL_PATH"
+  if [[ "${_CCM_TEST_BRIDGELESS_SRC:-}" == "$ORIGINAL_PATH" && -n "${_CCM_TEST_BRIDGELESS_PATH:-}" ]]; then
+    REPLY="$_CCM_TEST_BRIDGELESS_PATH"
+  else
+    bridgeless_path "$ORIGINAL_PATH" >/dev/null
+    export _CCM_TEST_BRIDGELESS_SRC="$ORIGINAL_PATH"
+    export _CCM_TEST_BRIDGELESS_PATH="$REPLY"
+  fi
   export PATH="$HOME/bin:$REPLY"
   # Native Go HTTP probes and fetches go through this shard's loopback stub
   # proxy (tests/httpstub.py) so every home stays offline and deterministic.
@@ -419,7 +491,6 @@ setup_home() {
   # fixture's security fails every call, so "no login keychain" is its state;
   # a test that needs one writes its own stub first on this PATH.
   printf '%s\n' '#!/bin/sh' 'exit 1' > "$HOME/bin/security"
-  chmod 700 "$HOME/bin/security"
   print -r -- '{"schemaVersion":1,"autoCompactAtPercent":80}' \
     > "$HOME/.agents/runtime/policies/context.json"
   # Context lookup now uses the shipped canonical resolver, never a shell copy
@@ -455,10 +526,14 @@ setup_home() {
     '  printf "MODEL_ENV=%s\\n" "${ANTHROPIC_MODEL-<unset>}"' \
     '  printf "ADVISE=%s\\n" "${CCMORPH_ADVISE-<unset>}"' \
     '  if [ -n "$CLAUDE_CONFIG_DIR" ] && [ -f "$CLAUDE_CONFIG_DIR/settings.json" ]; then' \
-    '    printf "SETTINGS=%s\\n" "$(python3 -c "import json,sys; print(json.dumps(json.load(open(sys.argv[1])), separators=(chr(44), chr(58))))" "$CLAUDE_CONFIG_DIR/settings.json")"' \
+    '    _ccm_set=$(cat "$CLAUDE_CONFIG_DIR/settings.json")' \
+    '    case "$_ccm_set" in' \
+    '      *" "*|*"	"*|*"' \
+    '"*) printf "SETTINGS=%s\\n" "$(python3 -c "import json,sys; print(json.dumps(json.load(open(sys.argv[1])), separators=(chr(44), chr(58))))" "$CLAUDE_CONFIG_DIR/settings.json")" ;;' \
+    '      *) printf "SETTINGS=%s\\n" "$_ccm_set" ;;' \
+    '    esac' \
     '  fi' \
     '} >> "$CCMORPH_TEST_LOG"' > "$HOME/bin/claude"
-  chmod +x "$HOME/bin/claude"
 
   # Default launcher probes are hermetically reachable. Tests for discovery,
   # published metadata, and transport failure replace this stub explicitly. The
@@ -471,7 +546,7 @@ setup_home() {
     'for arg do [ "$arg" = -D ] && { printf "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n"; exit 0; }; done' \
     'exit 1' \
     > "$HOME/bin/curl"
-  chmod +x "$HOME/bin/curl"
+  chmod 700 "$HOME/bin/security" "$HOME/bin/claude" "$HOME/bin/curl"
   warm_curl_stub
 
   # Automatic adapters are part of the launch path for custom endpoints. Keep the
@@ -5880,15 +5955,18 @@ test_source_carries_no_host_specific_defaults() {
     "83""17"         # a specific host's local port
   )
   local f n hits
-  for f in ${(f)"$(cd "$REPO_ROOT" && git ls-files)"}; do
-    [[ "$f" == tests/ccmorph_test.zsh ]] && continue   # this file holds the needles
-    [[ -L "$REPO_ROOT/$f" ]] && continue   # a link (bin/ccmorph) is not text; its target is scanned as itself
-    for n in "${needles[@]}"; do
-      hits=$(grep -Fil -- "$n" "$REPO_ROOT/$f" 2>/dev/null) || continue
-      print -u2 -- "FAIL: tracked file '$f' names '$n' — shipped source and docs must carry no org, host, or private-port identifier"
-      rc=1
+  if git -C "$REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    local -a grep_args=()
+    for n in "${needles[@]}"; do grep_args+=(-e "$n"); done
+    for f in ${(f)"$(git -C "$REPO_ROOT" grep -Fil "${grep_args[@]}" -- . ':!tests/ccmorph_test.zsh' 2>/dev/null)"}; do
+      [[ -L "$REPO_ROOT/$f" ]] && continue   # a link (bin/ccmorph) is not text; its target is scanned as itself
+      for n in "${needles[@]}"; do
+        hits=$(grep -Fil -- "$n" "$REPO_ROOT/$f" 2>/dev/null) || continue
+        print -u2 -- "FAIL: tracked file '$f' names '$n' — shipped source and docs must carry no org, host, or private-port identifier"
+        rc=1
+      done
     done
-  done
+  fi
   return $rc
 }
 
@@ -7060,7 +7138,11 @@ test_adapter_redirect_under_a_terminal_never_reaches_the_operators_picker() {
   # weaker trigger, not evidence of the terminal case.
   local probe
   if probe=$(python3 -c 'import os, pty; m, s = pty.openpty(); os.close(m); os.close(s)' 2>&1); then
+    _ccm_stub_ensure
     run_under_a_terminal "$out" env PATH="$sentinel_dir:$PATH" \
+      CCMORPH_TEST_SHARED_STUB_DIR="$_ccm_test_stub_dir" \
+      CCMORPH_TEST_SHARED_STUB_PORT="$_ccm_test_stub_port" \
+      CCMORPH_TEST_SHARED_STUB_TLS="$_ccm_test_stub_tls" \
       CCMORPH_TEST_FILTER="$target" CCMORPH_TEST_SHARD=0/1 CCMORPH_TEST_JOBS=1 \
       zsh "$suite" || rc=1
   else
@@ -10835,7 +10917,7 @@ exit 1'
     || { print -u2 -- 'a partial credential must save nothing'; rc=1; }
   # With fzf selected for the provider menu, a closed terminal under it names
   # the cause; fzf's own Esc is a cancellation only.
-  printf '%s\n' '#!/bin/sh' 'printf "FAKE_FZF_READY" >&2' 'sleep 0.3' \
+  printf '%s\n' '#!/bin/sh' '[ "$1" = --version ] && { echo "0.75.0 (fake)"; exit 0; }' 'printf "FAKE_FZF_READY" >&2' 'sleep 0.3' \
     '[ "$FAKE_FZF" = esc ] && exit 130' 'exit 0' > "$HOME/bin/fzf"
   chmod +x "$HOME/bin/fzf"
   run_under_a_terminal "$HOME/eof-fzf.log" \
@@ -10961,14 +11043,14 @@ test_pickers_keep_ended_input_status_through_numbered_and_fzf_issue_1612() {
   assert_contains "$out" 'Cancelled' 'the numbered fallback keeps its own line' || rc=1
   # The same fallback with SIGHUP keeps the hangup status.
   run_under_a_terminal "$HOME/num-hup.log" \
-    --pause 0.5 --signal HUP \
+    --wait-file "$HOME/num-hup.err" 'Select [' --signal HUP \
     sh -c 'exec "$1" cli main _ui numbered Pick "$2" 2>"$3"' _ \
       "$REPO_ROOT/libexec/ccmorph-core" $'1\tone' "$HOME/num-hup.err"
   st=$?
   (( st == 129 )) || { print -u2 -- "a SIGHUP at the numbered fallback must return the hangup status (status $st)"; rc=1; }
   assert_contains "$(<"$HOME/num-hup.err")" 'Cancelled' 'the numbered fallback keeps its own line on SIGHUP' || rc=1
   # With fzf selected and still waiting, a hangup ends add as an ended input.
-  printf '%s\n' '#!/bin/sh' 'printf "FZF_WAITING" >&2' 'exec sleep 30' > "$HOME/bin/fzf"
+  printf '%s\n' '#!/bin/sh' '[ "$1" = --version ] && { echo "0.75.0 (fake)"; exit 0; }' 'printf "FZF_WAITING" >&2' 'exec sleep 30' > "$HOME/bin/fzf"
   chmod +x "$HOME/bin/fzf"
   run_under_a_terminal "$HOME/fzf-hup.log" \
     --answer 'Sign-in method' '\x1b[B\x1b[B\r' --wait-for 'FZF_WAITING' --signal HUP \
@@ -11931,7 +12013,7 @@ install_model_window() {
   # anything unstubbed runs in the real compiled core.
   printf '%s\n' '#!/bin/sh' \
     'sub=$1; shift; here=$(dirname "$0"); stub=$sub' \
-    '[ "$sub" = daemon ] && exec python3 "'"$REPO_ROOT"'/tests/fake_daemon.py" "$0" "'"$REPO_ROOT"'/libexec/ccmorph-core" "$@"' \
+    '[ "$sub" = daemon ] && exec python3 "'"$REPO_ROOT"'/tests/fake_daemon.py" "$0" "'"ver:${_CCM_TEST_CORE_VERSION:-}"'" "$@"' \
     '[ "$sub" = adapter ] && stub=ccmorph-adapter' \
     '[ -x "$here/$stub" ] && exec "$here/$stub" "$@"' \
     "exec '$REPO_ROOT/libexec/ccmorph-core' \"\$sub\" \"\$@\"" \
@@ -12929,7 +13011,12 @@ _ccm_terminal_tests=(
 _ccm_run_test_under_a_terminal() {
   local name="$1" log rc=0
   log=$(mktemp)
-  run_under_a_terminal "$log" env CCMORPH_TEST_FILTER="$name" \
+  _ccm_stub_ensure
+  run_under_a_terminal "$log" env \
+    CCMORPH_TEST_SHARED_STUB_DIR="$_ccm_test_stub_dir" \
+    CCMORPH_TEST_SHARED_STUB_PORT="$_ccm_test_stub_port" \
+    CCMORPH_TEST_SHARED_STUB_TLS="$_ccm_test_stub_tls" \
+    CCMORPH_TEST_FILTER="$name" \
     CCMORPH_TEST_SHARD=0/1 CCMORPH_TEST_JOBS=1 zsh "$SCRIPT_DIR/ccmorph_test.zsh" || rc=1
   grep -q "All 1 tests passed" "$log" || rc=1
   if (( rc != 0 )); then
@@ -15460,11 +15547,154 @@ test_the_sweep_forgives_a_tracked_descendant_that_leaves_on_its_own() {
   return $rc
 }
 
+test_the_sweep_child_lookup_skips_python_when_pgrep_answers_empty() {
+  # pgrep -P exits 1 when a process has zero children; treating exit 1 as a
+  # missing tool forced an 8192-pid python3 ctypes scan on every sweep tick.
+  local work victim out rc=0
+  work=$(mktemp -d)
+  mkdir -p "$work/bin"
+  printf '%s\n' '#!/bin/sh' "touch '$work/python-called'" 'exit 1' > "$work/bin/python3"
+  chmod +x "$work/bin/python3"
+  command sleep 30 & victim=$!
+  out=$(PATH="$work/bin:$PATH" _ccm_test_children_of "$victim")
+  (( $? == 0 )) || { print -u2 -- '_ccm_test_children_of failed on a childless pid'; rc=1; }
+  [[ -z "$out" ]] || { print -u2 -- "unexpected children output: $out"; rc=1; }
+  [[ ! -e "$work/python-called" ]] || {
+    print -u2 -- '_ccm_test_children_of fell back to python3 when pgrep exited 1 (zero children)'
+    rc=1
+  }
+  kill -KILL "$victim" 2>/dev/null
+  wait "$victim" 2>/dev/null
+  rm -rf "$work"
+  return $rc
+}
+
+test_the_sweep_collects_leaks_across_glob_named_homes() {
+  # Unescaped ERE metacharacters like `[` in a home path (h[x) make a combined
+  # `pgrep -f` alternation invalid and hide leaked children on sibling homes.
+  local base h1 h2 leaker rc=0
+  base=$(mktemp -d)
+  h1="$base/h[x"
+  h2="$base/plain"
+  mkdir -p "$h1" "$h2"
+  zsh -f -c 'zmodload zsh/zselect; : > "$1"; zselect -t 3000' "$h2/child" "$h2/ready" & leaker=$!
+  while [[ ! -e "$h2/ready" ]]; do command sleep 0.01; done
+  (
+    _ccm_test_homes=("$h1" "$h2")
+    _ccm_test_collect_leaks 1
+    (( ${_ccm_test_leaked[(Ie)$leaker]} ))
+  ) || {
+    print -u2 -- '_ccm_test_collect_leaks missed a leaked child when a sibling home held ['
+    rc=1
+  }
+  kill -KILL "$leaker" 2>/dev/null
+  wait "$leaker" 2>/dev/null
+  rm -rf "$base"
+  return $rc
+}
+
+test_the_sweep_pids_alive_filters_zombies() {
+  local work out live_pid zom_pid keeper rc=0
+  work=$(mktemp -d)
+  "$ORIGINAL_PYTHON3" - "$work/pids" <<'PY' & keeper=$!
+import os, sys, time
+pid = os.fork()
+if pid == 0:
+    os._exit(0)
+with open(sys.argv[1], "w") as f:
+    f.write(f"{os.getpid()} {pid}\n")
+time.sleep(30)
+PY
+  while [[ ! -s "$work/pids" ]]; do command sleep 0.01; done
+  read -r live_pid zom_pid < "$work/pids"
+  while [[ $(ps -o stat= -p "$zom_pid" 2>/dev/null) != Z* ]]; do command sleep 0.01; done
+  out=$(zsh -f -c '
+    setopt nounset pipefail
+    source "$1"
+    _ccm_test_pids_alive "$2" "$3" 999999999
+  ' _ "$REPO_ROOT/tests/suite_cleanup.zsh" "$live_pid" "$zom_pid")
+  [[ "$out" == "$live_pid" ]] || {
+    print -u2 -- "_ccm_test_pids_alive expected [$live_pid], got [$out]"
+    rc=1
+  }
+  kill -KILL "$keeper" 2>/dev/null
+  wait "$keeper" 2>/dev/null
+  rm -rf "$work"
+  return $rc
+}
+
+test_stub_set_body_escapes_json_in_pure_zsh() {
+  local work rc=0
+  work=$(mktemp -d)
+  mkdir -p "$work/stub"
+  local _ccm_test_stub_dir="$work/stub" _ccm_test_stub_pid=$$ _ccm_test_stub_port=1
+  local body1=$'a"b\\c\nd\te\rf'
+  stub_set_body "$body1" 201
+  "$ORIGINAL_PYTHON3" - "$work/stub/rules.json" "$body1" <<'PY' || rc=1
+import json, sys
+doc = json.load(open(sys.argv[1]))
+assert doc["default"]["status"] == 201
+assert doc["default"]["body"] == sys.argv[2]
+assert doc["hosts"]["models.dev"]["close"] is True
+PY
+  local body2=$'ctrl\bchar'
+  stub_set_body "$body2" 429
+  "$ORIGINAL_PYTHON3" - "$work/stub/rules.json" "$body2" <<'PY' || rc=1
+import json, sys
+doc = json.load(open(sys.argv[1]))
+assert doc["default"]["status"] == 429
+assert doc["default"]["body"] == sys.argv[2]
+PY
+  rm -rf "$work"
+  return $rc
+}
+
+test_ensure_test_core_skips_make_when_binary_is_fresh() {
+  local work repo rc=0
+  work=$(mktemp -d)
+  repo="$work/repo"
+  mkdir -p "$work/bin" "$repo/cmd/ccmorph-core" "$repo/libexec"
+  : > "$repo/Makefile"
+  : > "$repo/cmd/ccmorph-core/main.go"
+  printf '%s\n' '#!/bin/sh' 'exit 0' > "$repo/libexec/ccmorph-test-core"
+  chmod +x "$repo/libexec/ccmorph-test-core"
+  touch -t 202001010000 "$repo/Makefile" "$repo/cmd/ccmorph-core/main.go"
+  touch -t 202501010000 "$repo/libexec/ccmorph-test-core"
+  printf '%s\n' '#!/bin/sh' "touch '$work/make-called'" 'exit 0' > "$work/bin/make"
+  chmod +x "$work/bin/make"
+
+  (
+    _CCM_TEST_CORE_BUILT_ROOT=""
+    PATH="$work/bin:$PATH" _ccm_ensure_test_core "$repo"
+  ) || rc=1
+  [[ ! -e "$work/make-called" ]] || {
+    print -u2 -- '_ccm_ensure_test_core called make when libexec/ccmorph-test-core was newer than sources'
+    rc=1
+  }
+
+  touch -t 202601010000 "$repo/cmd/ccmorph-core/main.go"
+  (
+    _CCM_TEST_CORE_BUILT_ROOT=""
+    PATH="$work/bin:$PATH" _ccm_ensure_test_core "$repo"
+  ) || rc=1
+  [[ -e "$work/make-called" ]] || {
+    print -u2 -- '_ccm_ensure_test_core skipped make after a .go file became newer than libexec/ccmorph-test-core'
+    rc=1
+  }
+  rm -rf "$work"
+  return $rc
+}
+
 run_test test_slow_leak_canary
 run_test test_the_sweep_waits_for_a_leftover_past_the_old_grace
 run_test test_the_sweep_convicts_a_leftover_past_its_patience
 run_test test_the_sweep_tracks_a_descendant_after_its_launcher_exits
 run_test test_the_sweep_forgives_a_tracked_descendant_that_leaves_on_its_own
+run_test test_the_sweep_child_lookup_skips_python_when_pgrep_answers_empty
+run_test test_the_sweep_collects_leaks_across_glob_named_homes
+run_test test_the_sweep_pids_alive_filters_zombies
+run_test test_stub_set_body_escapes_json_in_pure_zsh
+run_test test_ensure_test_core_skips_make_when_binary_is_fresh
 run_test test_a_leftover_that_leaves_after_the_old_grace_does_not_fail_its_test
 run_test test_leak_canary
 run_test test_a_test_that_leaks_a_child_is_failed_and_reaped
@@ -15646,7 +15876,11 @@ test_a_sub_profile_never_announces_a_gateway_on_a_terminal() {
     print -u2 -- 'note: no pty here; skipping the terminal-only check'
     rm -rf "$test_home"; return 0
   }
+  _ccm_stub_ensure
   run_under_a_terminal "$out" env \
+    CCMORPH_TEST_SHARED_STUB_DIR="$_ccm_test_stub_dir" \
+    CCMORPH_TEST_SHARED_STUB_PORT="$_ccm_test_stub_port" \
+    CCMORPH_TEST_SHARED_STUB_TLS="$_ccm_test_stub_tls" \
     CCMORPH_TEST_FILTER=test_a_sub_profile_launch_for_the_terminal_check \
     CCMORPH_TEST_SHARD=0/1 CCMORPH_TEST_JOBS=1 zsh "$SCRIPT_DIR/ccmorph_test.zsh" || rc=1
   assert_contains "$(<"$out")" 'All 1 tests passed' \
@@ -15670,9 +15904,8 @@ run_test test_a_sub_profile_never_announces_a_gateway_on_a_terminal
 test_the_suite_refuses_a_checkout_without_the_compiled_core() {
   local rc=0 out st bare
   bare="$(mktemp -d)/repo"
-  # A worktree's .git is a file, so this copies the sources only.
-  cp -R "$REPO_ROOT" "$bare"
-  rm -f "$bare/libexec/ccmorph-core"
+  mkdir -p "$bare/tests" "$bare/libexec"
+  cp "$SCRIPT_DIR/ccmorph_test.zsh" "$bare/tests/"
   out=$(CCMORPH_TEST_FILTER=no_such_test CCMORPH_TEST_SHARD=0/1 \
     zsh "$bare/tests/ccmorph_test.zsh" 2>&1)
   st=$?
@@ -15701,7 +15934,7 @@ test_the_suite_refuses_an_empty_env_key_list() {
   mkdir -p "$repo/tests" "$repo/libexec"
   cp -R "$SCRIPT_DIR/harness" "$repo/tests/"
   cp "$SCRIPT_DIR/"{ccmorph_test,core_lib,core_helpers}.zsh "$repo/tests/"
-  cp "$REPO_ROOT/libexec/ccmorph-core" "$repo/libexec/"
+  ln -s "$REPO_ROOT/libexec/ccmorph-core" "$repo/libexec/ccmorph-core"
   printf '%s\n' '#!/bin/sh' 'exit 0' > "$repo/libexec/ccmorph-test-core"
   chmod +x "$repo/libexec/ccmorph-test-core"
   out=$(CCMORPH_TEST_FILTER=no_such_test CCMORPH_TEST_SHARD=0/1 \
@@ -15741,8 +15974,11 @@ test_the_suite_refuses_an_unexported_tmpdir_local() {
   local -x CCMORPH_TEST_FILTER=test_the_launcher_fifo_reads_are_bounded
   local -x CCMORPH_TEST_SHARD=1/2 CCMORPH_TEST_SHARD_AUTO=1 CCMORPH_TEST_JOBS=1
   repo="$(mktemp -d)/repo"
-  # A worktree's .git is a file, so this copies the sources only.
-  cp -R "$REPO_ROOT" "$repo"
+  mkdir -p "$repo/tests" "$repo/libexec"
+  cp -R "$SCRIPT_DIR/harness" "$repo/tests/"
+  cp "$SCRIPT_DIR/"{ccmorph_test,core_lib,core_helpers,suite_cleanup}.zsh "$repo/tests/"
+  ln -s "$REPO_ROOT/libexec/ccmorph-core" "$repo/libexec/ccmorph-core"
+  ln -s "$REPO_ROOT/libexec/ccmorph-test-core" "$repo/libexec/ccmorph-test-core"
   local -x _CCM_TEST_CORE_BUILT_ROOT="${repo:A}"
   out=$(zsh "$repo/tests/ccmorph_test.zsh" 2>&1) || {
     print -ru2 -- "the unmodified fixture must exit 0: $out"

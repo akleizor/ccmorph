@@ -116,7 +116,7 @@ def main() -> int:
     proxy_fp = ambient_proxy_fingerprint()
 
     lock = threading.Lock()
-    state = {"leases": 0, "sessions": {}, "draining": False, "idle_timer": None, "procs": set()}
+    state = {"leases": 0, "had_lease": False, "sessions": {}, "draining": False, "idle_timer": None, "procs": set()}
     stop_event = threading.Event()
 
     def stop_proc(p):
@@ -144,12 +144,21 @@ def main() -> int:
             except Exception:
                 pass
 
+    idle_secs = 1.5
+    raw_idle = os.environ.get("CCMORPH_TEST_FAKE_DAEMON_IDLE_SECS", "").strip()
+    if raw_idle:
+        try:
+            idle_secs = max(0.01, float(raw_idle))
+        except ValueError:
+            pass
+
     def schedule_idle_locked():
         t = state["idle_timer"]
         if t is not None:
             t.cancel()
         if state["leases"] == 0 and not state["draining"]:
-            timer = threading.Timer(1.5, on_idle)
+            delay = idle_secs if state["had_lease"] else max(idle_secs, 5.0)
+            timer = threading.Timer(delay, on_idle)
             timer.daemon = True
             state["idle_timer"] = timer
             timer.start()
@@ -191,6 +200,8 @@ def main() -> int:
         def do_GET(self):
             if self.path == "/health":
                 with lock:
+                    if not state["had_lease"] and not state["draining"]:
+                        schedule_idle_locked()
                     payload = {
                         "pid": os.getpid(),
                         "binary": bin_id,
@@ -237,6 +248,7 @@ def main() -> int:
                 if state["idle_timer"] is not None:
                     state["idle_timer"].cancel()
                     state["idle_timer"] = None
+                state["had_lease"] = True
                 state["leases"] += 1
 
             proc = None
@@ -347,7 +359,8 @@ def main() -> int:
     signal.signal(signal.SIGTERM, handle_sig)
     signal.signal(signal.SIGINT, handle_sig)
 
-    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+    poll_interval = min(0.1, max(0.01, idle_secs / 2.0))
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": poll_interval}, daemon=True)
     t.start()
     stop_event.wait()
     srv.shutdown()

@@ -21,9 +21,18 @@ done
 _fake_claimed=""
 _fake_parent_start=""
 if [ -n "$_fake_parent" ]; then
-  _fake_claimed=$(ps -A -o pid= -o ppid= 2>/dev/null | awk -v me="$$" -v want="$_fake_parent" '
-    { up[$1] = $2 }
-    END { p = me; for (i = 0; i < 64 && p > 1; i++) { p = up[p]; if (p == want) { print 1; exit } } }')
+  _fake_p="$PPID"
+  _fake_i=0
+  while [ "$_fake_i" -lt 64 ] && [ -n "$_fake_p" ]; do
+    case "$_fake_p" in *[!0-9]*) break ;; esac
+    [ "$_fake_p" -gt 1 ] || break
+    if [ "$_fake_p" = "$_fake_parent" ]; then
+      _fake_claimed=1
+      break
+    fi
+    _fake_p=$(ps -o ppid= -p "$_fake_p" 2>/dev/null | tr -d ' \t\n')
+    _fake_i=$(( _fake_i + 1 ))
+  done
   [ "$_fake_claimed" = 1 ] && _fake_parent_start=$(ps -o lstart= -p "$_fake_parent" 2>/dev/null)
   [ -n "$_fake_parent_start" ] || _fake_claimed=""
 fi
