@@ -31,7 +31,14 @@ COV_RE = re.compile(
 COVDATA_RE = re.compile(r"^\s*(\S+)\s+coverage:\s+([0-9]+(?:\.[0-9]+)?)% of statements\s*$")
 NO_STMTS_RE = re.compile(r"^ok\s+(\S+)\s+\S+\s+coverage:\s+\[no statements\]")
 NO_TESTS_RE = re.compile(r"^\?\s+(\S+)\s+\[no test files\]")
-SHARDED_REL_PKGS = ("cli",)
+SHARDED_REL_PKGS = ("cli", "cli/ops", "cli/gatewayd", "rc", "router")
+PKG_SHARD_CAP = {
+    "cli": 9,
+    "cli/ops": 4,
+    "cli/gatewayd": 4,
+    "rc": 4,
+    "router": 3,
+}
 # Last-resort worker count when neither --workers, the env, nor the OS reports
 # a core count; only the total concurrent-process cap reads this.
 WORKERS_FALLBACK = 8
@@ -143,8 +150,9 @@ def _build_test_binary(root: str, pkg: str, rel: str, workers: int) -> tuple[int
     The compile runs alone with `-p workers` so it never overlaps the fan-out
     below; the caller owns the returned temp dir and removes it when done.
     """
-    tmp = tempfile.mkdtemp(prefix=f"ccmorph-cov-{rel}.")
-    binary = os.path.join(tmp, f"{rel}.test")
+    safe = rel.replace("/", "__")
+    tmp = tempfile.mkdtemp(prefix=f"ccmorph-cov-{safe}.")
+    binary = os.path.join(tmp, f"{safe}.test")
     build = _run(["go", "test", "-c", "-cover", "-p", str(workers), f"./{rel}", "-o", binary], root)
     if build.returncode != 0:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -157,12 +165,12 @@ def _build_test_binary(root: str, pkg: str, rel: str, workers: int) -> tuple[int
     return 0, (binary, tmp, rel, tests)
 
 
-def _run_shards(root: str, built: dict, bucket_count: int) -> tuple[int, object]:
-    """Run every built sharded binary across `bucket_count` concurrent buckets.
+def _run_shards(root: str, built: dict, max_workers: int) -> tuple[int, object]:
+    """Run every built sharded binary across `max_workers` concurrent buckets.
 
-    One shared pool of `bucket_count` workers bounds shard concurrency across
+    One shared pool of `max_workers` workers bounds shard concurrency across
     ALL sharded packages at once, so the caller's shard-group footprint never
-    exceeds `bucket_count` processes however many packages are sharded. Each
+    exceeds `max_workers` processes however many packages are sharded. Each
     package's covdata merge runs only after the pool drains, so a merge never
     adds a process on top of a full shard pool. Returns (rc, outputs) where a
     non-zero rc carries the offending output as a string to report.
@@ -170,12 +178,13 @@ def _run_shards(root: str, built: dict, bucket_count: int) -> tuple[int, object]
     outputs: list[str] = []
     covroots: dict[str, list[str]] = {}
     futs: list = []
-    with ThreadPoolExecutor(max_workers=bucket_count) as pool:
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
         for pkg, (binary, tmp, rel, tests) in built.items():
             if not tests:
                 outputs.append(f"{pkg}\t\tcoverage: 0.0% of statements\n")
                 continue
-            buckets = [tests[i::bucket_count] for i in range(bucket_count)]
+            pkg_buckets = max(1, min(max_workers, PKG_SHARD_CAP.get(rel, max_workers)))
+            buckets = [tests[i::pkg_buckets] for i in range(pkg_buckets)]
             buckets = [b for b in buckets if b]
             covdirs: list[str] = []
             for idx, bucket in enumerate(buckets):
@@ -207,11 +216,10 @@ def _run_coverage_bounded(root: str, sharded, direct_pkgs, workers, shards, dire
     """Build sharded binaries alone, then fan out shards + direct within budget.
 
     Phase A compiles each sharded binary by itself with `-p workers`. Phase B
-    runs the shard pool (bucket_count processes) and the bounded direct `go
-    test -p direct_p` concurrently, so the phase's peak is
-    `bucket_count + direct_p <= shards + direct_p <= workers`.
+    runs the shard pool (at most `shards` concurrent processes across all
+    sharded packages) and the bounded direct `go test -p direct_p`
+    concurrently, so the phase's peak is `shards + direct_p <= workers`.
     """
-    bucket_count = max(1, shards // max(1, len(sharded)))
     built: dict = {}
     tmp_roots: list[str] = []
     try:
@@ -224,7 +232,7 @@ def _run_coverage_bounded(root: str, sharded, direct_pkgs, workers, shards, dire
             tmp_roots.append(info[1])
 
         def shard_group():
-            return _run_shards(root, built, bucket_count)
+            return _run_shards(root, built, shards)
 
         def direct_group():
             res = _run(["go", "test", "-p", str(direct_p), "-cover", *direct_pkgs], root)

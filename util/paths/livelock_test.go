@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func liveFixture(t *testing.T) string {
@@ -119,5 +120,20 @@ func TestFlockWithinRetriesInterruptedFlock(t *testing.T) {
 	}
 	if !errors.Is(err, syscall.EWOULDBLOCK) {
 		t.Fatalf("probe flock = %v, want EWOULDBLOCK while FlockWithin holds the lock", err)
+	}
+}
+
+func TestLockWaitLimit(t *testing.T) {
+	t.Setenv("CCMORPH_LIVE_LOCK_WAIT", "")
+	if got := LockWaitLimit(); got != LockWait {
+		t.Fatalf("default LockWaitLimit() = %v, want %v", got, LockWait)
+	}
+	t.Setenv("CCMORPH_LIVE_LOCK_WAIT", "0.05")
+	if got := LockWaitLimit(); got != 50*time.Millisecond {
+		t.Fatalf("override LockWaitLimit() = %v, want 50ms", got)
+	}
+	t.Setenv("CCMORPH_LIVE_LOCK_WAIT", "invalid")
+	if got := LockWaitLimit(); got != LockWait {
+		t.Fatalf("invalid LockWaitLimit() = %v, want %v", got, LockWait)
 	}
 }
