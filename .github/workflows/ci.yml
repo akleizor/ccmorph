@@ -102,6 +102,11 @@ jobs:
           python-version: '3.13'
       - name: run static syntax checks
         if: steps.dedupe.outputs.skip != 'true'
+        env:
+          # The two layout/workflow guard files never spawn libexec/ccmorph-test;
+          # skipping the harness build keeps preflight at ~15 s instead of paying
+          # a cold Go build that every downstream job waits behind.
+          CCMORPH_PYTEST_NO_HARNESS: "1"
         run: |
           for script in addons/remote-control/ccmorph-rc addons/remote-control/ccmorph-rc-hosts; do
             sh -n "$script"
@@ -194,7 +199,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [boundaries-vet, deadcode, race-coverage]
+        # One VM per check: boundaries+vet+deadcode share a VM (all ~25 s),
+        # the race suite is split across 2 VMs, and per-package coverage floor
+        # gets its own VM so it never queues behind the race detector.
+        check: [boundaries-deadcode, race-1/2, race-2/2, coverage]
     timeout-minutes: 15
     runs-on: ubuntu-24.04
     env:
@@ -217,9 +225,10 @@ jobs:
           key: go-lintbuild-v1-${{ runner.arch }}-${{ matrix.check }}-${{ hashFiles('**/*.go', 'go.mod', 'go.sum') }}
           restore-keys: |
             go-lintbuild-v1-${{ runner.arch }}-${{ matrix.check }}-
+            go-lintbuild-v1-${{ runner.arch }}-
             go-testbuild-v1-${{ runner.arch }}-
       - name: gofmt check
-        if: matrix.check == 'boundaries-vet'
+        if: matrix.check == 'boundaries-deadcode'
         run: |
           unformatted=$(gofmt -l .)
           if [ -n "$unformatted" ]; then
@@ -229,20 +238,20 @@ jobs:
             exit 1
           fi
       - name: cache go-arch-lint and deadcode binaries
-        if: matrix.check != 'race-coverage'
+        if: matrix.check == 'boundaries-deadcode'
         id: archlint
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/go/bin
           key: go-lint-tools-${{ runner.os }}-${{ runner.arch }}-${{ env.GO_ARCH_LINT_VERSION }}-${{ env.DEADCODE_VERSION }}
       - name: cache zsh debs
-        if: matrix.check == 'race-coverage'
+        if: startsWith(matrix.check, 'race-') || matrix.check == 'coverage'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: /tmp/zsh-debs
           key: ubuntu24-zsh-debs-v2
       - name: install zsh
-        if: matrix.check == 'race-coverage'
+        if: startsWith(matrix.check, 'race-') || matrix.check == 'coverage'
         run: |
           if ls /tmp/zsh-debs/*.deb >/dev/null 2>&1; then
             sudo dpkg --force-unsafe-io --no-triggers -i /tmp/zsh-debs/*.deb >/dev/null
@@ -255,25 +264,28 @@ jobs:
           fi
       - name: run ${{ matrix.check }}
         run: |
-          if [ "${{ matrix.check }}" != "race-coverage" ] && [ "${{ steps.archlint.outputs.cache-hit }}" != "true" ]; then
+          check="${{ matrix.check }}"
+          if [ "$check" = "boundaries-deadcode" ] && [ "${{ steps.archlint.outputs.cache-hit }}" != "true" ]; then
             go install "github.com/fe3dback/go-arch-lint@$GO_ARCH_LINT_VERSION"
             go install "golang.org/x/tools/cmd/deadcode@$DEADCODE_VERSION"
           fi
-          case "${{ matrix.check }}" in
-            boundaries-vet)
+          case "$check" in
+            boundaries-deadcode)
               d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
               ( make boundaries GO_ARCH_LINT_CMD="$HOME/go/bin/go-arch-lint" >"$d/b.log" 2>&1; printf '%s\n' "$?" >"$d/b.rc" ) & p1=$!
               ( make test-go-vet >"$d/v.log" 2>&1; printf '%s\n' "$?" >"$d/v.rc" ) & p2=$!
               wait "$p1" || :; wait "$p2" || :
               cat "$d/b.log" "$d/v.log"
               [ "$(cat "$d/b.rc")" = 0 ] && [ "$(cat "$d/v.rc")" = 0 ]
-              ;;
-            deadcode)
               make deadcode DEADCODE_CMD="$HOME/go/bin/deadcode"
               ;;
-            race-coverage)
-              make test-go-race
-              make check-coverage
+            race-*)
+              make test-go-race RACE_SHARD="${check#race-}"
+              ;;
+            coverage)
+              # One VM for coverage on a 4-vCPU runner: 8 concurrent shard /
+              # package processes keep the sleep-bound packages overlapped.
+              make check-coverage GATE_CPUS=8
               ;;
           esac
 
@@ -399,7 +411,8 @@ jobs:
           python -m pip install -q -r scripts/ci/requirements-test.txt
           CCMORPH_LIB_DIR="$PWD/lib" python -m pytest -n 4 --dist worksteal -q --durations=10 tests/
 
-  # Full PR budget: 10 Go + 2 Python + 1 Shell + 3 lint-go + plan + build + gate = 19 VMs.
+  # Full PR budget: 10 Go + 2 Python + 1 Shell + 4 lint-go = 17 concurrent VMs (18
+  # while build-core overlaps plan), inside GitHub Free Plan's 20 concurrent Linux VMs.
   # Go Linux starts immediately after `plan`, with no prebuild hop or artifact transfer.
   test:
     name: test (ubuntu-24.04, ${{ matrix.variant }}, ${{ matrix.slice }})
@@ -415,6 +428,12 @@ jobs:
     env:
       CCMORPH_GO_SHARDS: "16"
       CCMORPH_GO_JOB_SHARD: ${{ matrix.slice }}
+      # One variant per 4-vCPU VM, not six variants sharing a host: override the
+      # gate-budget's six-way share (workers=1, -p=1) with the full VM budget
+      # (workers - 1 + p = 4), so the pool overlaps shards while `go test -p 2`
+      # overlaps the remaining packages.
+      GATE_GO_WORKERS: "3"
+      GATE_GO_P: "2"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

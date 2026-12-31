@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BUDGET_SCRIPT = ROOT / "scripts" / "ci" / "gate-budget"
 VARIANT_SCRIPT = ROOT / "scripts" / "ci" / "test-go-variant"
 COVERAGE_SCRIPT = ROOT / "scripts" / "ci" / "check-coverage"
+RACE_SCRIPT = ROOT / "scripts" / "ci" / "test-go-race"
 
 
 def _budget_module():
@@ -31,6 +32,38 @@ def _budget_module():
 
 def _coverage_module():
     return load_script(COVERAGE_SCRIPT, "check_coverage_budget_under_test")
+
+
+def _race_module():
+    return load_script(RACE_SCRIPT, "test_go_race_shard_under_test")
+
+
+@pytest.mark.parametrize("total", [1, 2, 3])
+def test_race_shards_partition_every_package_and_tagged_cli_once(total):
+    race = _race_module()
+    cli = "example.com/m/cli"
+    pkgs = [f"example.com/m/pkg{i:02d}" for i in range(11)]
+    pkgs.insert(4, cli)
+    seen, tagged = [], 0
+    for idx in range(total):
+        for cmd in race.shard_commands(pkgs, cli, idx, total):
+            if "-tags" in cmd:
+                assert cmd == ["go", "test", "-race", "-tags", race.HARNESS_TAG, "-count=1", "./cli"]
+                tagged += 1
+            else:
+                assert cmd[:4] == ["go", "test", "-race", "-count=1"]
+                seen.extend(cmd[4:])
+    assert sorted(seen) == sorted(pkgs), "every package must run in exactly one race shard"
+    assert tagged == 1, "the tagged CLI harness race pass must run in exactly one shard"
+
+
+def test_race_shard_spec_defaults_and_rejects_bad_specs():
+    race = _race_module()
+    assert race.parse_shard("") == (0, 1)
+    assert race.parse_shard("2/3") == (1, 3)
+    for bad in ("0/2", "3/2", "x/2", "1/2/3"):
+        with pytest.raises(SystemExit):
+            race.parse_shard(bad)
 
 
 @pytest.mark.parametrize("cpus", [18, 8, 4, 3, 2])
@@ -509,3 +542,21 @@ def test_conftest_rejects_invalid_pytest_worker_cap(monkeypatch):
     monkeypatch.setenv("CCMORPH_PYTEST_WORKERS", "0")
     with pytest.raises(pytest.UsageError):
         conftest.pytest_cmdline_main(_FakeConfig())
+
+
+def test_conftest_skips_harness_build_when_preflight_asks(monkeypatch):
+    conftest = _conftest_module()
+    calls = []
+    monkeypatch.setattr(conftest.subprocess, "call", lambda *a, **k: calls.append(a) or 0)
+    monkeypatch.setenv("CCMORPH_PYTEST_NO_HARNESS", "1")
+    config = _FakeConfig()
+    config.option.collectonly = False
+    conftest.pytest_cmdline_main(config)
+    assert calls == [], "CCMORPH_PYTEST_NO_HARNESS=1 must skip the harness build"
+
+    monkeypatch.delenv("CCMORPH_PYTEST_NO_HARNESS", raising=False)
+    monkeypatch.delenv("_CCM_TEST_CORE_BUILT_ROOT", raising=False)
+    building = _FakeConfig()
+    building.option.collectonly = False
+    conftest.pytest_cmdline_main(building)
+    assert calls, "without the opt-out the session must still build libexec/ccmorph-test"

@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Run the Go race suite, optionally split across CI job shards.
+
+`make test-go-race` with no shard runs the whole race suite on one host:
+`go test -race -count=1 ./...` and then
+`go test -race -tags ccmorph_test_harness -count=1 ./cli`.
+
+CI passes CCMORPH_RACE_SHARD=idx/total (1-based) to split that same suite
+across VMs: the packages of `go list ./...` are dealt round-robin across the
+shards, and the tagged CLI harness race pass runs in the shard that owns the
+`cli` package. Every package and both race commands still run exactly once
+across the shards, with the same flags and race detector.
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+
+HARNESS_TAG = "ccmorph_test_harness"
+
+
+def parse_shard(raw: str) -> tuple[int, int]:
+    """(zero-based index, total shards) from an `idx/total` spec, default 1/1."""
+    spec = raw.strip() or "1/1"
+    parts = spec.split("/")
+    if len(parts) != 2 or not all(p.isdigit() for p in parts):
+        raise SystemExit(f"test-go-race: invalid CCMORPH_RACE_SHARD={spec!r}")
+    idx, total = int(parts[0]), int(parts[1])
+    if total < 1 or not 1 <= idx <= total:
+        raise SystemExit(f"test-go-race: CCMORPH_RACE_SHARD index out of range: {spec!r}")
+    return idx - 1, total
+
+
+def shard_commands(pkgs: list[str], cli_pkg: str, idx: int, total: int) -> list[list[str]]:
+    """The `go test -race` commands one shard runs for the package list."""
+    owned = [p for i, p in enumerate(pkgs) if i % total == idx]
+    commands: list[list[str]] = []
+    if owned:
+        commands.append(["go", "test", "-race", "-count=1", *owned])
+    if cli_pkg in pkgs and pkgs.index(cli_pkg) % total == idx:
+        commands.append([
+            "go", "test", "-race", "-tags", HARNESS_TAG, "-count=1", "./cli",
+        ])
+    return commands
+
+
+def _run(cmd: list[str], cwd: str) -> int:
+    return subprocess.run(cmd, cwd=cwd).returncode
+
+
+def main() -> int:
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    idx, total = parse_shard(os.environ.get("CCMORPH_RACE_SHARD", ""))
+    if total == 1:
+        cmds = [
+            ["go", "test", "-race", "-count=1", "./..."],
+            ["go", "test", "-race", "-tags", HARNESS_TAG, "-count=1", "./cli"],
+        ]
+    else:
+        listed = subprocess.run(
+            ["go", "list", "./..."], cwd=root,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        if listed.returncode != 0:
+            sys.stderr.write(listed.stderr or listed.stdout)
+            return listed.returncode
+        pkgs = [p.strip() for p in listed.stdout.splitlines() if p.strip()]
+        mod = subprocess.run(
+            ["go", "list", "-m"], cwd=root,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        if mod.returncode != 0:
+            sys.stderr.write(mod.stderr or mod.stdout)
+            return mod.returncode
+        cli_pkg = mod.stdout.strip() + "/cli"
+        cmds = shard_commands(pkgs, cli_pkg, idx, total)
+    for cmd in cmds:
+        rc = _run(cmd, root)
+        if rc != 0:
+            return rc
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

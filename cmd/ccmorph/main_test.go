@@ -28,12 +28,24 @@ func TestMain(m *testing.M) {
 		os.Setenv("GORACE", gorace+"atexit_sleep_ms=0")
 	}
 	os.Setenv("CCMORPH_MODELSDEV_OFFLINE", "1")
-	// The architecture checks invoke Go; keep its module cache outside the scratch home.
-	cache, err := exec.Command("go", "env", "GOMODCACHE").Output()
+	// The architecture checks invoke Go; keep the toolchain's HOME-relative
+	// answers — module and build caches, proxy, flags, config — outside the
+	// scratch home. A fresh HOME would otherwise resolve an empty GOCACHE and
+	// cold-rebuild every dependency for each cross-platform guard scan (105 s
+	// on CI, seconds with the restored cache); cli's TestMain pins the same
+	// keys for the same reason.
+	goEnvKeys := []string{"GOMODCACHE", "GOCACHE", "GOPATH", "GOPROXY", "GOFLAGS", "GOENV"}
+	out, err := exec.Command("go", append([]string{"env"}, goEnvKeys...)...).Output()
 	if err != nil {
 		panic(err)
 	}
-	os.Setenv("GOMODCACHE", strings.TrimSpace(string(cache)))
+	values := strings.Split(strings.TrimRight(string(out), "\n"), "\n")
+	if len(values) != len(goEnvKeys) {
+		panic(fmt.Sprintf("go env: expected %d answers, got %d", len(goEnvKeys), len(values)))
+	}
+	for i, key := range goEnvKeys {
+		os.Setenv(key, strings.TrimSuffix(values[i], "\r"))
+	}
 	home, err := os.MkdirTemp("", "ccmorph-home-")
 	if err != nil {
 		panic(err)

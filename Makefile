@@ -174,9 +174,11 @@ test-go: test-go-vet
 	@$(MAKE) --no-print-directory -j$(GATE_GO_VARIANTS) GATE_GO_WORKERS=$(GATE_GO_WORKERS) GATE_GO_P=$(GATE_GO_P) test-go-default test-go-umask test-go-proxy test-go-session test-go-tier test-go-legacyhome
 
 # Run the race detector across all Go packages independently of the gate fan-out and in CI.
-RACE_PKGS := ./...
+# RACE_SHARD=idx/total splits the same suite across CI VMs (see scripts/ci/test-go-race);
+# the default 1/1 runs the whole suite on one host.
+RACE_SHARD ?= 1/1
 test-go-race:
-	@$(call GOTEST_RUN,go test -race -count=1 $(RACE_PKGS) && go test -race -tags ccmorph_test_harness -count=1 ./cli); [ $$rc -eq 0 ] || exit $$rc
+	@$(call GOTEST_RUN,CCMORPH_RACE_SHARD=$(RACE_SHARD) python3 scripts/ci/test-go-race); [ $$rc -eq 0 ] || exit $$rc
 
 test-go-vet:
 	@unformatted=$$(gofmt -l .); if [ -n "$$unformatted" ]; then echo "these files are not gofmt-clean:"; printf '%s\n' "$$unformatted"; printf '%s\n' "$$unformatted" | xargs gofmt -d; exit 1; fi

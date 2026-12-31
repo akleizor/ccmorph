@@ -63,7 +63,12 @@ def pytest_cmdline_main(config):
         config.option.numprocesses = int(cap) if cap else "auto"
         config.option.dist = "worksteal"
     # Build before xdist starts, so the workers all reuse one harness binary.
-    if not hasattr(config, "workerinput") and getattr(config.option, "collectonly", True) is False:
+    # CCMORPH_PYTEST_NO_HARNESS=1 skips the build for suites that never spawn
+    # libexec/ccmorph-test (CI's preflight runs the two config/layout guard
+    # files, and a cold Go build there only delays every job that needs plan).
+    if (not hasattr(config, "workerinput")
+            and getattr(config.option, "collectonly", True) is False
+            and os.environ.get("CCMORPH_PYTEST_NO_HARNESS") != "1"):
         root = Path(__file__).resolve().parent.parent
         if (root / "Makefile").is_file() and (root / "cmd" / "ccmorph").is_dir():
             if subprocess.call(["make", "-C", str(root), "test-harness"]) != 0:
