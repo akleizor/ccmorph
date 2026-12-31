@@ -46,7 +46,12 @@ func startServeCase(t *testing.T, cfg ServerConfig, args ...string) (string, fun
 	}
 	return addr, shutdown, func(want int) {
 		t.Helper()
-		waitTestDone(t, done, daemonShutdownTimeout, "serve exit")
+		// serveIO tears down in layers: the gateway's HTTP shutdown and its
+		// in-flight wait each get a shutdown timeout, and the daemon's control
+		// server gets daemonShutdownTimeout of its own. A wait budget equal to a
+		// single bound turns a healthy bounded shutdown that drains a connection
+		// at the deadline into a false "serve exit" hang under load.
+		waitTestDone(t, done, 3*daemonShutdownTimeout, "serve exit")
 		if code != want {
 			t.Fatalf("serve exit = %d, want %d; stderr: %s", code, want, stderr.String())
 		}

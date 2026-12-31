@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BUDGET_SCRIPT = ROOT / "scripts" / "ci" / "gate-budget"
 VARIANT_SCRIPT = ROOT / "scripts" / "ci" / "test-go-variant"
 COVERAGE_SCRIPT = ROOT / "scripts" / "ci" / "check-coverage"
+RACE_SCRIPT = ROOT / "scripts" / "ci" / "test-go-race"
 
 
 def _budget_module():
@@ -31,6 +32,59 @@ def _budget_module():
 
 def _coverage_module():
     return load_script(COVERAGE_SCRIPT, "check_coverage_budget_under_test")
+
+
+def _race_module():
+    return load_script(RACE_SCRIPT, "test_go_race_shard_under_test")
+
+
+@pytest.mark.parametrize("total", [1, 2, 3])
+def test_race_shards_partition_every_package_and_test_once(total):
+    race = _race_module()
+    split = [pkg for pkg, _ in race.SPLIT_PKGS]
+    pkgs = ["acpbridge", "adapter", *split, "util", "wire"]
+    sizes = {pkg: len(pkg) * 100 for pkg in pkgs}
+    tests_by_pkg = {
+        pkg: [f"Test{pkg.replace('/', '_').title()}{i:02d}" for i in range(17)]
+        for pkg in split
+    }
+    tagged = [f"TestTagged{i:02d}" for i in range(19)]
+    seen_pkgs, seen_tests, seen_tagged = [], [], []
+    for idx in range(total):
+        for kind, payload in race.plan_shard(pkgs, sizes, tests_by_pkg, tagged, idx, total):
+            if kind == "other":
+                seen_pkgs.extend(payload)
+            elif kind == "tests":
+                pkg, tests = payload
+                assert tests, f"empty race bucket for {pkg}"
+                seen_tests.extend((pkg, test) for test in tests)
+            elif kind == "tagged":
+                assert payload, "empty tagged race bucket"
+                seen_tagged.extend(payload)
+            else:
+                raise AssertionError(f"unexpected race shard job {kind!r}")
+    assert sorted(seen_pkgs) == sorted(p for p in pkgs if p not in split), (
+        "every whole package must run in exactly one race shard")
+    assert sorted(seen_tests) == sorted(
+        (pkg, test) for pkg, tests in tests_by_pkg.items() for test in tests), (
+        "every test of a split package must run in exactly one race bucket")
+    assert sorted(seen_tagged) == sorted(tagged), (
+        "every tagged CLI harness race test must run in exactly one bucket")
+
+
+def test_race_plan_skips_tagged_cli_without_the_cli_package():
+    race = _race_module()
+    kinds = [kind for kind, _ in race.plan_shard(["util"], {}, {}, ["TestT"], 0, 2)]
+    assert kinds == ["other"]
+
+
+def test_race_shard_spec_defaults_and_rejects_bad_specs():
+    race = _race_module()
+    assert race.parse_shard("") == (0, 1)
+    assert race.parse_shard("2/3") == (1, 3)
+    for bad in ("0/2", "3/2", "x/2", "1/2/3"):
+        with pytest.raises(SystemExit):
+            race.parse_shard(bad)
 
 
 @pytest.mark.parametrize("cpus", [18, 8, 4, 3, 2])
@@ -509,3 +563,21 @@ def test_conftest_rejects_invalid_pytest_worker_cap(monkeypatch):
     monkeypatch.setenv("CCMORPH_PYTEST_WORKERS", "0")
     with pytest.raises(pytest.UsageError):
         conftest.pytest_cmdline_main(_FakeConfig())
+
+
+def test_conftest_skips_harness_build_when_preflight_asks(monkeypatch):
+    conftest = _conftest_module()
+    calls = []
+    monkeypatch.setattr(conftest.subprocess, "call", lambda *a, **k: calls.append(a) or 0)
+    monkeypatch.setenv("CCMORPH_PYTEST_NO_HARNESS", "1")
+    config = _FakeConfig()
+    config.option.collectonly = False
+    conftest.pytest_cmdline_main(config)
+    assert calls == [], "CCMORPH_PYTEST_NO_HARNESS=1 must skip the harness build"
+
+    monkeypatch.delenv("CCMORPH_PYTEST_NO_HARNESS", raising=False)
+    monkeypatch.delenv("_CCM_TEST_CORE_BUILT_ROOT", raising=False)
+    building = _FakeConfig()
+    building.option.collectonly = False
+    conftest.pytest_cmdline_main(building)
+    assert calls, "without the opt-out the session must still build libexec/ccmorph-test"

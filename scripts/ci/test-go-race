@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+"""Run the Go race suite, optionally split across CI job shards.
+
+`make test-go-race` with no shard runs the whole race suite on one host:
+`go test -race -count=1 ./...` and then
+`go test -race -tags ccmorph_test_harness -count=1 ./cli`.
+
+CI passes CCMORPH_RACE_SHARD=idx/total (1-based) to split that same suite
+across VMs. A single `go test -race ./...` saturates on a few slow packages
+(cli/store, cli, the tagged cli harness) because many of their tests are
+serial, so when sharded the suite is dealt as a job pool per VM:
+
+  * the slow packages compile their race test binary once, list their tests,
+    and deal the tests by name hash into buckets across the shards;
+  * the tagged CLI harness race pass is compiled, listed and dealt the same
+    way;
+  * the remaining packages run as one `go test -race -count=1 -p p` job per
+    shard, with the package list dealt largest-test-source first so the two
+    halves carry similar work.
+
+Every package, every test function (under both cli builds) and both flag sets
+still run exactly once across the shards, with the same `-race -count=1`
+checks. CCMORPH_GO_WORKERS / CCMORPH_GO_P bound the per-VM job pool the same
+way scripts/ci/test-go-variant bounds a variant's pool.
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+HARNESS_TAG = "ccmorph_test_harness"
+# (package, buckets owned per shard). Total buckets = buckets * total shards;
+# tests are dealt to buckets by name hash so alphabetical test order cannot
+# concentrate a package's slow tests on one shard.
+SPLIT_PKGS = (("cli/store", 6), ("cli", 4), ("cli/ops", 2), ("rc", 2))
+TAGGED_CLI_SHARDS = 4
+
+
+def parse_shard(raw: str) -> tuple[int, int]:
+    """(zero-based index, total shards) from an `idx/total` spec, default 1/1."""
+    spec = raw.strip() or "1/1"
+    parts = spec.split("/")
+    if len(parts) != 2 or not all(p.isdigit() for p in parts):
+        raise SystemExit(f"test-go-race: invalid CCMORPH_RACE_SHARD={spec!r}")
+    idx, total = int(parts[0]), int(parts[1])
+    if total < 1 or not 1 <= idx <= total:
+        raise SystemExit(f"test-go-race: CCMORPH_RACE_SHARD index out of range: {spec!r}")
+    return idx - 1, total
+
+
+def _host_cpus() -> int:
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError, NotImplementedError):
+        return max(1, os.cpu_count() or 4)
+
+
+def _positive_env_int(name: str) -> int | None:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        raise SystemExit(f"test-go-race: invalid {name}={raw!r}") from None
+    if value < 1:
+        raise SystemExit(f"test-go-race: {name} must be >= 1, got {raw!r}")
+    return value
+
+
+def _limits() -> tuple[int, int]:
+    """(worker-pool cap, go test -p) for this VM, bounded to its CPUs."""
+    cpus = _host_cpus()
+    p_env = _positive_env_int("CCMORPH_GO_P")
+    p = min(p_env if p_env is not None else min(8, cpus), cpus)
+    max_workers = max(1, cpus - (p - 1))
+    w_env = _positive_env_int("CCMORPH_GO_WORKERS")
+    workers = max(1, min(w_env if w_env is not None else max_workers, max_workers))
+    return workers, p
+
+
+def _bucket_index(test: str, total_buckets: int, salt: str) -> int:
+    digest = hashlib.sha256((salt + "\0" + test).encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big") % total_buckets
+
+
+def test_buckets(
+    tests: list[str], pkg_shards: int, idx: int, total: int, salt: str,
+) -> list[list[str]]:
+    """The `pkg_shards` test buckets CI shard `idx` of `total` owns.
+
+    `salt` keeps the same test name in two builds (the tagged and untagged
+    cli harness passes) from landing on the same shard.
+    """
+    if not tests:
+        return []
+    total_buckets = pkg_shards * total
+    buckets: list[list[str]] = []
+    for i in range(pkg_shards):
+        bucket = i * total + idx
+        owned = [t for t in tests if _bucket_index(t, total_buckets, salt) == bucket]
+        if owned:
+            buckets.append(owned)
+    return buckets
+
+
+def plan_shard(
+    pkgs: list[str],
+    sizes: dict[str, int],
+    tests_by_pkg: dict[str, list[str]],
+    tagged_tests: list[str],
+    idx: int,
+    total: int,
+) -> list[tuple]:
+    """Work items one CI shard runs.
+
+    Items are `("other", [pkg, ...])` for whole packages run by `go test`,
+    `("tests", (pkg, [test, ...]))` for a race test-binary bucket, and
+    `("tagged", [test, ...])` for a tagged CLI harness bucket.
+    """
+    jobs: list[tuple] = []
+    split = {pkg for pkg, _ in SPLIT_PKGS}
+    others = [p for p in pkgs if p not in split]
+    ordered = sorted(others, key=lambda p: (-sizes.get(p, 0), p))
+    loads = [0] * total
+    owned_other: list[str] = []
+    for rel in ordered:
+        shard = min(range(total), key=lambda j: (loads[j], j))
+        loads[shard] += sizes.get(rel, 0)
+        if shard == idx:
+            owned_other.append(rel)
+    if owned_other:
+        jobs.append(("other", owned_other))
+    for pkg, pkg_shards in SPLIT_PKGS:
+        if pkg not in pkgs:
+            continue
+        for bucket in test_buckets(
+            tests_by_pkg.get(pkg, []), pkg_shards, idx, total, salt=pkg,
+        ):
+            jobs.append(("tests", (pkg, bucket)))
+    if "cli" in pkgs:
+        for bucket in test_buckets(
+            tagged_tests, TAGGED_CLI_SHARDS, idx, total, salt="tagged:" + HARNESS_TAG,
+        ):
+            jobs.append(("tagged", bucket))
+    return jobs
+
+
+def single_host_commands() -> list[list[str]]:
+    """The unsplit suite: the two commands `make test-go-race` has always run."""
+    return [
+        ["go", "test", "-race", "-count=1", "./..."],
+        ["go", "test", "-race", "-tags", HARNESS_TAG, "-count=1", "./cli"],
+    ]
+
+
+def _run(cmd: list[str], cwd: str) -> tuple[int, str]:
+    proc = subprocess.run(
+        cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    return proc.returncode, proc.stdout
+
+
+def _compile(rel: str, dest: str, root: str, p: int, tags: tuple[str, ...] = ()) -> tuple[int, str]:
+    cmd = ["go", "test", "-race"]
+    if tags:
+        cmd += ["-tags", ",".join(tags)]
+    cmd += ["-p", str(p), "-c", "-o", dest, "./" + rel]
+    return _run(cmd, root)
+
+
+def _list_tests(binary: str, cwd: str) -> tuple[int, str, list[str]]:
+    rc, out = _run([binary, "-test.list", "^Test"], cwd)
+    tests = [line.strip() for line in out.splitlines() if line.strip().startswith("Test")]
+    return rc, out, tests
+
+
+def _pkg_dir(root: str, rel: str) -> str:
+    return root if rel == "." else os.path.join(root, rel)
+
+
+def _test_source_bytes(root: str, rel: str) -> int:
+    total = 0
+    try:
+        with os.scandir(_pkg_dir(root, rel)) as entries:
+            for entry in entries:
+                if entry.is_file() and entry.name.endswith("_test.go"):
+                    total += entry.stat().st_size
+    except OSError:
+        return 0
+    return total
+
+
+def main() -> int:
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    idx, total = parse_shard(os.environ.get("CCMORPH_RACE_SHARD", ""))
+    if total == 1:
+        for cmd in single_host_commands():
+            rc, out = _run(cmd, root)
+            if out:
+                sys.stdout.write(out)
+            if rc != 0:
+                return rc
+        return 0
+
+    workers_cap, go_p = _limits()
+    listed = subprocess.run(
+        ["go", "list", "./..."], cwd=root,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    if listed.returncode != 0:
+        sys.stderr.write(listed.stderr or listed.stdout)
+        return listed.returncode
+    mod = subprocess.run(
+        ["go", "list", "-m"], cwd=root,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    if mod.returncode != 0:
+        sys.stderr.write(mod.stderr or mod.stdout)
+        return mod.returncode
+    module = mod.stdout.strip()
+    full_pkgs = [p.strip() for p in listed.stdout.splitlines() if p.strip()]
+    rel_of = {
+        p: (p[len(module) + 1:] if p.startswith(module + "/") else ".")
+        for p in full_pkgs
+    }
+    rel_pkgs = list(rel_of.values())
+    full_of = {rel: pkg for pkg, rel in rel_of.items()}
+    present = set(rel_pkgs)
+
+    sizes = {rel: _test_source_bytes(root, rel) for rel in rel_pkgs if rel not in dict(SPLIT_PKGS)}
+    tests_by_pkg: dict[str, list[str]] = {}
+    bin_of: dict[str, str] = {}
+    tagged_tests: list[str] = []
+    tagged_bin = ""
+
+    with tempfile.TemporaryDirectory(prefix="ccmorph-race.") as tmp:
+        for pkg, _ in SPLIT_PKGS:
+            if pkg not in present:
+                continue
+            dest = os.path.join(tmp, pkg.replace("/", "__") + ".race.test")
+            rc, out = _compile(pkg, dest, root, go_p)
+            if rc != 0:
+                sys.stdout.write(out)
+                return rc
+            rc, out, tests = _list_tests(dest, _pkg_dir(root, pkg))
+            if rc != 0:
+                sys.stdout.write(out)
+                return rc
+            tests_by_pkg[pkg] = tests
+            bin_of[pkg] = dest
+        if "cli" in present:
+            tagged_bin = os.path.join(tmp, "cli_tagged.race.test")
+            rc, out = _compile("cli", tagged_bin, root, go_p, tags=(HARNESS_TAG,))
+            if rc != 0:
+                sys.stdout.write(out)
+                return rc
+            rc, out, tagged_tests = _list_tests(tagged_bin, _pkg_dir(root, "cli"))
+            if rc != 0:
+                sys.stdout.write(out)
+                return rc
+
+        jobs: list[tuple[str, list[str], str]] = []
+        bucket_no: dict[str, int] = {}
+        for kind, payload in plan_shard(rel_pkgs, sizes, tests_by_pkg, tagged_tests, idx, total):
+            if kind == "other":
+                full = [full_of[rel] for rel in payload]
+                jobs.append((
+                    "== other packages",
+                    ["go", "test", "-race", "-count=1", "-p", str(go_p), *full],
+                    root,
+                ))
+            elif kind == "tests":
+                pkg, tests = payload
+                n = bucket_no.get(pkg, 0) + 1
+                bucket_no[pkg] = n
+                regex = "^(" + "|".join(tests) + ")$"
+                jobs.append((
+                    f"== {pkg} race bucket {n}",
+                    [bin_of[pkg], "-test.count=1", "-test.timeout=10m", "-test.run", regex],
+                    _pkg_dir(root, pkg),
+                ))
+            elif kind == "tagged":
+                n = bucket_no.get("tagged cli", 0) + 1
+                bucket_no["tagged cli"] = n
+                regex = "^(" + "|".join(payload) + ")$"
+                jobs.append((
+                    f"== cli -tags {HARNESS_TAG} race bucket {n}",
+                    [tagged_bin, "-test.count=1", "-test.timeout=10m", "-test.run", regex],
+                    _pkg_dir(root, "cli"),
+                ))
+
+        def _run_timed(cmd: list[str], cwd: str) -> tuple[int, str, float]:
+            t0 = time.monotonic()
+            code, out = _run(cmd, cwd)
+            return code, out, time.monotonic() - t0
+
+        rc = 0
+        workers = max(1, min(len(jobs), workers_cap))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [(label, pool.submit(_run_timed, cmd, cwd)) for label, cmd, cwd in jobs]
+            for label, fut in futs:
+                code, out, elapsed = fut.result()
+                print(f"{label} ({elapsed:.1f}s)")
+                if out:
+                    sys.stdout.write(out)
+                    if not out.endswith("\n"):
+                        sys.stdout.write("\n")
+                if code != 0:
+                    rc = 1
+        return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
