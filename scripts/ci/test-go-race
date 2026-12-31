@@ -11,7 +11,7 @@ across VMs. A single `go test -race ./...` saturates on a few slow packages
 serial, so when sharded the suite is dealt as a job pool per VM:
 
   * the slow packages compile their race test binary once, list their tests,
-    and deal the tests round-robin into buckets across the shards;
+    and deal the tests by name hash into buckets across the shards;
   * the tagged CLI harness race pass is compiled, listed and dealt the same
     way;
   * the remaining packages run as one `go test -race -count=1 -p p` job per
@@ -25,6 +25,7 @@ way scripts/ci/test-go-variant bounds a variant's pool.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import subprocess
 import sys
@@ -34,8 +35,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 HARNESS_TAG = "ccmorph_test_harness"
 # (package, buckets owned per shard). Total buckets = buckets * total shards;
-# tests are dealt round-robin so consecutive tests alternate shards.
-SPLIT_PKGS = (("cli/store", 4), ("cli", 4), ("cli/ops", 2), ("rc", 2))
+# tests are dealt to buckets by name hash so alphabetical test order cannot
+# concentrate a package's slow tests on one shard.
+SPLIT_PKGS = (("cli/store", 6), ("cli", 4), ("cli/ops", 2), ("rc", 2))
 TAGGED_CLI_SHARDS = 4
 
 
@@ -82,6 +84,11 @@ def _limits() -> tuple[int, int]:
     return workers, p
 
 
+def _bucket_index(test: str, total_buckets: int) -> int:
+    digest = hashlib.sha256(test.encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big") % total_buckets
+
+
 def test_buckets(tests: list[str], pkg_shards: int, idx: int, total: int) -> list[list[str]]:
     """The `pkg_shards` test buckets CI shard `idx` of `total` owns."""
     if not tests:
@@ -90,7 +97,7 @@ def test_buckets(tests: list[str], pkg_shards: int, idx: int, total: int) -> lis
     buckets: list[list[str]] = []
     for i in range(pkg_shards):
         bucket = i * total + idx
-        owned = [t for n, t in enumerate(tests) if n % total_buckets == bucket]
+        owned = [t for t in tests if _bucket_index(t, total_buckets) == bucket]
         if owned:
             buckets.append(owned)
     return buckets
