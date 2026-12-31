@@ -42,6 +42,7 @@ type runtimeEnv struct {
 	colors                                              palette
 	claudeArgs                                          claudeSyntax
 	profiles                                            profileStore
+	installOnce                                         *sync.Once
 }
 
 // profileStore owns profile reads, writes and their command-scoped memos.

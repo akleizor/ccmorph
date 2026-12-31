@@ -17,6 +17,7 @@ The routing table is features.json; the CLI (FEATURE, all, --changed, --list, --
 the evidence dir and the exit codes are verify_core.py's. Each disposable home is
 removed when its feature ends; the evidence is not.
 """
+import atexit
 import json
 import os
 import shutil
@@ -42,6 +43,49 @@ printf '%s\\n' "$@" > "$HOME/launched-args"
 # or resembles, a real token, and no feature ever reads the operator's own profiles.
 FAKE_KEY = "not-a-real-key-verify-only"
 CONF_APIKEY = "type=apikey\n" + "api_key=" + FAKE_KEY + "\n"
+
+_BINARY = None
+
+
+def binary(root):
+    """The checkout's real bin/ccmorph, built on demand in a fresh worktree."""
+    global _BINARY
+    if _BINARY:
+        return _BINARY
+    path = os.path.join(root, "bin", "ccmorph")
+    if os.access(path, os.X_OK):
+        _BINARY = path
+        return path
+    built = subprocess.run(["make", "build"], cwd=root, capture_output=True, text=True)
+    if built.returncode == 0 and os.access(path, os.X_OK):
+        _BINARY = path
+        return path
+    tmp = tempfile.mkdtemp(prefix="verify-ccmorph-bin-")
+    atexit.register(shutil.rmtree, tmp, True)
+    for d in ("bin", "lib", "libexec"):
+        os.makedirs(os.path.join(tmp, d), exist_ok=True)
+    out = os.path.join(tmp, "bin", "ccmorph")
+    version = "0.0.0"
+    try:
+        with open(os.path.join(root, "cli", "version.go"), encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith('const Version = "'):
+                    version = line.split('"')[1]
+                    break
+    except OSError:
+        pass
+    try:
+        direct = subprocess.run(
+            ["go", "build", "-trimpath", "-ldflags", "-X main.version=" + version, "-o", out, "./cmd/ccmorph"],
+            cwd=root, capture_output=True, text=True)
+    except OSError as e:
+        raise RuntimeError("bin/ccmorph is missing and no build tool could build it:\n" +
+                           built.stdout + built.stderr + str(e))
+    if direct.returncode != 0 or not os.access(out, os.X_OK):
+        raise RuntimeError("bin/ccmorph is missing; make build failed:\n" + built.stdout + built.stderr +
+                           "direct go build failed:\n" + direct.stdout + direct.stderr)
+    _BINARY = out
+    return out
 
 
 class Home:
@@ -73,11 +117,12 @@ class Home:
         # The stub's directory is first, so the real `claude` on this Mac is never the one launched.
         # Proxy variables point at a port nothing owns, so an endpoint check answers "not checked"
         # instead of reaching the network; NO_PROXY is unset so no host is exempted into reaching it.
+        install = os.path.dirname(os.path.dirname(binary(self.root)))
         return {
             "HOME": self.dir, "ZDOTDIR": self.dir,
             "XDG_CONFIG_HOME": os.path.join(self.dir, ".config"),
             "XDG_STATE_HOME": os.path.join(self.dir, ".local", "state"),
-            "CCMORPH_STATE_DIR": self.state, "CCMORPH_LIB_DIR": os.path.join(self.root, "lib"),
+            "CCMORPH_STATE_DIR": self.state, "CCMORPH_LIB_DIR": os.path.join(install, "lib"),
             "PATH": os.pathsep.join([self.native, "/usr/bin", "/bin", "/usr/sbin", "/sbin"]),
             "TERM": "dumb", "LANG": "C.UTF-8",
             "HTTP_PROXY": "http://127.0.0.1:1", "HTTPS_PROXY": "http://127.0.0.1:1",
@@ -85,7 +130,7 @@ class Home:
         }
 
     def run(self, *argv, stdin=""):
-        p = subprocess.run([os.path.join(self.root, "bin", "ccmorph"), *argv], env=self.env, cwd=self.dir,
+        p = subprocess.run([binary(self.root), *argv], env=self.env, cwd=self.dir,
                            input=stdin, capture_output=True, text=True, timeout=90)
         return p.returncode, p.stdout, p.stderr
 
