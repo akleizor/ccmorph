@@ -246,9 +246,14 @@ func (u *usageTapReader) unpackGzip() bool {
 }
 
 func (u *usageTapReader) settleUsage(w wireUsage, in, out int64, badCached bool) {
+	// A present-but-unusable explicit cost (null, negative, malformed) must
+	// not strand the hold: fall through to owned token pricing, and let a
+	// genuinely unpriceable or incomplete response keep the hold (#2315).
 	if len(w.Cost) > 0 {
-		u.lease.settle(explicitMicro(w.Cost))
-		return
+		if cost, ok := explicitMicro(w.Cost); ok {
+			u.lease.settle(cost, true)
+			return
+		}
 	}
 	if w.Input == nil || w.Output == nil || u.seen.model == "" || badCached {
 		return
