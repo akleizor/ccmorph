@@ -376,15 +376,15 @@ printf 'end %s\n' "$1" >> "$log"
 """
 
 
-def zsh_suites_step_body():
-    """The dedented `run:` body of the test-macos zsh-suites step, as GitHub runs it."""
+def step_run_body(step_name):
+    """The dedented `run:` body of the named step, as GitHub runs it."""
     lines = CI.read_text().splitlines()
     try:
-        name = lines.index(f"      - name: {ZSH_STEP}")
+        name = lines.index(f"      - name: {step_name}")
     except ValueError:
-        raise AssertionError(f"test-macos step {ZSH_STEP!r} gone from ci.yml") from None
+        raise AssertionError(f"step {step_name!r} gone from ci.yml") from None
     runs = [i for i, l in enumerate(lines[name:], name) if l == "        run: |"]
-    assert runs, f"{ZSH_STEP} step lost its run: | block"
+    assert runs, f"{step_name} step lost its run: | block"
     body = []
     for line in lines[runs[0] + 1:]:
         if line.startswith("          "):
@@ -395,8 +395,12 @@ def zsh_suites_step_body():
             break
     while body and not body[-1].strip():
         body.pop()
-    assert body, f"{ZSH_STEP} step has an empty run body"
+    assert body, f"{step_name} step has an empty run body"
     return "\n".join(body) + "\n"
+
+
+def zsh_suites_step_body():
+    return step_run_body(ZSH_STEP)
 
 
 def run_zsh_suites_step(tmp_path, *, fail="", syntax_fail=False):
@@ -500,3 +504,75 @@ def test_zsh_suites_step_keeps_syntax_checks_first(tmp_path):
     lines = calls.splitlines()
     assert lines == [SYNTAX_FIRST[0]], \
         f"a suite started although the first syntax check failed:\n{calls}"
+
+
+LINT_GO_STEP = "run ${{ matrix.check }}"
+
+# Stand-in for make: record every invocation, fail the targets named in FAKE_MAKE_FAIL.
+FAKE_MAKE = r"""#!/usr/bin/env bash
+printf 'make %s\n' "$*" >> "${FAKE_MAKE_LOG:?}"
+case ",${FAKE_MAKE_FAIL-}," in
+  *",$1,"*) printf 'make %s: boom\n' "$1" >&2; exit 7;;
+esac
+"""
+
+
+def lint_go_check_step_body(check):
+    """The lint-go `run ${{ matrix.check }}` body for `check`, as GitHub renders it.
+
+    The arch-lint cache always hits, so the step never reaches `go install`."""
+    return (step_run_body(LINT_GO_STEP)
+            .replace("${{ matrix.check }}", check)
+            .replace("${{ steps.archlint.outputs.cache-hit }}", "true"))
+
+
+def run_lint_go_check_step(tmp_path, *, check="boundaries-deadcode", fail=""):
+    """Run the extracted step under GitHub's `bash -e` default shell with a fake make."""
+    root = Path(tmp_path)
+    (root / "bin").mkdir()
+    fake = root / "bin" / "make"
+    fake.write_text(FAKE_MAKE)
+    fake.chmod(0o755)
+    scratch = root / "scratch"
+    scratch.mkdir()
+    script = root / "step.sh"
+    script.write_text(lint_go_check_step_body(check))
+    env = step_subprocess_env(
+        PATH=f"{root / 'bin'}{os.pathsep}{os.environ['PATH']}",
+        FAKE_MAKE_LOG=str(scratch / "make.log"),
+        FAKE_MAKE_FAIL=fail,
+    )
+    try:
+        proc = subprocess.run(["bash", "-e", str(script)], cwd=root, env=env,
+                              capture_output=True, text=True, timeout=HANG_TIMEOUT)
+    except subprocess.TimeoutExpired as exc:
+        def read(v):
+            return v.decode(errors="replace") if isinstance(v, bytes) else (v or "")
+        proc = SimpleNamespace(returncode=124, stdout=read(exc.stdout),
+                               stderr=read(exc.stderr) + "\nstep outlived HANG_TIMEOUT")
+    log = scratch / "make.log"
+    calls = log.read_text() if log.exists() else ""
+    return proc, calls
+
+
+@pytest.mark.parametrize("fail", ["boundaries", "test-go-vet", "deadcode"])
+def test_lint_go_check_step_fails_when_a_required_check_fails(tmp_path, fail):
+    # GH-2327: on the runner's `bash -e`, a false first test in `[ … ] && [ … ]`
+    # is exempt from errexit, so at 763bc61e a green `make deadcode` after that
+    # chain decided the step's status while `make boundaries` had failed.
+    proc, calls = run_lint_go_check_step(tmp_path, fail=fail)
+    out = proc.stdout + proc.stderr
+    assert proc.returncode != 0, \
+        f"{fail} failed but the lint-go step passed (rc={proc.returncode}):\n{out}\ncalls:\n{calls}"
+    assert f"make {fail}: boom" in out, \
+        f"failure output of the {fail} check is hidden from the job log:\n{out}"
+
+
+def test_lint_go_check_step_passes_when_all_checks_pass(tmp_path):
+    proc, calls = run_lint_go_check_step(tmp_path)
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 0, \
+        f"all-green lint-go step failed (rc={proc.returncode}):\n{out}\ncalls:\n{calls}"
+    targets = {line.split()[1] for line in calls.splitlines()}
+    assert targets == {"boundaries", "test-go-vet", "deadcode"}, (
+        f"the boundaries-deadcode arm must run all three required checks:\n{calls}")

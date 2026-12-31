@@ -278,12 +278,20 @@ jobs:
           fi
           case "$check" in
             boundaries-deadcode)
+              # The children's wait statuses are this step's only verdict: under
+              # `bash -e` a failing child dies before it could record a status
+              # file, a failing left side of `&&` does not exit, and a later
+              # green command must never decide a required check's status.
               d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
-              ( make boundaries GO_ARCH_LINT_CMD="$HOME/go/bin/go-arch-lint" >"$d/b.log" 2>&1; printf '%s\n' "$?" >"$d/b.rc" ) & p1=$!
-              ( make test-go-vet >"$d/v.log" 2>&1; printf '%s\n' "$?" >"$d/v.rc" ) & p2=$!
-              wait "$p1" || :; wait "$p2" || :
+              make boundaries GO_ARCH_LINT_CMD="$HOME/go/bin/go-arch-lint" >"$d/b.log" 2>&1 & p1=$!
+              make test-go-vet >"$d/v.log" 2>&1 & p2=$!
+              b_rc=0; wait "$p1" || b_rc=$?
+              v_rc=0; wait "$p2" || v_rc=$?
               cat "$d/b.log" "$d/v.log"
-              [ "$(cat "$d/b.rc")" = 0 ] && [ "$(cat "$d/v.rc")" = 0 ]
+              rc=0
+              [ "$b_rc" = 0 ] || { echo "::error::make boundaries failed with exit $b_rc; its log is above" >&2; rc=1; }
+              [ "$v_rc" = 0 ] || { echo "::error::make test-go-vet failed with exit $v_rc; its log is above" >&2; rc=1; }
+              [ "$rc" = 0 ] || exit "$rc"
               make deadcode DEADCODE_CMD="$HOME/go/bin/deadcode"
               ;;
             race-*)
