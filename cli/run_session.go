@@ -197,16 +197,85 @@ func underAny(p string, roots []string) bool {
 // keeps its line. The relay applies the same check before it hands an id to
 // --resume (#288).
 func (flow *sessionState) resumeHint(name string) {
-	sid, transcript := flow.run.ended, flow.run.endedTranscript
-	flow.run.ended, flow.run.endedTranscript = "", ""
+	sid, transcript, flags := flow.run.ended, flow.run.endedTranscript, flow.run.endedFlags
+	flow.run.ended, flow.run.endedTranscript, flow.run.endedFlags = "", "", nil
 	if sid == "" || name == "" {
 		return
 	}
 	if transcript != "" && !ops.HasConversation(transcript) {
 		return
 	}
-	fmt.Printf("\n%sccmorph:%s resume: %sccmorph run %s --resume %s%s\n",
-		flow.env.colors.accent, flow.env.colors.reset, flow.env.colors.bold, name, sid, flow.env.colors.reset)
+	cmd := resumeHintCommand(name, sid, transcript, flags)
+	fmt.Printf("\n%sccmorph:%s resume: %s%s%s\n",
+		flow.env.colors.accent, flow.env.colors.reset, flow.env.colors.bold, cmd, flow.env.colors.reset)
+}
+
+func resumeHintCommand(name, sid, transcript string, launchRelay []string) string {
+	parts := []string{"ccmorph", "run", paths.ShellQuoteZshWord(name)}
+	hasMode := false
+	if transcript != "" {
+		if m, ok := safeTranscriptModel(transcript); ok {
+			parts = append(parts, "--model", paths.ShellQuoteZshWord(m))
+		}
+		if mode, ok := ops.ResumePermissionMode(transcript); ok {
+			hasMode = true
+			switch mode {
+			case "bypassPermissions":
+				parts = append(parts, "--dangerously-skip-permissions")
+			case "default":
+			default:
+				parts = append(parts, "--permission-mode", mode)
+			}
+		}
+	}
+	if !hasMode {
+		parts = append(parts, permissionHintFlags(launchRelay)...)
+	}
+	if transcript != "" {
+		if eff, ok := ops.ResumeEffort(transcript); ok {
+			parts = append(parts, "--effort", paths.ShellQuoteZshWord(eff))
+		}
+	}
+	parts = append(parts, "--resume", sid)
+	return strings.Join(parts, " ")
+}
+
+func permissionHintFlags(relay []string) []string {
+	var out []string
+	for i := 0; i < len(relay); i++ {
+		switch {
+		case relay[i] == "--dangerously-skip-permissions" || relay[i] == "--restricted":
+			out = []string{relay[i]}
+		case relay[i] == "--permission-mode" && i+1 < len(relay):
+			if relay[i+1] == "bypassPermissions" {
+				out = []string{"--dangerously-skip-permissions"}
+			} else if relay[i+1] == "default" {
+				out = nil
+			} else {
+				out = []string{"--permission-mode", paths.ShellQuoteZshWord(relay[i+1])}
+			}
+			i++
+		case strings.HasPrefix(relay[i], "--permission-mode="):
+			val := strings.TrimPrefix(relay[i], "--permission-mode=")
+			if val == "bypassPermissions" {
+				out = []string{"--dangerously-skip-permissions"}
+			} else if val == "" || val == "default" {
+				out = nil
+			} else {
+				out = []string{"--permission-mode", paths.ShellQuoteZshWord(val)}
+			}
+		}
+	}
+	return out
+}
+
+func safeTranscriptModel(transcript string) (string, bool) {
+	m, ok := ops.ResumeModel(transcript)
+	if !ok || m == "" || strings.ContainsAny(m, "\n\r") || strings.ContainsAny(m, " \t\f\v") ||
+		strings.HasPrefix(m, "-") || strings.HasPrefix(m, "@") || m == "?" {
+		return "", false
+	}
+	return m, true
 }
 
 // sessionHistory locates and carries transcripts without a running session.
@@ -265,12 +334,7 @@ func (flow sessionHistory) resumeModel(id string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	m, ok := ops.ResumeModel(transcript)
-	if !ok || m == "" || strings.ContainsAny(m, "\n\r") || strings.ContainsAny(m, " \t\f\v") ||
-		strings.HasPrefix(m, "-") || strings.HasPrefix(m, "@") || m == "?" {
-		return "", false
-	}
-	return m, true
+	return safeTranscriptModel(transcript)
 }
 
 func (flow sessionHistory) resumePermissionMode(id string) (string, bool) {
@@ -282,6 +346,17 @@ func (flow sessionHistory) resumePermissionMode(id string) (string, bool) {
 		return "", false
 	}
 	return ops.ResumePermissionMode(transcript)
+}
+
+func (flow sessionHistory) resumeEffort(id string) (string, bool) {
+	if strings.ContainsAny(id, "\n\r") {
+		return "", false
+	}
+	transcript, ok := flow.sessionFile(id)
+	if !ok {
+		return "", false
+	}
+	return ops.ResumeEffort(transcript)
 }
 
 // sanitizeForeignThinkingFor reports whether resuming a transcript onto a

@@ -246,6 +246,65 @@ func TestInheritResumePermission(t *testing.T) {
 	}
 }
 
+func TestInheritResumeEffort(t *testing.T) {
+	home := realTempDir(t)
+	t.Setenv("HOME", home)
+	profiles := filepath.Join(home, "profiles")
+	proj := filepath.Join(profiles, "work", "projects", "p")
+	if err := os.MkdirAll(proj, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(id, body string) {
+		if err := os.WriteFile(filepath.Join(proj, id+".jsonl"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("s-eff",
+		`{"type":"assistant","effort":"medium","message":{"role":"assistant","model":"gemini-4-carbon","content":[]}}`+"\n"+
+			`{"type":"assistant","isSidechain":true,"effort":"low","message":{"role":"assistant","model":"side","content":[]}}`+"\n"+
+			`{"type":"assistant","effort":"high","message":{"role":"assistant","model":"<synthetic>","content":[]}}`+"\n")
+	write("s-none", `{"type":"user","sessionId":"s-none","uuid":"u1"}`+"\n")
+
+	l := &launcher{profileDirs: profiles}
+	arity := map[string]string{"--effort": "value"}
+
+	for _, c := range []struct {
+		name         string
+		args         []string
+		resume       string
+		flags        launchFlags
+		opensSession bool
+		arity        map[string]string
+		want         []string
+	}{
+		{
+			name: "inherits transcript effort before -- ignoring sidechain and synthetic",
+			args: []string{"--resume", "s-eff", "--", "hi"}, resume: "s-eff", opensSession: true, arity: arity,
+			want: []string{"--resume", "s-eff", "--effort", "medium", "--", "hi"},
+		},
+		{
+			name: "explicit user effort is never overridden",
+			args: []string{"--resume", "s-eff", "--effort", "high"}, resume: "s-eff", flags: launchFlags{UserEffort: true}, opensSession: true, arity: arity,
+			want: []string{"--resume", "s-eff", "--effort", "high"},
+		},
+		{
+			name: "transcript without effort adds nothing",
+			args: []string{"--resume", "s-none"}, resume: "s-none", opensSession: true, arity: arity,
+			want: []string{"--resume", "s-none"},
+		},
+		{
+			name: "non-session launch adds nothing",
+			args: []string{"--resume", "s-eff", "--version"}, resume: "s-eff", opensSession: false, arity: arity,
+			want: []string{"--resume", "s-eff", "--version"},
+		},
+	} {
+		got, _ := l.runner().inheritResumeEffort(c.args, c.resume, c.flags, c.opensSession, c.arity)
+		if !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s:\n got %q\nwant %q", c.name, got, c.want)
+		}
+	}
+}
+
 func TestNeedsClaudeArityUsesStepLaunchSSOT(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

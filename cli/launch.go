@@ -168,6 +168,7 @@ type sessionRunState struct {
 	// where Claude Code told its SessionEnd hook that session's transcript is;
 	// "" when it said nothing (#359)
 	endedTranscript string
+	endedFlags      []string // launch permission relay flags, fallback when transcript has no permissionMode
 
 	// relayCrossed marks the pass that follows a hop onto another profile's
 	// config: only there can first-run questions meet a person mid-session, so
