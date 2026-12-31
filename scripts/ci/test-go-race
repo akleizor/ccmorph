@@ -84,20 +84,26 @@ def _limits() -> tuple[int, int]:
     return workers, p
 
 
-def _bucket_index(test: str, total_buckets: int) -> int:
-    digest = hashlib.sha256(test.encode("utf-8")).digest()
+def _bucket_index(test: str, total_buckets: int, salt: str) -> int:
+    digest = hashlib.sha256((salt + "\0" + test).encode("utf-8")).digest()
     return int.from_bytes(digest[:8], "big") % total_buckets
 
 
-def test_buckets(tests: list[str], pkg_shards: int, idx: int, total: int) -> list[list[str]]:
-    """The `pkg_shards` test buckets CI shard `idx` of `total` owns."""
+def test_buckets(
+    tests: list[str], pkg_shards: int, idx: int, total: int, salt: str,
+) -> list[list[str]]:
+    """The `pkg_shards` test buckets CI shard `idx` of `total` owns.
+
+    `salt` keeps the same test name in two builds (the tagged and untagged
+    cli harness passes) from landing on the same shard.
+    """
     if not tests:
         return []
     total_buckets = pkg_shards * total
     buckets: list[list[str]] = []
     for i in range(pkg_shards):
         bucket = i * total + idx
-        owned = [t for t in tests if _bucket_index(t, total_buckets) == bucket]
+        owned = [t for t in tests if _bucket_index(t, total_buckets, salt) == bucket]
         if owned:
             buckets.append(owned)
     return buckets
@@ -121,16 +127,26 @@ def plan_shard(
     split = {pkg for pkg, _ in SPLIT_PKGS}
     others = [p for p in pkgs if p not in split]
     ordered = sorted(others, key=lambda p: (-sizes.get(p, 0), p))
-    owned_other = [p for i, p in enumerate(ordered) if i % total == idx]
+    loads = [0] * total
+    owned_other: list[str] = []
+    for rel in ordered:
+        shard = min(range(total), key=lambda j: (loads[j], j))
+        loads[shard] += sizes.get(rel, 0)
+        if shard == idx:
+            owned_other.append(rel)
     if owned_other:
         jobs.append(("other", owned_other))
     for pkg, pkg_shards in SPLIT_PKGS:
         if pkg not in pkgs:
             continue
-        for bucket in test_buckets(tests_by_pkg.get(pkg, []), pkg_shards, idx, total):
+        for bucket in test_buckets(
+            tests_by_pkg.get(pkg, []), pkg_shards, idx, total, salt=pkg,
+        ):
             jobs.append(("tests", (pkg, bucket)))
     if "cli" in pkgs:
-        for bucket in test_buckets(tagged_tests, TAGGED_CLI_SHARDS, idx, total):
+        for bucket in test_buckets(
+            tagged_tests, TAGGED_CLI_SHARDS, idx, total, salt="tagged:" + HARNESS_TAG,
+        ):
             jobs.append(("tagged", bucket))
     return jobs
 

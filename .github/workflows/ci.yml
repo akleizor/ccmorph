@@ -200,9 +200,11 @@ jobs:
       fail-fast: false
       matrix:
         # One VM per check: boundaries+vet+deadcode share a VM (all ~25 s),
-        # the race suite is split across 2 VMs, and per-package coverage floor
-        # gets its own VM so it never queues behind the race detector.
-        check: [boundaries-deadcode, race-1/2, race-2/2, coverage]
+        # the race suite is split across 3 VMs (each runs a 3-job pool of
+        # hash-dealt test buckets plus one remaining-package go test), and
+        # per-package coverage floor gets its own VM so it never queues behind
+        # the race detector.
+        check: [boundaries-deadcode, race-1/3, race-2/3, race-3/3, coverage]
     timeout-minutes: 15
     runs-on: ubuntu-24.04
     env:
@@ -416,9 +418,12 @@ jobs:
           python -m pip install -q -r scripts/ci/requirements-test.txt
           CCMORPH_LIB_DIR="$PWD/lib" python -m pytest -n 4 --dist worksteal -q --durations=10 tests/
 
-  # Full PR budget: 10 Go + 2 Python + 1 Shell + 4 lint-go = 17 concurrent VMs (18
-  # while build-core overlaps plan), inside GitHub Free Plan's 20 concurrent Linux VMs.
-  # Go Linux starts immediately after `plan`, with no prebuild hop or artifact transfer.
+  # Full PR budget: 10 Go + 2 Python + 1 Shell + 5 lint-go = 18 concurrent Linux
+  # VMs (build-core-linux overlaps plan, whose dependents start after it ends;
+  # while build-core still runs the peak is 1 + 4 + 10 = 15). Push:main adds the
+  # 2 python-floor VMs for 20, exactly GitHub Free Plan's concurrent Linux limit;
+  # macOS has its own runner pool. Go Linux starts immediately after `plan`,
+  # with no prebuild hop or artifact transfer.
   test:
     name: test (ubuntu-24.04, ${{ matrix.variant }}, ${{ matrix.slice }})
     needs: plan

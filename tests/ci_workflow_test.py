@@ -74,8 +74,8 @@ def test_both_ci_configs_run_required_go_gates(target, job):
 def test_lint_go_splits_the_race_suite_and_coverage_onto_separate_vms():
     lint = "\n".join(jobs_by_name(CI.read_text(encoding="utf-8"))["lint-go"])
     matrix = lint.split("matrix:", 1)[1].split("steps:", 1)[0]
-    assert "race-1/2" in matrix and "race-2/2" in matrix, (
-        "lint-go must split the race suite into two shards so it stops holding the PR critical path")
+    assert all(shard in matrix for shard in ("race-1/3", "race-2/3", "race-3/3")), (
+        "lint-go must split the race suite into three shards so it stops holding the PR critical path")
     assert "coverage" in matrix, "coverage must run on its own lint-go VM"
     assert re.search(r"make test-go-race RACE_SHARD=", lint), (
         "the race shards must pass RACE_SHARD to make test-go-race")
