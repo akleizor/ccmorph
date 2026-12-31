@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/url"
 	"strings"
@@ -197,6 +198,12 @@ func (geminiCodec) translate(s *sidecar, route ModelRoute, in object) (object, e
 		thinking := object{"includeThoughts": true}
 		if budget := num(obj(in["thinking"])["budget_tokens"]); budget > 0 && obj(in["output_config"])["effort"] == nil {
 			thinking["thinkingBudget"] = budget
+		} else if isGemini25Model(route.Name) {
+			budget, err := gemini25Budget(route.Name, e)
+			if err != nil {
+				return nil, err
+			}
+			thinking["thinkingBudget"] = budget
 		} else {
 			thinking["thinkingLevel"] = strings.ToUpper(e)
 		}
@@ -206,6 +213,24 @@ func (geminiCodec) translate(s *sidecar, route ModelRoute, in object) (object, e
 		out["generationConfig"] = gen
 	}
 	return out, nil
+}
+
+func isGemini25Model(name string) bool {
+	base := strings.ToLower(name[strings.LastIndexByte(name, '/')+1:])
+	return strings.HasPrefix(base, "gemini-2.5")
+}
+
+func gemini25Budget(model, e string) (int, error) {
+	switch strings.ToLower(e) {
+	case "low":
+		return 4096, nil
+	case "medium":
+		return 8192, nil
+	case "high":
+		return 16384, nil
+	default:
+		return 0, fmt.Errorf("unsupported effort %q for Gemini model %q: models before Gemini 3 use thinkingBudget and support only low, medium, and high", e, model)
+	}
 }
 
 type geminiTurn struct {

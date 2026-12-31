@@ -98,23 +98,217 @@ func TestGeminiRoundTrip(t *testing.T) {
 	}
 }
 
+func TestGemini25EffortWireFormat(t *testing.T) {
+	requests := make(chan object, 8)
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := decode(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		requests <- body
+		thinking := obj(obj(body["generationConfig"])["thinkingConfig"])
+		if strings.Contains(strings.ToLower(r.URL.Path), "gemini-2.5") {
+			if _, hasLevel := thinking["thinkingLevel"]; hasLevel {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				fmt.Fprint(w, `{"error":{"message":"thinkingLevel is not supported on Gemini 2.5"}}`)
+				return
+			}
+		}
+		fmt.Fprint(w, `{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`)
+	}))
+	defer gw.Close()
+
+	s := &server{}
+	publish(t, s, Config{
+		Host:     "127.0.0.1",
+		APIKey:   "test-key",
+		Upstream: gw.URL + "/root/v1beta/",
+		Models: []ModelRoute{
+			{Name: "gemini-2.5-pro", Dialect: "gemini"},
+			{Name: "team/gemini-2.5-pro", Dialect: "gemini"},
+			{Name: "gemini-3-pro", Dialect: "gemini"},
+		},
+	})
+
+	post := func(t *testing.T, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer test-key")
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		return w
+	}
+
+	for _, tc := range []struct {
+		name, model, thinking, effort string
+		wantStatus                    int
+		wantBudget                    int
+		wantLevel                     string
+		wantErr                       []string
+		wantRequests                  bool
+	}{
+		{
+			name:         "gemini-2.5 explicit high uses thinkingBudget",
+			model:        "gemini-2.5-pro",
+			thinking:     `{"type":"adaptive"}`,
+			effort:       "high",
+			wantStatus:   http.StatusOK,
+			wantBudget:   16384,
+			wantRequests: true,
+		},
+		{
+			name:         "gemini-2.5 namespaced model uses thinkingBudget",
+			model:        "team/gemini-2.5-pro",
+			thinking:     `{"type":"adaptive"}`,
+			effort:       "high",
+			wantStatus:   http.StatusOK,
+			wantBudget:   16384,
+			wantRequests: true,
+		},
+		{
+			name:         "gemini-2.5 adaptive default uses thinkingBudget",
+			model:        "gemini-2.5-pro",
+			thinking:     `{"type":"adaptive"}`,
+			wantStatus:   http.StatusOK,
+			wantBudget:   16384,
+			wantRequests: true,
+		},
+		{
+			name:         "gemini-2.5 low maps to budget",
+			model:        "gemini-2.5-pro",
+			thinking:     `{"type":"adaptive"}`,
+			effort:       "low",
+			wantStatus:   http.StatusOK,
+			wantBudget:   4096,
+			wantRequests: true,
+		},
+		{
+			name:         "gemini-2.5 medium maps to budget",
+			model:        "gemini-2.5-pro",
+			thinking:     `{"type":"adaptive"}`,
+			effort:       "medium",
+			wantStatus:   http.StatusOK,
+			wantBudget:   8192,
+			wantRequests: true,
+		},
+		{
+			name:         "gemini-3 control keeps thinkingLevel",
+			model:        "gemini-3-pro",
+			thinking:     `{"type":"adaptive"}`,
+			effort:       "high",
+			wantStatus:   http.StatusOK,
+			wantLevel:    "HIGH",
+			wantRequests: true,
+		},
+		{
+			name:         "gemini-2.5 explicit budget_tokens is preserved",
+			model:        "gemini-2.5-pro",
+			thinking:     `{"type":"enabled","budget_tokens":32769}`,
+			wantStatus:   http.StatusOK,
+			wantBudget:   32769,
+			wantRequests: true,
+		},
+		{
+			name:       "gemini-2.5 rejects xhigh",
+			model:      "gemini-2.5-pro",
+			thinking:   `{"type":"adaptive"}`,
+			effort:     "xhigh",
+			wantStatus: http.StatusBadRequest,
+			wantErr:    []string{"xhigh", "gemini-2.5-pro", "low, medium"},
+		},
+		{
+			name:       "gemini-2.5 rejects max",
+			model:      "gemini-2.5-pro",
+			thinking:   `{"type":"adaptive"}`,
+			effort:     "max",
+			wantStatus: http.StatusBadRequest,
+			wantErr:    []string{"max", "gemini-2.5-pro", "low, medium"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for len(requests) > 0 {
+				<-requests
+			}
+			fields := fmt.Sprintf(`"model":%q,"messages":[{"role":"user","content":"hi"}]`, tc.model)
+			if tc.thinking != "" {
+				fields += `,"thinking":` + tc.thinking
+			}
+			if tc.effort != "" {
+				fields += fmt.Sprintf(`,"output_config":{"effort":%q}`, tc.effort)
+			}
+			w := post(t, "{"+fields+"}")
+			if w.Code != tc.wantStatus {
+				t.Fatalf("HTTP %d, want %d: %s", w.Code, tc.wantStatus, w.Body.String())
+			}
+			if !tc.wantRequests {
+				if len(requests) != 0 {
+					t.Fatalf("unsupported effort must not reach upstream: %v", <-requests)
+				}
+				for _, want := range tc.wantErr {
+					if !strings.Contains(w.Body.String(), want) {
+						t.Fatalf("error %q missing %q", w.Body.String(), want)
+					}
+				}
+				return
+			}
+			if !strings.Contains(w.Body.String(), `"text":"ok"`) || !strings.Contains(w.Body.String(), `"stop_reason":"end_turn"`) {
+				t.Fatalf("request did not complete: %s", w.Body.String())
+			}
+			var wire object
+			select {
+			case wire = <-requests:
+			default:
+				t.Fatal("expected an upstream request")
+			}
+			thinking := obj(obj(wire["generationConfig"])["thinkingConfig"])
+			if tc.wantLevel != "" {
+				if thinking["thinkingLevel"] != tc.wantLevel || thinking["thinkingBudget"] != nil {
+					t.Fatalf("want thinkingLevel=%s and no budget, got %v", tc.wantLevel, thinking)
+				}
+				return
+			}
+			if num(thinking["thinkingBudget"]) != tc.wantBudget || thinking["thinkingLevel"] != nil {
+				t.Fatalf("want thinkingBudget=%d and no level, got %v", tc.wantBudget, thinking)
+			}
+		})
+	}
+}
+
 func TestGeminiThinkingConfigAndEmptySigSkip(t *testing.T) {
 	sc := &sidecar{}
 	for _, tc := range []struct {
-		model, effort, wantLevel string
+		model, effort      string
+		wantBudget         int
+		wantLevel, wantErr string
 	}{
-		{"gemini-2.5-pro", "high", "HIGH"},
-		{"gemini-3-pro", "xhigh", "XHIGH"},
-		{"gemini-3-pro", "max", "MAX"},
+		{"gemini-2.5-pro", "high", 16384, "", ""},
+		{"gemini-3-pro", "xhigh", 0, "XHIGH", ""},
+		{"gemini-3-pro", "max", 0, "MAX", ""},
+		{"gemini-2.5-pro", "xhigh", 0, "", "unsupported effort"},
+		{"gemini-2.5-pro", "max", 0, "", "unsupported effort"},
 	} {
 		in := object{"output_config": object{"effort": tc.effort}, "messages": []any{object{"role": "user", "content": "hi"}}}
 		out, err := translateRequestErr(geminiCodec{}, sc, ModelRoute{Name: tc.model, Dialect: "gemini"}, in)
+		if tc.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("%s/%s want error containing %q, got out=%v err=%v", tc.model, tc.effort, tc.wantErr, out, err)
+			}
+			continue
+		}
 		if err != nil {
 			t.Fatalf("%s/%s translateRequestErr: %v", tc.model, tc.effort, err)
 		}
 		got := obj(obj(out["generationConfig"])["thinkingConfig"])
-		if got["thinkingLevel"] != tc.wantLevel || got["thinkingBudget"] != nil {
-			t.Fatalf("%s/%s must pass thinkingLevel=%s verbatim without clamping: %v", tc.model, tc.effort, tc.wantLevel, got)
+		if tc.wantLevel != "" {
+			if got["thinkingLevel"] != tc.wantLevel || got["thinkingBudget"] != nil {
+				t.Fatalf("%s/%s must pass thinkingLevel=%s verbatim without clamping: %v", tc.model, tc.effort, tc.wantLevel, got)
+			}
+			continue
+		}
+		if fmt.Sprint(got["thinkingBudget"]) != fmt.Sprint(tc.wantBudget) || got["thinkingLevel"] != nil {
+			t.Fatalf("%s/%s must use thinkingBudget=%d without thinkingLevel: %v", tc.model, tc.effort, tc.wantBudget, got)
 		}
 	}
 	w := httptest.NewRecorder()
