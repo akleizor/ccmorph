@@ -233,6 +233,7 @@ type ServerConfig struct {
 	AnthropicBase *url.URL
 	StateDir      string
 	ProfileDirs   string
+	LogPath       string // provider bridge log file; empty discards bridge output
 	Supervised    bool
 	Logf          func(string, ...any)
 	StartInst     func(context.Context, adapter.InstanceOptions) (*adapter.Instance, error)
@@ -286,6 +287,7 @@ func NewServer(cfg ServerConfig) *Server {
 	}
 	d.routes = NewTargetCache(TargetCacheConfig{
 		StateDir: cfg.StateDir, ProfileDirs: cfg.ProfileDirs, Core: cfg.Core, CoreVersion: cfg.CoreVersion,
+		LogPath:       cfg.LogPath,
 		AnthropicBase: cfg.AnthropicBase,
 		Gateway:       d.resolveGatewayPick,
 	})

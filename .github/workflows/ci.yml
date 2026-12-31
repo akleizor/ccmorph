@@ -377,13 +377,22 @@ jobs:
           raise SystemExit(rc)
           PY
       - run: chmod +x bin/ccmorph libexec/ccmorph-driver-agy
+      - name: focused gateway signal test
+        if: needs.plan.outputs.run_go == 'true'
+        timeout-minutes: 5
+        run: go test ./cli/gatewayd -run '^TestServeSignalCleansUpProviderBridgeAndDaemonState$' -count=1
       - name: go test variants
         if: needs.plan.outputs.run_go == 'true'
-        timeout-minutes: 15
+        timeout-minutes: 20
         env:
           CCMORPH_GO_SHARDS: "4"
           CCMORPH_GO_JOB_SHARD: "1/1"
           CCMORPH_GO_INCLUDE_OTHER: "1"
+          # One variant at a time, not six variants sharing a host: override the
+          # gate-budget's six-way share (workers=1, -p=1) with the runner's three
+          # cores (workers - 1 + p = 3), so the prebuilt single-process jobs overlap.
+          GATE_GO_WORKERS: "3"
+          GATE_GO_P: "1"
         run: |
           go mod download
           chmod +x "$RUNNER_TEMP"/gotest/*.test

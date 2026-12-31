@@ -40,7 +40,7 @@ func runServeSignalTestHelper(mode string) int {
 	state, profiles := os.Getenv("CCMORPH_TEST_STATE"), os.Getenv("CCMORPH_TEST_PROFILES")
 	switch mode {
 	case "serve":
-		return ServeIO(state, profiles, os.Getenv("CCMORPH_TEST_CORE"), testCoreVersion, []string{"--no-auth"}, os.Stdout, os.Stderr, nil)
+		return serveIO(ServerConfig{StateDir: state, ProfileDirs: profiles, Core: os.Getenv("CCMORPH_TEST_CORE"), CoreVersion: testCoreVersion, LogPath: os.Getenv("CCMORPH_TEST_BRIDGE_LOG")}, []string{"--no-auth"}, os.Stdout, os.Stderr, nil)
 	case "daemon":
 		return RunDaemon([]string{"--state-dir", state, "--profile-dirs", profiles}, testCoreVersion)
 	case "bridge-start":
@@ -54,7 +54,12 @@ func runServeSignalTestHelper(mode string) int {
 }
 
 const signalDriver = `#!/usr/bin/env python3
-import http.server, os, signal, sys, time
+import faulthandler, http.server, os, signal, socket, sys, time
+faulthandler.register(signal.SIGUSR1)
+# HTTPServer.server_bind resolves 127.0.0.1 with socket.getfqdn, a reverse DNS
+# lookup that stalls past this test's request budget on a macOS runner with no
+# DNS; this fake never uses the name. util/bridge's fake carries the same line.
+socket.getfqdn = lambda name='': name
 port, pidfile, mode = int(sys.argv[1]), sys.argv[2], sys.argv[3]
 if mode:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -74,7 +79,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b'{"data":[{"id":"demo-model"}]}')
     def log_message(self, *args): pass
-http.server.HTTPServer(('127.0.0.1', port), Handler).serve_forever()
+server = http.server.HTTPServer(('127.0.0.1', port), Handler)
+if port == 0:
+    with open(pidfile + '.port', 'w') as f:
+        f.write(str(server.server_address[1]))
+server.serve_forever()
 `
 
 func writeServeFile(t *testing.T, path, body string, mode os.FileMode) {
@@ -102,7 +111,7 @@ func startSignalChild(t *testing.T, cfg ServerConfig, mode string, stdout io.Wri
 	cmd := exec.Command(os.Args[0])
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Env = append(os.Environ(), "CCMORPH_SERVE_SIG_HELPER="+mode, "CCMORPH_TEST_STATE="+cfg.StateDir,
-		"CCMORPH_TEST_PROFILES="+cfg.ProfileDirs, "CCMORPH_TEST_CORE="+cfg.Core, "HOME="+cfg.StateDir)
+		"CCMORPH_TEST_PROFILES="+cfg.ProfileDirs, "CCMORPH_TEST_CORE="+cfg.Core, "CCMORPH_TEST_BRIDGE_LOG="+cfg.LogPath, "HOME="+cfg.StateDir)
 	var stderr lockedBuf
 	cmd.Stdout, cmd.Stderr = stdout, &stderr
 	testNoError(t, cmd.Start())
@@ -183,10 +192,11 @@ func TestServeSignalCleansUpProviderBridgeAndDaemonState(t *testing.T) {
 func serveSignalCase(t *testing.T, sign int, sig syscall.Signal, mode string, repeat bool) {
 	state, profiles := testGatewayDirs(t)
 	core, tmp, pidFile := signalDriverFixture(t, state, mode)
+	bridgeLog := filepath.Join(state, "bridge.log")
 	ctx, cancel := context.WithTimeout(t.Context(), bridge.StopWaitBudget+daemonShutdownTimeout)
 	defer cancel()
 	var stdout lockedBuf
-	pid, wait, stderr := startSignalChild(t, ServerConfig{StateDir: state, ProfileDirs: profiles, Core: core}, "serve", &stdout)
+	pid, wait, stderr := startSignalChild(t, ServerConfig{StateDir: state, ProfileDirs: profiles, Core: core, LogPath: bridgeLog}, "serve", &stdout)
 	var addr string
 	waitServeCondition(t, ctx, "gateway READY", func() bool {
 		line := stdout.String()
@@ -195,19 +205,23 @@ func serveSignalCase(t *testing.T, sign int, sig syscall.Signal, mode string, re
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/p/sigprov/v1/models", nil)
 	testNoError(t, err)
-	result := make(chan int, 1)
+	type driverResult struct {
+		status int
+		err    error
+	}
+	result := make(chan driverResult, 1)
 	go func() {
 		resp, err := http.DefaultClient.Do(req)
-		status := 0
-		if err == nil {
-			resp.Body.Close()
-			status = resp.StatusCode
+		if err != nil {
+			result <- driverResult{err: err}
+			return
 		}
-		result <- status
+		resp.Body.Close()
+		result <- driverResult{status: resp.StatusCode}
 	}()
 	if mode == "" {
-		if status := <-result; status != http.StatusOK {
-			t.Fatalf("driver request = %d; stderr: %s", status, stderr)
+		if res := <-result; res.status != http.StatusOK {
+			t.Fatalf("driver request = %d (err: %v); stderr: %s; bridge log: %s", res.status, res.err, stderr, driverStack(pidFile, bridgeLog))
 		}
 	}
 	driver := waitSignalDriver(t, ctx, pidFile)
@@ -237,12 +251,69 @@ func serveSignalCase(t *testing.T, sign int, sig syscall.Signal, mode string, re
 		if proc.Probe(driver) != proc.Gone {
 			t.Errorf("driver %d survived gateway exit", driver)
 		}
-		if <-result == http.StatusOK {
+		if res := <-result; res.err == nil && res.status == http.StatusOK {
 			t.Error("driver became usable after shutdown started")
 		}
 	}
 	requireBridgeScratchGone(t, tmp)
 	requireServeFilesGone(t, filepath.Join(state, "auth", ".sigprov.bridge"), daemonclient.DaemonRecordPath(state), daemonclient.DaemonSocketPath(state))
+}
+
+func driverStack(pidFile, bridgeLog string) string {
+	raw, err := os.ReadFile(pidFile)
+	if err == nil {
+		if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && pid > 0 {
+			stamp, _ := proc.StartToken(pid)
+			proc.SignalIfSame(pid, stamp, syscall.SIGUSR1)
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+	diag, _ := os.ReadFile(bridgeLog)
+	return string(diag)
+}
+
+func TestSignalDriverBindsWithoutReverseDNS(t *testing.T) {
+	state := t.TempDir()
+	driver := filepath.Join(state, "driver")
+	writeServeFile(t, driver, signalDriver, 0o755)
+	shim := filepath.Join(state, "dns-shim")
+	testNoError(t, os.MkdirAll(shim, 0o700))
+	writeServeFile(t, filepath.Join(shim, "sitecustomize.py"),
+		"import socket\n\ndef _refuse(name=''):\n    raise RuntimeError('reverse DNS lookup attempted: ' + name)\n\nsocket.getfqdn = _refuse\n", 0o600)
+	pidFile := filepath.Join(state, "bridge.pid")
+	ctx, cancel := context.WithTimeout(t.Context(), bridge.StopWaitBudget)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, driver, "0", pidFile, "", state)
+	cmd.Env = append(os.Environ(), "PYTHONPATH="+shim)
+	var stderr lockedBuf
+	cmd.Stderr = &stderr
+	testNoError(t, cmd.Start())
+	done := make(chan struct{})
+	var waitErr error
+	go func() { waitErr = cmd.Wait(); close(done) }()
+	t.Cleanup(func() { _ = cmd.Process.Kill(); <-done })
+	portFile := pidFile + ".port"
+	waitServeCondition(t, ctx, "driver port file", func() bool {
+		select {
+		case <-done:
+			t.Fatalf("signal driver exited before binding (err=%v): %s", waitErr, stderr.String())
+		default:
+		}
+		_, err := os.Stat(portFile)
+		return err == nil
+	})
+	rawPort, err := os.ReadFile(portFile)
+	testNoError(t, err)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:"+strings.TrimSpace(string(rawPort))+"/v1/models", nil)
+	testNoError(t, err)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("driver request: %v; stderr: %s", err, stderr.String())
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("driver request = %d; stderr: %s", resp.StatusCode, stderr.String())
+	}
 }
 
 func TestDaemonMainSIGQUITCleansUpRuntimeState(t *testing.T) {
