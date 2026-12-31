@@ -4,4 +4,4 @@ package cli
 // Makefile and the release guards read this line; a launch's
 // _CCMORPH_VERSION, when a caller exported one, wins (a test runs an older
 // tree beside a newer one).
-const Version = "0.6.79"
+const Version = "0.6.80"
