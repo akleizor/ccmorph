@@ -50,6 +50,7 @@ func holdLiveLock(t *testing.T, profiles, name string, how int) func() {
 // a holder that outlasts the bounded wait leaves both files untouched and the
 // error wraps ErrProfileInUse.
 func TestProvisionProfileRespectsTheLiveLock(t *testing.T) {
+	t.Setenv("CCMORPH_LIVE_LOCK_WAIT", "0.03")
 	const cfgSeed = `{"oauth:tokenCache":{"accessToken":"t"},"numStartups":3}`
 	const claudeSeed = `{"oauthAccount":{"emailAddress":"someone@example"}}`
 	cases := []struct {
@@ -323,6 +324,7 @@ func TestSetupProfileKeepsExclusiveLiveLockAcrossProvisioning(t *testing.T) {
 // logs the skipped provisioning, naming the file and the reason, and goes on;
 // any other provisioning error still fails the launch as before.
 func TestSetupProfileSkipsProvisioningWhileTheLiveLockIsHeld(t *testing.T) {
+	t.Setenv("CCMORPH_LIVE_LOCK_WAIT", "0.03")
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	profiles := filepath.Join(home, ".config/ccmorph/profiles")

@@ -298,6 +298,7 @@ func TestSeedPersonAnswersRefusesWhatItCannotSafelyRewrite(t *testing.T) {
 }
 
 func TestSeedPersonAnswersDefersWhileALiveSessionHoldsTheLock(t *testing.T) {
+	t.Setenv("CCMORPH_LIVE_LOCK_WAIT", "0.03")
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	profiles := filepath.Join(t.TempDir(), "profiles")
@@ -340,6 +341,7 @@ func TestSeedPersonAnswersDefersWhileALiveSessionHoldsTheLock(t *testing.T) {
 // outlasts the wait — the answers wait for the next launch; seeding must not
 // rewrite the file unlocked.
 func TestSeedPersonAnswersWithoutTheLiveLockLeavesTheAnswersForLater(t *testing.T) {
+	t.Setenv("CCMORPH_LIVE_LOCK_WAIT", "0.03")
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	profiles := filepath.Join(t.TempDir(), "profiles")
@@ -386,6 +388,7 @@ func TestSeedPersonAnswersWithoutTheLiveLockLeavesTheAnswersForLater(t *testing.
 // locked rewrite window, and racing SeedPersonAnswers against a real child
 // ApproveKey preserves both writes.
 func TestSeedPersonAnswersKeepsAKeyApprovalMadeAtItsSeam(t *testing.T) {
+	t.Setenv("CCMORPH_LIVE_LOCK_WAIT", "0.03")
 	const key = "sk-issue-861-seed-key-0001"
 	home := t.TempDir()
 	t.Setenv("HOME", home)

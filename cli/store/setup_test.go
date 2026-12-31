@@ -486,6 +486,7 @@ func TestSetupSharesPromptHistoryOnAHomeClaudeNeverRanOn(t *testing.T) {
 // #185: a holder stuck on a stalled volume must not hang the launch. HoldLive
 // gives up after its deadline and the launch proceeds on its own history.
 func TestHoldLiveGivesUpOnAStuckHolder(t *testing.T) {
+	t.Setenv("CCMORPH_LIVE_LOCK_WAIT", "0.03")
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	profiles := filepath.Join(home, ".config/ccmorph/profiles")
@@ -591,6 +592,7 @@ func TestRemoveLiveTakesAFreeLockAndKeepsAHeldOne(t *testing.T) {
 }
 
 func TestRemoveLiveRefusesABusyRemovalGuardAudit57(t *testing.T) {
+	t.Setenv("CCMORPH_LIVE_LOCK_WAIT", "0.03")
 	_, profiles, _ := provisionFixture(t)
 	lock := paths.LiveLockPath(profiles, "p")
 	mustWrite(t, lock, "")
@@ -835,6 +837,7 @@ func TestRemoveLiveHelperProcess(t *testing.T) {
 // still there when the launch runs, and every lock a launch takes is the
 // path's file.
 func TestASecondRmWaitsForAFirstThatHasSeenALink(t *testing.T) {
+	t.Setenv("CCMORPH_LIVE_LOCK_WAIT", "2")
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	profiles := filepath.Join(home, ".config/ccmorph/profiles")
