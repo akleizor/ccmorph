@@ -150,14 +150,11 @@ GATE_GO_P ?= $(shell $(GATE_BUDGET) --budget $(TEST_GO_BUDGET) --get p)
 GATE_ZSH_WORKERS ?= $(shell $(GATE_BUDGET) --mode gate --cpus-count $(GATE_CPUS) --get zsh)
 # `make gate` never schedules more workers than host cores. The build
 # and check phase is serial (-j1): build, test-harness, check-psgrace,
-# boundaries, deadcode, check-coverage and gate-configure. The suites then
-# overlap only as far as the budget leaves room: gate-py and test-go always;
-# gate-launch joins them when the host has cores for its shards on top (>= 3),
-# otherwise it runs in a serial -j1 phase after them.
-ifeq ($(shell [ "$(GATE_CPUS)" -ge 3 ] && echo 1 || echo 0),1)
-GATE_PARALLEL_TARGETS := gate-launch gate-py test-go
-GATE_SERIAL_TARGETS :=
-else ifeq ($(shell [ "$(GATE_CPUS)" -ge 2 ] && echo 1 || echo 0),1)
+# boundaries, deadcode, check-coverage and gate-configure. Next, gate-py and
+# test-go share host cores in parallel (on >= 2 cores), and gate-launch runs in
+# a serial -j1 phase with up to 18 shards (`GATE_ZSH_WORKERS`) so
+# tests/ccmorph_test.zsh finishes under 60 s without contending with Go/pytest.
+ifeq ($(shell [ "$(GATE_CPUS)" -ge 2 ] && echo 1 || echo 0),1)
 GATE_PARALLEL_TARGETS := gate-py test-go
 GATE_SERIAL_TARGETS := gate-launch
 else

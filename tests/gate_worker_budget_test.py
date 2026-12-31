@@ -70,16 +70,12 @@ def test_gate_zsh_share_and_parallel_phase_fit_host_cores(cpus):
     budget = _budget_module()
     py, go = budget.gate_budget(cpus)
     zsh = budget.gate_zsh_workers(cpus)
+    assert zsh == min(budget.ZSH_MAX_SHARDS, cpus)
     assert 1 <= zsh <= cpus
     assert py >= 1 and go >= 1
-    if budget.gate_zsh_concurrent(cpus):
-        assert zsh + py + go <= cpus, (
-            f"gate on {cpus} cores budgets {zsh} zsh + {py} pytest + {go} Go workers")
-    else:
-        assert cpus < 3
-        assert not budget.gate_zsh_concurrent(cpus)
-        if cpus == 2:
-            assert py + go <= cpus
+    assert not budget.gate_zsh_concurrent(cpus)
+    if cpus >= 2:
+        assert py + go <= cpus
 
 
 @pytest.mark.parametrize("workers", [18, 8, 4, 3, 2, 1])
