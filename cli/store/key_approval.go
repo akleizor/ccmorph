@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/profile"
@@ -117,6 +118,10 @@ func KeyResponse(home, key string) KeyState {
 // that is not an object, is an error: the caller must not guess and clobber
 // what Claude Code wrote.
 func ApproveKey(profiles, name, key string) error {
+	return approveKeyWithin(profiles, name, key, paths.LockWait)
+}
+
+func approveKeyWithin(profiles, name, key string, wait time.Duration) error {
 	if !profile.ValidName(name) {
 		return errors.New("invalid profile name: " + name)
 	}
@@ -127,7 +132,7 @@ func ApproveKey(profiles, name, key string) error {
 	if fi, err := os.Lstat(path); err == nil && !fi.Mode().IsRegular() {
 		return errors.New(path + ": not a regular file")
 	}
-	return RewriteProfileJSON(profiles, name, path, func(doc *ordjson.Obj) (bool, error) {
+	return RewriteProfileJSONWithin(profiles, name, path, wait, func(doc *ordjson.Obj) (bool, error) {
 		return updateKeyApproval(doc, path, keyTail(key))
 	}, atomicJSON)
 }

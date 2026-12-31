@@ -157,7 +157,7 @@ func (b *SharedBridge) publishStartedBridge(ctx context.Context, root, stateDir,
 	if err := ctx.Err(); err != nil {
 		b.closeInstanceUsers()
 		n, _ := strconv.Atoi(pid)
-		bridgeStop(n, tmp, filepath.Join(root, name))
+		bridgeStop(n, tmp, filepath.Join(root, name), 0)
 		users.Close()
 		return nil, false, err
 	}
@@ -166,7 +166,7 @@ func (b *SharedBridge) publishStartedBridge(ctx context.Context, root, stateDir,
 		// would find no handle and start a second on the same auth dir.
 		b.closeInstanceUsers()
 		n, _ := strconv.Atoi(pid)
-		bridgeStop(n, tmp, filepath.Join(root, name))
+		bridgeStop(n, tmp, filepath.Join(root, name), 0)
 		if replacePID != "" {
 			stopIfOurs(stateDir, replacePID, replaceTmp)
 		}
@@ -310,7 +310,7 @@ func stopIfOurs(stateDir, pid, tmp string) {
 	}
 	yours, known := owns(stateDir, n, tmp)
 	if yours {
-		bridgeStop(n, tmp, "")
+		bridgeStop(n, tmp, "", 0)
 	} else if known {
 		if paths.Exists(tmp) && strings.Contains(filepath.Base(tmp), BridgeScratchPrefix) {
 			os.RemoveAll(tmp)
@@ -378,7 +378,7 @@ func stopReleasedBridge(stateDir, pid, tmp, authDir string) bool {
 		if !yours {
 			n = 0
 		}
-		bridgeStop(n, tmp, authDir)
+		bridgeStop(n, tmp, authDir, 0)
 	}
 	return known
 }
@@ -398,7 +398,7 @@ func RetireRoute(ctx context.Context, authDir, pid, tmp, holder string) {
 	if authDir == "" { // a handle without an auth directory names no bridge files
 		util.EndRouteHold(holder, "")
 		if n, ok := retirable("", pid, tmp); ok {
-			bridgeStop(n, tmp, "")
+			bridgeStop(n, tmp, "", 0)
 		}
 		return
 	}
@@ -434,7 +434,7 @@ func RetireRoute(ctx context.Context, authDir, pid, tmp, holder string) {
 	if !ok {
 		return
 	}
-	bridgeStop(n, tmp, authDir)
+	bridgeStop(n, tmp, authDir, 0)
 	os.Remove(d.State)
 }
 

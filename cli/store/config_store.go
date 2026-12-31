@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -153,6 +154,8 @@ type StoreArgs struct {
 	// disk (or failed/materialized so callers must treat on-disk state as changed)
 	// and false when a save op succeeded without touching any file.
 	Wrote *bool
+	// LiveWait overrides paths.LockWait when positive (used by tests).
+	LiveWait time.Duration
 }
 
 // layerProfileDir is the profile dir a layer path names, "" when the path is

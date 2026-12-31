@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/ordjson"
@@ -62,10 +63,17 @@ func ConfigStore(a StoreArgs, errw io.Writer) (string, int) {
 	// settings-compose's own statuses, shifted past the store's: exit 1 still means
 	// "the store failed, do not start".
 	argv := slices.Concat(materialize, []string{"--saved", projectedJSON})
-	if rc := settingscompose.MainWithLive(argv, errw, a.Live); rc != 0 {
+	if rc := settingscompose.MainWithLiveWait(argv, errw, a.Live, liveWait(a.LiveWait)); rc != 0 {
 		return out.String(), 10 + rc
 	}
 	return out.String(), 0
+}
+
+func liveWait(w time.Duration) time.Duration {
+	if w > 0 {
+		return w
+	}
+	return paths.LockWait
 }
 
 func configStoreAttempt(a StoreArgs, out, errw io.Writer) (string, error) {
@@ -76,7 +84,7 @@ func configStoreAttempt(a StoreArgs, out, errw io.Writer) (string, error) {
 	layerWrite := true
 	if a.Op == "prepare-launch" {
 		if dir := layerProfileDir(a.Settings); dir != "" {
-			release, why := liveExclusiveLock(filepath.Dir(dir), filepath.Base(dir), "")
+			release, why := liveExclusiveLockWithin(filepath.Dir(dir), filepath.Base(dir), "", liveWait(a.LiveWait))
 			layerWrite = release != nil
 			if release != nil {
 				defer release()

@@ -311,7 +311,7 @@ func TestApproveKeyUnderALiveSessionKeepsTheSessionsSaveAndLandsWhenItEnds(t *te
 		t.Fatal(err)
 	}
 
-	if err := ApproveKey(profiles, "p", key); !errors.Is(err, ErrProfileInUse) {
+	if err := approveKeyWithin(profiles, "p", key, 40*time.Millisecond); !errors.Is(err, ErrProfileInUse) {
 		t.Fatalf("an open session must hold off the rewrite: %v", err)
 	}
 	if after := mustRead(t, path); after != body {
@@ -325,7 +325,7 @@ func TestApproveKeyUnderALiveSessionKeepsTheSessionsSaveAndLandsWhenItEnds(t *te
 	fd := int(f.Fd())
 	unlocked := make(chan error, 1)
 	time.AfterFunc(50*time.Millisecond, func() { unlocked <- syscall.Flock(fd, syscall.LOCK_UN) })
-	approvalErr := ApproveKey(profiles, "p", key)
+	approvalErr := approveKeyWithin(profiles, "p", key, 250*time.Millisecond)
 	if err := <-unlocked; err != nil {
 		t.Fatal(err)
 	}
@@ -348,7 +348,13 @@ func TestHelperApproveKeyProcess(t *testing.T) {
 	if os.Getenv("CCMORPH_TEST_APPROVE_CHILD") != "1" {
 		return
 	}
-	err := ApproveKey(os.Getenv("CCMORPH_TEST_PROFILES"), "p", os.Getenv("CCMORPH_TEST_KEY"))
+	wait := paths.LockWait
+	if raw := os.Getenv("CCMORPH_TEST_APPROVE_WAIT"); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			wait = d
+		}
+	}
+	err := approveKeyWithin(os.Getenv("CCMORPH_TEST_PROFILES"), "p", os.Getenv("CCMORPH_TEST_KEY"), wait)
 	switch {
 	case err == nil:
 		fmt.Println("CHILD:recorded")
@@ -366,6 +372,7 @@ func approveKeyChild(t *testing.T, profiles, key string) string {
 	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperApproveKeyProcess$", "-test.count=1")
 	cmd.Env = append(os.Environ(),
 		"CCMORPH_TEST_APPROVE_CHILD=1",
+		"CCMORPH_TEST_APPROVE_WAIT=40ms",
 		"CCMORPH_TEST_PROFILES="+profiles,
 		"CCMORPH_TEST_KEY="+key)
 	out, err := cmd.CombinedOutput()
@@ -470,7 +477,7 @@ func TestApproveKeyWaitsOutAnExclusiveHolder(t *testing.T) {
 	}
 	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 
-	err = ApproveKey(profiles, "p", "sk-issue-236-test-key")
+	err = approveKeyWithin(profiles, "p", "sk-issue-236-test-key", 40*time.Millisecond)
 
 	if err == nil {
 		t.Fatal("an approval must not write while a whole-file writer holds the lock")

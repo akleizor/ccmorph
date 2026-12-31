@@ -516,16 +516,17 @@ func TestRouteHoldRefusesContendedUsersLock(t *testing.T) {
 	}
 	defer peer.Close()
 
+	const wait = 40 * time.Millisecond
 	done := make(chan int, 1)
 	go func() {
-		done <- util.RouteHold([]string{users, "--exit-on-stdin-eof"}, strings.NewReader(""), io.Discard, io.Discard)
+		done <- util.RouteHoldWithin([]string{users, "--exit-on-stdin-eof"}, wait, strings.NewReader(""), io.Discard, io.Discard)
 	}()
 	select {
 	case code := <-done:
 		if code != 1 {
 			t.Fatalf("route-hold exit = %d, want 1 while the users file is locked", code)
 		}
-	case <-time.After(2 * paths.LockWait):
+	case <-time.After(10 * wait):
 		peer.Close()
 		<-done
 		t.Fatal("route-hold waited past its lock budget")

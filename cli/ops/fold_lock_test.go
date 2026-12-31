@@ -7,6 +7,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/settingscompose"
@@ -80,7 +81,7 @@ func TestAFoldUnderTheLiveLockLeavesTheLayerAlone(t *testing.T) {
 	held := holdLiveExclusive(t, profiles)
 	defer held.Close()
 	var errw bytes.Buffer
-	rc := settingscompose.Main([]string{"fold", dir, "--canonical", canonical}, &errw)
+	rc := settingscompose.MainWithLiveWait([]string{"fold", dir, "--canonical", canonical}, &errw, nil, 40*time.Millisecond)
 	if rc == 0 {
 		t.Fatalf("the fold wrote the layer under the live lock: %s", mustRead(t, layer))
 	}
@@ -102,9 +103,10 @@ func TestAFoldUnderTheLiveLockLeavesTheLayerAlone(t *testing.T) {
 func TestTheFoldAndThePickerKeepBothWrites(t *testing.T) {
 	t.Parallel()
 	_, dir, canonical, layer, in := foldLockFixture(t)
+	in.LiveWait = 40 * time.Millisecond
 	var errw bytes.Buffer
 	seam := false
-	err := settingscompose.Fold(dir, canonical, nil, nil, func() {
+	err := settingscompose.FoldWithin(dir, canonical, nil, nil, 40*time.Millisecond, func() {
 		seam = true
 		if got := ProjectPicker(in, &errw); got != PickerDone {
 			t.Fatalf("picker %d inside the fold's window: %s", got, errw.String())
@@ -173,7 +175,7 @@ func TestAProjectionUnderTheLiveLockLeavesTheLayerAlone(t *testing.T) {
 	held := holdLiveExclusive(t, profiles)
 	defer held.Close()
 	var errw bytes.Buffer
-	rc := settingscompose.Main([]string{"materialize", dir, "--canonical", canonical, "--saved", "{}"}, &errw)
+	rc := settingscompose.MainWithLiveWait([]string{"materialize", dir, "--canonical", canonical, "--saved", "{}"}, &errw, nil, 40*time.Millisecond)
 	if rc != 0 {
 		t.Fatalf("the projection failed under a live session: %d %s", rc, errw.String())
 	}
@@ -222,7 +224,7 @@ func TestPrepareLaunchUnderTheLiveLockLeavesTheLayerAlone(t *testing.T) {
 		t.Fatal(err)
 	}
 	args := store.StoreArgs{Op: "prepare-launch", Conf: conf, Settings: layer, Shared: canonical,
-		Change: store.StoreChange{Model: "m-new"}}
+		Change: store.StoreChange{Model: "m-new"}, LiveWait: 40 * time.Millisecond}
 	var errw bytes.Buffer
 	if _, rc := store.ConfigStore(args, &errw); rc != 0 {
 		t.Fatalf("a busy layer failed the store: %d %s", rc, errw.String())

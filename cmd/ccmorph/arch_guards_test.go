@@ -345,9 +345,26 @@ func loadTypedBuilds(root string) ([]typedBuild, error) {
 			builds = append(builds, typedBuild{targetOS: targetOS, arch: arch})
 		}
 		builds = append(builds, typedBuild{targetOS: runtime.GOOS, arch: runtime.GOARCH, tags: []string{testHarnessBuildTag}})
+		errs := make([]error, len(builds))
+		workers := max(1, min(len(builds), runtime.GOMAXPROCS(0)))
+		perBuildP := max(1, runtime.GOMAXPROCS(0)/workers)
+		sem := make(chan struct{}, workers)
+		var wg sync.WaitGroup
 		for i := range builds {
-			if err := loadTypedBuild(root, &builds[i]); err != nil {
-				typedBuildsErr = fmt.Errorf("typed guard build %s: %w", builds[i].label(), err)
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				if err := loadTypedBuild(root, &builds[idx], perBuildP); err != nil {
+					errs[idx] = fmt.Errorf("typed guard build %s: %w", builds[idx].label(), err)
+				}
+			}(i)
+		}
+		wg.Wait()
+		for _, err := range errs {
+			if err != nil {
+				typedBuildsErr = err
 				return
 			}
 		}
@@ -383,8 +400,8 @@ func (i guardBuildImporter) Import(path string) (*types.Package, error) {
 	return i.external.Import(path)
 }
 
-func loadTypedBuild(root string, b *typedBuild) error {
-	cmd := exec.Command("go", "list", "-deps", "-export", "-json=ImportPath,Dir,GoFiles,Export,DepOnly",
+func loadTypedBuild(root string, b *typedBuild, p int) error {
+	cmd := exec.Command("go", "list", fmt.Sprintf("-p=%d", p), "-deps", "-export", "-json=ImportPath,Dir,GoFiles,Export,DepOnly",
 		"-tags="+strings.Join(b.tags, ","), "./...")
 	cmd.Dir = root
 	cmd.Env = append(cmd.Environ(), "GOOS="+b.targetOS, "GOARCH="+b.arch, "CGO_ENABLED=0")

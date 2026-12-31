@@ -505,11 +505,11 @@ func TestHoldLiveGivesUpOnAStuckHolder(t *testing.T) {
 	}
 	// #217: the nil says the lock was not taken, and the error says why — a
 	// stuck holder, not a lock file that could not be made.
-	if f, why := HoldLive(profiles, "p", nil); f != nil || !errors.Is(why, paths.ErrLiveHeld) {
+	if f, why := holdLiveWithin(profiles, "p", 40*time.Millisecond, nil, nil); f != nil || !errors.Is(why, paths.ErrLiveHeld) {
 		t.Fatalf("a stuck holder must not be waited on past the deadline: %v", why)
 	}
 	var errs []string
-	if !SetupProfile(profiles, "p", "apikey", func(string) {}, func(m string) { errs = append(errs, m) }) {
+	if !setupProfileWithin(profiles, "p", "apikey", false, 40*time.Millisecond, func(string) {}, func(m string) { errs = append(errs, m) }) {
 		t.Fatalf("the launch must proceed while the lock is stuck: %v", errs)
 	}
 	if fi, err := os.Lstat(projects); err != nil || fi.Mode()&os.ModeSymlink != 0 {
@@ -603,7 +603,7 @@ func TestRemoveLiveRefusesABusyRemovalGuardAudit57(t *testing.T) {
 	if err := syscall.Flock(int(holder.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		t.Fatal(err)
 	}
-	err = RemoveLive(profiles, "p")
+	err = removeLiveWithin(profiles, "p", 40*time.Millisecond, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), guard+" is busy") || !paths.Lexists(lock) {
 		t.Fatalf("busy removal guard must leave the live lock alone: %v", err)
 	}
@@ -876,7 +876,7 @@ func TestASecondRmWaitsForAFirstThatHasSeenALink(t *testing.T) {
 		if _, err := os.Lstat(ready); err != nil {
 			t.Fatalf("the second rm never reached RemoveLive: %v", err)
 		}
-		for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		for deadline := time.Now().Add(250 * time.Millisecond); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 			if _, err := os.Lstat(lock); os.IsNotExist(err) {
 				break
 			}

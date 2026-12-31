@@ -116,9 +116,10 @@ func Main(argv []string, coreVersion string, stdout, stderr io.Writer) int {
 }
 
 type launcherSession struct {
-	rt     *Runtime
-	env    *EnvSession
-	bridge string
+	rt             *Runtime
+	env            *EnvSession
+	bridge         string
+	handoffTimeout time.Duration
 }
 
 func (s *launcherSession) run(ctx context.Context, args LauncherArgs) (int, error) {
@@ -872,7 +873,11 @@ func (s *launcherSession) deliverHandoff(ctx context.Context, target string, han
 		return err
 	}
 	defer os.Remove(path) // only our payload can occupy this name under the switch lock
-	wait, cancel := context.WithTimeout(ctx, handoffTimeout)
+	timeout := s.handoffTimeout
+	if timeout <= 0 {
+		timeout = handoffTimeout
+	}
+	wait, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if err := pollUntil(wait, nil, func() (bool, error) {
 		_, err := os.Stat(path)

@@ -43,7 +43,12 @@ const LockWait = 2 * time.Second
 // FlockWithin takes how on f, retrying without blocking until LockWait
 // expires; false means someone else holds the lock past the wait and the
 // caller must go on without it.
-func FlockWithin(f *os.File, how int) bool { return flockWaiting(f, how, LockWait, nil, syscall.Flock) }
+func FlockWithin(f *os.File, how int) bool { return FlockWaitWithin(f, how, LockWait) }
+
+// FlockWaitWithin takes how on f within the caller's wait budget.
+func FlockWaitWithin(f *os.File, how int, wait time.Duration) bool {
+	return flockWaiting(f, how, wait, nil, syscall.Flock)
+}
 
 // TryUpgradeLive attempts to upgrade an already-shared live lock without
 // waiting for other sessions to end. On failure, restored reports whether

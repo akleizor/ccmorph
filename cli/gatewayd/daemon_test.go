@@ -650,12 +650,19 @@ func TestTargetCacheCloseJoinsLateReleaseAudit22(t *testing.T) {
 func TestBlockedProfileKeychainDoesNotDelayAnotherProfile(t *testing.T) {
 	state, bin := t.TempDir(), t.TempDir()
 	started := filepath.Join(bin, "started")
+	release := filepath.Join(bin, "release")
+	t.Cleanup(func() { _ = os.WriteFile(release, nil, 0o600) })
 	t.Setenv("PATH", bin)
 	t.Setenv("SECURITY_STARTED", started)
+	t.Setenv("SECURITY_RELEASE", release)
 	script := `#!/bin/sh
 if [ ! -e "$SECURITY_STARTED" ]; then
     : > "$SECURITY_STARTED"
-    /bin/sleep 2
+    n=0
+    while [ ! -e "$SECURITY_RELEASE" ] && [ "$n" -lt 250 ]; do
+        /bin/sleep 0.02
+        n=$((n + 1))
+    done
 fi
 printf 'slow-key\n'
 `
@@ -678,6 +685,7 @@ printf 'slow-key\n'
 	slow := make(chan error, 1)
 	go func() { slow <- resolve("slow", "slow-key") }()
 	defer func() {
+		_ = os.WriteFile(release, nil, 0o600)
 		if err := <-slow; err != nil {
 			t.Error(err)
 		}

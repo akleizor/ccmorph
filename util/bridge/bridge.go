@@ -193,7 +193,7 @@ func startClipBridge(_ BridgeDriver, l bridgeLaunch) int {
 	defer client.CloseIdleConnections()
 	return serveBridge(profile, cmd, port, key, tmp, logPath, 30*time.Second, l.sig,
 		func() bool { return listsModel(client, strconv.Itoa(port), key) },
-		func(pid int) { bridgeStop(pid, tmp, authDir) }, out, errw)
+		func(pid int) { bridgeStop(pid, tmp, authDir, 0) }, out, errw)
 }
 
 // serveBridge starts cmd detached on logPath and waits until ready says the
@@ -234,7 +234,7 @@ func serveBridge(profile string, cmd *exec.Cmd, port int, key, tmp, logPath stri
 	// Successful Start proves Setsid succeeded, even if Wait reaps the
 	// group leader before readiness cleanup can look up its group.
 	cleanStarted := func(pid int) {
-		bridgeStop(pid, "", "", true)
+		bridgeStop(pid, "", "", 0, true)
 		cleanup(0)
 	}
 	died := make(chan struct{})
@@ -643,7 +643,10 @@ const (
 // bridgeStop stops the driver, drains its own group, re-tightens the OAuth files
 // cliproxyapi rewrote at its own umask (observed 0644), and removes tmpDir.
 // Only serveBridge can supply the Setsid result for a driver it just started.
-func bridgeStop(pid int, tmpDir, authDir string, startedWithSetsid ...bool) {
+func bridgeStop(pid int, tmpDir, authDir string, termGrace time.Duration, startedWithSetsid ...bool) {
+	if termGrace <= 0 {
+		termGrace = TermGrace
+	}
 	if pid > 0 {
 		pgid, err := syscall.Getpgid(pid)
 		drainGroup := err == nil && pgid == pid
@@ -652,7 +655,7 @@ func bridgeStop(pid int, tmpDir, authDir string, startedWithSetsid ...bool) {
 			drainGroup = len(startedWithSetsid) > 0 && startedWithSetsid[0]
 		} else {
 			_ = syscall.Kill(pid, syscall.SIGTERM)
-			gone = waitGone(pid, TermGrace)
+			gone = waitGone(pid, termGrace)
 			if !gone {
 				_ = syscall.Kill(pid, syscall.SIGKILL)
 				gone = waitGone(pid, bridgeKillWait)

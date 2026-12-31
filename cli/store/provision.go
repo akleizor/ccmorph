@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/util/paths"
@@ -149,8 +150,8 @@ func claudeJSONEdit(kind string, seeds []string, existing *ordjson.Obj) (*ordjso
 // provisionJSON holds the profile's live lock exclusively across one file's
 // read-to-rename window, so the read that decides the write cannot be overtaken
 // by a session's save the rename then drops.
-func provisionJSON(profiles, name, path string, write func() error) error {
-	release, err := liveExclusiveLock(profiles, name, path)
+func provisionJSON(profiles, name, path string, wait time.Duration, write func() error) error {
+	release, err := liveExclusiveLockWithin(profiles, name, path, wait)
 	if err != nil {
 		return err
 	}
@@ -192,7 +193,7 @@ func ProvisionOK(profiles, name, kind string) bool {
 // never dropped under provisioning's rename. A holder that outlasts the
 // bounded wait leaves the files untouched and the error wraps ErrProfileInUse.
 // The error carries the reason.
-func provisionProfile(pdir, kind string) error {
+func provisionProfile(pdir, kind string, wait time.Duration) error {
 	pdir = filepath.Clean(pdir)
 	profiles, name := filepath.Dir(pdir), filepath.Base(pdir)
 	appCfg, seeds := provisionSeeds()
@@ -226,13 +227,13 @@ func provisionProfile(pdir, kind string) error {
 	if err != nil {
 		return err
 	}
-	if err := provisionConfigJSON(profiles, name, cfg, kind, appCfg, write, chmod); err != nil {
+	if err := provisionConfigJSON(profiles, name, cfg, kind, appCfg, write, chmod, wait); err != nil {
 		return err
 	}
 	if !claudeWrite {
 		return os.Chmod(claudeJSON, 0o600)
 	}
-	return provisionJSON(profiles, name, claudeJSON, func() error {
+	return provisionJSON(profiles, name, claudeJSON, wait, func() error {
 		existing, err := loadProfileAuth(claudeJSON)
 		if err != nil {
 			return err
@@ -248,10 +249,10 @@ func provisionProfile(pdir, kind string) error {
 	})
 }
 
-func provisionConfigJSON(profiles, name, cfg, kind, appCfg string, write, chmod bool) error {
+func provisionConfigJSON(profiles, name, cfg, kind, appCfg string, write, chmod bool, wait time.Duration) error {
 	switch {
 	case write:
-		return provisionJSON(profiles, name, cfg, func() error {
+		return provisionJSON(profiles, name, cfg, wait, func() error {
 			existing, err := loadProfileAuth(cfg)
 			if err != nil {
 				return err

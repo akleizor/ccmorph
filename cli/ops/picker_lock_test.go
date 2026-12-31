@@ -7,6 +7,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/ordjson"
@@ -160,6 +161,7 @@ func TestProjectPickerHoldsTheLiveLockAloneWhileItRewrites(t *testing.T) {
 // Code writes as a whole, alone.
 func TestProjectPickerUnderALiveSessionStillWritesItsOwnKeys(t *testing.T) {
 	in, profiles, state, layer := pickerLockFixture(t)
+	in.LiveWait = 40 * time.Millisecond
 	settings := filepath.Join(filepath.Dir(layer), "settings.json")
 	if err := os.WriteFile(settings, []byte(`{"effortLevel":"high","theme":"dark"}`), 0o600); err != nil {
 		t.Fatal(err)
