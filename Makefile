@@ -178,7 +178,7 @@ test-go: test-go-vet
 # the default 1/1 runs the whole suite on one host.
 RACE_SHARD ?= 1/1
 test-go-race:
-	@$(call GOTEST_RUN,CCMORPH_RACE_SHARD=$(RACE_SHARD) python3 scripts/ci/test-go-race); [ $$rc -eq 0 ] || exit $$rc
+	@$(call GOTEST_RUN,CCMORPH_RACE_SHARD=$(RACE_SHARD) CCMORPH_GO_WORKERS=$(GATE_GO_WORKERS) CCMORPH_GO_P=$(GATE_GO_P) python3 scripts/ci/test-go-race); [ $$rc -eq 0 ] || exit $$rc
 
 test-go-vet:
 	@unformatted=$$(gofmt -l .); if [ -n "$$unformatted" ]; then echo "these files are not gofmt-clean:"; printf '%s\n' "$$unformatted"; printf '%s\n' "$$unformatted" | xargs gofmt -d; exit 1; fi

@@ -39,22 +39,43 @@ def _race_module():
 
 
 @pytest.mark.parametrize("total", [1, 2, 3])
-def test_race_shards_partition_every_package_and_tagged_cli_once(total):
+def test_race_shards_partition_every_package_and_test_once(total):
     race = _race_module()
-    cli = "example.com/m/cli"
-    pkgs = [f"example.com/m/pkg{i:02d}" for i in range(11)]
-    pkgs.insert(4, cli)
-    seen, tagged = [], 0
+    split = [pkg for pkg, _ in race.SPLIT_PKGS]
+    pkgs = ["acpbridge", "adapter", *split, "util", "wire"]
+    sizes = {pkg: len(pkg) * 100 for pkg in pkgs}
+    tests_by_pkg = {
+        pkg: [f"Test{pkg.replace('/', '_').title()}{i:02d}" for i in range(17)]
+        for pkg in split
+    }
+    tagged = [f"TestTagged{i:02d}" for i in range(19)]
+    seen_pkgs, seen_tests, seen_tagged = [], [], []
     for idx in range(total):
-        for cmd in race.shard_commands(pkgs, cli, idx, total):
-            if "-tags" in cmd:
-                assert cmd == ["go", "test", "-race", "-tags", race.HARNESS_TAG, "-count=1", "./cli"]
-                tagged += 1
+        for kind, payload in race.plan_shard(pkgs, sizes, tests_by_pkg, tagged, idx, total):
+            if kind == "other":
+                seen_pkgs.extend(payload)
+            elif kind == "tests":
+                pkg, tests = payload
+                assert tests, f"empty race bucket for {pkg}"
+                seen_tests.extend((pkg, test) for test in tests)
+            elif kind == "tagged":
+                assert payload, "empty tagged race bucket"
+                seen_tagged.extend(payload)
             else:
-                assert cmd[:4] == ["go", "test", "-race", "-count=1"]
-                seen.extend(cmd[4:])
-    assert sorted(seen) == sorted(pkgs), "every package must run in exactly one race shard"
-    assert tagged == 1, "the tagged CLI harness race pass must run in exactly one shard"
+                raise AssertionError(f"unexpected race shard job {kind!r}")
+    assert sorted(seen_pkgs) == sorted(p for p in pkgs if p not in split), (
+        "every whole package must run in exactly one race shard")
+    assert sorted(seen_tests) == sorted(
+        (pkg, test) for pkg, tests in tests_by_pkg.items() for test in tests), (
+        "every test of a split package must run in exactly one race bucket")
+    assert sorted(seen_tagged) == sorted(tagged), (
+        "every tagged CLI harness race test must run in exactly one bucket")
+
+
+def test_race_plan_skips_tagged_cli_without_the_cli_package():
+    race = _race_module()
+    kinds = [kind for kind, _ in race.plan_shard(["util"], {}, {}, ["TestT"], 0, 2)]
+    assert kinds == ["other"]
 
 
 def test_race_shard_spec_defaults_and_rejects_bad_specs():

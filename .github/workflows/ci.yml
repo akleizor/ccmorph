@@ -208,6 +208,10 @@ jobs:
     env:
       GO_ARCH_LINT_VERSION: v1.19.3
       DEADCODE_VERSION: v0.54.0
+      # One check per 4-vCPU VM: the race shards run a 3-job pool with
+      # `go test -p 2` for the remaining packages (workers - 1 + p = 4).
+      GATE_GO_WORKERS: "3"
+      GATE_GO_P: "2"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -222,9 +226,10 @@ jobs:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
-          key: go-lintbuild-v1-${{ runner.arch }}-${{ matrix.check }}-${{ hashFiles('**/*.go', 'go.mod', 'go.sum') }}
+          key: go-lintbuild-v2-${{ runner.arch }}-${{ matrix.check }}-${{ hashFiles('**/*.go', 'go.mod', 'go.sum', 'scripts/ci/test-go-race') }}
           restore-keys: |
-            go-lintbuild-v1-${{ runner.arch }}-${{ matrix.check }}-
+            go-lintbuild-v2-${{ runner.arch }}-${{ matrix.check }}-
+            go-lintbuild-v2-${{ runner.arch }}-
             go-lintbuild-v1-${{ runner.arch }}-
             go-testbuild-v1-${{ runner.arch }}-
       - name: gofmt check
