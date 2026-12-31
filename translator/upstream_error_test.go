@@ -2,6 +2,7 @@ package translator
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -81,6 +82,56 @@ func TestUpstreamConnectFailureNamesUpstreamAndProxyCause(t *testing.T) {
 			}
 			if slept != 1 {
 				t.Fatalf("retry sleeps = %d, want 1", slept)
+			}
+		})
+	}
+}
+
+func TestUpstreamFailureMessageRedactsEveryEmbeddedURL(t *testing.T) {
+	const upstreamSecret = "upstream-embedded-secret"
+	const proxySecret = "proxy-embedded-secret"
+	cases := []struct {
+		name  string
+		cause string
+		want  []string
+		leaks []string
+	}{
+		{
+			name:  "bare url",
+			cause: "dial https://alice:" + upstreamSecret + "@upstream.example.test:18443/v1 failed",
+			want:  []string{"https://upstream.example.test:18443/v1"},
+			leaks: []string{upstreamSecret, "alice"},
+		},
+		{
+			name:  "multiple quoted urls",
+			cause: "first \"http://bob:" + proxySecret + "@proxy.example.test:3128\" second 'https://carol:" + upstreamSecret + "@gateway.example.test:9/x' done",
+			want:  []string{"\"http://proxy.example.test:3128\"", "'https://gateway.example.test:9/x'"},
+			leaks: []string{proxySecret, upstreamSecret, "bob", "carol"},
+		},
+		{
+			name:  "underscore before scheme",
+			cause: "ready foo_bar://alice:" + upstreamSecret + "@gw.example.test/x",
+			want:  []string{"foo_bar://gw.example.test/x"},
+			leaks: []string{upstreamSecret, "alice"},
+		},
+		{
+			name:  "empty tail is not a url",
+			cause: "broken scheme:// with no tail",
+			want:  []string{"broken scheme:// with no tail"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := upstreamFailureMessage("https://target.example.test", "", errors.New(tc.cause))
+			for _, want := range tc.want {
+				if !strings.Contains(msg, want) {
+					t.Fatalf("message %q does not contain %q", msg, want)
+				}
+			}
+			for _, leak := range tc.leaks {
+				if strings.Contains(msg, leak) {
+					t.Fatalf("message %q leaks %q", msg, leak)
+				}
 			}
 		})
 	}

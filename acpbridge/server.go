@@ -15,7 +15,6 @@ import (
 	"io"
 	"net/http"
 	"os/exec"
-	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -398,18 +397,80 @@ type errorClass struct {
 	kind   string
 }
 
-var (
-	rateLimit429Re   = regexp.MustCompile(`\b(?:http|status|code|error|returned|got)\s*[:=]?\s*429\b|\(429\)|\b429\s*[:,-]?\s*(?:too many|rate|quota|resource)`)
-	errorPhraseRules = []struct {
-		phrases []string
-		class   errorClass
-	}{
-		{[]string{"unauthenticated", "not logged in"}, errorClass{http.StatusUnauthorized, "authentication_error"}},
-		{[]string{"permission_denied", "permission denied"}, errorClass{http.StatusForbidden, "permission_error"}},
-		{[]string{"invalid_argument", "unknown model", "invalid model", "is not available", "is not offered for", "prompt is too long", "prompt limit", "context length"}, errorClass{http.StatusBadRequest, "invalid_request_error"}},
-		{[]string{"unavailable", "overloaded"}, errorClass{529, "overloaded_error"}},
+var errorPhraseRules = []struct {
+	phrases []string
+	class   errorClass
+}{
+	{[]string{"unauthenticated", "not logged in"}, errorClass{http.StatusUnauthorized, "authentication_error"}},
+	{[]string{"permission_denied", "permission denied"}, errorClass{http.StatusForbidden, "permission_error"}},
+	{[]string{"invalid_argument", "unknown model", "invalid model", "is not available", "is not offered for", "prompt is too long", "prompt limit", "context length"}, errorClass{http.StatusBadRequest, "invalid_request_error"}},
+	{[]string{"unavailable", "overloaded"}, errorClass{529, "overloaded_error"}},
+}
+
+// mentions429 recognizes the status shapes an ACP worker surfaces without
+// parsing error prose through a regexp table: a 429 next to an HTTP/status
+// word, a parenthesized 429, or a 429 introducing a rate-limit phrase.
+func mentions429(low string) bool {
+	for i := 0; i+5 <= len(low); i++ {
+		if low[i:i+5] == "(429)" {
+			return true
+		}
 	}
-)
+	for i := 0; i+3 <= len(low); i++ {
+		if low[i:i+3] != "429" {
+			continue
+		}
+		if i > 0 && asciiWordByte(low[i-1]) {
+			continue
+		}
+		j := skipASCIISpace(low, i+3)
+		if j < len(low) && (low[j] == ':' || low[j] == ',' || low[j] == '-') {
+			j++
+		}
+		j = skipASCIISpace(low, j)
+		rest := low[j:]
+		if strings.HasPrefix(rest, "too many") || strings.HasPrefix(rest, "rate") ||
+			strings.HasPrefix(rest, "quota") || strings.HasPrefix(rest, "resource") {
+			return true
+		}
+	}
+	for _, keyword := range []string{"http", "status", "code", "error", "returned", "got"} {
+		from := 0
+		for {
+			idx := strings.Index(low[from:], keyword)
+			if idx < 0 {
+				break
+			}
+			pos := from + idx
+			from = pos + len(keyword)
+			if pos > 0 && asciiWordByte(low[pos-1]) {
+				continue
+			}
+			j := skipASCIISpace(low, pos+len(keyword))
+			if j < len(low) && (low[j] == ':' || low[j] == '=') {
+				j = skipASCIISpace(low, j+1)
+			}
+			if strings.HasPrefix(low[j:], "429") {
+				end := j + 3
+				if end == len(low) || !asciiWordByte(low[end]) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func asciiWordByte(b byte) bool {
+	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_'
+}
+
+func skipASCIISpace(s string, i int) int {
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\f' || s[i] == '\r') {
+		i++
+	}
+	return i
+}
 
 // ClassifyError maps generic ACP, HTTP, and CLI errors into Anthropic status codes and error types.
 func ClassifyError(err error) (int, string) {
@@ -425,7 +486,7 @@ func ClassifyError(err error) (int, string) {
 			return http.StatusTooManyRequests, "rate_limit_error"
 		}
 	}
-	if rateLimit429Re.MatchString(low) {
+	if mentions429(low) {
 		return http.StatusTooManyRequests, "rate_limit_error"
 	}
 	var rpcErr *acpRPCError

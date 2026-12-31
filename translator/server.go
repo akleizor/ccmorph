@@ -15,7 +15,6 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -380,9 +379,66 @@ func (s *server) serveMessages(w http.ResponseWriter, r *http.Request, c *snapsh
 	}
 }
 
-// urlInError matches a URL embedded in an error string so its userinfo can
-// be removed before the error reaches a client or the log.
-var urlInError = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"']+`)
+// redactURLsInText removes userinfo and query text from every URL-shaped run
+// in an error string before the error reaches a client or the log. A run
+// starts at an ASCII letter, continues through URL scheme bytes to "://", and
+// ends at whitespace or a quote; it is classified structurally, not by a
+// regexp table.
+func redactURLsInText(s string) string {
+	var b strings.Builder
+	last := 0
+	for i := 0; i < len(s); {
+		if !isURLSchemeStart(s[i]) {
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(s) && isURLSchemeByte(s[j]) {
+			j++
+		}
+		if j+2 >= len(s) || s[j] != ':' || s[j+1] != '/' || s[j+2] != '/' {
+			i++
+			continue
+		}
+		end := j + 3
+		for end < len(s) && !isURLTextDelimiter(s[end]) {
+			end++
+		}
+		if end == j+3 {
+			i++
+			continue
+		}
+		if i > last {
+			b.WriteString(s[last:i])
+		}
+		b.WriteString(profile.RedactURL(s[i:end]))
+		last = end
+		i = end
+	}
+	if last == 0 {
+		return s
+	}
+	if last < len(s) {
+		b.WriteString(s[last:])
+	}
+	return b.String()
+}
+
+func isURLSchemeStart(b byte) bool {
+	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
+}
+
+func isURLSchemeByte(b byte) bool {
+	return isURLSchemeStart(b) || b >= '0' && b <= '9' || b == '+' || b == '.' || b == '-'
+}
+
+func isURLTextDelimiter(b byte) bool {
+	switch b {
+	case ' ', '\t', '\n', '\f', '\r', '"', '\'':
+		return true
+	}
+	return false
+}
 
 // upstreamFailureMessage names the upstream and proxy route a transport error
 // happened on, never a credential. The bare "gateway request failed" made an
@@ -394,7 +450,7 @@ func upstreamFailureMessage(target, proxyURL string, err error) string {
 	if errors.As(err, &ue) {
 		cause = ue.Err
 	}
-	detail := urlInError.ReplaceAllStringFunc(cause.Error(), profile.RedactURL)
+	detail := redactURLsInText(cause.Error())
 	msg := "upstream request to " + profile.RedactURL(target) + " failed"
 	if proxyURL != "" {
 		msg += " via proxy " + profile.RedactURL(proxyURL)

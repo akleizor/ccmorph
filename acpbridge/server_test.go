@@ -262,6 +262,14 @@ func TestClassifyError(t *testing.T) {
 		{errors.New("UNAVAILABLE: overloaded"), 529, "overloaded_error"},
 		{errors.New("prompt is too long: 50000 tokens > 40000 maximum"), http.StatusBadRequest, "invalid_request_error"},
 		{&acpRPCError{Code: -32602, Message: "bad param"}, http.StatusBadRequest, "invalid_request_error"},
+		{errors.New("HTTP 429"), http.StatusTooManyRequests, "rate_limit_error"},
+		{errors.New("code:429"), http.StatusTooManyRequests, "rate_limit_error"},
+		{errors.New("worker returned status=429"), http.StatusTooManyRequests, "rate_limit_error"},
+		{errors.New("stream failed: (429)"), http.StatusTooManyRequests, "rate_limit_error"},
+		{errors.New("429: rate exceeded"), http.StatusTooManyRequests, "rate_limit_error"},
+		{errors.New("429 quota"), http.StatusTooManyRequests, "rate_limit_error"},
+		{errors.New("returned 4290 tokens"), http.StatusBadGateway, "api_error"},
+		{errors.New("max 429"), http.StatusBadGateway, "api_error"},
 	}
 	for _, tc := range cases {
 		st, kind := ClassifyError(tc.err)
