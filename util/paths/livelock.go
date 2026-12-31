@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"syscall"
 	"time"
+
+	"github.com/akleizor/ccmorph/util/wire"
 )
 
 // The profile live lock protocol: util's launch path (HoldLive, the
@@ -40,10 +42,21 @@ func WriterLockPath(configDir, name string) string {
 // adapter readiness uses CCMORPH_ADAPTER_START_TIMEOUT.
 const LockWait = 2 * time.Second
 
-// FlockWithin takes how on f, retrying without blocking until LockWait
+// LockWaitLimit returns the per-profile lock wait bound, honouring
+// CCMORPH_LIVE_LOCK_WAIT (default LockWait).
+func LockWaitLimit() time.Duration {
+	if limit, err := wire.EnvSeconds(os.Getenv, "CCMORPH_LIVE_LOCK_WAIT", 2); err == nil {
+		return limit
+	}
+	return LockWait
+}
+
+// FlockWithin takes how on f, retrying without blocking until LockWaitLimit
 // expires; false means someone else holds the lock past the wait and the
 // caller must go on without it.
-func FlockWithin(f *os.File, how int) bool { return flockWaiting(f, how, LockWait, nil, syscall.Flock) }
+func FlockWithin(f *os.File, how int) bool {
+	return flockWaiting(f, how, LockWaitLimit(), nil, syscall.Flock)
+}
 
 // TryUpgradeLive attempts to upgrade an already-shared live lock without
 // waiting for other sessions to end. On failure, restored reports whether
@@ -125,7 +138,7 @@ func IsLinkErr(err error) bool {
 // flock. The errors are ErrLiveIsLink, ErrLiveHeld, ErrLiveReplaced, or the
 // failure to make or open the file.
 func TakeLive(path string, how int, waiting, afterOpen func()) (*os.File, error) {
-	return TakeLiveWithin(path, how, LockWait, waiting, afterOpen)
+	return TakeLiveWithin(path, how, LockWaitLimit(), waiting, afterOpen)
 }
 
 // TakeLiveWithin takes a live lock with the caller's contention wait budget.

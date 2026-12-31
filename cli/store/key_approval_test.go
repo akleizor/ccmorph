@@ -385,6 +385,7 @@ func approveKeyChild(t *testing.T, profiles, key string) string {
 // finds the profile in use during the first's locked window, and racing two
 // real processes against the same profile preserves both answers.
 func TestTwoApprovalsAtOnceBothLand(t *testing.T) {
+	t.Setenv("CCMORPH_LIVE_LOCK_WAIT", "0.03")
 	const key = "sk-issue-299-test-key-0001"
 	const other = "sk-issue-299-second-key-0002"
 	profiles := filepath.Join(t.TempDir(), "profiles")

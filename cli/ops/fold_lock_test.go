@@ -190,6 +190,7 @@ func TestAProjectionUnderTheLiveLockLeavesTheLayerAlone(t *testing.T) {
 // read-rename, so it holds the profile's live lock exclusively. A live session
 // of the profile leaves the layer exactly as it was; the conf save still lands.
 func TestPrepareLaunchUnderTheLiveLockLeavesTheLayerAlone(t *testing.T) {
+	t.Setenv("CCMORPH_LIVE_LOCK_WAIT", "0.03")
 	root := t.TempDir()
 	profiles := filepath.Join(root, "profiles")
 	dir := filepath.Join(profiles, "p")
