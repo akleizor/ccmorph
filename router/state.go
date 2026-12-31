@@ -35,6 +35,10 @@ func save(path string, v any) error {
 
 // Keep the lock on a stable inode while replacing the data atomically.
 func update[T any](path string, change func(map[string]T) error) error {
+	return updateWithin(path, paths.LockWait, change)
+}
+
+func updateWithin[T any](path string, wait time.Duration, change func(map[string]T) error) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
@@ -44,7 +48,7 @@ func update[T any](path string, change func(map[string]T) error) error {
 		return err
 	}
 	defer f.Close()
-	if !paths.FlockWithin(f, syscall.LOCK_EX) {
+	if !paths.FlockWaitWithin(f, syscall.LOCK_EX, wait) {
 		return fmt.Errorf("%s: lock busy", lockPath)
 	}
 	m := map[string]T{}

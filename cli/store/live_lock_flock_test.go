@@ -27,14 +27,14 @@ func TestLiveExclusiveLockSkipsASecondSharedHolder(t *testing.T) {
 	}
 	t.Cleanup(func() { ReleaseLive(profiles, "p") })
 	lock := paths.LiveLockPath(profiles, "p")
-	other, err := paths.TakeLive(lock, syscall.LOCK_SH, nil, nil)
+	other, err := paths.TakeLiveWithin(lock, syscall.LOCK_SH, paths.LockWait, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer other.Close()
 
 	start := time.Now()
-	release, err := liveExclusiveLock(profiles, "p", "")
+	release, err := liveExclusiveLock(profiles, "p", "", paths.LockWait)
 	elapsed := time.Since(start)
 	if release != nil {
 		release()

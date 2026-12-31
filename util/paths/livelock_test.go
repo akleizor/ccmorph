@@ -25,7 +25,7 @@ func TestTakeLiveRetakesAfterAnUnlinkMidTake(t *testing.T) {
 		t.Fatal(err)
 	}
 	opens := 0
-	f, err := TakeLive(path, syscall.LOCK_EX, nil, func() {
+	f, err := TakeLiveWithin(path, syscall.LOCK_EX, LockWait, nil, func() {
 		if opens++; opens == 1 {
 			os.Remove(path)
 		}
@@ -43,7 +43,7 @@ func TestTakeLiveRetakesAfterAnUnlinkMidTake(t *testing.T) {
 func TestTakeLiveRefusesAPathThatNeverSettles(t *testing.T) {
 	path := liveFixture(t)
 	opens := 0
-	_, err := TakeLive(path, syscall.LOCK_EX, nil, func() { opens++; os.Remove(path) })
+	_, err := TakeLiveWithin(path, syscall.LOCK_EX, LockWait, nil, func() { opens++; os.Remove(path) })
 	if !errors.Is(err, ErrLiveReplaced) || opens != LiveLockTries {
 		t.Fatalf("err=%v opens=%d", err, opens)
 	}
@@ -59,7 +59,7 @@ func TestTakeLiveNeverLocksThroughALink(t *testing.T) {
 	if err := os.Symlink(target, path); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := TakeLive(path, syscall.LOCK_SH, nil, nil); !errors.Is(err, ErrLiveIsLink) {
+	if _, err := TakeLiveWithin(path, syscall.LOCK_SH, LockWait, nil, nil); !errors.Is(err, ErrLiveIsLink) {
 		t.Fatalf("err=%v", err)
 	}
 }

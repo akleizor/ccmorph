@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/paths"
@@ -61,7 +62,7 @@ func sharedFileLinksOK(dir, canonical string) bool {
 // The shared-store phase runs under the profile's setup lock with the busy
 // check inside it: shared history links are never changed under a live session.
 func SetupProfile(profiles, name, kind string, log, errf func(string)) bool {
-	return setupProfile(profiles, name, kind, false, log, errf)
+	return setupProfile(profiles, name, kind, false, paths.LockWait, log, errf)
 }
 
 // SetupProfileWithoutLive is SetupProfile for a verb that goes on when the
@@ -70,11 +71,11 @@ func SetupProfile(profiles, name, kind string, log, errf func(string)) bool {
 // logged. No session starts without the lock, and the launch that can make it
 // provisions the files first (ProvisionOK, GH-938).
 func SetupProfileWithoutLive(profiles, name, kind string, log, errf func(string)) bool {
-	return setupProfile(profiles, name, kind, true, log, errf)
+	return setupProfile(profiles, name, kind, true, paths.LockWait, log, errf)
 }
 
 // setupProfile is SetupProfile; withoutLive marks SetupProfileWithoutLive.
-func setupProfile(profiles, name, kind string, withoutLive bool, log, errf func(string)) bool {
+func setupProfile(profiles, name, kind string, withoutLive bool, wait time.Duration, log, errf func(string)) bool {
 	fail := func(msg string) bool { errf(msg); return false }
 	if !profile.ValidName(name) {
 		return false
@@ -92,8 +93,8 @@ func setupProfile(profiles, name, kind string, withoutLive bool, log, errf func(
 		}
 		log(lockErr.Error())
 	}
-	live, liveErr := HoldLive(profiles, name, log)
-	releaseExclusive := setupUpgradeLive(profiles, name, live, serialized, log)
+	live, liveErr := holdLiveWithin(profiles, name, wait, log, nil)
+	releaseExclusive := setupUpgradeLive(profiles, name, live, serialized, wait, log)
 	if releaseExclusive != nil {
 		defer releaseExclusive()
 	}
@@ -120,7 +121,7 @@ func setupProfile(profiles, name, kind string, withoutLive bool, log, errf func(
 	// not brick provisioning. Only the profile's own dir: ~/.claude is Claude Code's,
 	// and its mode is the user's to set.
 	_ = os.Chmod(dir, 0o700)
-	if err := provisionProfile(dir, kind); err != nil {
+	if err := provisionProfile(dir, kind, wait); err != nil {
 		switch {
 		case errors.Is(err, ErrProfileInUse):
 			// A session or another launch holds the profile's live lock, so the
@@ -149,7 +150,7 @@ func setupProfile(profiles, name, kind string, withoutLive bool, log, errf func(
 	return true
 }
 
-func setupUpgradeLive(profiles, name string, live *os.File, serialized bool, log func(string)) func() {
+func setupUpgradeLive(profiles, name string, live *os.File, serialized bool, wait time.Duration, log func(string)) func() {
 	// #185: history links are changed only while this launch is the sole holder of the
 	// profile's live lock. Another launch may have registered after the pid
 	// sample below, or not yet at all; the lock covers its whole session.
@@ -174,12 +175,12 @@ func setupUpgradeLive(profiles, name string, live *os.File, serialized bool, log
 			}
 			cur, still := liveFDs[lock]
 			if rem <= 0 && still && cur == live {
-				paths.FlockWithin(live, syscall.LOCK_SH) // back to live, for claude
+				paths.FlockWaitWithin(live, syscall.LOCK_SH, wait) // back to live, for claude
 			}
 			liveMu.Unlock()
 		}
 	}
-	if !paths.FlockWithin(live, syscall.LOCK_SH) {
+	if !paths.FlockWaitWithin(live, syscall.LOCK_SH, wait) {
 		// #205: Linux flock(2) drops the existing shared lock before it tries
 		// a conversion, so a failed upgrade leaves this launch holding
 		// nothing; take the shared lock back. Only a stuck exclusive holder

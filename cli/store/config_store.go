@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -149,6 +150,8 @@ type StoreArgs struct {
 	// nil when it holds none: a projection run inside a launch upgrades the
 	// launch's own lock instead of waiting on it (#939).
 	Live *os.File
+	// LiveWait overrides paths.LockWait for the profile live lock when positive.
+	LiveWait time.Duration
 	// Wrote, when non-nil, is set to true if ConfigStore replaced any file on
 	// disk (or failed/materialized so callers must treat on-disk state as changed)
 	// and false when a save op succeeded without touching any file.

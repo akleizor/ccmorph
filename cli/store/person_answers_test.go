@@ -322,7 +322,7 @@ func TestSeedPersonAnswersDefersWhileALiveSessionHoldsTheLock(t *testing.T) {
 	}
 	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 
-	gaps, err := SeedPersonAnswers(profiles, "target", folder)
+	gaps, err := seedPersonAnswersWithin(profiles, "target", folder, 20*time.Millisecond)
 
 	if err != nil {
 		t.Fatalf("contention must defer, not fail: %v", err)
@@ -364,7 +364,7 @@ func TestSeedPersonAnswersWithoutTheLiveLockLeavesTheAnswersForLater(t *testing.
 	}
 	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 
-	gaps, err := SeedPersonAnswers(profiles, "target", folder)
+	gaps, err := seedPersonAnswersWithin(profiles, "target", folder, 20*time.Millisecond)
 
 	if err != nil {
 		t.Fatalf("a lock that cannot be taken must defer, not fail: %v", err)
@@ -402,10 +402,10 @@ func TestSeedPersonAnswersKeepsAKeyApprovalMadeAtItsSeam(t *testing.T) {
 	// profile in use and writes nothing.
 	var during string
 	reads := 0
-	if err := RewriteProfileJSON(profiles, "p", target, func(doc *ordjson.Obj) (bool, error) {
+	if err := RewriteProfileJSONWithin(profiles, "p", target, paths.LockWait, func(doc *ordjson.Obj) (bool, error) {
 		reads++
 		if reads == 2 {
-			during = approveKeyChild(t, profiles, key)
+			during = approveKeyChildWithin(t, profiles, key, 20*time.Millisecond)
 		}
 		return seedPerson(doc, personDocs(profiles, "p"), folder)
 	}, atomicJSON); err != nil {

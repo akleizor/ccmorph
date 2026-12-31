@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/akleizor/ccmorph/ordjson"
+	"github.com/akleizor/ccmorph/util/paths"
 )
 
 func TestEngineInt(t *testing.T) {
@@ -70,7 +71,7 @@ func TestPickerRewrite(t *testing.T) {
 			t.Parallel()
 			profiles := filepath.Join(t.TempDir(), "profiles")
 			path := putFile(t, profiles, "p/.claude.json", tc.in)
-			rewriteJSON(profiles, "p", path, tc.mutate, savePickerJSON)
+			rewriteJSONWithin(profiles, "p", path, paths.LockWait, tc.mutate, savePickerJSON)
 			if got, err := os.ReadFile(path); err != nil || string(got) != tc.want {
 				t.Fatalf("got %q (%v), want %q", got, err, tc.want)
 			}

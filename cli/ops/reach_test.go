@@ -288,14 +288,15 @@ func TestReachListingSilentThroughBothDialsSpeaksForTheWholeProbe(t *testing.T) 
 	saved := reachStart
 	t.Cleanup(func() { reachStart = saved })
 	dials := 0
+	clock := time.Unix(1700000000, 0)
 	reachStart = func(ctx context.Context, nr store.NativeReq) <-chan store.NativeResp {
 		dials++
-		time.Sleep(time.Second)
+		clock = clock.Add(time.Second)
 		ch := make(chan store.NativeResp, 1)
 		ch <- store.NativeResp{Err: &net.OpError{Op: "dial", Err: os.ErrDeadlineExceeded}, ConnectTimed: true}
 		return ch
 	}
-	r := ReachListing(context.Background(), closed, "k", "", nil, nil)
+	r := reachListing(context.Background(), closed, "k", "", nil, nil, func() time.Time { return clock })
 	if dials != 2 {
 		t.Fatalf("the probe dialed %d times, want the connect timeout answered once: verdict %+v", dials, r)
 	}
