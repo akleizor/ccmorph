@@ -1,6 +1,11 @@
-# Cut a release from merged feat:/fix: commits on main: bump cli/version.go,
-# record the CHANGELOG heading, commit and tag vX.Y.Z, push both atomically,
-# then dispatch release.yml to build and publish the release.
+# Cut a release from merged feat:/fix: commits on main without writing main
+# directly: bump cli/version.go and record the CHANGELOG heading on a release
+# branch, wait for the pull request's required checks, merge it, tag the merged
+# release commit vX.Y.Z, push the tag, then dispatch release.yml to build and
+# publish the release. The cut step uses AUTO_RELEASE_TOKEN (a PAT or GitHub App
+# installation token able to push branches/tags, open and merge pull requests,
+# and read required checks) because PR CI triggered by GITHUB_TOKEN waits for
+# human approval and cannot merge unattended.
 name: auto-release
 
 on:
@@ -25,7 +30,7 @@ jobs:
     # Marker text elsewhere in a commit message is ordinary prose.
     if: ${{ !startsWith(github.event.head_commit.message, 'chore(release):') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 45
     permissions:
       contents: write
       actions: write
@@ -35,6 +40,8 @@ jobs:
           fetch-depth: 0
       - name: Cut release commit and tag
         id: cut
+        env:
+          GH_TOKEN: ${{ secrets.AUTO_RELEASE_TOKEN }}
         run: scripts/ci/cut-release
       - name: Dispatch release publish
         if: steps.cut.outputs.tag != ''
