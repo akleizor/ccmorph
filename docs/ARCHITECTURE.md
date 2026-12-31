@@ -195,7 +195,7 @@ One row per component: the May import column lists exactly the components the `.
 | ui | `cli/ui` | `leaf` |
 | cli | `cli` | `leaf`, `netroute`, `domain`, `util`, `bridge`, `daemonclient`, `shim`, `quota`, `agentproxy`, `router`, `adapter`, `gatewayd`, `store`, `ops`, `ui` |
 | cmd | `cmd/ccmorph` | `leaf`, `domain`, `util`, `bridge`, `shim`, `quota`, `agentproxy`, `quirks`, `adapter`, `translator`, `gatewayd`, `ops`, `cli`, `rc` |
-| external bridge base | `acpbridge` | `leaf`, `domain`, `bridge` |
+| external bridge base | `acpbridge` | `leaf`, `bridge` |
 | external adapter | `agyadapter` | `leaf`, `agymodel`, `bridge`, `acpbridge` |
 | external command | `cmd/ccmorph-driver-agy` | `leaf`, `agymodel`, `bridge`, `agyadapter` |
 | test fixture | `cmd/testdata/fakedriver` | none |
