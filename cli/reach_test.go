@@ -231,7 +231,7 @@ func TestRunInteractiveOnAnUnreachableGatewayEndsOnTheRouteCheck(t *testing.T) {
 func TestRunProbeAsksTheRouteTheLaunchUses(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	saved2 := probeListing
-	probeListing = func(string, string, ...string) (string, string) { return "", "000" }
+	probeListing = func(string, string, string, []string, ...string) (string, string) { return "", "000" }
 	t.Cleanup(func() { probeListing = saved2 })
 	conf := "type=apikey\nbase_url=http://127.0.0.1:9\napi_key=route-key-260"
 	var asked []string
@@ -332,9 +332,9 @@ func TestIssue260ProfileProxyReachProbe(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("CCMORPH_REACH_BOUND", "0.2")
 	savedProbe, savedProbeWhy, savedListing, savedPause := probeListing, probeListingWhy, launchListing, gatewayListingPause
-	probeListing = func(string, string, ...string) (string, string) { return "", "000" }
-	probeListingWhy = func(string, string, ...string) (string, string, string) { return "", "000", "" }
-	launchListing = func(string, string, int) (string, bool) { return "", false }
+	probeListing = func(string, string, string, []string, ...string) (string, string) { return "", "000" }
+	probeListingWhy = func(string, string, string, []string, ...string) (string, string, string) { return "", "000", "" }
+	launchListing = func(string, string, string, []string, int) (string, bool) { return "", false }
 	gatewayListingPause = 10 * time.Millisecond
 	t.Cleanup(func() {
 		probeListing, probeListingWhy, launchListing, gatewayListingPause = savedProbe, savedProbeWhy, savedListing, savedPause

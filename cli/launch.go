@@ -134,6 +134,7 @@ type adapterState struct {
 	// never a shared one: the shared listener serves its profile unguarded,
 	// and its allowance belongs to whoever started it.
 	ticket   *budget.TicketBudget
+	via      string            // explicit profile upstream proxy for the launch pass
 	listings map[string]string // endpoint answers scoped to the launch pass
 	ctx      context.Context
 	cancel   context.CancelFunc

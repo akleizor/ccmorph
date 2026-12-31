@@ -246,7 +246,8 @@ func (flow *adapterSession) routeRefusal(name string) string {
 		}
 		return ""
 	}
-	_, code, why := probeListingWhy(base, authKey(env))
+	via, _ := wire.EnvGet(env, "CCMORPH_UPSTREAM_PROXY")
+	_, code, why := probeListingWhy(base, authKey(env), via, gatewayStrip())
 	switch ops.ProbeVerdict(code) {
 	case probeSilent:
 		if why != "" {

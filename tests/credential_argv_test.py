@@ -22,17 +22,24 @@ def serve(handler):
     return server
 
 
-class Slow(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        time.sleep(2.5)
-        body = b'{"data":[{"id":"m1"}]}'
-        self.send_response(200)
-        self.send_header("content-length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+def make_gated_handler():
+    arrived = threading.Event()
+    release = threading.Event()
 
-    def log_message(self, *args):
-        pass
+    class Gated(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            arrived.set()
+            release.wait(timeout=HANG_TIMEOUT)
+            body = b'{"data":[{"id":"m1"}]}'
+            self.send_response(200)
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    return Gated, arrived, release
 
 
 def home_env(tmp, **extra):
@@ -52,16 +59,27 @@ def home_env(tmp, **extra):
 class CredentialArgv(unittest.TestCase):
     def test_key_never_on_a_command_line(self):
         """.github/SECURITY.md: 'No credential on a command line ... not in ps output.'"""
-        server = serve(Slow)
+        handler, arrived, release = make_gated_handler()
+        server = serve(handler)
         key = "sk-ARGV-CANARY-123456"
         with tempfile.TemporaryDirectory() as tmp:
             env, state = home_env(tmp)
             (state / "gw.conf").write_text(
                 f"type=apikey\napi_key={key}\nbase_url=http://127.0.0.1:{server.server_address[1]}\n")
             for verb in (["models", "gw"], ["doctor", "gw"]):
+                arrived.clear()
+                release.clear()
                 proc = subprocess.Popen([str(ROOT / "bin/ccmorph"), *verb], env=env,
                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 seen = False
+                try:
+                    self.assertTrue(
+                        arrived.wait(timeout=HANG_TIMEOUT),
+                        f"`ccmorph {verb[0]}` never reached the gateway inside the hang bound")
+                    ps = subprocess.run(["ps", "-axo", "args="], capture_output=True, text=True, timeout=HANG_TIMEOUT).stdout
+                    seen = key in ps
+                finally:
+                    release.set()
 
                 def finished():
                     nonlocal seen

@@ -664,6 +664,26 @@ def worker_left(born, state):
     return state == "" or bool(born) and state != born
 
 
+def _table_and_worker(root):
+    """Read (pid, ppid) pairs and `root`'s worker_state in one `ps` call."""
+    text = _ps("pid=,ppid=,stat=,lstart=")
+    pairs = []
+    state = ""
+    for line in text.splitlines():
+        fields = line.split(None, 3)
+        if len(fields) >= 2 and fields[0].isdigit() and fields[1].isdigit():
+            pid = int(fields[0])
+            pairs.append((pid, int(fields[1])))
+            if pid == root and len(fields) >= 3:
+                if fields[2].startswith("Z"):
+                    state = ""
+                elif len(fields) == 4:
+                    state = fields[3].strip()
+                else:
+                    state = None
+    return pairs, state
+
+
 def watch_main(root, out, interval, limit, share):
     """The watcher process: every `interval`, one `<monotonic> <count>` line on
     `out` for `root`'s descendant tree (the widest children appended once the
@@ -676,16 +696,18 @@ def watch_main(root, out, interval, limit, share):
     os.set_blocking(out, False)
     born = worker_state(root)
     while True:
-        if worker_left(born, worker_state(root)):
-            os._exit(0)                           # the worker is gone; a child of it may
-        started = time.monotonic()                # still hold the pipe, which is not its life
+        started = time.monotonic()
         try:
-            pairs = process_parent_pairs()
-            count = len(descendants(pairs, root))
+            pairs, state = _table_and_worker(root)
+            if worker_left(born, state):
+                os._exit(0)                       # the worker is gone; a child of it may
+            count = len(descendants(pairs, root)) # still hold the pipe, which is not its life
             line = f"{started!r} {count}"
             if over_share(count, limit, share):
                 line += f" {_widest_children(pairs, root=root)}"
         except Exception as exc:                  # a table that cannot be read is
+            if worker_left(born, worker_state(root)):
+                os._exit(0)
             line = f"{started!r} error {exc!r}"   # a finding, never a silence
         try:
             os.write(out, (line.replace("\n", " ") + "\n").encode())

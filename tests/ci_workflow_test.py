@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from fnmatch import fnmatchcase
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
@@ -238,17 +239,27 @@ while IFS= read -r -d '' CHANGED_PATHS; do
   printf '\\0'
 done
 '''
-    result = subprocess.run(
-        ["bash", "-eo", "pipefail", "-c", script],
-        cwd=tmp_path, env={**os.environ, "GITHUB_OUTPUT": "/dev/fd/3"},
-        input="".join(path + "\0" for path in sorted(references)),
-        check=True, capture_output=True, text=True, timeout=HANG_TIMEOUT,
-    )
-    rows = iter(result.stdout.rstrip("\0").split("\0"))
-    enabled = {
-        path: {line[4:-5] for line in flags.splitlines() if line.endswith("=true")}
-        for path, flags in zip(rows, rows)
-    }
+    refs = sorted(references)
+    workers = min(4, len(refs)) or 1
+    chunks = [refs[i::workers] for i in range(workers)]
+
+    def _run_chunk(chunk):
+        result = subprocess.run(
+            ["bash", "-eo", "pipefail", "-c", script],
+            cwd=tmp_path, env={**os.environ, "GITHUB_OUTPUT": "/dev/fd/3"},
+            input="".join(path + "\0" for path in chunk),
+            check=True, capture_output=True, text=True, timeout=HANG_TIMEOUT,
+        )
+        rows = iter(result.stdout.rstrip("\0").split("\0"))
+        return {
+            path: {line[4:-5] for line in flags.splitlines() if line.endswith("=true")}
+            for path, flags in zip(rows, rows)
+        }
+
+    enabled = {}
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for part in pool.map(_run_chunk, chunks):
+            enabled.update(part)
     assert enabled.keys() == references.keys()
     missing = [f"{path}: {suite} ({source})"
                for path, readers in sorted(references.items())

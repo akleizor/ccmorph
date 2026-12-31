@@ -77,7 +77,7 @@ func TestDoctorRouteAndLaunchListing(t *testing.T) {
 		}
 	}
 	mode = "claude"
-	if got, ok := LaunchListing(srv.URL, "k", 2); !ok || !strings.Contains(got, `"m1"`) {
+	if got, ok := LaunchListing(srv.URL, "k", "", nil, 2); !ok || !strings.Contains(got, `"m1"`) {
 		t.Fatalf("LaunchListing = %q %v", got, ok)
 	}
 }
