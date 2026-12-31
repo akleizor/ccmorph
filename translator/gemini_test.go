@@ -100,22 +100,22 @@ func TestGeminiRoundTrip(t *testing.T) {
 
 func TestGeminiThinkingConfigAndEmptySigSkip(t *testing.T) {
 	sc := &sidecar{}
-	in := object{"output_config": object{"effort": "high"}, "messages": []any{object{"role": "user", "content": "hi"}}}
-	out25, err := translateRequestErr(geminiCodec{}, sc, ModelRoute{Name: "gemini-2.5-pro", Dialect: "gemini"}, in)
-	if err != nil {
-		t.Fatalf("gemini-2.5 translateRequestErr: %v", err)
-	}
-	tc25 := obj(obj(out25["generationConfig"])["thinkingConfig"])
-	if tc25["thinkingBudget"] != 16384 || tc25["thinkingLevel"] != nil {
-		t.Fatalf("gemini-2.5 must use thinkingBudget: %v", tc25)
-	}
-	out3, err := translateRequestErr(geminiCodec{}, sc, ModelRoute{Name: "gemini-3-pro", Dialect: "gemini"}, in)
-	if err != nil {
-		t.Fatalf("gemini-3 translateRequestErr: %v", err)
-	}
-	tc3 := obj(obj(out3["generationConfig"])["thinkingConfig"])
-	if tc3["thinkingLevel"] != "HIGH" || tc3["thinkingBudget"] != nil {
-		t.Fatalf("gemini-3+ must use thinkingLevel: %v", tc3)
+	for _, tc := range []struct {
+		model, effort, wantLevel string
+	}{
+		{"gemini-2.5-pro", "high", "HIGH"},
+		{"gemini-3-pro", "xhigh", "XHIGH"},
+		{"gemini-3-pro", "max", "MAX"},
+	} {
+		in := object{"output_config": object{"effort": tc.effort}, "messages": []any{object{"role": "user", "content": "hi"}}}
+		out, err := translateRequestErr(geminiCodec{}, sc, ModelRoute{Name: tc.model, Dialect: "gemini"}, in)
+		if err != nil {
+			t.Fatalf("%s/%s translateRequestErr: %v", tc.model, tc.effort, err)
+		}
+		got := obj(obj(out["generationConfig"])["thinkingConfig"])
+		if got["thinkingLevel"] != tc.wantLevel || got["thinkingBudget"] != nil {
+			t.Fatalf("%s/%s must pass thinkingLevel=%s verbatim without clamping: %v", tc.model, tc.effort, tc.wantLevel, got)
+		}
 	}
 	w := httptest.NewRecorder()
 	turn := newTurn(geminiCodec{}, sc, ModelRoute{Name: "gemini-3-pro", Dialect: "gemini"}, w, false)

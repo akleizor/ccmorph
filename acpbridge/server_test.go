@@ -26,10 +26,11 @@ func fakeCLI(t *testing.T, script string) string {
 
 func testBackend() Backend {
 	return Backend{
-		Name:          "fake",
-		DisplayName:   "FakeCLI",
-		DefaultBinary: "fake-acp",
-		BinaryFlag:    "bin",
+		Name:           "fake",
+		DisplayName:    "FakeCLI",
+		DefaultBinary:  "fake-acp",
+		BinaryFlag:     "bin",
+		EffortConfigID: "thought_level",
 		PrepareCommand: func(binary, _ string) (*exec.Cmd, error) {
 			return exec.Command(binary, "acp", "--stdio"), nil
 		},

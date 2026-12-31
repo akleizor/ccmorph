@@ -195,7 +195,7 @@ One row per component: the May import column lists exactly the components the `.
 | ui | `cli/ui` | `leaf` |
 | cli | `cli` | `leaf`, `netroute`, `domain`, `util`, `bridge`, `daemonclient`, `shim`, `quota`, `agentproxy`, `router`, `adapter`, `gatewayd`, `store`, `ops`, `ui` |
 | cmd | `cmd/ccmorph` | `leaf`, `domain`, `util`, `bridge`, `shim`, `quota`, `agentproxy`, `quirks`, `adapter`, `translator`, `gatewayd`, `ops`, `cli`, `rc` |
-| external bridge base | `acpbridge` | `leaf`, `domain`, `bridge` |
+| external bridge base | `acpbridge` | `leaf`, `bridge` |
 | external adapter | `agyadapter` | `leaf`, `agymodel`, `bridge`, `acpbridge` |
 | external command | `cmd/ccmorph-driver-agy` | `leaf`, `agymodel`, `bridge`, `agyadapter` |
 | test fixture | `cmd/testdata/fakedriver` | none |
@@ -1162,10 +1162,11 @@ Claude Code sends the level as **`output_config.effort`** alongside
 **[wire]**. Every adapter launch sets `CLAUDE_CODE_ALWAYS_ENABLE_EFFORT=1` to
 expose the `/effort` selector; a profile's own `env.` value overrides it.
 
-The built-in translator reads `output_config.effort` independently of `thinking`.
-`max` maps to `xhigh`. With no explicit effort, adaptive thinking requests `high`
-and enabled thinking uses the token budget. Disabled thinking omits the effort
-field on OpenAI dialects (reasoning models reject `effort: "none"` with a 400).
+The built-in translator reads `output_config.effort` independently of `thinking`
+and forwards the requested level verbatim (no silent clamping). With no explicit
+effort, adaptive thinking requests `high` and enabled thinking uses the token
+budget. Disabled thinking omits the effort field on OpenAI dialects (reasoning
+models reject `effort: "none"` with a 400).
 
 | Dialect | Effort field |
 |---|---|

@@ -91,13 +91,14 @@ type launchPlan struct {
 }
 
 type launchPlanModel struct {
-	explicit      string // --model as the person typed it
-	resume        string // the session ID named by --resume, whose model can carry forward
-	launchID      string // the model this launch carries; empty when the argv names it
-	defaultID     string // the profile's saved default
-	askedID       string // what the person asked to run, before a send ID replaced it
-	reachWhy      string // why the gateway could not be reached, in plain words; "" when it answered or was not asked (#260)
-	resumeCarried bool   // the resumed session's model became the default
+	explicit            string // --model as the person typed it
+	resume              string // the session ID named by --resume, whose model can carry forward
+	launchID            string // the model this launch carries; empty when the argv names it
+	defaultID           string // the profile's saved default
+	askedID             string // what the person asked to run, before a send ID replaced it
+	reachWhy            string // why the gateway could not be reached, in plain words; "" when it answered or was not asked (#260)
+	resumeCarried       bool   // the resumed session's model became the default
+	resumeModelRejected bool   // the resumed session's model is not served by the target profile
 }
 
 // launchPlanner resolves argv, profile, route, and model choices for one pass.
@@ -489,7 +490,7 @@ func (lp launchPlanner) resolveLaunchModel(p launchPlan, routed bool) launchPlan
 	explicit, launchModel := p.model.explicit, p.model.launchID
 	skipModel := p.flags.model.Skip || p.model.launchID != ""
 	l := lp.session.env
-	defaultModel, resumeCarried := lp.carryResumeModel(p, routed)
+	defaultModel, resumeCarried, resumeRejected := lp.carryResumeModel(p, routed)
 	// What the person asked to run, before a send id or a saved default replaces
 	// it: the unserved-id check (#267) judges the request, not the derived id.
 	askedModel := explicit
@@ -514,25 +515,29 @@ func (lp launchPlanner) resolveLaunchModel(p launchPlan, routed bool) launchPlan
 		launchModel = defaultModel
 	}
 	p.model.explicit, p.model.defaultID, p.model.launchID = explicit, defaultModel, launchModel
-	p.model.askedID, p.model.resumeCarried = askedModel, resumeCarried
+	p.model.askedID, p.model.resumeCarried, p.model.resumeModelRejected = askedModel, resumeCarried, resumeRejected
 	return p
 }
 
-func (lp launchPlanner) carryResumeModel(p launchPlan, routed bool) (string, bool) {
+func notServedDefaultNotice(colors palette, model, name string) string {
+	return fmt.Sprintf("%sccmorph:%s %s%s%s is not served by %s%s%s; using its default model and effort.\n",
+		colors.yellow, colors.reset, colors.bold, model, colors.reset, colors.bold, name, colors.reset)
+}
+
+func (lp launchPlanner) carryResumeModel(p launchPlan, routed bool) (string, bool, bool) {
 	l := lp.session
 	if !routed || p.model.explicit != "" || p.model.resume == "" {
-		return p.model.defaultID, false
+		return p.model.defaultID, false, false
 	}
 	m, ok := l.env.history().resumeModel(p.model.resume)
 	if !ok {
-		return p.model.defaultID, false
+		return p.model.defaultID, false, false
 	}
 	if (routeInspector{env: l.env}).modelKnown(p.name, m) == 1 {
-		fmt.Fprintf(os.Stderr, "%sccmorph:%s %s%s%s is not served by %s%s%s; using its default model.\n",
-			l.env.colors.yellow, l.env.colors.reset, l.env.colors.bold, m, l.env.colors.reset, l.env.colors.bold, p.name, l.env.colors.reset)
-		return p.model.defaultID, false
+		fmt.Fprint(os.Stderr, notServedDefaultNotice(l.env.colors, m, p.name))
+		return p.model.defaultID, false, true
 	}
-	return m, true
+	return m, true, false
 }
 
 func (rf relayFlow) allocateLaunchRelay(name string, minimal, routerEnabled bool) (string, []string, int) {
@@ -865,7 +870,7 @@ func (rp runtimePrep) launchEffort(p launchPlan) ([]string, map[string]string) {
 	if effortModel == "" {
 		effortModel = p.model.launchID
 	}
-	if !flags.UserEffort && !flags.Resuming && p.opensSession {
+	if !flags.UserEffort && (!flags.Resuming || p.model.resumeModelRejected) && p.opensSession {
 		if lvl := l.env.profiles.savedEffort(name, effortModel); lvl != "" {
 			if table == nil {
 				table = l.env.claudeArgs.claudeArity()
@@ -897,7 +902,9 @@ func (rp runtimePrep) prepareClaudePass(p launchPlan) ([]string, []string, map[s
 			return nil, nil, nil, rc
 		}
 		args, table = rp.launchEffort(p)
-		args, table = l.inheritResumeEffort(args, p.model.resume, p.flags, p.opensSession, table)
+		if !p.model.resumeModelRejected {
+			args, table = l.inheritResumeEffort(args, p.model.resume, p.flags, p.opensSession, table)
+		}
 		args, table = l.inheritResumePermission(args, p.model.resume, p.flags, p.opensSession, table)
 		if p.opensSession {
 			cf, ok := l.env.profiles.readQuiet(p.name)

@@ -197,14 +197,8 @@ func (geminiCodec) translate(s *sidecar, route ModelRoute, in object) (object, e
 		thinking := object{"includeThoughts": true}
 		if budget := num(obj(in["thinking"])["budget_tokens"]); budget > 0 && obj(in["output_config"])["effort"] == nil {
 			thinking["thinkingBudget"] = budget
-		} else if isGemini25Model(route.Name) {
-			thinking["thinkingBudget"] = gemini25Budget(e)
 		} else {
-			level := strings.ToUpper(e)
-			if level == "XHIGH" {
-				level = "HIGH"
-			}
-			thinking["thinkingLevel"] = level
+			thinking["thinkingLevel"] = strings.ToUpper(e)
 		}
 		gen["thinkingConfig"] = thinking
 	}
@@ -275,22 +269,6 @@ func (g *geminiTurn) apply(t *turn, out object) {
 		if reason == "MAX_TOKENS" {
 			t.stop = "max_tokens"
 		}
-	}
-}
-
-func isGemini25Model(name string) bool {
-	base := strings.ToLower(name[strings.LastIndexByte(name, '/')+1:])
-	return strings.HasPrefix(base, "gemini-2.5")
-}
-
-func gemini25Budget(e string) int {
-	switch strings.ToLower(e) {
-	case "low":
-		return 4096
-	case "medium":
-		return 8192
-	default:
-		return 16384
 	}
 }
 

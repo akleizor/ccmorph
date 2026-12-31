@@ -4001,7 +4001,7 @@ test_mapped_model_resume_and_hop_keep_servable_identity() {
           "resume must retain the fallback for an unavailable target or unmapped id: $requested" || rc=1
         assert_contains "$out" "$requested is not served by mapped" \
           "resume must still diagnose an unavailable target or unmapped id: $requested" || rc=1
-        expected=$'profile=mapped\nsession=mapped-resume\neffort=high'
+        expected=$'profile=mapped\nsession=mapped-resume'
         ;;
     esac
     out=$(hop_as_claude mapped 2>&1) || rc=1
@@ -5022,9 +5022,9 @@ test_hop_falls_back_when_the_target_cannot_serve_the_model() {
     rc=1
   fi
   actual="$(<"$HOME/.config/ccmorph/.reswitch.$relay_id")"
-  if [[ "$actual" != $'profile=subacct\nsession=unserved-session\neffort=high' ]]; then
+  if [[ "$actual" != $'profile=subacct\nsession=unserved-session' ]]; then
     print -u2 -- \
-      "a model the target cannot serve must be dropped\n  actual: ${(qqq)actual}"
+      "a model the target cannot serve must drop both model and stale effort\n  actual: ${(qqq)actual}"
     rc=1
   fi
 
@@ -5112,9 +5112,9 @@ test_hop_asks_the_gateway_which_models_it_serves() {
     > "$HOME/.claude/projects/project/gateway-session.jsonl"
   hop_as_claude proxy >/dev/null || rc=1
   actual="$(<"$HOME/.config/ccmorph/.reswitch.$relay_id")"
-  if [[ "$actual" != $'profile=proxy\nsession=gateway-session\neffort=high' ]]; then
+  if [[ "$actual" != $'profile=proxy\nsession=gateway-session' ]]; then
     print -u2 -- \
-      "a model absent from the listing must be dropped\n  actual: ${(qqq)actual}"
+      "a model absent from the listing must drop both model and stale effort\n  actual: ${(qqq)actual}"
     rc=1
   fi
 

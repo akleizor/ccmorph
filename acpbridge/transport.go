@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,7 +15,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/akleizor/ccmorph/profile"
 	"github.com/akleizor/ccmorph/util/proc"
 )
 
@@ -57,13 +55,6 @@ type acpUsage struct {
 	CachedReadTokens  int `json:"cachedReadTokens"`
 	CachedWriteTokens int `json:"cachedWriteTokens"`
 	ThoughtTokens     int `json:"thoughtTokens"`
-}
-
-type acpConfigOption struct {
-	ID      string `json:"id"`
-	Options []struct {
-		Value string `json:"value"`
-	} `json:"options"`
 }
 
 const (
@@ -210,9 +201,7 @@ type acpClient struct {
 	dead    bool
 	termErr error
 
-	effortClamp  map[string]string
-	modelEfforts map[string][]string
-	backend      Backend
+	backend Backend
 
 	life acpLifecycle
 }
@@ -256,7 +245,6 @@ func startACPClient(ctx context.Context, backend Backend, binary, workDir string
 			pgid: cmd.Process.Pid, stdin: stdinW, stdout: stdoutR, stderr: stderr,
 		},
 		nextID: 1, pending: make(map[int]chan acpRPCResult), queues: make(map[string]*eventQueue),
-		effortClamp: make(map[string]string), modelEfforts: make(map[string][]string),
 		backend: backend,
 		life: acpLifecycle{
 			waitDone: make(chan struct{}), readDone: make(chan struct{}),
@@ -669,29 +657,6 @@ func (c *acpClient) cancelPrompt(ctx context.Context, sessionID string, id int, 
 	}
 }
 
-func (c *acpClient) cacheConfigOptions(model string, opts []acpConfigOption) {
-	if model == "" {
-		return
-	}
-	for _, opt := range opts {
-		if opt.ID != "thought_level" || len(opt.Options) == 0 {
-			continue
-		}
-		vals := make([]string, 0, len(opt.Options))
-		for _, o := range opt.Options {
-			if v := strings.ToLower(strings.TrimSpace(o.Value)); v != "" {
-				vals = append(vals, v)
-			}
-		}
-		if len(vals) > 0 {
-			c.mu.Lock()
-			c.modelEfforts[model] = vals
-			c.mu.Unlock()
-		}
-		return
-	}
-}
-
 func (c *acpClient) newSession(ctx context.Context, cwd, sysAppend string) (string, error) {
 	if cwd == "" {
 		cwd = "."
@@ -702,16 +667,11 @@ func (c *acpClient) newSession(ctx context.Context, cwd, sysAppend string) (stri
 		return "", err
 	}
 	var res struct {
-		SessionID     string            `json:"sessionId"`
-		ConfigOptions []acpConfigOption `json:"configOptions"`
-		Models        struct {
-			CurrentModelID string `json:"currentModelId"`
-		} `json:"models"`
+		SessionID string `json:"sessionId"`
 	}
 	if json.Unmarshal(raw, &res) != nil || res.SessionID == "" {
 		return "", fmt.Errorf("%s acp session/new returned no sessionId", c.backend.name())
 	}
-	c.cacheConfigOptions(res.Models.CurrentModelID, res.ConfigOptions)
 	return res.SessionID, nil
 }
 
@@ -728,102 +688,19 @@ func (c *acpClient) setModel(ctx context.Context, sessionID, model string) error
 	if model == "" {
 		return nil
 	}
-	raw, err := c.call(ctx, "session/set_model", map[string]any{"sessionId": sessionID, "modelId": model})
-	if err == nil && len(raw) > 0 {
-		var res struct {
-			ConfigOptions []acpConfigOption `json:"configOptions"`
-		}
-		if json.Unmarshal(raw, &res) == nil {
-			c.cacheConfigOptions(model, res.ConfigOptions)
-		}
-	}
+	_, err := c.call(ctx, "session/set_model", map[string]any{"sessionId": sessionID, "modelId": model})
 	return err
 }
 
-func effortCandidates(effort string, advertised []string) []string {
-	var ladder []string
-	efforts := profile.Efforts()
-	if effort == "none" {
-		ladder = append([]string{"none"}, efforts...)
-	} else {
-		idx := slices.Index(efforts, effort)
-		ladder = append(ladder, effort)
-		for i := idx - 1; i >= 0; i-- {
-			ladder = append(ladder, efforts[i])
-		}
-		for i := idx + 1; idx >= 0 && i < len(efforts); i++ {
-			ladder = append(ladder, efforts[i])
-		}
-	}
-	if len(advertised) == 0 {
-		return ladder
-	}
-	for _, cand := range ladder {
-		if slices.Contains(advertised, cand) {
-			return []string{cand}
-		}
-	}
-	if effort == "none" {
+func (c *acpClient) setEffort(ctx context.Context, sessionID, effort string) error {
+	configID := c.backend.EffortConfigID
+	if effort == "" || configID == "" {
 		return nil
 	}
-	return ladder
-}
-
-func isEffortUnsupportedError(effort string, err error) bool {
-	low := strings.ToLower(err.Error())
-	if strings.Contains(low, "is not offered for") || strings.Contains(low, "not supported for model") || strings.Contains(low, "thought_level") {
-		return true
-	}
-	var rpcErr *acpRPCError
-	return effort == "none" && errors.As(err, &rpcErr) && rpcErr.Code == -32602
-}
-
-func (c *acpClient) setEffort(ctx context.Context, sessionID, model, effort string) error {
-	if effort == "" {
-		return nil
-	}
-	cacheKey := model + "\x00" + effort
-	c.mu.Lock()
-	clamped, hasClamp := c.effortClamp[cacheKey]
-	advertised := c.modelEfforts[model]
-	c.mu.Unlock()
-	if hasClamp {
-		if clamped == "" {
-			return nil
-		}
-		effort = clamped
-	}
-	cands := effortCandidates(effort, advertised)
-	if len(cands) == 0 {
-		return nil
-	}
-	var lastErr error
-	for _, cand := range cands {
-		_, err := c.call(ctx, "session/set_config_option", map[string]any{
-			"sessionId": sessionID, "configId": "thought_level", "value": cand,
-		})
-		if err == nil {
-			if model != "" && cand != effort {
-				c.mu.Lock()
-				c.effortClamp[cacheKey] = cand
-				c.mu.Unlock()
-			}
-			return nil
-		}
-		if !isEffortUnsupportedError(effort, err) {
-			return err
-		}
-		lastErr = err
-	}
-	if effort == "none" {
-		if model != "" {
-			c.mu.Lock()
-			c.effortClamp[cacheKey] = ""
-			c.mu.Unlock()
-		}
-		return nil
-	}
-	return lastErr
+	_, err := c.call(ctx, "session/set_config_option", map[string]any{
+		"sessionId": sessionID, "configId": configID, "value": effort,
+	})
+	return err
 }
 
 var mimeExtensions = map[string]string{

@@ -175,9 +175,6 @@ func effort(in object) string {
 		return ""
 	}
 	if e := str(obj(in["output_config"])["effort"]); e != "" {
-		if e == "max" {
-			return "xhigh"
-		}
 		return e
 	}
 	switch thinking["type"] {

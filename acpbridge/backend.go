@@ -56,6 +56,7 @@ type Backend struct {
 	ThoughtSignature string   // signature emitted on thinking blocks (default "<Name>-thought")
 	DefaultBinary    string   // default CLI executable name (default Name)
 	BinaryFlag       string   // CLI flag for overriding executable (default "bin")
+	EffortConfigID   string   // ACP session/set_config_option id for effort (e.g. "thought_level"); empty disables
 	SystemPromptEnv  []string // env vars checked for "append" system-prompt opt-in
 
 	// PrepareCommand returns the *exec.Cmd (path, args, env) for one ACP stdio

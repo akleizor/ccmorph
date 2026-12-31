@@ -385,7 +385,7 @@ func TestRuntimeBoundariesConfig(t *testing.T) {
 		"ui":             {"leaf"},
 		"cli":            {"leaf", "netroute", "domain", "util", "bridge", "daemonclient", "shim", "quota", "agentproxy", "router", "adapter", "gatewayd", "store", "ops", "ui"},
 		"cmd":            {"leaf", "domain", "util", "bridge", "shim", "quota", "agentproxy", "quirks", "adapter", "translator", "gatewayd", "ops", "cli", "rc"},
-		"acpbridge":      {"leaf", "domain", "bridge"},
+		"acpbridge":      {"leaf", "bridge"},
 		"agyadapter":     {"leaf", "agymodel", "bridge", "acpbridge"},
 		"rc":             {"leaf", "domain", "util", "bridge", "daemonclient", "agentproxy"},
 		"cmd-driver-agy": {"leaf", "agymodel", "bridge", "agyadapter"},
