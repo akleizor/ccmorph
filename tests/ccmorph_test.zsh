@@ -15605,11 +15605,13 @@ test_ensure_test_core_skips_make_when_binary_is_fresh() {
 }
 
 test_the_sweep_skips_descendants_and_trailing_collect_once_drained() {
-  local work out rc=0 victim desc_count
+  local work out rc=0 desc_count
   work=$(mktemp -d)
-  command sleep 30 & victim=$!
   out=$(
     typeset -i calls=0
+    local victim
+    command sleep 30 & victim=$!
+    trap 'kill -KILL $victim 2>/dev/null; wait $victim 2>/dev/null' EXIT
     _ccm_test_toolblind() { return 1; }
     _ccm_test_descendants_of() { print -r -- x >> "$work/desc"; }
     _ccm_test_collect_leaks() {
@@ -15619,6 +15621,7 @@ test_the_sweep_skips_descendants_and_trailing_collect_once_drained() {
         _ccm_test_kids=()
       else
         kill -KILL $victim 2>/dev/null
+        wait $victim 2>/dev/null
         _ccm_test_leaked=()
         _ccm_test_kids=()
       fi
@@ -15634,8 +15637,6 @@ test_the_sweep_skips_descendants_and_trailing_collect_once_drained() {
     print -u2 -- "expected 1 descendant scan before drain, got $desc_count"
     rc=1
   }
-  kill -KILL $victim 2>/dev/null
-  wait $victim 2>/dev/null
   rm -rf "$work"
   return $rc
 }
