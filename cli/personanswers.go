@@ -35,7 +35,12 @@ func (s profileSetup) personAnswers(name string, warn bool) bool {
 	if err != nil {
 		folder = ""
 	}
-	gaps, err := store.SeedPersonAnswers(flow.profileDirs, name, folder)
+	var gaps store.PersonGaps
+	if s.liveWait > 0 {
+		gaps, err = store.SeedPersonAnswersWithin(flow.profileDirs, name, folder, s.liveWait)
+	} else {
+		gaps, err = store.SeedPersonAnswers(flow.profileDirs, name, folder)
+	}
 	if err != nil {
 		flow.log("person answers: " + err.Error())
 	}

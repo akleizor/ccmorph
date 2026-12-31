@@ -6,6 +6,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/util/paths"
@@ -132,7 +133,7 @@ func TestKeyApprovalKeepsASavedApprovalWhileTheProfileIsInUse(t *testing.T) {
 			}
 			defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 
-			if l.runner().keyApproval("gw", gh299Key) {
+			if (profileSetup{env: l.runtimeEnv(), liveWait: 30 * time.Millisecond}).keyApproval("gw", gh299Key) {
 				t.Fatal("a launch must not start while the saved approval cannot be recorded")
 			}
 			after, _ := os.ReadFile(path)

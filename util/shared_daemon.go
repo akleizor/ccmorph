@@ -186,12 +186,17 @@ func holdsRoute(pid int, users string) bool {
 // RouteHold takes the same shared lock as a session and acks it with "1".
 // Routes hold until signaled; --exit-on-stdin-eof also exits when stdin closes.
 func RouteHold(args []string, in io.Reader, out, errw io.Writer) int {
+	return RouteHoldWithin(args, in, out, errw, paths.LockWait)
+}
+
+// RouteHoldWithin behaves like RouteHold with an explicit lock acquisition wait.
+func RouteHoldWithin(args []string, in io.Reader, out, errw io.Writer, wait time.Duration) int {
 	if len(args) == 0 || routeHoldRole(args[1:]) == holdNone {
 		fmt.Fprintln(errw, "usage: ccmorph --internal util route-hold <users-file> ["+routeHoldExitStdin+" ["+routeHoldSubagent+"]]")
 		return 2
 	}
 	watch := len(args) > 1
-	ctx, cancel := context.WithTimeout(context.Background(), paths.LockWait)
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
 	defer cancel()
 	f, err := lockFileContext(ctx, args[0], syscall.LOCK_SH)
 	if err != nil {

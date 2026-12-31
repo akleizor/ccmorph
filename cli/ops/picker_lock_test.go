@@ -7,6 +7,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/ordjson"
@@ -173,7 +174,7 @@ func TestProjectPickerUnderALiveSessionStillWritesItsOwnKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	var errw bytes.Buffer
-	if got := ProjectPicker(in, &errw); got != PickerDone || errw.Len() != 0 {
+	if got := projectPickerWithin(in, &errw, 30*time.Millisecond, savePickerJSON); got != PickerDone || errw.Len() != 0 {
 		t.Fatalf("picker %d (%s): an open session must not stop the launch", got, errw.String())
 	}
 	if got := mustRead(t, state); got != pickerLockState {

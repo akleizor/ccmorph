@@ -1971,7 +1971,7 @@ func TestSetupDirRefusesALaunchWithoutItsLiveLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := &launcher{profileDirs: profiles}
-	if l.runner().setupDir("p", "apikey", liveRefuse) {
+	if (profileSetup{env: l.runtimeEnv(), liveWait: 30 * time.Millisecond}).setupProfileDir("p", "apikey", liveRefuse) {
 		t.Fatal("a launch that could not take its live lock must not start claude")
 	}
 	if _, err := os.Stat(filepath.Join(profiles, "p")); !os.IsNotExist(err) {
@@ -2007,7 +2007,7 @@ func TestPersonAnswersRequiresTheLiveLockBeforeClaudeStarts(t *testing.T) {
 		t.Fatal(err)
 	}
 	os.Stderr = w
-	ok := (profileSetup{env: l.runtimeEnv()}).personAnswers("p", false)
+	ok := (profileSetup{env: l.runtimeEnv(), liveWait: 30 * time.Millisecond}).personAnswers("p", false)
 	w.Close()
 	os.Stderr = saved
 	note, _ := io.ReadAll(r)
@@ -2054,7 +2054,7 @@ func TestSetupDirProceedsForVerbsThatStartNoSession(t *testing.T) {
 			t.Fatal(err)
 		}
 		os.Stderr = w
-		ok := l.runner().setupDir("p", "apikey", tc.policy)
+		ok := (profileSetup{env: l.runtimeEnv(), liveWait: 30 * time.Millisecond}).setupProfileDir("p", "apikey", tc.policy)
 		w.Close()
 		os.Stderr = saved
 		noteBytes, _ := io.ReadAll(r)

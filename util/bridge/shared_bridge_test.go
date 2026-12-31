@@ -518,7 +518,7 @@ func TestRouteHoldRefusesContendedUsersLock(t *testing.T) {
 
 	done := make(chan int, 1)
 	go func() {
-		done <- util.RouteHold([]string{users, "--exit-on-stdin-eof"}, strings.NewReader(""), io.Discard, io.Discard)
+		done <- util.RouteHoldWithin([]string{users, "--exit-on-stdin-eof"}, strings.NewReader(""), io.Discard, io.Discard, 30*time.Millisecond)
 	}()
 	select {
 	case code := <-done:

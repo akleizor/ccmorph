@@ -867,12 +867,16 @@ func (s *launcherSession) prepareHandoff(ctx context.Context, target, account st
 }
 
 func (s *launcherSession) deliverHandoff(ctx context.Context, target string, hand HandoffRecord) error {
+	return s.deliverHandoffWithin(ctx, target, hand, handoffTimeout)
+}
+
+func (s *launcherSession) deliverHandoffWithin(ctx context.Context, target string, hand HandoffRecord, timeout time.Duration) error {
 	path := agentproxy.SwitchPath(s.bridge, target)
 	if err := WriteHandoffRecord(path, hand, AtomicWriteOptions{Guard: ctx.Err}); err != nil {
 		return err
 	}
 	defer os.Remove(path) // only our payload can occupy this name under the switch lock
-	wait, cancel := context.WithTimeout(ctx, handoffTimeout)
+	wait, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if err := pollUntil(wait, nil, func() (bool, error) {
 		_, err := os.Stat(path)

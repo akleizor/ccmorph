@@ -924,7 +924,7 @@ func TestReachListingReturnsBeforeAShortenedBound(t *testing.T) {
 func TestReachListingWithRealCurlCountsAnyResponseAsAnAnswer(t *testing.T) {
 	noProxy(t)
 	t.Setenv("CCMORPH_REACH_PROGRESS", "0.2")
-	t.Setenv("CCMORPH_REACH_BOUND", "5")
+	t.Setenv("CCMORPH_REACH_BOUND", "1")
 	for _, c := range []struct {
 		name, body string
 		headers    bool

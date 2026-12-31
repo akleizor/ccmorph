@@ -2,6 +2,7 @@ package router
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,6 +36,10 @@ func save(path string, v any) error {
 
 // Keep the lock on a stable inode while replacing the data atomically.
 func update[T any](path string, change func(map[string]T) error) error {
+	return updateWithin(path, paths.LockWait, change)
+}
+
+func updateWithin[T any](path string, wait time.Duration, change func(map[string]T) error) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
@@ -44,8 +49,13 @@ func update[T any](path string, change func(map[string]T) error) error {
 		return err
 	}
 	defer f.Close()
-	if !paths.FlockWithin(f, syscall.LOCK_EX) {
-		return fmt.Errorf("%s: lock busy", lockPath)
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
+	defer cancel()
+	if err := paths.FlockContext(ctx, int(f.Fd()), syscall.LOCK_EX); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("%s: lock busy", lockPath)
+		}
+		return err
 	}
 	m := map[string]T{}
 	if err = read(path, &m); err != nil {

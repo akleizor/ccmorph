@@ -42,7 +42,12 @@ func (s profileSetup) keyApproval(name, key string) bool {
 		store.DropApproval(flow.profileDirs, name, key)
 		return true
 	}
-	err := store.ApproveKey(flow.profileDirs, name, key)
+	var err error
+	if s.liveWait > 0 {
+		err = store.ApproveKeyWithin(flow.profileDirs, name, key, s.liveWait)
+	} else {
+		err = store.ApproveKey(flow.profileDirs, name, key)
+	}
 	if err != nil && saved {
 		// The saved approval could not be recorded, whether the file holds a
 		// refusal or no answer yet. It stays saved for the launch that follows,

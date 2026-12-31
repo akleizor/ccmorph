@@ -179,31 +179,40 @@ func TestNativeHandoffFailureRemovesKey(t *testing.T) {
 	s := launcherTestSession(t)
 	name := agentproxy.SwitchPath(s.bridge, "next")
 	for _, tc := range []struct {
-		name string
-		want error
-		stop func(context.CancelFunc)
+		name    string
+		want    error
+		timeout time.Duration
+		stop    func(context.CancelFunc)
 	}{
-		{"cancelled", context.Canceled, func(cancel context.CancelFunc) { cancel() }},
-		{"timed-out", context.DeadlineExceeded, func(context.CancelFunc) {}},
+		{"cancelled", context.Canceled, handoffTimeout, func(cancel context.CancelFunc) { cancel() }},
+		{"timed-out", context.DeadlineExceeded, 150 * time.Millisecond, func(context.CancelFunc) {}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			done := make(chan error, 1)
 			go func() {
-				done <- s.deliverHandoff(ctx, "next", HandoffRecord{Key: Some(launcherEndpointKey), ID: Some("test")})
+				done <- s.deliverHandoffWithin(ctx, "next", HandoffRecord{Key: Some(launcherEndpointKey), ID: Some("test")}, tc.timeout)
 			}()
 			watch, stop := context.WithTimeout(t.Context(), handoffTimeout)
 			defer stop()
 			var info os.FileInfo
-			err := pollUntil(watch, nil, func() (bool, error) {
-				var err error
+			var err error
+			tick := time.NewTicker(5 * time.Millisecond)
+			defer tick.Stop()
+			for {
 				info, err = os.Stat(name)
-				if errors.Is(err, os.ErrNotExist) {
-					return false, nil
+				if err == nil || !errors.Is(err, os.ErrNotExist) {
+					break
 				}
-				return err == nil, err
-			})
+				select {
+				case <-watch.Done():
+					err = watch.Err()
+				case <-tick.C:
+					continue
+				}
+				break
+			}
 			tc.stop(cancel)
 			result := <-done
 			if err != nil {

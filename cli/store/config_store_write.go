@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/akleizor/ccmorph/ctxwindow"
 	"github.com/akleizor/ccmorph/ordjson"
@@ -20,6 +21,11 @@ import (
 // ConfigStore runs the operation. The result is its text and its status: 0 done,
 // 1 failed (reasons to errw), 10+n settings-compose's own status n.
 func ConfigStore(a StoreArgs, errw io.Writer) (string, int) {
+	return ConfigStoreWithin(a, errw, paths.LockWait)
+}
+
+// ConfigStoreWithin is ConfigStore with an explicit live-lock contention wait budget.
+func ConfigStoreWithin(a StoreArgs, errw io.Writer, liveWait time.Duration) (string, int) {
 	op, materialize := a.Op, a.Materialize
 	var out strings.Builder
 	// Launch-time idempotent ops (prepare-launch, seed-model-defaults) carry no user
@@ -36,7 +42,7 @@ func ConfigStore(a StoreArgs, errw io.Writer) (string, int) {
 	var err error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		out.Reset()
-		projectedJSON, err = configStoreAttempt(a, &out, errw)
+		projectedJSON, err = configStoreAttempt(a, &out, errw, liveWait)
 		if err == nil || !errors.Is(err, errConcurrentStoreWrite) {
 			break
 		}
@@ -62,13 +68,13 @@ func ConfigStore(a StoreArgs, errw io.Writer) (string, int) {
 	// settings-compose's own statuses, shifted past the store's: exit 1 still means
 	// "the store failed, do not start".
 	argv := slices.Concat(materialize, []string{"--saved", projectedJSON})
-	if rc := settingscompose.MainWithLive(argv, errw, a.Live); rc != 0 {
+	if rc := settingscompose.MainWithLiveWait(argv, errw, a.Live, liveWait); rc != 0 {
 		return out.String(), 10 + rc
 	}
 	return out.String(), 0
 }
 
-func configStoreAttempt(a StoreArgs, out, errw io.Writer) (string, error) {
+func configStoreAttempt(a StoreArgs, out, errw io.Writer, liveWait time.Duration) (string, error) {
 	// A prepare-launch reads the profile layer and may remove model and
 	// effortLevel from it. That whole-file write holds the profile's live lock
 	// exclusively from the read to the rename; under a live session the lock is
@@ -76,7 +82,7 @@ func configStoreAttempt(a StoreArgs, out, errw io.Writer) (string, error) {
 	layerWrite := true
 	if a.Op == "prepare-launch" {
 		if dir := layerProfileDir(a.Settings); dir != "" {
-			release, why := liveExclusiveLock(filepath.Dir(dir), filepath.Base(dir), "")
+			release, why := liveExclusiveLockWithin(filepath.Dir(dir), filepath.Base(dir), "", liveWait)
 			layerWrite = release != nil
 			if release != nil {
 				defer release()

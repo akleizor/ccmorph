@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"syscall"
+	"time"
 
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/profile"
@@ -32,7 +33,11 @@ var errLiveLockUnavailable = errors.New("the live lock could not be created")
 // the file untouched, with an error wrapping ErrProfileInUse; any other error
 // is the lock file that could not be made (#861, #939).
 func LiveExclusive(profiles, name string, fn func()) (bool, error) {
-	release, err := liveExclusiveLock(profiles, name, "")
+	return liveExclusiveWithin(profiles, name, paths.LockWait, fn)
+}
+
+func liveExclusiveWithin(profiles, name string, wait time.Duration, fn func()) (bool, error) {
+	release, err := liveExclusiveLockWithin(profiles, name, "", wait)
 	if release == nil {
 		return false, err
 	}
@@ -41,12 +46,12 @@ func LiveExclusive(profiles, name string, fn func()) (bool, error) {
 	return true, nil
 }
 
-// liveExclusiveLock is LiveExclusive's acquisition half: its release, or nil
-// when the lock could not be taken. A caller that cannot hold it must not
+// liveExclusiveLockWithin is liveExclusiveWithin's acquisition half: its release,
+// or nil when the lock could not be taken. A caller that cannot hold it must not
 // rename the file it guards (#939). path, when it names the file about to be
 // rewritten, is carried in the contention error so a launch's skip log names
 // that file; empty names the lock instead.
-func liveExclusiveLock(profiles, name, path string) (func(), error) {
+func liveExclusiveLockWithin(profiles, name, path string, wait time.Duration) (func(), error) {
 	lock := paths.LiveLockPath(profiles, name)
 	if path == "" {
 		path = lock
@@ -98,7 +103,7 @@ func liveExclusiveLock(profiles, name, path string) (func(), error) {
 	// A caller that starts no session of this profile — a hop's check, a
 	// config verb — takes its own exclusive descriptor and closes it when
 	// done, never sharing or closing another goroutine's cached live fd.
-	live, why := paths.TakeLive(lock, syscall.LOCK_EX, nil, nil)
+	live, why := paths.TakeLiveWithin(lock, syscall.LOCK_EX, wait, nil, nil)
 	if live == nil {
 		if errors.Is(why, paths.ErrLiveHeld) {
 			return nil, fmt.Errorf("%s: another launch is rewriting the profile's config: %w", path, ErrProfileInUse)
@@ -123,6 +128,11 @@ func liveExclusiveLock(profiles, name, path string) (func(), error) {
 // ErrProfileInUse. A file that is unreadable or not a JSON object is an error,
 // never guessed at.
 func RewriteProfileJSON(profiles, name, path string, edit func(doc *ordjson.Obj) (bool, error), save func(path string, doc *ordjson.Obj) error) error {
+	return RewriteProfileJSONWithin(profiles, name, path, paths.LockWait, edit, save)
+}
+
+// RewriteProfileJSONWithin is RewriteProfileJSON with an explicit contention wait budget.
+func RewriteProfileJSONWithin(profiles, name, path string, wait time.Duration, edit func(doc *ordjson.Obj) (bool, error), save func(path string, doc *ordjson.Obj) error) error {
 	if !profile.ValidName(name) {
 		return errors.New("invalid profile name: " + name)
 	}
@@ -134,7 +144,7 @@ func RewriteProfileJSON(profiles, name, path string, edit func(doc *ordjson.Obj)
 		return err
 	}
 	var saveErr error
-	ok, err := LiveExclusive(profiles, name, func() {
+	run := func() {
 		doc, err := loadObj(path, ordjson.New())
 		if err != nil {
 			saveErr = err
@@ -146,7 +156,13 @@ func RewriteProfileJSON(profiles, name, path string, edit func(doc *ordjson.Obj)
 			return
 		}
 		saveErr = save(path, doc)
-	})
+	}
+	var ok bool
+	if wait == paths.LockWait {
+		ok, err = LiveExclusive(profiles, name, run)
+	} else {
+		ok, err = liveExclusiveWithin(profiles, name, wait, run)
+	}
 	if !ok {
 		return err
 	}

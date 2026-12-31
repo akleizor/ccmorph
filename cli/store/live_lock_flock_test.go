@@ -34,7 +34,7 @@ func TestLiveExclusiveLockSkipsASecondSharedHolder(t *testing.T) {
 	defer other.Close()
 
 	start := time.Now()
-	release, err := liveExclusiveLock(profiles, "p", "")
+	release, err := liveExclusiveLockWithin(profiles, "p", "", paths.LockWait)
 	elapsed := time.Since(start)
 	if release != nil {
 		release()
