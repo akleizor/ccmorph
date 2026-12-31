@@ -88,6 +88,7 @@ func (l *doctorRunner) doctorEnvironment() int {
 	} else {
 		printStatus("INFO", "PATH: ccmorph is not on PATH (add the directory it was installed to)")
 	}
+	l.doctorInstallPaths()
 	l.doctorCompinit(l.doctorCompletion())
 	printStatus("INFO", "state: "+l.env.dir+" (no profiles yet) — next: ccmorph add <name>")
 	return failed

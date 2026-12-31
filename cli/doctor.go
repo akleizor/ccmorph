@@ -154,6 +154,7 @@ func (flow *doctorRunner) diagnoseProfile(name string, verbose bool) int {
 		}
 		printStatus("FAIL", "profile: no profile selected (use: ccmorph doctor <profile>)")
 		flow.doctorDaemonBinary()
+		flow.doctorInstallPaths()
 		(profileGuard{env: flow.env}).accountsHint()
 		return 1
 	}
@@ -301,6 +302,7 @@ func (d *doctorDiagnosis) reportProfile(recreate string) {
 	d.report("OK", "profile: "+name+" ("+profile.KindLabel(typ, f["provider"])+")")
 	d.report("OK", "ccmorph: "+l.version+" (command: ccmorph)")
 	(&doctorRunner{env: l}).doctorDaemonBinary()
+	(&doctorRunner{env: l}).doctorInstallPaths()
 	if !(&doctorRunner{env: l}).doctorClaude() && d.firstFix == "" {
 		d.firstFix = ops.ClaudeMissing
 	}
@@ -670,5 +672,14 @@ func (flow *doctorRunner) doctorDaemonBinary() {
 		printStatus("WARN", "daemon: v"+ver+" runs a binary the on-disk ccmorph has since replaced — restart the daemon to pick up the upgrade")
 	case bridge.IsCoreIdentityOlder(h.Binary, bridge.CurrentCoreIdentity(Version)):
 		printStatus("WARN", "daemon: v"+ver+" is older than this ccmorph (v"+flow.env.version+") — restart the daemon to pick up the upgrade")
+	}
+}
+
+// doctorInstallPaths warns — without touching the verdict — when PATH shadows
+// a newer Homebrew ccmorph or carries more than one ccmorph binary, naming the
+// stale copy and the command that removes it (#2337).
+func (flow *doctorRunner) doctorInstallPaths() {
+	for _, w := range ccmorphInstallWarnings() {
+		printStatus("WARN", "PATH: "+w)
 	}
 }

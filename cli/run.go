@@ -115,6 +115,7 @@ type relayFlow struct{ session *sessionState }
 // profile, model and effort, and probes the route's key. A nil plan ends the pass
 // with rc; otherwise runLaunch consumes it.
 func (flow *launchController) resolveLaunch(name string, interactive, native bool, argv []string) (*launchPlan, int) {
+	flow.env.noteInstallMismatch()
 	// Fetch /v1/models once per pass so a catalogue that changed since the
 	// previous pass reaches the next pass's picker and model checks.
 	flow.session.routes.adapter.listings = nil
