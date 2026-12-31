@@ -45,6 +45,11 @@ const LockWait = 2 * time.Second
 // caller must go on without it.
 func FlockWithin(f *os.File, how int) bool { return flockWaiting(f, how, LockWait, nil, syscall.Flock) }
 
+// FlockWaitWithin takes how on f within the caller's wait budget.
+func FlockWaitWithin(f *os.File, how int, wait time.Duration) bool {
+	return flockWaiting(f, how, wait, nil, syscall.Flock)
+}
+
 // TryUpgradeLive attempts to upgrade an already-shared live lock without
 // waiting for other sessions to end. On failure, restored reports whether
 // the shared lock was retaken: a failed conversion can drop it on Linux.
@@ -117,18 +122,13 @@ func IsLinkErr(err error) bool {
 	return errors.Is(err, syscall.ELOOP)
 }
 
-// TakeLive opens the live lock at path (made 0600, never through a link) and
-// takes how on it within LockWait, checking after the take that the
-// descriptor still names the path and starting again when a removal ran in
-// between. waiting, when set, is called once when the first non-blocking try
-// finds the lock held; afterOpen is the test seam between the open and the
-// flock. The errors are ErrLiveIsLink, ErrLiveHeld, ErrLiveReplaced, or the
-// failure to make or open the file.
-func TakeLive(path string, how int, waiting, afterOpen func()) (*os.File, error) {
-	return TakeLiveWithin(path, how, LockWait, waiting, afterOpen)
-}
-
-// TakeLiveWithin takes a live lock with the caller's contention wait budget.
+// TakeLiveWithin opens the live lock at path (made 0600, never through a link)
+// and takes how on it within wait, checking after the take that the descriptor
+// still names the path and starting again when a removal ran in between.
+// waiting, when set, is called once when the first non-blocking try finds the
+// lock held; afterOpen is the test seam between the open and the flock. The
+// errors are ErrLiveIsLink, ErrLiveHeld, ErrLiveReplaced, or the failure to
+// make or open the file.
 func TakeLiveWithin(path string, how int, wait time.Duration, waiting, afterOpen func()) (*os.File, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err

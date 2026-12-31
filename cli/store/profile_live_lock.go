@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/akleizor/ccmorph/util/paths"
 	"github.com/akleizor/ccmorph/util/proc"
@@ -66,12 +67,16 @@ func RemoveLive(profiles, name string) error {
 }
 
 func removeLive(profiles, name string, afterOpen, beforeLinkRemove func()) error {
+	return removeLiveWithin(profiles, name, paths.LockWait, afterOpen, beforeLinkRemove)
+}
+
+func removeLiveWithin(profiles, name string, wait time.Duration, afterOpen, beforeLinkRemove func()) error {
 	ReleaseLive(profiles, name)
 	lock := paths.LiveLockPath(profiles, name)
 	if !paths.Lexists(lock) {
 		return nil // never there: nothing to remove, and nothing made to learn it
 	}
-	unguard, err := guardLiveRemoval(profiles)
+	unguard, err := guardLiveRemovalWithin(profiles, wait)
 	if err != nil {
 		return err
 	}
@@ -128,16 +133,16 @@ func liveRemovalGuardPath(profiles string) string {
 	return paths.LockFilePath(filepath.Dir(profiles), ".live-removal")
 }
 
-// guardLiveRemoval takes the removal guard, waiting for a removal under way to
+// guardLiveRemovalWithin takes the removal guard, waiting for a removal under way to
 // finish, and returns its release. A removal holds it only for an open, a
 // non-blocking flock and an unlink; a stalled removal cannot wait forever.
-func guardLiveRemoval(profiles string) (func(), error) {
+func guardLiveRemovalWithin(profiles string, wait time.Duration) (func(), error) {
 	lock := liveRemovalGuardPath(profiles)
 	f, err := paths.OpenRegularFile(lock, os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	if !paths.FlockWithin(f, syscall.LOCK_EX) {
+	if !paths.FlockWaitWithin(f, syscall.LOCK_EX, wait) {
 		f.Close()
 		return nil, fmt.Errorf("profile removal lock %s is busy", lock)
 	}
@@ -162,6 +167,10 @@ func HoldLive(profiles, name string, log func(string)) (*os.File, error) {
 }
 
 func holdLive(profiles, name string, log func(string), afterOpen func()) (*os.File, error) {
+	return holdLiveWithin(profiles, name, paths.LockWait, log, afterOpen)
+}
+
+func holdLiveWithin(profiles, name string, wait time.Duration, log func(string), afterOpen func()) (*os.File, error) {
 	lock := paths.LiveLockPath(profiles, name)
 	liveMu.Lock()
 	defer liveMu.Unlock()
@@ -172,7 +181,7 @@ func holdLive(profiles, name string, log func(string), afterOpen func()) (*os.Fi
 	if log != nil {
 		waiting = func() { log("waiting for another launch of '" + name + "' to finish linking its shared history") }
 	}
-	f, err := paths.TakeLive(lock, syscall.LOCK_SH, waiting, afterOpen)
+	f, err := paths.TakeLiveWithin(lock, syscall.LOCK_SH, wait, waiting, afterOpen)
 	if err != nil {
 		return nil, err // paths.ErrLiveHeld is a stuck holder: the caller must not start a session (#205)
 	}

@@ -37,7 +37,7 @@ func TestMaterializeUnderTheLiveLockKeepsThePolicyAndTheLayer(t *testing.T) {
 		t.Fatal(err)
 	}
 	var stderr bytes.Buffer
-	code := mainWithLiveWait([]string{"materialize", f.profile, "--canonical", f.canonical, "--saved", "{}"}, &stderr, nil, 0)
+	code := MainWithLiveWait([]string{"materialize", f.profile, "--canonical", f.canonical, "--saved", "{}"}, &stderr, nil, 0)
 	if code != 0 {
 		t.Fatalf("materialize under a live session: %d %s", code, stderr.String())
 	}
@@ -100,7 +100,7 @@ func TestTakeLiveLockWithoutAHolderWaits(t *testing.T) {
 
 func openSharedLive(t *testing.T, lock string) *os.File {
 	t.Helper()
-	f, err := paths.TakeLive(lock, syscall.LOCK_SH, nil, nil)
+	f, err := paths.TakeLiveWithin(lock, syscall.LOCK_SH, paths.LockWait, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

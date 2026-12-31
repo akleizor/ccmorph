@@ -1635,7 +1635,7 @@ func TestSizeListingGivesUpOnAHeldProfileLockIssue757(t *testing.T) {
 	listing := `{"data":[{"id":"new","max_input_tokens":500000}]}`
 	done := make(chan int, 1)
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 		defer cancel()
 		done <- SizeListing(ctx, stderr, "gw", listing, "", "", nil)
 	}()
@@ -1643,15 +1643,15 @@ func TestSizeListingGivesUpOnAHeldProfileLockIssue757(t *testing.T) {
 	var code int
 	select {
 	case code = <-done:
-	case <-time.After(3 * time.Second):
+	case <-time.After(time.Second):
 		// Release the holder so the pass can finish instead of leaking a
 		// goroutine parked in flock, then fail: the deadline was ignored.
 		held.Close()
 		<-done
-		t.Fatal("kind 16: still waiting on a held profile lock after 3s; the sizing pass ignored its --deadline — a blocking profile lock outlives the deadline the caller stopped waiting at; fix: pass the sizing context into the nonblocking lock loop and give up at ctx.Done")
+		t.Fatal("kind 16: still waiting on a held profile lock after 1s; the sizing pass ignored its --deadline — a blocking profile lock outlives the deadline the caller stopped waiting at; fix: pass the sizing context into the nonblocking lock loop and give up at ctx.Done")
 	}
-	if elapsed := time.Since(start); elapsed > 3*time.Second {
-		t.Fatalf("kind 16: the pass took %v; its --deadline was 2s — a blocking profile lock outlived the deadline the pass claims to honour; fix: poll the profile lock nonblocking against the sizing context and return at ctx.Done", elapsed)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("kind 16: the pass took %v; its --deadline was 150ms — a blocking profile lock outlived the deadline the pass claims to honour; fix: poll the profile lock nonblocking against the sizing context and return at ctx.Done", elapsed)
 	}
 	if code != 1 {
 		t.Fatalf("kind 16: exit %d, want 1: a save that timed out writes nothing — the work must obey the same --deadline the caller stops waiting at; fix: refuse the save at ctx.Done instead of writing past expiry", code)

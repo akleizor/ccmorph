@@ -179,15 +179,18 @@ func TestNativeHandoffFailureRemovesKey(t *testing.T) {
 	s := launcherTestSession(t)
 	name := agentproxy.SwitchPath(s.bridge, "next")
 	for _, tc := range []struct {
-		name string
-		want error
-		stop func(context.CancelFunc)
+		name    string
+		want    error
+		makeCtx func(context.Context) (context.Context, context.CancelFunc)
+		stop    func(context.CancelFunc)
 	}{
-		{"cancelled", context.Canceled, func(cancel context.CancelFunc) { cancel() }},
-		{"timed-out", context.DeadlineExceeded, func(context.CancelFunc) {}},
+		{"cancelled", context.Canceled, func(ctx context.Context) (context.Context, context.CancelFunc) { return context.WithCancel(ctx) }, func(cancel context.CancelFunc) { cancel() }},
+		{"timed-out", context.DeadlineExceeded, func(ctx context.Context) (context.Context, context.CancelFunc) {
+			return context.WithTimeout(ctx, 300*time.Millisecond)
+		}, func(context.CancelFunc) {}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(t.Context())
+			ctx, cancel := tc.makeCtx(t.Context())
 			defer cancel()
 			done := make(chan error, 1)
 			go func() {

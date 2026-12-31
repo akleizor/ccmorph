@@ -111,7 +111,7 @@ func TestProvisionProfileRespectsTheLiveLock(t *testing.T) {
 			}
 			release := holdLiveLock(t, profiles, "probe", tc.how)
 
-			err := provisionProfile(dir+tc.trailer, "gateway")
+			err := provisionProfile(dir+tc.trailer, "gateway", 20*time.Millisecond)
 			if !errors.Is(err, ErrProfileInUse) {
 				t.Fatalf("provisioning under a held live lock must wrap ErrProfileInUse (got %v)", err)
 			}
@@ -129,7 +129,7 @@ func TestProvisionProfileRespectsTheLiveLock(t *testing.T) {
 			// Convergence: the skip leaves nothing to retry by hand; the next
 			// launch, after the holder ends, provisions as usual.
 			release()
-			if err := provisionProfile(dir, "gateway"); err != nil {
+			if err := provisionProfile(dir, "gateway", paths.LockWait); err != nil {
 				t.Fatalf("the next launch must provision once the holder is gone: %v", err)
 			}
 			doc, err := loadObj(cfg, nil)
@@ -176,7 +176,7 @@ func TestProvisionProfileHoldsTheLiveLockAcrossReadAndRename(t *testing.T) {
 	// for each file and releases it when the callback returns.
 	var seen []string
 	for _, path := range []string{cfg, claudeJSON} {
-		if err := provisionJSON(profiles, "probe", path, func() error {
+		if err := provisionJSON(profiles, "probe", path, paths.LockWait, func() error {
 			seen = append(seen, filepath.Base(path))
 			probe, err := os.OpenFile(paths.LiveLockPath(profiles, "probe"), os.O_RDWR, 0)
 			if err != nil {
@@ -216,7 +216,7 @@ func TestProvisionProfileHoldsTheLiveLockAcrossReadAndRename(t *testing.T) {
 	// concurrent write.
 	release := holdLiveLock(t, profiles, "probe", syscall.LOCK_EX)
 	done := make(chan error, 1)
-	go func() { done <- provisionProfile(dir, "gateway") }()
+	go func() { done <- provisionProfile(dir, "gateway", paths.LockWait) }()
 	time.Sleep(30 * time.Millisecond)
 	select {
 	case err := <-done:
@@ -342,7 +342,7 @@ func TestSetupProfileSkipsProvisioningWhileTheLiveLockIsHeld(t *testing.T) {
 	release := holdLiveLock(t, profiles, "p", syscall.LOCK_EX)
 
 	var logs, errs []string
-	if !SetupProfile(profiles, "p", "gateway",
+	if !setupProfile(profiles, "p", "gateway", false, 20*time.Millisecond,
 		func(s string) { logs = append(logs, s) },
 		func(s string) { errs = append(errs, s) }) {
 		t.Fatalf("a busy launch must continue, not fail: %v", errs)
@@ -481,7 +481,7 @@ func TestSetupProfileRefusesInvalidAuthFilesWhileTheLiveLockIsHeld(t *testing.T)
 			tc.invalid(t, home, dir)
 			release := holdLiveLock(t, profiles, "p", syscall.LOCK_SH)
 
-			err := provisionProfile(dir, "gateway")
+			err := provisionProfile(dir, "gateway", 20*time.Millisecond)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("contention must not hide an invalid auth file: want %q, got %v", tc.want, err)
 			}

@@ -76,7 +76,11 @@ func configStoreAttempt(a StoreArgs, out, errw io.Writer) (string, error) {
 	layerWrite := true
 	if a.Op == "prepare-launch" {
 		if dir := layerProfileDir(a.Settings); dir != "" {
-			release, why := liveExclusiveLock(filepath.Dir(dir), filepath.Base(dir), "")
+			wait := a.LiveWait
+			if wait <= 0 {
+				wait = paths.LockWait
+			}
+			release, why := liveExclusiveLock(filepath.Dir(dir), filepath.Base(dir), "", wait)
 			layerWrite = release != nil
 			if release != nil {
 				defer release()
