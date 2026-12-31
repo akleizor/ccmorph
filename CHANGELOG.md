@@ -10,6 +10,10 @@
 - Document that bridge teardown kills surviving members of the driver's process group as soon as the driver is confirmed to have exited.
 - Document that `CCMORPH_PRELAUNCH` kills any surviving descendants in its process group when the script exits.
 
+## v0.6.80 — 2026-12-31
+
+- **Complete exit resume hint & `--resume` effort inheritance**: include `--model`, `--dangerously-skip-permissions` (or `--permission-mode <mode>`), and `--effort` in `ccmorph: resume:` output to match Claude Code's native resume line, and restore the transcript's recorded effort level on bare `--resume` via tail-first `ops.ResumeEffort` (#2313).
+
 ## v0.6.79 — 2026-12-31
 
 - **Prevent self-linked session transcripts**: resolve symlinked parent directories in `carryTranscript` and `carrySessionSidecar` before symlinking so carrying a transcript across a symlinked `~/.claude` store never creates an `ELOOP` self-link (#2291).
