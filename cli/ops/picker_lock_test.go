@@ -159,6 +159,7 @@ func TestProjectPickerHoldsTheLiveLockAloneWhileItRewrites(t *testing.T) {
 // session reads, keeps every other key, and leaves .claude.json, which Claude
 // Code writes as a whole, alone.
 func TestProjectPickerUnderALiveSessionStillWritesItsOwnKeys(t *testing.T) {
+	t.Setenv("CCMORPH_LIVE_LOCK_WAIT", "0.03")
 	in, profiles, state, layer := pickerLockFixture(t)
 	settings := filepath.Join(filepath.Dir(layer), "settings.json")
 	if err := os.WriteFile(settings, []byte(`{"effortLevel":"high","theme":"dark"}`), 0o600); err != nil {

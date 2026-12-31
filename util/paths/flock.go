@@ -41,7 +41,7 @@ func FlockContext(ctx context.Context, fd, how int) error {
 	}
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, LockWait)
+		ctx, cancel = context.WithTimeout(ctx, LockWaitLimit())
 		defer cancel()
 	}
 	var tick *time.Ticker

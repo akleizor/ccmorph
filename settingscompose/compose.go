@@ -295,7 +295,7 @@ func compose(profileDir, canonicalPath string, mapping map[string]bool, live *os
 // Fold captures live edits under the exclusive live lock. afterRead runs before
 // any save, within the locked window; live is the caller's existing shared lock.
 func Fold(profileDir, canonicalPath string, mapping map[string]bool, live *os.File, afterRead func()) error {
-	if fail := catch(func() { compose(profileDir, canonicalPath, mapping, live, paths.LockWait, afterRead, nil) }); fail != nil {
+	if fail := catch(func() { compose(profileDir, canonicalPath, mapping, live, paths.LockWaitLimit(), afterRead, nil) }); fail != nil {
 		return errors.New(fail.msg)
 	}
 	return nil
@@ -421,7 +421,7 @@ func Main(args []string, stderr io.Writer) int {
 
 // MainWithLive upgrades the launch's existing lock rather than opening a second one.
 func MainWithLive(args []string, stderr io.Writer, live *os.File) int {
-	return mainWithLiveWait(args, stderr, live, paths.LockWait)
+	return mainWithLiveWait(args, stderr, live, paths.LockWaitLimit())
 }
 
 func mainWithLiveWait(args []string, stderr io.Writer, live *os.File, wait time.Duration) int {

@@ -105,3 +105,42 @@ def test_check_coverage_shards_cli_and_merges_covdata(monkeypatch, capsys):
     assert mod.main(["--workers", "4"]) == 0
     assert len(seen_covdirs) == 2
     assert "all 2 Go packages >= 80.0%" in capsys.readouterr().out
+
+
+def test_check_coverage_shards_nested_packages_within_worker_budget(monkeypatch, capsys):
+    mod = _load()
+    ops = "github.com/akleizor/ccmorph/cli/ops"
+    rc = "github.com/akleizor/ccmorph/rc"
+    shim = "github.com/akleizor/ccmorph/shim"
+    compiled = []
+    shard_runs = []
+
+    def fake_run(argv, **_kwargs):
+        if argv == ["go", "list", "./..."]:
+            return CompletedProcess(argv, 0, f"{ops}\n{rc}\n{shim}\n")
+        if argv[:4] == ["go", "test", "-c", "-cover"]:
+            compiled.append((argv[6], Path(argv[8]).name))
+            return CompletedProcess(argv, 0, "")
+        if len(argv) >= 2 and argv[1] == "-test.list":
+            return CompletedProcess(argv, 0, "\n".join(f"TestCase{i}" for i in range(10)) + "\n")
+        if any(a.startswith("-test.gocoverdir=") for a in argv):
+            shard_runs.append(Path(argv[0]).name)
+            return CompletedProcess(argv, 0, "PASS\n")
+        if argv[:3] == ["go", "tool", "covdata"]:
+            cov_arg = argv[4]
+            if "ccmorph-cov-cli__ops." in cov_arg:
+                return CompletedProcess(argv, 0, f"\t{ops}\t\tcoverage: 84.2% of statements\n")
+            return CompletedProcess(argv, 0, f"\t{rc}\t\tcoverage: 86.5% of statements\n")
+        if argv[:4] == ["go", "test", "-p", "4"]:
+            assert ops not in argv and rc not in argv
+            return CompletedProcess(argv, 0, f"ok\t{shim}\t0.10s\tcoverage: 88.4% of statements\n")
+        raise AssertionError(f"unexpected command: {argv}")
+
+    monkeypatch.delenv("CCMORPH_COVERAGE_WORKERS", raising=False)
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    assert mod.main(["--workers", "8"]) == 0
+    assert ("./cli/ops", "cli__ops.test") in compiled
+    assert ("./rc", "rc.test") in compiled
+    assert shard_runs.count("cli__ops.test") == mod.PKG_SHARD_CAP["cli/ops"]
+    assert shard_runs.count("rc.test") == mod.PKG_SHARD_CAP["rc"]
+    assert "all 3 Go packages >= 80.0%" in capsys.readouterr().out

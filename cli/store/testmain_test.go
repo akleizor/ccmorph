@@ -17,6 +17,9 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	os.Setenv("CCMORPH_LIB_DIR", lib)
+	if os.Getenv("CCMORPH_LIVE_LOCK_WAIT") == "" {
+		os.Setenv("CCMORPH_LIVE_LOCK_WAIT", "0.25")
+	}
 	os.Exit(m.Run())
 }
 
