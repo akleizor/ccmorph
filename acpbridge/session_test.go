@@ -1,23 +1,9 @@
 package acpbridge
 
 import (
-	"slices"
 	"testing"
 	"time"
 )
-
-func TestEffortCandidatesLadderAndAdvertisedFilter(t *testing.T) {
-	t.Parallel()
-	if got := effortCandidates("high", []string{"low", "medium"}); !slices.Equal(got, []string{"medium"}) {
-		t.Fatalf("clamp down = %v, want [medium]", got)
-	}
-	if got := effortCandidates("none", []string{"low", "high"}); !slices.Equal(got, []string{"low"}) {
-		t.Fatalf("none -> lowest advertised = %v, want [low]", got)
-	}
-	if got := effortCandidates("none", []string{"custom"}); len(got) != 0 {
-		t.Fatalf("none with unmatched advertised = %v, want nil", got)
-	}
-}
 
 func TestSessionPoolPrefixMatchAndLRUEviction(t *testing.T) {
 	t.Parallel()

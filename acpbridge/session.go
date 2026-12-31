@@ -364,7 +364,7 @@ func (r *acpRunner) runOnClient(ctx context.Context, c *acpClient, in acpTurnInp
 		}
 	}
 	if lease.needEffort {
-		if err := c.setEffort(ctx, lease.id, in.model, in.effort); err != nil {
+		if err := c.setEffort(ctx, lease.id, in.effort); err != nil {
 			return Result{}, nil, err
 		}
 	}

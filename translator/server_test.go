@@ -640,6 +640,25 @@ func TestThinkingDisabledOmitsEffortOnOpenAIDialects(t *testing.T) {
 	}
 }
 
+func TestEffortMaxPassedVerbatimOnOpenAIDialects(t *testing.T) {
+	sc := &sidecar{}
+	in := object{"model": "m", "output_config": object{"effort": "max"}, "messages": []any{object{"role": "user", "content": "hi"}}}
+	respOut, err := translateRequestErr(dialectCodec("responses"), sc, ModelRoute{Name: "m", Dialect: "responses"}, in)
+	if err != nil {
+		t.Fatalf("responses translateRequestErr: %v", err)
+	}
+	if got := str(obj(respOut["reasoning"])["effort"]); got != "max" {
+		t.Fatalf("responses reasoning.effort = %q, want max", got)
+	}
+	chatOut, err := translateRequestErr(dialectCodec("chat"), sc, ModelRoute{Name: "m", Dialect: "chat"}, in)
+	if err != nil {
+		t.Fatalf("chat translateRequestErr: %v", err)
+	}
+	if got := str(chatOut["reasoning_effort"]); got != "max" {
+		t.Fatalf("chat reasoning_effort = %q, want max", got)
+	}
+}
+
 func TestTranslatorShutdownBoundsHungHandler(t *testing.T) {
 	release := make(chan struct{})
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

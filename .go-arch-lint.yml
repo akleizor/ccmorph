@@ -136,7 +136,7 @@ deps:
   cmd:
     mayDependOn: [leaf, domain, util, bridge, shim, quota, agentproxy, quirks, adapter, translator, gatewayd, ops, cli, rc]
   acpbridge:
-    mayDependOn: [leaf, domain, bridge]
+    mayDependOn: [leaf, bridge]
   agyadapter:
     mayDependOn: [leaf, agymodel, bridge, acpbridge]
   rc:

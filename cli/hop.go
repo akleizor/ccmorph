@@ -159,12 +159,10 @@ func switchHopSession(l hopFlow, name, current, session, relay string, f map[str
 	signal := "profile=" + name + "\nsession=" + session
 	if model, effort, ok := l.env.history().modelState(session); ok {
 		if (routeInspector{env: l.env}).modelKnown(name, model) != 1 {
-			signal += "\nmodel=" + model
+			signal += "\nmodel=" + model + "\neffort=" + effort
 		} else {
-			fmt.Printf("%sccmorph:%s %s%s%s is not served by %s%s%s; using its default model.\n",
-				l.env.colors.yellow, l.env.colors.reset, l.env.colors.bold, model, l.env.colors.reset, l.env.colors.bold, name, l.env.colors.reset)
+			fmt.Print(notServedDefaultNotice(l.env.colors, model, name))
 		}
-		signal += "\neffort=" + effort
 	}
 	// The gateway and model checks can wait seconds. Re-read the ancestry just
 	// before publishing the switch; the original Claude must still own the hop.

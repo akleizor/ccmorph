@@ -324,3 +324,42 @@ func TestNeedsClaudeArityUsesStepLaunchSSOT(t *testing.T) {
 		}
 	}
 }
+
+func TestLaunchEffortUsesProfileDefaultWhenResumeModelRejected(t *testing.T) {
+	dir := realTempDir(t)
+	profiles := filepath.Join(dir, "profiles")
+	if err := os.MkdirAll(profiles, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "target.conf"),
+		[]byte("type=sub\nemail=a@b.c\neffort=low\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	l := &launcher{dir: dir, profileDirs: profiles}
+	arity := map[string]string{"--effort": "value"}
+
+	// Normal resume keeps conversation effort (launchEffort skips).
+	gotNormal, _ := (runtimePrep{session: l.runner()}).launchEffort(launchPlan{
+		name:         "target",
+		args:         []string{"--resume", "s1"},
+		arity:        arity,
+		flags:        launchFlags{Resuming: true},
+		opensSession: true,
+	})
+	if !reflect.DeepEqual(gotNormal, []string{"--resume", "s1"}) {
+		t.Fatalf("normal resume args = %q, want no saved effort injected", gotNormal)
+	}
+
+	// Resume whose carried model was rejected falls back to target profile's saved effort.
+	gotFallback, _ := (runtimePrep{session: l.runner()}).launchEffort(launchPlan{
+		name:         "target",
+		args:         []string{"--resume", "s1"},
+		arity:        arity,
+		flags:        launchFlags{Resuming: true},
+		opensSession: true,
+		model:        launchPlanModel{resumeModelRejected: true},
+	})
+	if !reflect.DeepEqual(gotFallback, []string{"--resume", "s1", "--effort", "low"}) {
+		t.Fatalf("rejected-model resume args = %q, want [--resume s1 --effort low]", gotFallback)
+	}
+}

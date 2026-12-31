@@ -429,9 +429,8 @@ func (flow *launchController) reload(args []string) int {
 	signal := "profile=" + match.Profile + "\nsession=" + match.SessionID
 	if model, effort, ok := flow.env.history().modelState(match.SessionID); ok {
 		if match.Profile == "" || (routeInspector{env: flow.env}).modelKnown(match.Profile, model) != 1 {
-			signal += "\nmodel=" + model
+			signal += "\nmodel=" + model + "\neffort=" + effort
 		}
-		signal += "\neffort=" + effort
 	}
 	signal += "\nreload=1"
 

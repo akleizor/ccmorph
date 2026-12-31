@@ -1162,10 +1162,11 @@ Claude Code sends the level as **`output_config.effort`** alongside
 **[wire]**. Every adapter launch sets `CLAUDE_CODE_ALWAYS_ENABLE_EFFORT=1` to
 expose the `/effort` selector; a profile's own `env.` value overrides it.
 
-The built-in translator reads `output_config.effort` independently of `thinking`.
-`max` maps to `xhigh`. With no explicit effort, adaptive thinking requests `high`
-and enabled thinking uses the token budget. Disabled thinking omits the effort
-field on OpenAI dialects (reasoning models reject `effort: "none"` with a 400).
+The built-in translator reads `output_config.effort` independently of `thinking`
+and forwards the requested level verbatim (no silent clamping). With no explicit
+effort, adaptive thinking requests `high` and enabled thinking uses the token
+budget. Disabled thinking omits the effort field on OpenAI dialects (reasoning
+models reject `effort: "none"` with a 400).
 
 | Dialect | Effort field |
 |---|---|

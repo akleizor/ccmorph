@@ -10,8 +10,9 @@
 //	CCMORPH_QUIRKS=off               no hooks at all: the shim passes requests through untouched
 //
 // On by default: dangling tool_reference repair, malformed/mismatched base64
-// image repair, and one resend after a 400 on POST /v1/messages: clamp a rejected
-// effort (remembered for later turns), otherwise remove thinking blocks.
+// image repair, and one resend after a 400 on POST /v1/messages without
+// thinking blocks. Each rule is decided by the request's structure or the HTTP
+// status code, never by a gateway's error text.
 package quirks
 
 import (
@@ -66,23 +67,9 @@ func build(affinity, uaTemplate string) (shim.Hooks, error) {
 	if affinity != "" && !headerName.MatchString(affinity) {
 		return shim.Hooks{}, fmt.Errorf("CCMORPH_AFFINITY_HEADER must be a header name of [A-Za-z0-9-], got %q", affinity)
 	}
-	effort := effortCache{byModel: make(map[string]map[string]string)}
 	h := shim.Hooks{
-		RepairRequest: func(body []byte) ([]byte, bool) {
-			if fixed, changed := repairRequest(body); changed {
-				if clamped, ok := effort.repair(fixed); ok {
-					return clamped, true
-				}
-				return fixed, true
-			}
-			return effort.repair(body)
-		},
-		ResendBody: func(request, response []byte) []byte {
-			if next := effort.resend(request, response); next != nil {
-				return next
-			}
-			return resendWithoutThinking(request, response)
-		},
+		RepairRequest: repairRequest,
+		ResendBody:    resendWithoutThinking,
 	}
 	if affinity != "" {
 		h.OutboundHeaders = func(hd http.Header, session string) {
