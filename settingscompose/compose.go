@@ -421,10 +421,11 @@ func Main(args []string, stderr io.Writer) int {
 
 // MainWithLive upgrades the launch's existing lock rather than opening a second one.
 func MainWithLive(args []string, stderr io.Writer, live *os.File) int {
-	return mainWithLiveWait(args, stderr, live, paths.LockWait)
+	return MainWithLiveWait(args, stderr, live, paths.LockWait)
 }
 
-func mainWithLiveWait(args []string, stderr io.Writer, live *os.File, wait time.Duration) int {
+// MainWithLiveWait is MainWithLive with an explicit contention wait budget.
+func MainWithLiveWait(args []string, stderr io.Writer, live *os.File, wait time.Duration) int {
 	o, bad := parseArgs(args)
 	if bad != "" {
 		fmt.Fprintln(stderr, usageLine)

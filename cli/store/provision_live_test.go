@@ -111,7 +111,7 @@ func TestProvisionProfileRespectsTheLiveLock(t *testing.T) {
 			}
 			release := holdLiveLock(t, profiles, "probe", tc.how)
 
-			err := provisionProfile(dir+tc.trailer, "gateway")
+			err := provisionProfileWithin(dir+tc.trailer, "gateway", 30*time.Millisecond)
 			if !errors.Is(err, ErrProfileInUse) {
 				t.Fatalf("provisioning under a held live lock must wrap ErrProfileInUse (got %v)", err)
 			}
@@ -176,7 +176,7 @@ func TestProvisionProfileHoldsTheLiveLockAcrossReadAndRename(t *testing.T) {
 	// for each file and releases it when the callback returns.
 	var seen []string
 	for _, path := range []string{cfg, claudeJSON} {
-		if err := provisionJSON(profiles, "probe", path, func() error {
+		if err := provisionJSON(profiles, "probe", path, paths.LockWait, func() error {
 			seen = append(seen, filepath.Base(path))
 			probe, err := os.OpenFile(paths.LiveLockPath(profiles, "probe"), os.O_RDWR, 0)
 			if err != nil {
@@ -342,9 +342,9 @@ func TestSetupProfileSkipsProvisioningWhileTheLiveLockIsHeld(t *testing.T) {
 	release := holdLiveLock(t, profiles, "p", syscall.LOCK_EX)
 
 	var logs, errs []string
-	if !SetupProfile(profiles, "p", "gateway",
+	if !setupProfile(profiles, "p", "gateway", false,
 		func(s string) { logs = append(logs, s) },
-		func(s string) { errs = append(errs, s) }) {
+		func(s string) { errs = append(errs, s) }, 30*time.Millisecond) {
 		t.Fatalf("a busy launch must continue, not fail: %v", errs)
 	}
 	if len(errs) != 0 {
@@ -481,7 +481,7 @@ func TestSetupProfileRefusesInvalidAuthFilesWhileTheLiveLockIsHeld(t *testing.T)
 			tc.invalid(t, home, dir)
 			release := holdLiveLock(t, profiles, "p", syscall.LOCK_SH)
 
-			err := provisionProfile(dir, "gateway")
+			err := provisionProfileWithin(dir, "gateway", 30*time.Millisecond)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("contention must not hide an invalid auth file: want %q, got %v", tc.want, err)
 			}
@@ -490,9 +490,9 @@ func TestSetupProfileRefusesInvalidAuthFilesWhileTheLiveLockIsHeld(t *testing.T)
 			}
 
 			var errs []string
-			if SetupProfile(profiles, "p", "gateway",
+			if setupProfile(profiles, "p", "gateway", false,
 				func(string) {},
-				func(s string) { errs = append(errs, s) }) {
+				func(s string) { errs = append(errs, s) }, 30*time.Millisecond) {
 				t.Fatalf("a busy launch must not start over an invalid auth file: %v", errs)
 			}
 			if len(errs) == 0 || !strings.Contains(strings.Join(errs, "\n"), "profile setup failed for 'p'") {
@@ -550,7 +550,7 @@ func TestProvisionOKSeesAuthFilesStillNeedingProvisioning(t *testing.T) {
 	}
 	release := holdLiveLock(t, profiles, "p", syscall.LOCK_SH)
 	logs = nil
-	if !SetupProfile(profiles, "p", "gateway", logf, errf) {
+	if !setupProfile(profiles, "p", "gateway", false, logf, errf, 30*time.Millisecond) {
 		t.Fatalf("a busy launch must continue: %v", errs)
 	}
 	if !strings.Contains(strings.Join(logs, "\n"), "provisioning of 'p' skipped") {

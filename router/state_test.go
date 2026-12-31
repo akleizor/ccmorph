@@ -21,7 +21,7 @@ func TestUpdateReportsHeldStateLock(t *testing.T) {
 	}
 	defer lock.Close()
 	done := make(chan error, 1)
-	go func() { done <- update(path, func(map[string]record) error { return nil }) }()
+	go func() { done <- updateWithin(path, 30*time.Millisecond, func(map[string]record) error { return nil }) }()
 	select {
 	case err := <-done:
 		if err == nil || !strings.Contains(err.Error(), lockPath+": lock busy") {

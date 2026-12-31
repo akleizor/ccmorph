@@ -105,3 +105,54 @@ def test_check_coverage_shards_cli_and_merges_covdata(monkeypatch, capsys):
     assert mod.main(["--workers", "4"]) == 0
     assert len(seen_covdirs) == 2
     assert "all 2 Go packages >= 80.0%" in capsys.readouterr().out
+
+
+def test_check_coverage_shards_multiple_packages_within_shard_budget(monkeypatch, capsys):
+    import threading
+
+    mod = _load()
+    cli = "github.com/akleizor/ccmorph/cli"
+    ops = "github.com/akleizor/ccmorph/cli/ops"
+    shim = "github.com/akleizor/ccmorph/shim"
+    covdirs_by_pkg = {cli: [], ops: []}
+    active = 0
+    peak = 0
+    lock = threading.Lock()
+
+    def fake_run(argv, **kwargs):
+        nonlocal active, peak
+        if argv == ["go", "list", "./..."]:
+            return CompletedProcess(argv, 0, f"{cli}\n{ops}\n{shim}\n")
+        if argv[:4] == ["go", "test", "-c", "-cover"]:
+            return CompletedProcess(argv, 0, "")
+        if len(argv) >= 2 and argv[1] == "-test.list":
+            return CompletedProcess(argv, 0, "TestA\nTestB\nTestC\nTestD\nTestE\n")
+        if any(a.startswith("-test.gocoverdir=") for a in argv):
+            covdir = next(a.split("=", 1)[1] for a in argv if a.startswith("-test.gocoverdir="))
+            rel = Path(kwargs["cwd"]).relative_to(ROOT).as_posix()
+            pkg = f"github.com/akleizor/ccmorph/{rel}"
+            with lock:
+                covdirs_by_pkg[pkg].append(covdir)
+                active += 1
+                peak = max(peak, active)
+            try:
+                return CompletedProcess(argv, 0, "PASS\n")
+            finally:
+                with lock:
+                    active -= 1
+        if argv[:3] == ["go", "tool", "covdata"]:
+            for pkg, covdirs in covdirs_by_pkg.items():
+                if any(d in arg for arg in argv for d in covdirs):
+                    return CompletedProcess(argv, 0, f"\t{pkg}\t\tcoverage: 84.0% of statements\n")
+            raise AssertionError(f"unexpected covdata call: {argv}")
+        if argv[:4] == ["go", "test", "-p", "4"]:
+            return CompletedProcess(argv, 0, f"ok\t{shim}\t0.10s\tcoverage: 86.0% of statements\n")
+        raise AssertionError(f"unexpected command: {argv}")
+
+    monkeypatch.delenv("CCMORPH_COVERAGE_WORKERS", raising=False)
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    assert mod.main(["--workers", "8"]) == 0
+    assert len(covdirs_by_pkg[cli]) == 4
+    assert len(covdirs_by_pkg[ops]) == 4
+    assert peak <= 4
+    assert "all 3 Go packages >= 80.0%" in capsys.readouterr().out

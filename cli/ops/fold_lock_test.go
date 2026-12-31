@@ -7,6 +7,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/settingscompose"
@@ -80,7 +81,7 @@ func TestAFoldUnderTheLiveLockLeavesTheLayerAlone(t *testing.T) {
 	held := holdLiveExclusive(t, profiles)
 	defer held.Close()
 	var errw bytes.Buffer
-	rc := settingscompose.Main([]string{"fold", dir, "--canonical", canonical}, &errw)
+	rc := settingscompose.MainWithLiveWait([]string{"fold", dir, "--canonical", canonical}, &errw, nil, 30*time.Millisecond)
 	if rc == 0 {
 		t.Fatalf("the fold wrote the layer under the live lock: %s", mustRead(t, layer))
 	}
@@ -106,7 +107,7 @@ func TestTheFoldAndThePickerKeepBothWrites(t *testing.T) {
 	seam := false
 	err := settingscompose.Fold(dir, canonical, nil, nil, func() {
 		seam = true
-		if got := ProjectPicker(in, &errw); got != PickerDone {
+		if got := projectPickerWithin(in, &errw, 30*time.Millisecond, savePickerJSON); got != PickerDone {
 			t.Fatalf("picker %d inside the fold's window: %s", got, errw.String())
 		}
 		if strings.Contains(mustRead(t, layer), "glm-5") {
@@ -173,7 +174,7 @@ func TestAProjectionUnderTheLiveLockLeavesTheLayerAlone(t *testing.T) {
 	held := holdLiveExclusive(t, profiles)
 	defer held.Close()
 	var errw bytes.Buffer
-	rc := settingscompose.Main([]string{"materialize", dir, "--canonical", canonical, "--saved", "{}"}, &errw)
+	rc := settingscompose.MainWithLiveWait([]string{"materialize", dir, "--canonical", canonical, "--saved", "{}"}, &errw, nil, 30*time.Millisecond)
 	if rc != 0 {
 		t.Fatalf("the projection failed under a live session: %d %s", rc, errw.String())
 	}
@@ -224,7 +225,7 @@ func TestPrepareLaunchUnderTheLiveLockLeavesTheLayerAlone(t *testing.T) {
 	args := store.StoreArgs{Op: "prepare-launch", Conf: conf, Settings: layer, Shared: canonical,
 		Change: store.StoreChange{Model: "m-new"}}
 	var errw bytes.Buffer
-	if _, rc := store.ConfigStore(args, &errw); rc != 0 {
+	if _, rc := store.ConfigStoreWithin(args, &errw, 30*time.Millisecond); rc != 0 {
 		t.Fatalf("a busy layer failed the store: %d %s", rc, errw.String())
 	}
 	if got := mustRead(t, layer); got != before {

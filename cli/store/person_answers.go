@@ -39,6 +39,11 @@ type PersonGaps struct {
 // hold it, and the gaps read as this call first saw them; the caller re-takes
 // the live lock before claude starts.
 func SeedPersonAnswers(profiles, name, folder string) (PersonGaps, error) {
+	return SeedPersonAnswersWithin(profiles, name, folder, paths.LockWait)
+}
+
+// SeedPersonAnswersWithin is SeedPersonAnswers with an explicit live-lock contention wait budget.
+func SeedPersonAnswersWithin(profiles, name, folder string, wait time.Duration) (PersonGaps, error) {
 	if !profile.ValidName(name) {
 		return PersonGaps{Onboarding: true, Trust: true}, errors.New("invalid profile name: " + name)
 	}
@@ -62,7 +67,7 @@ func SeedPersonAnswers(profiles, name, folder string) (PersonGaps, error) {
 		return before, nil
 	}
 	var edited *ordjson.Obj
-	err = RewriteProfileJSON(profiles, name, path, func(doc *ordjson.Obj) (bool, error) {
+	err = RewriteProfileJSONWithin(profiles, name, path, wait, func(doc *ordjson.Obj) (bool, error) {
 		edited = doc
 		return seedPerson(doc, personDocs(profiles, name), folder)
 	}, atomicJSON)

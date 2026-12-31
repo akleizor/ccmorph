@@ -311,7 +311,7 @@ func TestApproveKeyUnderALiveSessionKeepsTheSessionsSaveAndLandsWhenItEnds(t *te
 		t.Fatal(err)
 	}
 
-	if err := ApproveKey(profiles, "p", key); !errors.Is(err, ErrProfileInUse) {
+	if err := ApproveKeyWithin(profiles, "p", key, 30*time.Millisecond); !errors.Is(err, ErrProfileInUse) {
 		t.Fatalf("an open session must hold off the rewrite: %v", err)
 	}
 	if after := mustRead(t, path); after != body {
@@ -348,7 +348,13 @@ func TestHelperApproveKeyProcess(t *testing.T) {
 	if os.Getenv("CCMORPH_TEST_APPROVE_CHILD") != "1" {
 		return
 	}
-	err := ApproveKey(os.Getenv("CCMORPH_TEST_PROFILES"), "p", os.Getenv("CCMORPH_TEST_KEY"))
+	wait := paths.LockWait
+	if raw := os.Getenv("CCMORPH_TEST_APPROVE_WAIT"); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil {
+			wait = d
+		}
+	}
+	err := ApproveKeyWithin(os.Getenv("CCMORPH_TEST_PROFILES"), "p", os.Getenv("CCMORPH_TEST_KEY"), wait)
 	switch {
 	case err == nil:
 		fmt.Println("CHILD:recorded")
@@ -363,11 +369,20 @@ func TestHelperApproveKeyProcess(t *testing.T) {
 // word. The key travels in the environment, never on a command line (promise 5).
 func approveKeyChild(t *testing.T, profiles, key string) string {
 	t.Helper()
+	return approveKeyChildWithin(t, profiles, key, 0)
+}
+
+func approveKeyChildWithin(t *testing.T, profiles, key string, wait time.Duration) string {
+	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperApproveKeyProcess$", "-test.count=1")
-	cmd.Env = append(os.Environ(),
+	env := append(os.Environ(),
 		"CCMORPH_TEST_APPROVE_CHILD=1",
 		"CCMORPH_TEST_PROFILES="+profiles,
 		"CCMORPH_TEST_KEY="+key)
+	if wait > 0 {
+		env = append(env, "CCMORPH_TEST_APPROVE_WAIT="+wait.String())
+	}
+	cmd.Env = env
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("the child approval did not run: %v\n%s", err, out)
@@ -401,7 +416,7 @@ func TestTwoApprovalsAtOnceBothLand(t *testing.T) {
 	if err := RewriteProfileJSON(profiles, "p", path, func(doc *ordjson.Obj) (bool, error) {
 		reads++
 		if reads == 2 {
-			during = approveKeyChild(t, profiles, other)
+			during = approveKeyChildWithin(t, profiles, other, 30*time.Millisecond)
 		}
 		return updateKeyApproval(doc, path, keyTail(key))
 	}, atomicJSON); err != nil {
@@ -470,7 +485,7 @@ func TestApproveKeyWaitsOutAnExclusiveHolder(t *testing.T) {
 	}
 	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 
-	err = ApproveKey(profiles, "p", "sk-issue-236-test-key")
+	err = ApproveKeyWithin(profiles, "p", "sk-issue-236-test-key", 30*time.Millisecond)
 
 	if err == nil {
 		t.Fatal("an approval must not write while a whole-file writer holds the lock")

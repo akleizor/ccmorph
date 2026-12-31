@@ -655,7 +655,7 @@ func TestBlockedProfileKeychainDoesNotDelayAnotherProfile(t *testing.T) {
 	script := `#!/bin/sh
 if [ ! -e "$SECURITY_STARTED" ]; then
     : > "$SECURITY_STARTED"
-    /bin/sleep 2
+    /bin/sleep 0.6
 fi
 printf 'slow-key\n'
 `

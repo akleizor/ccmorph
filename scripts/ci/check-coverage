@@ -31,7 +31,7 @@ COV_RE = re.compile(
 COVDATA_RE = re.compile(r"^\s*(\S+)\s+coverage:\s+([0-9]+(?:\.[0-9]+)?)% of statements\s*$")
 NO_STMTS_RE = re.compile(r"^ok\s+(\S+)\s+\S+\s+coverage:\s+\[no statements\]")
 NO_TESTS_RE = re.compile(r"^\?\s+(\S+)\s+\[no test files\]")
-SHARDED_REL_PKGS = ("cli",)
+SHARDED_REL_PKGS = ("cli", "cli/ops")
 # Last-resort worker count when neither --workers, the env, nor the OS reports
 # a core count; only the total concurrent-process cap reads this.
 WORKERS_FALLBACK = 8
@@ -143,8 +143,9 @@ def _build_test_binary(root: str, pkg: str, rel: str, workers: int) -> tuple[int
     The compile runs alone with `-p workers` so it never overlaps the fan-out
     below; the caller owns the returned temp dir and removes it when done.
     """
-    tmp = tempfile.mkdtemp(prefix=f"ccmorph-cov-{rel}.")
-    binary = os.path.join(tmp, f"{rel}.test")
+    slug = rel.replace("/", "-")
+    tmp = tempfile.mkdtemp(prefix=f"ccmorph-cov-{slug}.")
+    binary = os.path.join(tmp, f"{slug}.test")
     build = _run(["go", "test", "-c", "-cover", "-p", str(workers), f"./{rel}", "-o", binary], root)
     if build.returncode != 0:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -211,7 +212,7 @@ def _run_coverage_bounded(root: str, sharded, direct_pkgs, workers, shards, dire
     test -p direct_p` concurrently, so the phase's peak is
     `bucket_count + direct_p <= shards + direct_p <= workers`.
     """
-    bucket_count = max(1, shards // max(1, len(sharded)))
+    bucket_count = max(1, shards)
     built: dict = {}
     tmp_roots: list[str] = []
     try:

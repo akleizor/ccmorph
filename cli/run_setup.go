@@ -201,7 +201,10 @@ const (
 
 // profileSetup provisions a profile directory, its live lock, settings fold,
 // and first-run approvals before Claude Code starts.
-type profileSetup struct{ env *runtimeEnv }
+type profileSetup struct {
+	env      *runtimeEnv
+	liveWait time.Duration
+}
 
 func (flow *sessionState) setupDir(name, typ string, policy livePolicy) bool {
 	// #205: a hop runs the next profile in this same process. The hopped-away
@@ -232,15 +235,25 @@ func (s profileSetup) setupProfileDir(name, typ string, policy livePolicy) bool 
 	if store.ProfileOK(env.profileDirs, name) && store.ProvisionOK(env.profileDirs, name, typ) {
 		return true
 	}
-	setup := store.SetupProfile
-	if why != nil && !errors.Is(why, paths.ErrLiveHeld) {
-		// #217: `add` and `use` go on when the live lock cannot be made. The
-		// auth files' rewrite needs that lock (GH-938), so their setup skips it
-		// and logs why; a launch refuses until the lock can be made, and then
-		// ProvisionOK sends it through SetupProfile before claude starts.
-		setup = store.SetupProfileWithoutLive
+	var ok bool
+	if s.liveWait > 0 {
+		setup := store.SetupProfileWithin
+		if why != nil && !errors.Is(why, paths.ErrLiveHeld) {
+			setup = store.SetupProfileWithoutLiveWithin
+		}
+		ok = setup(env.profileDirs, name, typ, s.liveWait, env.log, env.err)
+	} else {
+		setup := store.SetupProfile
+		if why != nil && !errors.Is(why, paths.ErrLiveHeld) {
+			// #217: `add` and `use` go on when the live lock cannot be made. The
+			// auth files' rewrite needs that lock (GH-938), so their setup skips it
+			// and logs why; a launch refuses until the lock can be made, and then
+			// ProvisionOK sends it through SetupProfile before claude starts.
+			setup = store.SetupProfileWithoutLive
+		}
+		ok = setup(env.profileDirs, name, typ, env.log, env.err)
 	}
-	if !setup(env.profileDirs, name, typ, env.log, env.err) {
+	if !ok {
 		return false
 	}
 	// Setup releases the lock it could not take back when its upgrade
@@ -271,7 +284,13 @@ func (s profileSetup) holdLive(name string, policy livePolicy) bool {
 // for a lock file that could not be made (#217). setupDir reads it (GH-938).
 func (s profileSetup) takeLive(name string, policy livePolicy) (bool, error) {
 	flow := s.env
-	f, why := store.HoldLive(flow.profileDirs, name, flow.log)
+	var f *os.File
+	var why error
+	if s.liveWait > 0 {
+		f, why = store.HoldLiveWithin(flow.profileDirs, name, s.liveWait, flow.log)
+	} else {
+		f, why = store.HoldLive(flow.profileDirs, name, flow.log)
+	}
 	if f != nil {
 		return true, nil
 	}
