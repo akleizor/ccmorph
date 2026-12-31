@@ -52,7 +52,7 @@ def host_cpus() -> int:
 def gate_zsh_workers(cpus: int) -> int:
     """Shards for the zsh launch suite (`CCMORPH_TEST_JOBS`) inside `make gate`."""
     cpus = max(1, int(cpus))
-    return min(ZSH_MAX_SHARDS, max(1, cpus // 6))
+    return min(ZSH_MAX_SHARDS, max(1, (cpus * 4) // 9))
 
 
 def gate_zsh_concurrent(cpus: int) -> bool:
@@ -69,7 +69,7 @@ def gate_budget(cpus: int) -> tuple[int, int]:
         return py, go
     zsh = gate_zsh_workers(cpus)
     remaining = cpus - zsh
-    py = max(1, remaining // 3)
+    py = max(1, (remaining * 2) // 5)
     go = max(1, remaining - py)
     return py, go
 

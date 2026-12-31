@@ -188,6 +188,9 @@ if [[ -z "${CCMORPH_TEST_SHARD:-}" ]] && (( ${CCMORPH_TEST_JOBS:-$(_ccm_test_job
   # a product of the fan-out, not a selection the operator requested, so the
   # summary guard exempts these workers from the shard arm only. It is set
   # nowhere else; scrub_runner_env keeps CCMORPH_TEST* through to each worker.
+  # Run shards at normal priority (no_bg_nice): zsh's default nice +5 starves
+  # shards behind nice-0 work under `make gate`.
+  setopt local_options no_bg_nice
   for (( shard = 0; shard < jobs; shard++ )); do
     CCMORPH_TEST_SHARD="$(( g_idx * jobs + shard ))/$total_shards" CCMORPH_TEST_SHARD_AUTO=1 zsh "$0" "$@" & pids+=($!)
   done
@@ -15264,7 +15267,8 @@ test_a_test_that_leaks_a_child_is_failed_and_reaped() {
   # env, not a VAR=value prefix: the suite makes this variable readonly, and
   # zsh refuses a prefix assignment to a readonly parameter.
   out=$(env CCMORPH_TEST_LEAK_CANARY="$marker/leaker.pid" \
-    CCMORPH_TEST_HANG_TIMEOUT=2 \
+    CCMORPH_TEST_HANG_TIMEOUT=1 \
+    CCMORPH_TEST_SWEEP_KILL_GRACE=1 \
     CCMORPH_TEST_FILTER=test_leak_canary \
     CCMORPH_TEST_SHARD=0/1 CCMORPH_TEST_JOBS=1 \
     zsh "$REPO_ROOT/tests/ccmorph_test.zsh" 2>&1)
@@ -15600,6 +15604,73 @@ test_ensure_test_core_skips_make_when_binary_is_fresh() {
   return $rc
 }
 
+test_the_sweep_skips_descendants_and_trailing_collect_once_drained() {
+  local work out rc=0 victim desc_count
+  work=$(mktemp -d)
+  command sleep 30 & victim=$!
+  out=$(
+    typeset -i calls=0
+    _ccm_test_toolblind() { return 1; }
+    _ccm_test_descendants_of() { print -r -- x >> "$work/desc"; }
+    _ccm_test_collect_leaks() {
+      (( ++calls ))
+      if (( calls == 1 )); then
+        _ccm_test_leaked=($victim)
+        _ccm_test_kids=()
+      else
+        kill -KILL $victim 2>/dev/null
+        _ccm_test_leaked=()
+        _ccm_test_kids=()
+      fi
+    }
+    _ccm_test_sweep_homes 1 2>&1
+    print -r -- "calls=$calls"
+  ) || rc=1
+  desc_count=$(wc -l < "$work/desc" 2>/dev/null || echo 0)
+  desc_count=${desc_count//[[:space:]]/}
+  assert_contains "$out" 'calls=2' \
+    'once leaks drain, the sweep must skip the extra loop and trailing collect' || rc=1
+  [[ "$desc_count" == 1 ]] || {
+    print -u2 -- "expected 1 descendant scan before drain, got $desc_count"
+    rc=1
+  }
+  kill -KILL $victim 2>/dev/null
+  wait $victim 2>/dev/null
+  rm -rf "$work"
+  return $rc
+}
+
+test_the_suite_keeps_shard_priority_equal_to_parent() {
+  if [[ -n "${CCMORPH_TEST_NICE_PROBE:-}" ]]; then
+    ps -o nice= -p $$ 2>/dev/null > "${CCMORPH_TEST_NICE_PROBE}.${CCMORPH_TEST_SHARD%%/*}"
+    return 0
+  fi
+  local work parent_nice shard_nice f rc=0
+  local -a files
+  work=$(mktemp -d)
+  parent_nice=$(ps -o nice= -p $$ 2>/dev/null)
+  parent_nice=${parent_nice//[[:space:]]/}
+  CCMORPH_TEST_NICE_PROBE="$work/nice" \
+    CCMORPH_TEST_FILTER=test_the_suite_keeps_shard_priority_equal_to_parent \
+    CCMORPH_TEST_SHARD= CCMORPH_TEST_SHARD_AUTO= CCMORPH_TEST_JOBS=2 \
+    zsh "$SCRIPT_DIR/ccmorph_test.zsh" >/dev/null 2>&1 || rc=1
+  files=("$work"/nice.*(N))
+  (( ${#files} == 1 )) || {
+    print -u2 -- "expected 1 shard probe output, got ${#files}"
+    rc=1
+  }
+  for f in "${files[@]}"; do
+    shard_nice=$(<"$f" 2>/dev/null)
+    shard_nice=${shard_nice//[[:space:]]/}
+    [[ -n "$shard_nice" && "$shard_nice" == "$parent_nice" ]] || {
+      print -u2 -- "shard ${f:e} ran at nice '$shard_nice', expected parent nice '$parent_nice'"
+      rc=1
+    }
+  done
+  rm -rf "$work"
+  return $rc
+}
+
 run_test test_slow_leak_canary
 run_test test_the_sweep_waits_for_a_leftover_past_the_old_grace
 run_test test_the_sweep_convicts_a_leftover_past_its_patience
@@ -15608,6 +15679,8 @@ run_test test_the_sweep_forgives_a_tracked_descendant_that_leaves_on_its_own
 run_test test_the_sweep_child_lookup_skips_python_when_pgrep_answers_empty
 run_test test_the_sweep_collects_leaks_across_glob_named_homes
 run_test test_the_sweep_pids_alive_filters_zombies
+run_test test_the_sweep_skips_descendants_and_trailing_collect_once_drained
+run_test test_the_suite_keeps_shard_priority_equal_to_parent
 run_test test_stub_set_body_escapes_json_in_pure_zsh
 run_test test_ensure_test_core_skips_make_when_binary_is_fresh
 run_test test_a_leftover_that_leaves_after_the_old_grace_does_not_fail_its_test
