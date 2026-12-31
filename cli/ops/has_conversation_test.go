@@ -154,3 +154,42 @@ func TestResumePermissionMode(t *testing.T) {
 		t.Errorf("large transcript ResumePermissionMode = (%q, %v), want (acceptEdits, true)", got, ok)
 	}
 }
+
+func TestResumeEffort(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, body string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	for _, c := range []struct {
+		name, body, want string
+		wantOK           bool
+	}{
+		{"no effort", `{"type":"assistant","message":{"role":"assistant","model":"m","content":[]}}` + "\n", "", false},
+		{"latest main effort wins",
+			`{"type":"assistant","effort":"low","message":{"role":"assistant","model":"m","content":[]}}` + "\n" +
+				`{"type":"assistant","effort":"high","message":{"role":"assistant","model":"m","content":[]}}` + "\n" +
+				`{"type":"assistant","isSidechain":true,"effort":"low","message":{"role":"assistant","model":"m","content":[]}}` + "\n" +
+				`{"type":"assistant","effort":"max","message":{"role":"assistant","model":"<synthetic>","content":[]}}` + "\n",
+			"high", true},
+		{"flag-shaped effort rejected",
+			`{"type":"assistant","effort":"--bad","message":{"role":"assistant","model":"m","content":[]}}` + "\n",
+			"", false},
+	} {
+		p := write(c.name+".jsonl", c.body)
+		got, ok := ResumeEffort(p)
+		if ok != c.wantOK || got != c.want {
+			t.Errorf("%s: ResumeEffort = (%q, %v), want (%q, %v)", c.name, got, ok, c.want, c.wantOK)
+		}
+	}
+	big := write("big-eff.jsonl", `{"type":"assistant","effort":"medium","message":{"role":"assistant","model":"m","content":[]}}`+"\n")
+	if err := os.Truncate(big, 300<<10); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := ResumeEffort(big); !ok || got != "medium" {
+		t.Errorf("large transcript ResumeEffort = (%q, %v), want (medium, true)", got, ok)
+	}
+}

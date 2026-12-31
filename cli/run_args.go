@@ -146,6 +146,27 @@ func (flow *sessionState) inheritResumePermission(args []string, resume string, 
 	return args, table
 }
 
+// inheritResumeEffort restores the resumed session's last effort level from
+// its transcript when the caller did not explicitly pass --effort on argv.
+// A resume with no recorded effort leaves argv untouched so the profile's
+// saved default never overwrites the conversation's own effort.
+func (flow *sessionState) inheritResumeEffort(args []string, resume string, flags launchFlags, opensSession bool, table map[string]string) ([]string, map[string]string) {
+	if !opensSession || resume == "" || flags.UserEffort {
+		return args, table
+	}
+	eff, ok := flow.env.history().resumeEffort(resume)
+	if !ok {
+		return args, table
+	}
+	if table == nil {
+		table = flow.env.claudeArgs.claudeArity()
+	}
+	if table["--effort"] == "value" {
+		return insertOption(args, "--effort", eff), table
+	}
+	return args, table
+}
+
 func flagAhead(rest []string) bool {
 	for _, a := range rest {
 		if a == "--" {

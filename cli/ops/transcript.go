@@ -95,6 +95,41 @@ func ResumePermissionMode(path string) (mode string, ok bool) {
 	return t.FindLastMain(true, transcriptPermissionModeOf)
 }
 
+func transcriptEffortOf(r *ordjson.Obj) (string, bool) {
+	if ordjson.GetKey(r, "type") != "assistant" {
+		return "", false
+	}
+	msg := ordjson.AsObj(ordjson.GetKey(r, "message"))
+	if msg == nil || ordjson.GetKey(msg, "role") != "assistant" {
+		return "", false
+	}
+	m, ok := ordjson.GetKey(msg, "model").(string)
+	if !ok || m == "" || m == util.SyntheticModel {
+		return "", false
+	}
+	e := ordjson.GetKey(r, "effort")
+	if e == nil || e == "" {
+		return "", false
+	}
+	s := ordjson.PyStr(e)
+	if s == "" || strings.ContainsAny(s, " \t\f\v\r\n") || strings.HasPrefix(s, "-") || strings.HasPrefix(s, "@") || s == "?" {
+		return "", false
+	}
+	return s, true
+}
+
+// ResumeEffort is the effort level a transcript's session last ran at, read
+// from the last 256 KiB first and falling back to the whole transcript only
+// when the tail holds no effort record.
+func ResumeEffort(path string) (effort string, ok bool) {
+	t, ok := util.OpenTranscript(path)
+	if !ok {
+		return "", false
+	}
+	defer t.Close()
+	return t.FindLastMain(true, transcriptEffortOf)
+}
+
 var commandArgs = regexp.MustCompile(`(?s)<command-args>(.*?)</command-args>`)
 
 // ResumeModel is the model a transcript's session last used: its last /model

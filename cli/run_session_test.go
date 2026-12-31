@@ -335,6 +335,75 @@ func TestCarryTranscriptAndSidecarSkipSamePhysicalPath(t *testing.T) {
 	}
 }
 
+func TestResumeHintIncludesModelPermissionAndEffort(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, body string) string {
+		p := filepath.Join(dir, name+".jsonl")
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	full := write("full",
+		`{"type":"user","permissionMode":"bypassPermissions","sessionId":"sid-1","uuid":"u1","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"hi"}}`+"\n"+
+			`{"type":"assistant","effort":"medium","message":{"role":"assistant","model":"gemini-4-carbon","content":[]}}`+"\n")
+	toggled := write("toggled",
+		`{"type":"user","permissionMode":"bypassPermissions","sessionId":"sid-2","uuid":"u1","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"hi"}}`+"\n"+
+			`{"type":"permission-mode","permissionMode":"plan","sessionId":"sid-2"}`+"\n"+
+			`{"type":"assistant","effort":"high","message":{"role":"assistant","model":"vendor[beta]","content":[]}}`+"\n")
+	defaultMode := write("default",
+		`{"type":"user","permissionMode":"default","sessionId":"sid-3","uuid":"u1","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"hi"}}`+"\n")
+	noMode := write("nomode",
+		`{"type":"user","sessionId":"sid-4","uuid":"u1","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"hi"}}`+"\n")
+
+	for _, tc := range []struct {
+		name, sid, transcript string
+		flags                 []string
+		want                  string
+	}{
+		{
+			name: "bypassPermissions model and effort", sid: "sid-1", transcript: full,
+			want: "\nccmorph: resume: ccmorph run llmgate --model gemini-4-carbon --dangerously-skip-permissions --effort medium --resume sid-1\n",
+		},
+		{
+			name: "live transcript mode beats stale launch flag and quotes model", sid: "sid-2", transcript: toggled,
+			flags: []string{"--dangerously-skip-permissions"},
+			want:  "\nccmorph: resume: ccmorph run llmgate --model 'vendor[beta]' --permission-mode plan --effort high --resume sid-2\n",
+		},
+		{
+			name: "default mode omits permission flag", sid: "sid-3", transcript: defaultMode,
+			flags: []string{"--dangerously-skip-permissions"},
+			want:  "\nccmorph: resume: ccmorph run llmgate --resume sid-3\n",
+		},
+		{
+			name: "fallback to launch permission flag when transcript lacks permissionMode", sid: "sid-4", transcript: noMode,
+			flags: []string{"--dangerously-skip-permissions"},
+			want:  "\nccmorph: resume: ccmorph run llmgate --dangerously-skip-permissions --resume sid-4\n",
+		},
+		{
+			name: "fallback supports --permission-mode=bypassPermissions", sid: "sid-4", transcript: noMode,
+			flags: []string{"--permission-mode=bypassPermissions"},
+			want:  "\nccmorph: resume: ccmorph run llmgate --dangerously-skip-permissions --resume sid-4\n",
+		},
+		{
+			name: "fallback supports --permission-mode plan", sid: "sid-4", transcript: "",
+			flags: []string{"--permission-mode", "plan"},
+			want:  "\nccmorph: resume: ccmorph run llmgate --permission-mode plan --resume sid-4\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := &launcher{run: sessionRunState{ended: tc.sid, endedTranscript: tc.transcript, endedFlags: tc.flags}}
+			out, _ := captureStdout(t, func() int { l.runner().resumeHint("llmgate"); return 0 })
+			if out != tc.want {
+				t.Errorf("got  %q\nwant %q", out, tc.want)
+			}
+			if l.run.endedFlags != nil {
+				t.Errorf("endedFlags not cleared: %v", l.run.endedFlags)
+			}
+		})
+	}
+}
+
 func TestSessionFileDeduplicatesLinkedStoresP21(t *testing.T) {
 	root := realTempDir(t)
 	home := filepath.Join(root, "home[1]")

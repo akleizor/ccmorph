@@ -897,6 +897,7 @@ func (rp runtimePrep) prepareClaudePass(p launchPlan) ([]string, []string, map[s
 			return nil, nil, nil, rc
 		}
 		args, table = rp.launchEffort(p)
+		args, table = l.inheritResumeEffort(args, p.model.resume, p.flags, p.opensSession, table)
 		args, table = l.inheritResumePermission(args, p.model.resume, p.flags, p.opensSession, table)
 		if p.opensSession {
 			cf, ok := l.env.profiles.readQuiet(p.name)
@@ -919,7 +920,8 @@ func (rp runtimePrep) prepareBarePass(p launchPlan) ([]string, []string, map[str
 	if resume != "" {
 		l.env.carryResumeSession(resume, filepath.Join(paths.ClaudeHome(), "projects"), true)
 	}
-	args, table := l.inheritResumePermission(p.args, resume, flags, opensSession, p.arity)
+	args, table := l.inheritResumeEffort(p.args, resume, flags, opensSession, p.arity)
+	args, table = l.inheritResumePermission(args, resume, flags, opensSession, table)
 	if opensSession {
 		l.run.activeSession = &sessionRecord{
 			SessionID: resume,
@@ -940,6 +942,7 @@ func (rf relayFlow) handleRelayExit(p launchPlan, table map[string]string, rcCla
 	if err == ops.ErrNoRelay {
 		l.env.log("normal exit (no relay)")
 		if name != "" {
+			l.run.endedFlags = p.flags.Relay
 			l.resumeHint(name)
 		}
 		return nil, rcClaude
