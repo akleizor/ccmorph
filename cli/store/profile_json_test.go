@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/akleizor/ccmorph/ordjson"
 	"github.com/akleizor/ccmorph/util/paths"
@@ -31,10 +32,10 @@ func TestRewriteProfileJSONWithNothingToChangeTakesNoLock(t *testing.T) {
 	}
 	saved := 0
 	save := func(string, *ordjson.Obj) error { saved++; return nil }
-	if err := RewriteProfileJSON(profiles, "p", path, func(*ordjson.Obj) (bool, error) { return false, nil }, save); err != nil {
+	if err := RewriteProfileJSONWithin(profiles, "p", path, 40*time.Millisecond, func(*ordjson.Obj) (bool, error) { return false, nil }, save); err != nil {
 		t.Fatalf("an edit that changes nothing must not wait on the lock: %v", err)
 	}
-	err = RewriteProfileJSON(profiles, "p", path, func(doc *ordjson.Obj) (bool, error) { doc.Set("x", true); return true, nil }, save)
+	err = RewriteProfileJSONWithin(profiles, "p", path, 40*time.Millisecond, func(doc *ordjson.Obj) (bool, error) { doc.Set("x", true); return true, nil }, save)
 	if !errors.Is(err, ErrProfileInUse) {
 		t.Fatalf("a change under a held lock must wrap ErrProfileInUse: %v", err)
 	}

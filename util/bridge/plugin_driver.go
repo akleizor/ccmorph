@@ -311,7 +311,7 @@ func startExternalBridge(d BridgeDriver, l bridgeLaunch) int {
 	bin, why := d.LookupBinary()
 	if why != "" {
 		fmt.Fprintln(l.errw, "ccmorph: "+why)
-		bridgeStop(0, l.tmp, "")
+		bridgeStop(0, l.tmp, "", 0)
 		return 1
 	}
 	s := d.external
@@ -342,5 +342,5 @@ func startExternalBridge(d BridgeDriver, l bridgeLaunch) int {
 	cmd.Env = append(cmd.Env, s.launch.KeyEnv+"="+l.key)
 	return serveBridge(l.profile, cmd, l.port, l.key, l.tmp, l.logPath, time.Duration(s.launch.ReadyTimeoutSec)*time.Second, l.sig,
 		func() bool { _, ok := probeHealthPath(port, s.launch.HealthPath); return ok },
-		func(pid int) { bridgeStop(pid, l.tmp, auth) }, l.out, l.errw)
+		func(pid int) { bridgeStop(pid, l.tmp, auth, 0) }, l.out, l.errw)
 }

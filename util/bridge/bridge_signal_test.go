@@ -130,7 +130,7 @@ func TestBridgeDrainsDriverGroupAudit20D3(t *testing.T) {
 			b, ok, err := AcquireBridge(context.Background(), dir, "p", "", func() (string, string, string, string, bool) {
 				rc := serveBridge("p", cmd, 1, "key", dir, filepath.Join(dir, "bridge.log"), StopWaitBudget,
 					make(chan os.Signal), func() bool { _, serr := os.Stat(pidFile); return tc.ready && serr == nil },
-					func(pid int) { bridgeStop(pid, "", "") }, new(bytes.Buffer), &errw)
+					func(pid int) { bridgeStop(pid, "", "", 0) }, new(bytes.Buffer), &errw)
 				if rc != 0 {
 					return "", "", "", "", false
 				}
@@ -142,7 +142,7 @@ func TestBridgeDrainsDriverGroupAudit20D3(t *testing.T) {
 					t.Fatalf("AcquireBridge: ok=%v, err=%v, stderr=%s", ok, err, &errw)
 				}
 				defer b.ReleaseContext(t.Context(), "")
-				bridgeStop(cmd.Process.Pid, "", "")
+				bridgeStop(cmd.Process.Pid, "", "", 100*time.Millisecond)
 			} else if ok || err != ErrBridgeNotStarted || !strings.Contains(errw.String(), "exited before becoming ready") {
 				t.Fatalf("AcquireBridge: ok=%v, err=%v, stderr=%s; want driver exit before readiness", ok, err, &errw)
 			}

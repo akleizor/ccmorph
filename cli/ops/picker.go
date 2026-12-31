@@ -4,10 +4,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/akleizor/ccmorph/cli/store"
 	"github.com/akleizor/ccmorph/ctxwindow"
@@ -43,10 +45,12 @@ func iterItems(v any) ([]any, bool) {
 // rewrite every writer of those files shares (#861). Any failure, and a holder
 // of the profile's live lock that outlasts the bounded wait, leaves the file as
 // it was: the rows the file already hold stand until a launch can write them.
-func rewriteJSON(profiles, name, path string, mutate func(doc *ordjson.Obj) bool, save func(string, *ordjson.Obj) error) error {
-	return store.RewriteProfileJSON(profiles, name, path, func(doc *ordjson.Obj) (bool, error) {
-		return mutate(doc), nil
-	}, save)
+func rewriteJSON(profiles, name, path string, wait time.Duration, mutate func(doc *ordjson.Obj) bool, save func(string, *ordjson.Obj) error) error {
+	edit := func(doc *ordjson.Obj) (bool, error) { return mutate(doc), nil }
+	if wait > 0 {
+		return store.RewriteProfileJSONWithin(profiles, name, path, wait, edit, save)
+	}
+	return store.RewriteProfileJSON(profiles, name, path, edit, save)
 }
 
 func savePickerJSON(path string, doc *ordjson.Obj) error {
@@ -59,6 +63,7 @@ func savePickerJSON(path string, doc *ordjson.Obj) error {
 // as exactly that: the gateway's state, never the profile's config error (#723).
 type PickerIn struct {
 	Home, Conf, Own, Tag, Profile, Layer, Launch, ModelsJSON string
+	LiveWait                                                 time.Duration
 }
 
 // PickerResult is how a project-picker pass ends. RCGatewayDown is the exit
@@ -244,7 +249,7 @@ func writePickerRows(in PickerIn, rows []any, values []string, fresh bool, isExc
 	// Claude Code owns additionalModelOptionsCache and rewrites it from its
 	// account bootstrap; a row an older launch left there for a value the
 	// picker now carries would show twice.
-	rewriteJSON(profiles, name, filepath.Join(home, ".claude.json"), func(doc *ordjson.Obj) bool {
+	rewriteJSON(profiles, name, filepath.Join(home, ".claude.json"), in.LiveWait, func(doc *ordjson.Obj) bool {
 		cur, has := doc.Get("additionalModelOptionsCache")
 		items, ok := cur.([]any)
 		if !has || !ok {
@@ -294,7 +299,7 @@ func writePickerRows(in PickerIn, rows []any, values []string, fresh bool, isExc
 		doc.Set("availableModels", freshPickerAllowlist(current, values, []any{in.Own, stored}, launch, keepLaunch, isExcl))
 		return changed()
 	}
-	if err := rewriteJSON(profiles, name, layer, layerEdit, save); errors.Is(err, store.ErrProfileInUse) {
+	if err := rewriteJSON(profiles, name, layer, in.LiveWait, layerEdit, save); errors.Is(err, store.ErrProfileInUse) {
 		// A profile with a session open never frees its live lock, so the rows
 		// would never land. The edit touches only the keys ccmorph owns
 		// (modelPicker, availableModels, a disguised model), so it goes in
@@ -302,7 +307,13 @@ func writePickerRows(in PickerIn, rows []any, values []string, fresh bool, isExc
 		// session reads (#1113). It holds the lock shared on a descriptor of
 		// its own, the way a session does, so it still waits out a fold or
 		// another whole-file writer that holds it exclusively.
-		lock, err := paths.TakeLive(paths.LiveLockPath(profiles, name), syscall.LOCK_SH, nil, nil)
+		var lock *os.File
+		var err error
+		if in.LiveWait > 0 {
+			lock, err = paths.TakeLiveWithin(paths.LiveLockPath(profiles, name), syscall.LOCK_SH, in.LiveWait, nil, nil)
+		} else {
+			lock, err = paths.TakeLive(paths.LiveLockPath(profiles, name), syscall.LOCK_SH, nil, nil)
+		}
 		if err != nil {
 			fmt.Fprintln(errw, "ccmorph: the /model rows were not written: "+err.Error())
 			return

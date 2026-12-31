@@ -104,7 +104,7 @@ func TestBridgeStartsServesAndStops(t *testing.T) {
 			pid, _ := strconv.Atoi(got["PID"])
 			defer func() {
 				if pid > 0 {
-					bridgeStop(pid, got["TMPDIR"], auth)
+					bridgeStop(pid, got["TMPDIR"], auth, 0)
 				}
 			}()
 			req, _ := http.NewRequest("GET", "http://127.0.0.1:"+got["PORT"]+"/v1/models", nil)
@@ -133,9 +133,9 @@ func TestBridgeStartsServesAndStops(t *testing.T) {
 				if !waitGone(pid, 5*time.Second) {
 					t.Fatal("supervisor outlived provider")
 				}
-				bridgeStop(0, got["TMPDIR"], auth)
+				bridgeStop(0, got["TMPDIR"], auth, 0)
 			} else {
-				bridgeStop(pid, got["TMPDIR"], auth)
+				bridgeStop(pid, got["TMPDIR"], auth, 0)
 			}
 			if syscall.Kill(child, 0) != syscall.ESRCH {
 				t.Fatal("orphaned provider")

@@ -322,7 +322,7 @@ func TestSeedPersonAnswersDefersWhileALiveSessionHoldsTheLock(t *testing.T) {
 	}
 	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 
-	gaps, err := SeedPersonAnswers(profiles, "target", folder)
+	gaps, err := seedPersonAnswersWithin(profiles, "target", folder, 40*time.Millisecond)
 
 	if err != nil {
 		t.Fatalf("contention must defer, not fail: %v", err)
@@ -364,7 +364,7 @@ func TestSeedPersonAnswersWithoutTheLiveLockLeavesTheAnswersForLater(t *testing.
 	}
 	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 
-	gaps, err := SeedPersonAnswers(profiles, "target", folder)
+	gaps, err := seedPersonAnswersWithin(profiles, "target", folder, 40*time.Millisecond)
 
 	if err != nil {
 		t.Fatalf("a lock that cannot be taken must defer, not fail: %v", err)
@@ -429,7 +429,7 @@ func TestSeedPersonAnswersKeepsAKeyApprovalMadeAtItsSeam(t *testing.T) {
 	}
 	seedDone := make(chan seedResult, 1)
 	go func() {
-		g, e := SeedPersonAnswers(profiles, "p", folder)
+		g, e := seedPersonAnswersWithin(profiles, "p", folder, 40*time.Millisecond)
 		seedDone <- seedResult{gaps: g, err: e}
 	}()
 	childRes := approveKeyChild(t, profiles, key)
@@ -440,7 +440,7 @@ func TestSeedPersonAnswersKeepsAKeyApprovalMadeAtItsSeam(t *testing.T) {
 	gaps := sr.gaps
 	if gaps.Onboarding || gaps.Trust {
 		var err error
-		gaps, err = SeedPersonAnswers(profiles, "p", folder)
+		gaps, err = seedPersonAnswersWithin(profiles, "p", folder, 40*time.Millisecond)
 		if err != nil {
 			t.Fatalf("seeding retry failed: %v", err)
 		}

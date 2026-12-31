@@ -20,14 +20,15 @@ func TestUpdateReportsHeldStateLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lock.Close()
+	const wait = 40 * time.Millisecond
 	done := make(chan error, 1)
-	go func() { done <- update(path, func(map[string]record) error { return nil }) }()
+	go func() { done <- updateWithin(path, wait, func(map[string]record) error { return nil }) }()
 	select {
 	case err := <-done:
 		if err == nil || !strings.Contains(err.Error(), lockPath+": lock busy") {
 			t.Fatalf("update error = %v; want busy error for %s", err, lockPath)
 		}
-	case <-time.After(2 * paths.LockWait):
+	case <-time.After(10 * wait):
 		lock.Close()
 		<-done
 		t.Fatalf("update blocked on %s", lockPath)

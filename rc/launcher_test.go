@@ -177,6 +177,7 @@ func TestNativeEdgePublishesAndTakesSwitch(t *testing.T) {
 
 func TestNativeHandoffFailureRemovesKey(t *testing.T) {
 	s := launcherTestSession(t)
+	s.handoffTimeout = 120 * time.Millisecond
 	name := agentproxy.SwitchPath(s.bridge, "next")
 	for _, tc := range []struct {
 		name string
