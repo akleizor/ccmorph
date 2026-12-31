@@ -1,6 +1,8 @@
-# Cut a release from merged feat:/fix: commits on main: bump cli/version.go,
-# record the CHANGELOG heading, commit and tag vX.Y.Z, push both atomically,
-# then dispatch release.yml to build and publish the release.
+# Cut a release from merged feat:/fix: commits on main without writing main
+# directly: bump cli/version.go and record the CHANGELOG heading on a release
+# branch, merge that branch through a pull request, tag the merged release
+# commit vX.Y.Z, push the tag, then dispatch release.yml to build and publish
+# the release.
 name: auto-release
 
 on:
@@ -28,6 +30,7 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+      pull-requests: write
       actions: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -35,6 +38,8 @@ jobs:
           fetch-depth: 0
       - name: Cut release commit and tag
         id: cut
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: scripts/ci/cut-release
       - name: Dispatch release publish
         if: steps.cut.outputs.tag != ''

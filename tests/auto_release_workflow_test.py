@@ -2,13 +2,15 @@
 
 The auto-release workflow triggers only on pushes to main, guards the bot's
 release-commit subject against re-triggering itself, bumps cli/version.go, adds the
-matching newest CHANGELOG heading, commits and pushes the v* tag atomically, and
-dispatches release.yml so the tag is actually published. A rerun whose event
-commit is already covered by a pushed v* tag dispatches that existing tag again
-without cutting a second release. Marker text in an ordinary feat/fix body is
-prose, not a guard. These tests run the real workflow condition text and the real
-cut-release script against scratch git repositories and prove the result against
-the repository's own `make check-version` guard.
+matching newest CHANGELOG heading, merges that release commit through a pull
+request into protected main, tags the merged release commit, pushes the tag, and
+dispatches release.yml so the tag is actually published (GH-2328). A rerun whose
+event commit is already covered by a pushed v* tag dispatches that existing tag
+again without cutting a second release. Marker text in an ordinary feat/fix body
+is prose, not a guard. These tests run the real workflow condition text and the
+real cut-release script against scratch git repositories whose main refuses direct
+writes, and prove the result against the repository's own `make check-version`
+guard.
 """
 import os
 import re
@@ -61,6 +63,159 @@ def _version_go(version=BASE_VERSION):
     return 'package cli\n\nconst Version = "%s"\n' % version
 
 
+PROTECTED_MAIN_HOOK = """#!/bin/sh
+while read old new ref; do
+  if [ "$ref" = "refs/heads/main" ]; then
+    echo "GH006: Protected branch update failed for $ref" >&2
+    echo "Changes must be made through a pull request" >&2
+    exit 1
+  fi
+done
+"""
+
+# A stand-in for gh: release.yml dispatch is logged, pull requests are recorded
+# and merged into the bare origin main through the repository API path (a
+# squash commit, bypassing the pre-receive hook that rejects direct pushes).
+STUB_GH = r"""#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+
+def origin_git(*args, env=None, check=True):
+    proc = subprocess.run(
+        ["git", "--git-dir", os.environ["GH_STUB_ORIGIN"], *args],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        universal_newlines=True)
+    if check and proc.returncode != 0:
+        sys.stderr.write(proc.stderr or proc.stdout)
+        raise SystemExit(proc.returncode)
+    return proc
+
+
+def state_path():
+    return Path(os.environ["GH_STUB_STATE"])
+
+
+def load_state():
+    path = state_path()
+    if path.exists():
+        return json.loads(path.read_text(encoding="utf-8"))
+    return {"next_number": 1, "prs": {}}
+
+
+def save_state(state):
+    state_path().write_text(json.dumps(state), encoding="utf-8")
+
+
+def parse_opts(args, value_flags):
+    opts, positional = {}, []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in value_flags:
+            opts[arg] = args[i + 1]
+            i += 2
+        elif arg.startswith("--") and "=" in arg:
+            key, value = arg.split("=", 1)
+            opts[key] = value
+            i += 1
+        elif arg.startswith("-"):
+            opts[arg] = True
+            i += 1
+        else:
+            positional.append(arg)
+            i += 1
+    return opts, positional
+
+
+def main(argv):
+    log = os.environ.get("GH_STUB_LOG")
+    if log:
+        with open(log, "a", encoding="utf-8") as handle:
+            handle.write(" ".join(argv) + "\n")
+    if len(argv) >= 2 and argv[0] == "workflow" and argv[1] == "run":
+        return 0
+    if len(argv) >= 2 and argv[0] == "pr" and argv[1] == "create":
+        opts, _ = parse_opts(argv[2:], {"--repo", "--base", "--head", "--title", "--body"})
+        state = load_state()
+        number = state["next_number"]
+        state["next_number"] = number + 1
+        url = "https://github.com/%s/pull/%d" % (opts.get("--repo", "fixture/repo"), number)
+        state["prs"][url] = {
+            "head": opts.get("--head"), "title": opts.get("--title"), "state": "OPEN"}
+        save_state(state)
+        print(url)
+        return 0
+    if len(argv) >= 2 and argv[0] == "pr" and argv[1] == "merge":
+        opts, positional = parse_opts(
+            argv[2:], {"--repo", "--subject", "--body", "--match-head-commit"})
+        state = load_state()
+        url = positional[0]
+        pr = state["prs"].get(url)
+        if pr is None:
+            sys.stderr.write("stub gh: unknown PR %s\n" % url)
+            return 1
+        if pr["state"] == "MERGED":
+            return 0
+        head_commit = origin_git("rev-parse", "refs/heads/%s" % pr["head"]).stdout.strip()
+        main_commit = origin_git("rev-parse", "refs/heads/main").stdout.strip()
+        tree = origin_git("rev-parse", "%s^{tree}" % head_commit).stdout.strip()
+        subject = opts.get("--subject") or pr["title"]
+        env = dict(os.environ)
+        env.update({
+            "GIT_AUTHOR_NAME": "github-actions[bot]",
+            "GIT_AUTHOR_EMAIL": "41898282+github-actions[bot]@users.noreply.github.com",
+            "GIT_COMMITTER_NAME": "GitHub",
+            "GIT_COMMITTER_EMAIL": "noreply@github.com",
+        })
+        merged = origin_git(
+            "commit-tree", tree, "-p", main_commit, "-m", subject, env=env).stdout.strip()
+        proc = origin_git(
+            "update-ref", "refs/heads/main", merged, main_commit, check=False)
+        if proc.returncode != 0:
+            sys.stderr.write(proc.stderr or proc.stdout)
+            return proc.returncode
+        pr["state"] = "MERGED"
+        pr["merge_commit"] = merged
+        save_state(state)
+        return 0
+    if len(argv) >= 2 and argv[0] == "pr" and argv[1] == "view":
+        opts, positional = parse_opts(argv[2:], {"--repo", "--json", "--jq"})
+        state = load_state()
+        url = positional[0]
+        pr = state["prs"].get(url)
+        if pr is None:
+            sys.stderr.write("stub gh: unknown PR %s\n" % url)
+            return 1
+        merge = pr.get("merge_commit")
+        if not merge:
+            sys.stderr.write("stub gh: PR %s is not merged\n" % url)
+            return 1
+        if opts.get("--jq") == ".mergeCommit.oid":
+            print(merge)
+        else:
+            print(json.dumps({"mergeCommit": {"oid": merge}}))
+        return 0
+    sys.stderr.write("stub gh: unexpected invocation: %s\n" % " ".join(argv))
+    return 64
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
+"""
+
+
+def install_gh_stub(root):
+    bindir = root / "bin"
+    bindir.mkdir(exist_ok=True)
+    stub = bindir / "gh"
+    stub.write_text(STUB_GH, encoding="utf-8")
+    stub.chmod(0o755)
+
+
 def make_release_repo(tmp_path, *, version=BASE_VERSION, commits=(),
                       changelog_text=None, tag_current=True, tagged_as=None):
     repo = tmp_path / "repo"
@@ -90,18 +245,57 @@ def make_release_repo(tmp_path, *, version=BASE_VERSION, commits=(),
     _git(origin, "symbolic-ref", "HEAD", "refs/heads/main")
     _git(repo, "remote", "add", "origin", str(origin))
     _git(repo, "push", "-q", "-u", "origin", "main", "--tags")
+    hook = origin / "hooks" / "pre-receive"
+    hook.write_text(PROTECTED_MAIN_HOOK, encoding="utf-8")
+    hook.chmod(0o755)
+    install_gh_stub(tmp_path)
     return repo, origin
 
 
+def fixture_env(repo, **extra):
+    origin_url = _git(repo, "remote", "get-url", "origin").stdout.strip()
+    root = Path(origin_url).parent
+    env = _env(
+        RELEASE_DATE=RELEASE_DATE,
+        GITHUB_REPOSITORY="akleizor/ccmorph",
+        GH_TOKEN="stub-token",
+        GH_STUB_ORIGIN=origin_url,
+        GH_STUB_STATE=str(root / "gh-state.json"),
+        GH_STUB_LOG=str(root / "gh-calls.log"),
+    )
+    env["PATH"] = str(root / "bin") + os.pathsep + env.get("PATH", "")
+    env.update(extra)
+    return env
+
+
 def run_cut(repo, output_file=None, extra_env=None):
-    env = _env(RELEASE_DATE=RELEASE_DATE)
+    extra = {}
     if output_file is not None:
-        env["GITHUB_OUTPUT"] = str(output_file)
+        extra["GITHUB_OUTPUT"] = str(output_file)
     if extra_env:
-        env.update(extra_env)
+        extra.update(extra_env)
+    env = fixture_env(repo, **extra)
     return subprocess.run(
         [str(SCRIPT)], cwd=str(repo), env=env, check=False,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        universal_newlines=True, timeout=HANG_TIMEOUT)
+
+
+def run_workflow_cut_step(repo, output_file=None, extra_env=None, text=None):
+    dest = repo / "scripts" / "ci" / "cut-release"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
+    dest.chmod(0o755)
+    body = step_run_body(text or workflow_text(), "Cut release commit and tag")
+    extra = {}
+    if output_file is not None:
+        extra["GITHUB_OUTPUT"] = str(output_file)
+    if extra_env:
+        extra.update(extra_env)
+    env = fixture_env(repo, **extra)
+    return subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", body], cwd=str(repo), env=env,
+        check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         universal_newlines=True, timeout=HANG_TIMEOUT)
 
 
@@ -153,7 +347,10 @@ def step_block(text, name):
 
 def step_run_body(text, name):
     lines = step_block(text, name).splitlines()
-    run = next(i for i, line in enumerate(lines) if line.strip() == "run: |")
+    run = next(i for i, line in enumerate(lines) if line.strip().startswith("run:"))
+    head = lines[run].strip()[len("run:"):].strip()
+    if head and head != "|":
+        return head + "\n"
     body = []
     for line in lines[run + 1:]:
         if line.startswith("          "):
@@ -177,9 +374,11 @@ def test_auto_release_workflow_triggers_only_on_main_pushes():
     ], trigger
     job = job_block(text, "cut-release")
     assert re.search(r"(?m)^    timeout-minutes:\s*\d+", job)
-    assert "contents: write" in job and "actions: write" in job
+    assert "contents: write" in job and "pull-requests: write" in job
+    assert "actions: write" in job
     assert "fetch-depth: 0" in job
     assert "scripts/ci/cut-release" in job
+    assert "GH_TOKEN: ${{ github.token }}" in step_block(text, "Cut release commit and tag")
 
 
 def eval_workflow_condition(condition, message):
@@ -290,9 +489,21 @@ def test_cut_release_bumps_version_changelog_and_pushes_matching_tag(tmp_path, s
         "chore(release): v0.6.80 [skip release]")
     changed = _git(repo, "show", "--name-only", "--format=", "HEAD").stdout.split()
     assert sorted(changed) == ["CHANGELOG.md", "cli/version.go"]
-    assert _git(repo, "rev-parse", "refs/tags/v0.6.80^{commit}").stdout.strip() == head
-    assert _git(origin, "rev-parse", "refs/heads/main").stdout.strip() == head
-    assert _git(origin, "rev-parse", "refs/tags/v0.6.80^{commit}").stdout.strip() == head
+    tagged = _git(repo, "rev-parse", "refs/tags/v0.6.80^{commit}").stdout.strip()
+    main = _git(origin, "rev-parse", "refs/heads/main").stdout.strip()
+    assert tagged == main
+    assert tagged != head
+    assert _git(origin, "rev-parse", "refs/tags/v0.6.80^{commit}").stdout.strip() == tagged
+    assert _git(repo, "rev-parse", "refs/remotes/origin/main").stdout.strip() == main
+    assert 'const Version = "0.6.80"' in _git(
+        repo, "show", "%s:cli/version.go" % tagged).stdout
+    merged_changelog = _git(repo, "show", "%s:CHANGELOG.md" % tagged).stdout
+    merged_headings = [line for line in merged_changelog.splitlines()
+                       if line.startswith("## ")]
+    assert merged_headings[:2] == [
+        "## Unreleased",
+        "## v0.6.80 \u2014 %s" % RELEASE_DATE,
+    ], merged_headings
     _git(repo, "fetch", "-q", "origin", "--tags", "--force")
     guard = check_version(repo)
     assert guard.returncode == 0, guard.stdout
@@ -313,12 +524,14 @@ def test_cut_release_is_idempotent_on_rerun_and_already_released_tree(tmp_path):
     assert _git(repo, "rev-parse", "HEAD").stdout.strip() == head
     assert _git(repo, "tag", "--list").stdout.split() == tags
     assert second_output.read_text(encoding="utf-8") == "tag=%s\n" % NEXT_TAG
+    released = _git(origin, "rev-parse", "refs/heads/main").stdout.strip()
+    assert released != head
     clone = tmp_path / "clone"
     _git(tmp_path, "clone", "-q", str(origin), str(clone))
     third_output = tmp_path / "third-output.txt"
     third = run_cut(clone, third_output)
     assert third.returncode == 0, third.stdout
-    assert _git(clone, "rev-parse", "HEAD").stdout.strip() == head
+    assert _git(clone, "rev-parse", "HEAD").stdout.strip() == released
     assert _git(clone, "tag", "--list").stdout.split() == tags
     assert third_output.read_text(encoding="utf-8") == "tag=%s\n" % NEXT_TAG
 
@@ -330,8 +543,10 @@ def test_cut_release_rerun_dispatches_existing_tag_without_cutting_again(tmp_pat
     first = run_cut(repo, output)
     assert first.returncode == 0, first.stdout
     assert output.read_text(encoding="utf-8") == "tag=%s\n" % NEXT_TAG
-    release_head = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    release_head = _git(origin, "rev-parse", "refs/heads/main").stdout.strip()
     assert release_head != event
+    assert _git(origin, "rev-parse", "refs/tags/v0.6.80^{commit}").stdout.strip() == release_head
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() != release_head
     # A workflow rerun checks out the original event commit, fetches all tags,
     # and sees the already-pushed tag covering that event commit.
     rerun = tmp_path / "rerun"
@@ -366,7 +581,8 @@ def test_auto_release_rerun_step_dispatches_existing_tag_without_cut(tmp_path):
     first = run_cut(repo, first_output)
     assert first.returncode == 0, first.stdout
     assert first_output.read_text(encoding="utf-8") == "tag=%s\n" % NEXT_TAG
-    release_head = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    release_head = _git(origin, "rev-parse", "refs/heads/main").stdout.strip()
+    assert _git(origin, "rev-parse", "refs/tags/v0.6.80^{commit}").stdout.strip() == release_head
     rerun = tmp_path / "rerun"
     _git(tmp_path, "clone", "-q", str(origin), str(rerun))
     _git(rerun, "checkout", "-q", event)
@@ -456,10 +672,9 @@ def test_cut_release_body_text_mentioning_markers_still_cuts(tmp_path, commit):
     assert output.read_text(encoding="utf-8") == "tag=%s\n" % NEXT_TAG
     assert 'const Version = "0.6.80"' in (repo / "cli" / "version.go").read_text(encoding="utf-8")
     assert _git(repo, "rev-parse", "HEAD").stdout.strip() != head
-    assert _git(repo, "rev-parse", "refs/tags/v0.6.80^{commit}").stdout.strip() == _git(
-        repo, "rev-parse", "HEAD").stdout.strip()
-    assert _git(origin, "rev-parse", "refs/tags/v0.6.80^{commit}").stdout.strip() == _git(
-        origin, "rev-parse", "refs/heads/main").stdout.strip()
+    released = _git(origin, "rev-parse", "refs/heads/main").stdout.strip()
+    assert _git(repo, "rev-parse", "refs/tags/v0.6.80^{commit}").stdout.strip() == released
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() != released
     _git(repo, "fetch", "-q", "origin", "--tags", "--force")
     guard = check_version(repo)
     assert guard.returncode == 0, guard.stdout
@@ -494,3 +709,91 @@ def test_cut_release_tags_an_existing_bumped_version_from_cli_version_go(tmp_pat
     _git(repo, "fetch", "-q", "origin", "--tags", "--force")
     guard = check_version(repo)
     assert guard.returncode == 0, guard.stdout
+
+def test_protected_main_release_integration_dispatches_once_via_pr_merge(tmp_path):
+    text = workflow_text()
+    repo, origin = make_release_repo(
+        tmp_path, commits=["fix(cli): ship through protected main (#2328)"])
+    event = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    # The fixture itself rejects direct writes to main; only the simulated PR
+    # merge path may advance it. Tags are pushed normally through git.
+    probe = tmp_path / "probe"
+    _git(tmp_path, "clone", "-q", str(origin), str(probe))
+    (probe / "probe.txt").write_text("direct write\n", encoding="utf-8")
+    _git(probe, "add", "probe.txt")
+    _git(probe, "commit", "-qm", "probe: bypass protection")
+    direct = _git(probe, "push", "origin", "HEAD:refs/heads/main", check=False)
+    assert direct.returncode != 0
+    assert "GH006" in direct.stderr and "pull request" in direct.stderr
+    assert _git(origin, "rev-parse", "refs/heads/main").stdout.strip() == event
+
+    output = tmp_path / "github-output.txt"
+    cut = run_workflow_cut_step(
+        repo, output, extra_env={"GITHUB_SHA": event}, text=text)
+    assert cut.returncode == 0, cut.stdout
+    lines = output.read_text(encoding="utf-8").splitlines()
+    assert lines == ["tag=%s" % NEXT_TAG], lines
+    tag = lines[0].split("=", 1)[1]
+
+    dispatch_proc, log = run_dispatch_step(text, tmp_path / "dispatch", tag)
+    assert dispatch_proc.returncode == 0, dispatch_proc.stdout
+    assert log.read_text(encoding="utf-8").splitlines() == [
+        "workflow run release.yml --repo akleizor/ccmorph -f tag=%s" % NEXT_TAG]
+
+    calls = (tmp_path / "gh-calls.log").read_text(encoding="utf-8").splitlines()
+    assert any(line.startswith("pr create ") for line in calls), calls
+    assert any(line.startswith("pr merge ") for line in calls), calls
+
+    main = _git(origin, "rev-parse", "refs/heads/main").stdout.strip()
+    tagged = _git(origin, "rev-parse", "refs/tags/v0.6.80^{commit}").stdout.strip()
+    assert tagged == main
+    assert tagged != event
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() != tagged
+    assert 'const Version = "0.6.80"' in _git(
+        repo, "show", "%s:cli/version.go" % tagged).stdout
+    merged_changelog = _git(repo, "show", "%s:CHANGELOG.md" % tagged).stdout
+    headings = [line for line in merged_changelog.splitlines()
+                if line.startswith("## ")]
+    assert headings[:2] == [
+        "## Unreleased",
+        "## v0.6.80 \u2014 %s" % RELEASE_DATE,
+    ], headings
+
+    clone = tmp_path / "released"
+    _git(tmp_path, "clone", "-q", str(origin), str(clone))
+    guard = check_version(clone)
+    assert guard.returncode == 0, guard.stdout
+    assert "source, changelog and tag agree" in guard.stdout
+
+
+def test_protected_main_release_replay_adds_no_commit_or_tag(tmp_path):
+    text = workflow_text()
+    repo, origin = make_release_repo(
+        tmp_path, commits=["fix(cli): replay protected release (#2328)"])
+    event = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    output = tmp_path / "github-output.txt"
+    first = run_workflow_cut_step(
+        repo, output, extra_env={"GITHUB_SHA": event}, text=text)
+    assert first.returncode == 0, first.stdout
+    assert output.read_text(encoding="utf-8") == "tag=%s\n" % NEXT_TAG
+    main_before = _git(origin, "rev-parse", "refs/heads/main").stdout.strip()
+    tags_before = sorted(_git(origin, "tag", "--list").stdout.split())
+    commits_before = _git(origin, "rev-list", "--count", "refs/heads/main").stdout.strip()
+    calls_before = (tmp_path / "gh-calls.log").read_text(encoding="utf-8").splitlines()
+    assert any(line.startswith("pr merge ") for line in calls_before), calls_before
+
+    replay = tmp_path / "replay"
+    _git(tmp_path, "clone", "-q", str(origin), str(replay))
+    _git(replay, "checkout", "-q", event)
+    replay_output = tmp_path / "replay-output.txt"
+    replay_proc = run_workflow_cut_step(
+        replay, replay_output, extra_env={"GITHUB_SHA": event}, text=text)
+    assert replay_proc.returncode == 0, replay_proc.stdout
+    assert replay_output.read_text(encoding="utf-8") == "tag=%s\n" % NEXT_TAG
+    assert _git(replay, "rev-parse", "HEAD").stdout.strip() == event
+    assert _git(origin, "rev-parse", "refs/heads/main").stdout.strip() == main_before
+    assert sorted(_git(origin, "tag", "--list").stdout.split()) == tags_before
+    assert _git(origin, "rev-list", "--count", "refs/heads/main").stdout.strip() == commits_before
+    assert _git(origin, "rev-parse", "refs/tags/v0.6.80^{commit}").stdout.strip() == main_before
+    assert (tmp_path / "gh-calls.log").read_text(encoding="utf-8").splitlines() == calls_before

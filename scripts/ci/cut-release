@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Cut and push a release for feat:/fix: commits merged to main.
+"""Cut and publish a release for feat:/fix: commits merged to main.
 
 Reads the version from cli/version.go, finds feat:/fix: commit subjects since
 the newest v* tag, advances cli/version.go by one patch version (or keeps the
 current version when that version has never been tagged), inserts a matching
-newest CHANGELOG.md heading, commits as `chore(release): vX.Y.Z [skip release]`,
-tags the commit, and pushes main and the tag atomically.
+newest CHANGELOG.md heading, and commits as
+`chore(release): vX.Y.Z [skip release]` on a release branch. The branch is
+pushed and merged into protected main through a pull request (gh pr create,
+gh pr merge --squash), then the merged release commit is fetched, verified
+version-synchronized against the tag and origin/main, tagged vX.Y.Z, and the
+tag is pushed. Main is never written directly.
 
 Loop guard: a HEAD whose subject starts with `chore(release):` (the bot's
 release subject) or ends with the dedicated `[skip release]` marker is a
@@ -13,12 +17,15 @@ release commit and is left alone; marker text in the body is ignored.
 
 Retryable publish: when GITHUB_SHA (the event commit) is already contained in
 an existing v* tag, emit that tag to $GITHUB_OUTPUT without cutting again so a
-workflow rerun can retry the release.yml dispatch.
+workflow rerun can retry the release.yml dispatch. A release commit whose tree
+matches an existing tag is also treated as already published (a squash merge
+gives the merged release commit a new SHA).
 
 Writes `tag=vX.Y.Z` to $GITHUB_OUTPUT when a release was cut or when an
 existing release tag already covers the event commit.
 """
 import datetime
+import json
 import os
 import re
 import subprocess
@@ -103,9 +110,15 @@ def existing_release_for_event():
     event = event_commit()
     if not event:
         return None
+    subject = git("log", "-1", "--format=%s", event, capture=True).stdout.strip()
+    event_tree = tree_of(event) if is_loop_commit(subject) else None
     for tag in reversed(version_tags()):
         commit = tag_commit(tag)
-        if commit and is_ancestor(event, commit):
+        if not commit:
+            continue
+        if is_ancestor(event, commit):
+            return tag
+        if event_tree and tree_of(commit) == event_tree:
             return tag
     return None
 
@@ -116,11 +129,89 @@ def is_loop_commit(subject):
             or subject.endswith(" " + SKIP_MARKER))
 
 
+def tree_of(commit):
+    proc = git("rev-parse", "-q", "--verify", commit + "^{tree}", capture=True, check=False)
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
 def write_output(tag):
     output = os.environ.get("GITHUB_OUTPUT")
     if output:
         with open(output, "a", encoding="utf-8") as handle:
             handle.write("tag=%s\n" % tag)
+
+
+def gh(*args):
+    proc = subprocess.run(
+        ["gh"] + list(args), check=False,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        universal_newlines=True,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise RuntimeError("gh %s failed: %s" % (" ".join(args), detail))
+    return proc
+
+
+def github_repo():
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    if not repo:
+        raise RuntimeError("GITHUB_REPOSITORY is required to open a release pull request")
+    return repo
+
+
+def fetch_origin_main():
+    git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main")
+
+
+def show_file(commit, path):
+    proc = git("show", "%s:%s" % (commit, path), capture=True, check=False)
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def changelog_newest_is_tag(text, tag):
+    headings = [line.strip() for line in text.splitlines() if line.startswith("## ")]
+    if headings and headings[0] == "## Unreleased":
+        headings = headings[1:]
+    return bool(headings) and headings[0].startswith("## %s " % tag)
+
+
+def release_commit_problem(commit, tag, version):
+    if not is_ancestor(commit, "refs/remotes/origin/main"):
+        return "merged release commit %s is not on origin/main" % commit
+    version_text = show_file(commit, str(VERSION_FILE))
+    match = VERSION_RE.search(version_text or "")
+    if not match or match.group(2) != version:
+        return "commit %s does not carry version %s" % (commit, version)
+    changelog_text = show_file(commit, str(CHANGELOG))
+    if changelog_text is None or not changelog_newest_is_tag(changelog_text, tag):
+        return "commit %s has no newest %s section in %s" % (commit, tag, CHANGELOG)
+    return None
+
+
+def commit_and_merge_release(branch, tag, title):
+    repo = github_repo()
+    git("push", "origin", "refs/heads/%s:refs/heads/%s" % (branch, branch))
+    created = gh(
+        "pr", "create", "--repo", repo, "--base", "main", "--head", branch,
+        "--title", title, "--body", "Automated release %s" % tag,
+    )
+    lines = [line.strip() for line in created.stdout.splitlines() if line.strip()]
+    if not lines or "/pull/" not in lines[-1]:
+        raise RuntimeError("gh pr create returned no pull request URL")
+    pr = lines[-1]
+    gh("pr", "merge", pr, "--squash", "--subject", title)
+    viewed = gh("pr", "view", pr, "--json", "mergeCommit")
+    try:
+        data = json.loads(viewed.stdout)
+    except ValueError:
+        raise RuntimeError("gh pr view returned invalid JSON: %s" % viewed.stdout.strip())
+    merge = data.get("mergeCommit") if isinstance(data, dict) else None
+    merged = merge.get("oid") if isinstance(merge, dict) else None
+    if not isinstance(merged, str) or not re.fullmatch(r"[0-9a-f]{40}", merged):
+        raise RuntimeError("gh pr view returned no merged commit for %s" % pr)
+    fetch_origin_main()
+    return merged
 
 
 def with_changelog_section(text, tag, heading, subjects):
@@ -200,21 +291,35 @@ def main():
     if new_changelog != changelog_text:
         CHANGELOG.write_text(new_changelog, encoding="utf-8")
 
-    git("add", "--", str(VERSION_FILE), str(CHANGELOG))
-    if git("diff", "--cached", "--quiet", check=False).returncode != 0:
+    branch = "auto-release/%s" % tag
+    if new_version_text != version_text or new_changelog != changelog_text:
+        git("checkout", "-B", branch)
+        git("add", "--", str(VERSION_FILE), str(CHANGELOG))
         commit_message = "%s %s %s" % (RELEASE_PREFIX, tag, SKIP_MARKER)
         git(*(IDENTITY + ("commit", "-m", commit_message, "--",
                           str(VERSION_FILE), str(CHANGELOG))))
+        try:
+            released_commit = commit_and_merge_release(branch, tag, commit_message)
+        except RuntimeError as error:
+            return fail(str(error))
+        problem = release_commit_problem(released_commit, tag, target)
+        if problem:
+            return fail(problem)
+        git("push", "origin", ":refs/heads/%s" % branch, capture=True, check=False)
     else:
         print("cut-release: no file changes; tagging existing HEAD")
+        released_commit = git("rev-parse", "HEAD", capture=True).stdout.strip()
+        fetch_origin_main()
+        problem = release_commit_problem(released_commit, tag, target)
+        if problem:
+            return fail(problem)
 
     if tag_commit(tag) is None:
-        git(*(IDENTITY + ("tag", "-a", tag, "-m", "ccmorph %s" % tag)))
-    elif tag_commit(tag) != git("rev-parse", "HEAD", capture=True).stdout.strip():
+        git(*(IDENTITY + ("tag", "-a", tag, "-m", "ccmorph %s" % tag, released_commit)))
+    elif tag_commit(tag) != released_commit:
         return fail("tag %s exists on another commit" % tag)
 
-    git("push", "--atomic", "origin", "HEAD:refs/heads/main", "refs/tags/%s" % tag)
-    released_commit = git("rev-parse", "HEAD", capture=True).stdout.strip()
+    git("push", "origin", "refs/tags/%s" % tag)
     write_output(tag)
     print("cut-release: pushed %s at %s" % (tag, released_commit))
     return 0
