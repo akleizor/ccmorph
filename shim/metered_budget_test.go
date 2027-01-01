@@ -141,6 +141,66 @@ func TestMeteredSettlement(t *testing.T) {
 	}
 }
 
+// TestMeteredSettlementFallsBackWhenExplicitCostUnusable: a complete billable
+// response whose explicit cost is null or invalid (negative, non-numeric,
+// out-of-range exponent) must settle its metered hold from owned token pricing
+// instead of stranding it into a false local 402, while a response with
+// nothing priceable still keeps the whole hold. Ticket 8, hold 5, owned price
+// m {Input:1, Output:2}, usage 1 input + 1 output = 3 micro.
+func TestMeteredSettlementFallsBackWhenExplicitCostUnusable(t *testing.T) {
+	seedOwnedPrices(t, stateHome(t), "any", map[string]price{"m": {Input: 1, Output: 2}})
+	for _, tc := range []struct {
+		name    string
+		body    string
+		sse     bool
+		want    int64
+		wantAdm bool
+	}{
+		{"null_cost_json", `{"id":"x","model":"m","usage":{"input_tokens":1,"output_tokens":1,"cost":null}}`, false, 5, true},
+		{"invalid_cost_negative", `{"model":"m","usage":{"input_tokens":1,"output_tokens":1,"cost":-1}}`, false, 5, true},
+		{"invalid_cost_string", `{"model":"m","usage":{"input_tokens":1,"output_tokens":1,"cost":"nope"}}`, false, 5, true},
+		{"invalid_cost_exponent", `{"model":"m","usage":{"input_tokens":1,"output_tokens":1,"cost":1e999}}`, false, 5, true},
+		{"null_cost_sse", "data: {\"type\":\"message_start\",\"message\":{\"model\":\"m\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"cost\":null}}}\n\ndata: {\"type\":\"message_stop\"}\n\n", true, 5, true},
+		{"null_cost_keepalive_sse", "data: {\"type\":\"message_start\",\"message\":{\"model\":\"m\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"cost\":null}}}\n\ndata:\n\ndata: {\"type\":\"message_stop\"}\n\n", true, 5, true},
+		{"valid_cost_precedence", `{"model":"m","usage":{"input_tokens":1,"output_tokens":1,"cost":0.000001}}`, false, 7, true},
+		{"free_cost", `{"model":"m","usage":{"input_tokens":1,"output_tokens":1,"cost":0}}`, false, 8, true},
+		{"unpriceable_model", `{"model":"unknown","usage":{"input_tokens":1,"output_tokens":1,"cost":null}}`, false, 3, false},
+		{"incomplete_usage", `{"model":"m","usage":{"cost":null}}`, false, 3, false},
+		{"bad_cached", `{"model":"m","usage":{"input_tokens":1,"output_tokens":1,"input_tokens_details":{"cached_tokens":2},"cost":null}}`, false, 3, false},
+		{"truncated_sse", "data: {\"type\":\"message_start\",\"message\":{\"model\":\"m\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"cost\":null}}}\n\n", true, 3, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := meter(8, 5)
+			lease, ok := a.Acquire()
+			if !ok {
+				t.Fatal("acquire refused on a fresh metered ticket")
+			}
+			resp := &http.Response{
+				StatusCode:    200,
+				Header:        http.Header{"Content-Type": {map[bool]string{true: "text/event-stream", false: "application/json"}[tc.sse]}},
+				ContentLength: -1,
+				Body:          io.NopCloser(strings.NewReader(tc.body)),
+			}
+			if !tc.sse {
+				resp.ContentLength = int64(len(tc.body))
+			}
+			TapUsage(resp, lease, nil)
+			if _, err := io.ReadAll(resp.Body); err != nil {
+				t.Fatalf("read tapped response: %v", err)
+			}
+			if err := resp.Body.Close(); err != nil {
+				t.Fatalf("close tapped response: %v", err)
+			}
+			if left := a.left(); left != tc.want {
+				t.Fatalf("settled balance=%d want %d (ticket 8, hold 5, priced cost 3)", left, tc.want)
+			}
+			if _, ok := a.Acquire(); ok != tc.wantAdm {
+				t.Fatalf("next whole hold admitted=%v want %v at %d remaining", ok, tc.wantAdm, a.left())
+			}
+		})
+	}
+}
+
 func TestMeteredPaidForwarder(t *testing.T) {
 	seedOwnedPrices(t, stateHome(t), "any", map[string]price{"m": {Input: 1, Output: 2}})
 	var hits atomic.Int32
