@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -69,6 +70,66 @@ func prepareRouterConfig(t *testing.T, path, name, body string) {
 	}
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestConfigRejectsRetiredTierRestrictions holds the boundary: a config that
+// carries a retired tier restriction ("tier_cap", "only") is refused at load,
+// naming the key, before any pick — a saved limit must fail loud rather than
+// route without it.
+func TestConfigRejectsRetiredTierRestrictions(t *testing.T) {
+	const modern = `{"enabled":true,"domains":{"search":["family-a"]},"order":["a/one"],"disabled_models":["b/two"],"profiles":{"a":{"class":"budget"}},"time_value":2,"rulers":{"code":"muse-glimmer-1.5"}}`
+	for _, tc := range []struct {
+		name string
+		body string
+		want []string // retired keys the error must name; nil means the config must load
+	}{
+		{name: "tier_cap", body: `{"enabled":true,"tier_cap":{"code":"small"}}`, want: []string{"tier_cap"}},
+		{name: "only", body: `{"enabled":true,"only":{"top":["fixture-premium"]}}`, want: []string{"only"}},
+		{name: "both", body: `{"enabled":true,"tier_cap":{"code":"small"},"only":{"top":["fixture-premium"]}}`, want: []string{"only", "tier_cap"}},
+		{name: "null-still-retired", body: `{"enabled":true,"only":null}`, want: []string{"only"}},
+		{name: "case-variants-retired", body: `{"enabled":true,"Tier_Cap":{"code":"small"},"ONLY":[]}`, want: []string{"only", "tier_cap"}},
+		{name: "disabled-still-retired", body: `{"enabled":false,"tier_cap":{"code":"small"}}`, want: []string{"tier_cap"}},
+		{name: "modern", body: modern},
+		{name: "unknown-key-tolerated", body: `{"enabled":true,"advisor_only":["a"],"harness_future_key":{"any":"shape"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "router.json")
+			if err := os.WriteFile(path, []byte(tc.body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			c, err := loadConfig(path)
+			if tc.want == nil {
+				if err != nil {
+					t.Fatalf("loadConfig(%s): %v", tc.body, err)
+				}
+				if tc.name == "modern" && (!c.Enabled || c.Domains["search"][0] != "family-a" || c.Order[0] != "a/one" || c.Profiles["a"].Class != "budget" || c.TimeValue != 2) {
+					t.Fatalf("modern config decoded wrong: %+v", c)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("%s loaded without error; want the load refused before any pick", tc.body)
+			}
+			for _, retired := range tc.want {
+				if !strings.Contains(err.Error(), retired) {
+					t.Errorf("error must name the retired restriction %q: %v", retired, err)
+				}
+			}
+			if !strings.Contains(err.Error(), path) {
+				t.Errorf("error must name %s: %v", path, err)
+			}
+			if !reflect.DeepEqual(c, Config{}) {
+				t.Errorf("refused load returned %+v; want the zero Config so no route can be picked", c)
+			}
+			if on, loadErr := Enabled(dir); on || loadErr == nil {
+				t.Errorf("Enabled = %t, %v; want false with the refusal, so the launcher routes nothing", on, loadErr)
+			}
+			if raw, rerr := os.ReadFile(path); rerr != nil || string(raw) != tc.body {
+				t.Errorf("a refused load must not rewrite the policy: %s, %v", raw, rerr)
+			}
+		})
 	}
 }
 

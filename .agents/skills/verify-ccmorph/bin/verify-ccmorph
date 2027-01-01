@@ -182,36 +182,39 @@ def f_doctor(h):
     }, out + err)
 
 
-def _router_pick(text):
+def _router_choice(text, field):
     try:
         doc = json.loads(text)
     except ValueError:
         return ""
     pick = doc.get("pick") or {}
-    return pick.get("model", "")
+    return pick.get(field, "")
 
 
 def f_router(h):
     """`ccmorph router status` names every profile's standing, router stays off by default,
-    and dry-run dispatch selects benchmarked routes instead of dropping them below floor."""
+    and dry-run dispatch selects a benchmarked route through joint (model, effort) choice
+    while an explicit --effort lock is honored in the pick."""
     h.profile("work", CONF_APIKEY + "base_url=https://work.test\nmodel=unbenchmarked-work\n")
     h.profile("gw", CONF_APIKEY + "base_url=https://gw.test\nmodel=unbenchmarked-gw\n")
     rc, out, err = h.run("router", "status")
     h.profile("llmgate", "type=apikey\nbase_url=https://llmgate.test\nmodel=Qwen4-35B-A3B-FP8\n")
     h.profile("ms", "type=apikey\nbase_url=https://ms.test\nmodel=deepseek-v4.1-flash\n")
-    qrc, qout, qerr = h.run("router", "dispatch", "--dry-run", "--json", "--domain", "mechanical", "--tier", "small", "work")
-    drc, dout, derr = h.run("router", "dispatch", "--dry-run", "--json", "--domain", "code", "--tier", "mid", "work")
-    command = ("ccmorph router status && ccmorph router dispatch --dry-run --json --domain mechanical --tier small work "
-               "&& ccmorph router dispatch --dry-run --json --domain code --tier mid work")
+    qrc, qout, qerr = h.run("router", "dispatch", "--dry-run", "--json", "--domain", "mechanical", "work")
+    drc, dout, derr = h.run("router", "dispatch", "--dry-run", "--json", "--domain", "code", "--effort", "low", "work")
+    command = ("ccmorph router status && ccmorph router dispatch --dry-run --json --domain mechanical work "
+               "&& ccmorph router dispatch --dry-run --json --domain code --effort low work")
     return Result("ccmorph router status and dispatch", command, rc or qrc or drc, {
         "exit_0": rc == 0,
         "off_by_default": "Router off" in out,
         "names_each_profile": "work" in out and "gw" in out,
         "names_each_class": "api" in out,
-        "mechanical_small_dispatch_exit_0": qrc == 0,
-        "mechanical_small_picks_qwen": _router_pick(qout) == "Qwen4-35B-A3B-FP8",
-        "code_mid_dispatch_exit_0": drc == 0,
-        "code_mid_picks_deepseek": _router_pick(dout) == "deepseek-v4.1-flash",
+        "mechanical_joint_dispatch_exit_0": qrc == 0,
+        "mechanical_joint_picks_benchmarked_deepseek": _router_choice(qout, "model") == "deepseek-v4.1-flash",
+        "mechanical_joint_picks_high_effort": _router_choice(qout, "effort") == "high",
+        "code_effort_lock_dispatch_exit_0": drc == 0,
+        "code_effort_lock_picks_benchmarked_deepseek": _router_choice(dout, "model") == "deepseek-v4.1-flash",
+        "code_effort_lock_honors_low": _router_choice(dout, "effort") == "low",
         "leaks_no_key": FAKE_KEY not in out + err + qout + qerr + dout + derr,
     }, out + err + qout + qerr + dout + derr)
 
