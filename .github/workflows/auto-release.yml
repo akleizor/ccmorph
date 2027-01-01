@@ -2,10 +2,12 @@
 # directly: bump cli/version.go and record the CHANGELOG heading on a release
 # branch, wait for the pull request's required checks, merge it, tag the merged
 # release commit vX.Y.Z, push the tag, then dispatch release.yml to build and
-# publish the release. The cut step uses AUTO_RELEASE_TOKEN (a PAT or GitHub App
-# installation token able to push branches/tags, open and merge pull requests,
-# and read required checks) because PR CI triggered by GITHUB_TOKEN waits for
-# human approval and cannot merge unattended.
+# publish the release. The preflight and cut steps use AUTO_RELEASE_TOKEN (a PAT
+# or GitHub App installation token able to push branches/tags, open and merge
+# pull requests, and read required checks) because PR CI triggered by
+# GITHUB_TOKEN waits for human approval and cannot merge unattended. The
+# preflight initializes the Git credential helper and cross-checks Git and gh
+# identity ownership before the cutter runs.
 name: auto-release
 
 on:
@@ -38,6 +40,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+          persist-credentials: false
+      - name: Initialize release identity
+        env:
+          GH_TOKEN: ${{ secrets.AUTO_RELEASE_TOKEN }}
+        run: scripts/ci/release-identity
       - name: Cut release commit and tag
         id: cut
         env:

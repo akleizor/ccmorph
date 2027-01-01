@@ -15,6 +15,7 @@ guard.
 import json
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -26,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/auto-release.yml"
 RELEASE_WORKFLOW = ROOT / ".github/workflows/release.yml"
 SCRIPT = ROOT / "scripts/ci/cut-release"
+IDENTITY_SCRIPT = ROOT / "scripts/ci/release-identity"
 BASE_VERSION = "0.6.79"
 NEXT_TAG = "v0.6.80"
 RELEASE_DATE = "2026-12-31"
@@ -147,6 +149,68 @@ def main(argv):
     if log:
         with open(log, "a", encoding="utf-8") as handle:
             handle.write(" ".join(argv) + "\n")
+    expected_token = os.environ.get("GH_STUB_EXPECT_TOKEN")
+    if expected_token is not None and os.environ.get("GH_TOKEN", "") != expected_token:
+        sys.stderr.write("stub gh: invocation used a different identity than the fixture release identity\n")
+        return 1
+    if len(argv) >= 2 and argv[0] == "auth" and argv[1] == "git-credential":
+        action = argv[2] if len(argv) > 2 else ""
+        if action in ("store", "erase"):
+            return 0
+        if action != "get":
+            sys.stderr.write("stub gh: unsupported auth git-credential action\n")
+            return 64
+        if "GH_STUB_GIT_CREDENTIAL_TOKEN" in os.environ:
+            password = os.environ["GH_STUB_GIT_CREDENTIAL_TOKEN"]
+        else:
+            password = os.environ.get("GH_TOKEN", "")
+        if not password:
+            sys.stderr.write("stub gh: no credential available\n")
+            return 1
+        print("username=x-access-token")
+        print("password=%s" % password)
+        print("")
+        return 0
+    if len(argv) >= 1 and argv[0] == "api":
+        opts, positional = parse_opts(argv[1:], {"--jq", "--method", "-X"})
+        method = opts.get("--method", opts.get("-X", "GET"))
+        if method.upper() != "GET":
+            sys.stderr.write("stub gh: non-GET api invocation\n")
+            return 64
+        if not positional:
+            sys.stderr.write("stub gh: api needs an endpoint\n")
+            return 64
+        endpoint = positional[0]
+        if os.environ.get("GH_STUB_API_FAIL") == "1":
+            sys.stderr.write("HTTP 403: Resource not accessible by integration\n")
+            return 1
+        repository = os.environ.get("GITHUB_REPOSITORY", "akleizor/ccmorph")
+        if endpoint == "repos/%s" % repository:
+            full_name = os.environ.get("GH_STUB_REPO_FULL_NAME", repository)
+            push = os.environ.get("GH_STUB_REPO_PUSH", "true") == "true"
+            payload = {
+                "full_name": full_name,
+                "permissions": {"admin": False, "maintain": False,
+                                "push": push, "triage": False, "pull": True},
+            }
+            print(json.dumps(payload))
+            return 0
+        if endpoint == "repos/%s/actions/secrets" % repository:
+            if "GH_STUB_SECRET_NAMES" in os.environ:
+                names = [name for name in os.environ["GH_STUB_SECRET_NAMES"].split(",")
+                         if name]
+            else:
+                names = ["AUTO_RELEASE_TOKEN"]
+            if opts.get("--jq") == ".secrets[].name":
+                for name in names:
+                    print(name)
+                return 0
+            payload = {"total_count": len(names),
+                       "secrets": [{"name": name} for name in names]}
+            print(json.dumps(payload))
+            return 0
+        sys.stderr.write("stub gh: unknown api endpoint %s\n" % endpoint)
+        return 1
     if len(argv) >= 2 and argv[0] == "workflow" and argv[1] == "run":
         return 0
     if len(argv) >= 2 and argv[0] == "pr" and argv[1] == "create":
@@ -297,6 +361,50 @@ def install_gh_stub(root):
     stub.chmod(0o755)
 
 
+GIT_WRAPPER = r"""#!/usr/bin/env python3
+import hmac
+import os
+import subprocess
+import sys
+
+real = os.environ["GIT_FIXTURE_REAL"]
+args = sys.argv[1:]
+if "push" in args:
+    fill = subprocess.run(
+        [real, "credential", "fill"],
+        input="protocol=https\nhost=github.com\n\n",
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        universal_newlines=True)
+    credential = ""
+    for line in fill.stdout.splitlines():
+        if line.startswith("password="):
+            credential = line[len("password="):]
+            break
+    expected = os.environ.get("GIT_FIXTURE_EXPECT_TOKEN", "")
+    ok = fill.returncode == 0 and hmac.compare_digest(
+        credential.encode("utf-8"), expected.encode("utf-8"))
+    log = os.environ.get("GIT_FIXTURE_LOG")
+    if log:
+        with open(log, "a", encoding="utf-8") as handle:
+            handle.write("push %s identity=%s\n" % (
+                " ".join(args), "ok" if ok else "mismatch"))
+    if not ok:
+        sys.stderr.write(
+            "fixture git wrapper: push credential did not match the release identity\n")
+        sys.exit(1)
+os.execv(real, [real] + args)
+"""
+
+
+def install_git_wrapper(root, real_git):
+    bindir = root / "bin"
+    bindir.mkdir(exist_ok=True)
+    wrapper = bindir / "git"
+    wrapper.write_text(GIT_WRAPPER, encoding="utf-8")
+    wrapper.chmod(0o755)
+    return real_git
+
+
 def make_release_repo(tmp_path, *, version=BASE_VERSION, commits=(),
                       changelog_text=None, tag_current=True, tagged_as=None):
     repo = tmp_path / "repo"
@@ -364,12 +472,27 @@ def run_cut(repo, output_file=None, extra_env=None):
         universal_newlines=True, timeout=HANG_TIMEOUT)
 
 
-def run_workflow_cut_step(repo, output_file=None, extra_env=None, text=None):
-    dest = repo / "scripts" / "ci" / "cut-release"
+def copy_script(repo, source, name):
+    dest = repo / "scripts" / "ci" / name
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
+    dest.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
     dest.chmod(0o755)
-    body = step_run_body(text or workflow_text(), "Cut release commit and tag")
+
+
+def step_script(name):
+    return {
+        "Initialize release identity": (IDENTITY_SCRIPT, "release-identity"),
+        "Cut release commit and tag": (SCRIPT, "cut-release"),
+    }.get(name)
+
+
+def run_workflow_step(repo, name, output_file=None, extra_env=None, text=None,
+                      install=True):
+    if install:
+        script = step_script(name)
+        if script is not None:
+            copy_script(repo, *script)
+    body = step_run_body(text or workflow_text(), name)
     extra = {}
     if output_file is not None:
         extra["GITHUB_OUTPUT"] = str(output_file)
@@ -380,6 +503,12 @@ def run_workflow_cut_step(repo, output_file=None, extra_env=None, text=None):
         ["bash", "-euo", "pipefail", "-c", body], cwd=str(repo), env=env,
         check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         universal_newlines=True, timeout=HANG_TIMEOUT)
+
+
+def run_workflow_cut_step(repo, output_file=None, extra_env=None, text=None):
+    return run_workflow_step(
+        repo, "Cut release commit and tag", output_file=output_file,
+        extra_env=extra_env, text=text)
 
 
 def check_version(repo):
@@ -467,6 +596,122 @@ def test_auto_release_workflow_triggers_only_on_main_pushes():
     assert "github.token" not in cut_step, cut_step
     dispatch_step = step_block(text, "Dispatch release publish")
     assert "GH_TOKEN: ${{ github.token }}" in dispatch_step
+
+
+def job_step_names(text):
+    job = job_block(text, "cut-release")
+    return re.findall(r"(?m)^\s+- name:\s*(.+?)\s*$", job)
+
+
+def job_step_blocks(text):
+    lines = job_block(text, "cut-release").splitlines()
+    starts = [i for i, line in enumerate(lines) if re.match(r"^      - ", line)]
+    assert starts, "cut-release job has no steps"
+    return [
+        "\n".join(lines[start:end])
+        for start, end in zip(starts, starts[1:] + [len(lines)])
+    ]
+
+
+def step_block_name(block):
+    match = re.search(r"(?m)^      - name:\s*(.+?)\s*$", block)
+    return match.group(1) if match else None
+
+
+def step_block_id(block):
+    match = re.search(r"(?m)^\s+id:\s*(\S+)\s*$", block)
+    return match.group(1) if match else None
+
+
+def step_condition(block):
+    match = re.search(r"(?m)^\s+if\s*:\s*(.+?)\s*$", block)
+    return match.group(1) if match else None
+
+
+def step_continue_on_error(block):
+    match = re.search(r"(?m)^\s+continue-on-error\s*:\s*(.*?)\s*$", block)
+    if not match:
+        return False
+    value = match.group(1).lower()
+    assert value in ("true", "false"), (
+        "unsupported continue-on-error value in workflow step: %s" % block)
+    return value == "true"
+
+
+def step_condition_passes(condition, step_outputs):
+    expr = condition.strip()
+    if expr.startswith("${{") and expr.endswith("}}"):
+        expr = expr[3:-2].strip()
+    match = re.fullmatch(
+        r"steps\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)\s*!=\s*''",
+        expr)
+    assert match, "unsupported workflow step condition: %s" % condition
+    return bool(step_outputs.get(match.group(1), {}).get(match.group(2), ""))
+
+
+def github_output_values(path):
+    output_path = Path(path)
+    if not output_path.exists():
+        return {}
+    values = {}
+    for line in output_path.read_text(encoding="utf-8").splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            values[key] = value
+    return values
+
+
+def replay_cut_release_job(repo, text, extra_env=None, output_dir=None):
+    """Run the job's named steps with GitHub failure and condition semantics."""
+    output_dir = Path(output_dir or (Path(repo).parent / "replay-output"))
+    output_dir.mkdir(parents=True, exist_ok=True)
+    step_outputs = {}
+    results = []
+    for block in job_step_blocks(text):
+        name = step_block_name(block)
+        if name is None:
+            assert "uses: actions/checkout@" in block, block
+            continue
+        condition = step_condition(block)
+        if condition is not None and not step_condition_passes(
+                condition, step_outputs):
+            continue
+        output_file = output_dir / ("%d.out" % len(results))
+        proc = run_workflow_step(
+            repo, name, output_file=output_file, extra_env=extra_env,
+            text=text, install=False)
+        results.append((name, proc))
+        step_id = step_block_id(block)
+        if step_id:
+            step_outputs[step_id] = github_output_values(output_file)
+        if proc.returncode != 0 and not step_continue_on_error(block):
+            break
+    return results
+
+
+def test_auto_release_workflow_preflight_precedes_cutter_without_default_token():
+    text = workflow_text()
+    names = job_step_names(text)
+    assert "Initialize release identity" in names, names
+    assert "Cut release commit and tag" in names, names
+    assert names.index("Initialize release identity") < names.index(
+        "Cut release commit and tag"), names
+    job = job_block(text, "cut-release")
+    checkout = job.split("- uses: actions/checkout", 1)[1].split("- name:", 1)[0]
+    assert "fetch-depth: 0" in checkout, checkout
+    assert "persist-credentials: false" in checkout, checkout
+    assert not re.search(r"(?m)^\s*continue-on-error\s*:", job), job
+    preflight = step_block(text, "Initialize release identity")
+    assert "GH_TOKEN: ${{ secrets.AUTO_RELEASE_TOKEN }}" in preflight, preflight
+    assert "github.token" not in preflight, preflight
+    assert "scripts/ci/release-identity" in preflight, preflight
+    assert not re.search(r"(?m)^\s*if\s*:", preflight), preflight
+    assert step_run_body(text, "Initialize release identity").strip() == (
+        "scripts/ci/release-identity"), preflight
+    cut_step = step_block(text, "Cut release commit and tag")
+    assert "GH_TOKEN: ${{ secrets.AUTO_RELEASE_TOKEN }}" in cut_step, cut_step
+    assert "github.token" not in cut_step, cut_step
+    assert not re.search(r"(?m)^\s*if\s*:", cut_step), cut_step
 
 
 def eval_workflow_condition(condition, message):
@@ -881,6 +1126,261 @@ def test_cut_release_requires_nonempty_auto_release_token(tmp_path):
     assert _git(origin, "rev-parse", "refs/heads/main").stdout.strip() == event
     assert _git(origin, "tag", "--list").stdout.split() == ["v0.6.79"]
     assert not output.exists()
+
+
+def install_cutter_sentinel(repo, marker):
+    dest = repo / "scripts" / "ci" / "cut-release"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(
+        "#!/usr/bin/env python3\n"
+        "from pathlib import Path\n"
+        "Path(%r).write_text('ran')\n" % str(marker),
+        encoding="utf-8")
+    dest.chmod(0o755)
+
+
+@pytest.mark.parametrize("configured", ["", "   "], ids=["empty", "whitespace"])
+def test_auto_release_preflight_requires_configured_identity_before_cutter(
+        tmp_path, configured):
+    text = workflow_text()
+    repo, origin = make_release_repo(
+        tmp_path, commits=["fix(cli): preflight empty release identity (#2349)"])
+    event = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    copy_script(repo, IDENTITY_SCRIPT, "release-identity")
+    marker = tmp_path / "cutter-invoked"
+    install_cutter_sentinel(repo, marker)
+    output_dir = tmp_path / "replay-output"
+    results = replay_cut_release_job(
+        repo, text, output_dir=output_dir,
+        extra_env={"GH_TOKEN": configured,
+                   "GITHUB_TOKEN": "checkout-default-token"})
+    names = [name for name, _ in results]
+    assert names == ["Initialize release identity"], names
+    proc = results[0][1]
+    assert proc.returncode != 0, proc.stdout
+    assert "AUTO_RELEASE_TOKEN" in proc.stdout, proc.stdout
+    assert "not configured" in proc.stdout, proc.stdout
+    assert ".github/CONTRIBUTING.md" in proc.stdout, proc.stdout
+    assert "checkout-default-token" not in proc.stdout, proc.stdout
+    assert "Traceback" not in proc.stdout, proc.stdout
+    assert not marker.exists()
+    assert not (tmp_path / "gh-calls.log").exists()
+    assert not list(output_dir.glob("*.out")), list(output_dir.glob("*.out"))
+    assert _git(origin, "rev-parse", "refs/heads/main").stdout.strip() == event
+    assert _git(origin, "tag", "--list").stdout.split() == ["v0.6.79"]
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == event
+
+
+def test_auto_release_preflight_rejects_git_gh_identity_mismatch(tmp_path):
+    text = workflow_text()
+    repo, origin = make_release_repo(
+        tmp_path, commits=["fix(cli): preflight mismatched release identity (#2349)"])
+    event = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    copy_script(repo, IDENTITY_SCRIPT, "release-identity")
+    marker = tmp_path / "cutter-invoked"
+    install_cutter_sentinel(repo, marker)
+    token = "ghp_fixture_approved_release_2349"
+    other = "ghp_different_git_identity_2349"
+    results = replay_cut_release_job(
+        repo, text, output_dir=tmp_path / "replay-output",
+        extra_env={"GH_TOKEN": token, "GH_STUB_GIT_CREDENTIAL_TOKEN": other})
+    names = [name for name, _ in results]
+    assert names == ["Initialize release identity"], names
+    proc = results[0][1]
+    assert proc.returncode != 0, proc.stdout
+    assert "AUTO_RELEASE_TOKEN" in proc.stdout, proc.stdout
+    assert "does not match" in proc.stdout, proc.stdout
+    assert token not in proc.stdout, proc.stdout
+    assert other not in proc.stdout, proc.stdout
+    assert not marker.exists()
+    calls = (tmp_path / "gh-calls.log").read_text(encoding="utf-8").splitlines()
+    assert not any(
+        line.startswith(("pr ", "workflow ")) for line in calls), calls
+    assert _git(origin, "rev-parse", "refs/heads/main").stdout.strip() == event
+    assert _git(origin, "tag", "--list").stdout.split() == ["v0.6.79"]
+
+
+@pytest.mark.parametrize("extra, needle", [
+    pytest.param({"GH_STUB_API_FAIL": "1"}, "cannot read repository", id="api-error"),
+    pytest.param({"GH_STUB_REPO_FULL_NAME": "someone/else"},
+                 "resolved repository", id="wrong-repository"),
+    pytest.param({"GH_STUB_REPO_PUSH": "false"}, "push", id="no-push"),
+])
+def test_auto_release_preflight_rejects_unusable_gh_identity(tmp_path, extra, needle):
+    text = workflow_text()
+    repo, origin = make_release_repo(
+        tmp_path, commits=["fix(cli): preflight unusable release identity (#2349)"])
+    event = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    copy_script(repo, IDENTITY_SCRIPT, "release-identity")
+    marker = tmp_path / "cutter-invoked"
+    install_cutter_sentinel(repo, marker)
+    token = "ghp_fixture_unusable_release_2349"
+    env = {"GH_TOKEN": token}
+    env.update(extra)
+    results = replay_cut_release_job(
+        repo, text, output_dir=tmp_path / "replay-output", extra_env=env)
+    names = [name for name, _ in results]
+    assert names == ["Initialize release identity"], names
+    proc = results[0][1]
+    assert proc.returncode != 0, proc.stdout
+    assert "AUTO_RELEASE_TOKEN" in proc.stdout, proc.stdout
+    assert needle in proc.stdout, proc.stdout
+    assert token not in proc.stdout, proc.stdout
+    assert not marker.exists()
+    assert _git(origin, "rev-parse", "refs/heads/main").stdout.strip() == event
+
+
+def test_auto_release_initialized_identity_reaches_protected_main_git_and_gh_without_disclosure(tmp_path):
+    text = workflow_text()
+    repo, origin = make_release_repo(
+        tmp_path, commits=["fix(cli): initialized identity through protected main (#2349)"])
+    event = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    probe = tmp_path / "probe"
+    _git(tmp_path, "clone", "-q", str(origin), str(probe))
+    (probe / "probe.txt").write_text("direct write\n", encoding="utf-8")
+    _git(probe, "add", "probe.txt")
+    _git(probe, "commit", "-qm", "probe: bypass protection")
+    direct = _git(probe, "push", "origin", "HEAD:refs/heads/main", check=False)
+    assert direct.returncode != 0
+    assert "GH006" in direct.stderr, direct.stderr
+
+    token = "ghp_fixture_release_identity_2349"
+    checkout_token = "ghs_checkout_default_must_not_be_used_2349"
+    real_git = shutil.which("git")
+    assert real_git
+    install_git_wrapper(tmp_path, real_git)
+    default_helper = tmp_path / "default-git-credential"
+    default_helper.write_text(
+        "#!/bin/sh\nprintf 'username=x-access-token\\npassword=%s\\n\\n' '%s'\n"
+        % (checkout_token, checkout_token), encoding="utf-8")
+    default_helper.chmod(0o755)
+    _git(repo, "config", "--local", "http.https://github.com/.extraheader",
+         "AUTHORIZATION: basic Z2hzX2NoZWNrb3V0")
+    _git(repo, "config", "--local", "credential.helper", str(default_helper))
+    git_log = tmp_path / "git-stub.log"
+    extra = {
+        "GH_TOKEN": token,
+        "GITHUB_TOKEN": checkout_token,
+        "GH_STUB_EXPECT_TOKEN": token,
+        "GH_STUB_UNREPORTED": "1",
+        "GIT_FIXTURE_REAL": real_git,
+        "GIT_FIXTURE_EXPECT_TOKEN": token,
+        "GIT_FIXTURE_LOG": str(git_log),
+    }
+    preflight = run_workflow_step(
+        repo, "Initialize release identity", extra_env=extra, text=text)
+    assert preflight.returncode == 0, preflight.stdout
+    assert "initialized" in preflight.stdout, preflight.stdout
+    assert token not in preflight.stdout, preflight.stdout
+    assert checkout_token not in preflight.stdout, preflight.stdout
+    local_config = _git(repo, "config", "--local", "--list").stdout
+    assert token not in local_config, local_config
+    assert checkout_token not in local_config, local_config
+    assert "http.https://github.com/.extraheader" not in local_config, local_config
+    assert "credential.helper=" not in local_config, local_config
+    helpers = _git(
+        repo, "config", "--local", "--get-all",
+        "credential.https://github.com.helper").stdout.splitlines()
+    assert any("gh auth git-credential" in line for line in helpers), helpers
+    preflight_calls = (tmp_path / "gh-calls.log").read_text(encoding="utf-8").splitlines()
+    assert any(line.startswith("api repos/akleizor/ccmorph") for line in preflight_calls), preflight_calls
+    assert any(line.startswith("auth git-credential get") for line in preflight_calls), preflight_calls
+
+    output = tmp_path / "github-output.txt"
+    cut = run_workflow_step(
+        repo, "Cut release commit and tag", output_file=output,
+        extra_env=extra, text=text)
+    assert cut.returncode == 0, cut.stdout
+    assert output.read_text(encoding="utf-8") == "tag=%s\n" % NEXT_TAG
+    pushes = [line for line in git_log.read_text(encoding="utf-8").splitlines()
+              if line.startswith("push ")]
+    branch_pushes = [line for line in pushes
+                     if "refs/heads/auto-release/v0.6.80" in line]
+    tag_pushes = [line for line in pushes if "refs/tags/v0.6.80" in line]
+    assert branch_pushes and all(
+        line.endswith("identity=ok") for line in branch_pushes), pushes
+    assert tag_pushes and all(
+        line.endswith("identity=ok") for line in tag_pushes), pushes
+    calls = (tmp_path / "gh-calls.log").read_text(encoding="utf-8").splitlines()
+    api_repo = [i for i, line in enumerate(calls)
+                if line.startswith("api repos/akleizor/ccmorph")]
+    creates = [i for i, line in enumerate(calls) if line.startswith("pr create ")]
+    checks = [i for i, line in enumerate(calls) if line.startswith("pr checks ")]
+    merges = [i for i, line in enumerate(calls) if line.startswith("pr merge ")]
+    assert api_repo and creates and checks and merges, calls
+    assert api_repo[0] < creates[0] < checks[0] < merges[0], calls
+    assert all("--required" in calls[i] and "--watch" in calls[i]
+                       for i in checks), calls
+    state_data = json.loads((tmp_path / "gh-state.json").read_text(encoding="utf-8"))
+    pr_states = list(state_data["prs"].values())
+    assert len(pr_states) == 1 and pr_states[0]["state"] == "MERGED", pr_states
+    main = _git(origin, "rev-parse", "refs/heads/main").stdout.strip()
+    tagged = _git(origin, "rev-parse", "refs/tags/v0.6.80^{commit}").stdout.strip()
+    assert tagged == main and tagged != event
+    artifacts = {
+        "preflight": preflight.stdout,
+        "cut": cut.stdout,
+        "gh-calls": (tmp_path / "gh-calls.log").read_text(encoding="utf-8"),
+        "git-wrapper": git_log.read_text(encoding="utf-8"),
+        "local-config": local_config,
+        "gh-state": (tmp_path / "gh-state.json").read_text(encoding="utf-8"),
+        "github-output": output.read_text(encoding="utf-8"),
+    }
+    for name, content in artifacts.items():
+        assert token not in content, name
+        assert checkout_token not in content, name
+
+
+def test_release_identity_repository_prerequisite_check_is_non_mutating(tmp_path):
+    install_gh_stub(tmp_path)
+    log = tmp_path / "gh-calls.log"
+    env = _env(
+        PATH=str(tmp_path / "bin") + os.pathsep + os.environ["PATH"],
+        GH_STUB_LOG=str(log),
+        GH_STUB_STATE=str(tmp_path / "gh-state.json"),
+        GITHUB_REPOSITORY="akleizor/ccmorph",
+    )
+    env.pop("GH_TOKEN", None)
+    env.pop("GITHUB_TOKEN", None)
+
+    def check(**extra):
+        if log.exists():
+            log.unlink()
+        run_env = dict(env)
+        run_env.update(extra)
+        proc = subprocess.run(
+            [str(IDENTITY_SCRIPT), "--check-repository",
+             "--repo", "akleizor/ccmorph"],
+            cwd=str(tmp_path), env=run_env, check=False,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            universal_newlines=True, timeout=HANG_TIMEOUT)
+        calls = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+        return proc, calls
+
+    present, calls = check(GH_STUB_SECRET_NAMES="OTHER_SECRET,AUTO_RELEASE_TOKEN")
+    assert present.returncode == 0, present.stdout
+    assert "AUTO_RELEASE_TOKEN" in present.stdout, present.stdout
+    assert "configured" in present.stdout, present.stdout
+    assert calls == [
+        "api --paginate repos/akleizor/ccmorph/actions/secrets --jq .secrets[].name"
+    ], calls
+
+    missing, calls = check(GH_STUB_SECRET_NAMES="OTHER_SECRET")
+    assert missing.returncode != 0, missing.stdout
+    assert "AUTO_RELEASE_TOKEN" in missing.stdout, missing.stdout
+    assert "not configured" in missing.stdout, missing.stdout
+    assert ".github/CONTRIBUTING.md" in missing.stdout, missing.stdout
+    assert calls == [
+        "api --paginate repos/akleizor/ccmorph/actions/secrets --jq .secrets[].name"
+    ], calls
+
+    failed, calls = check(GH_STUB_API_FAIL="1")
+    assert failed.returncode != 0, failed.stdout
+    assert "AUTO_RELEASE_TOKEN" in failed.stdout, failed.stdout
+    assert "403" in failed.stdout, failed.stdout
+    assert calls == [
+        "api --paginate repos/akleizor/ccmorph/actions/secrets --jq .secrets[].name"
+    ], calls
 
 
 def test_fixture_rejects_release_merge_while_required_checks_pending(tmp_path):

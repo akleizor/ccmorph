@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Initialize and validate the approved auto-release identity (GH-2349).
+
+Workflow preflight mode (no arguments) runs before the cutter. It requires
+GH_TOKEN (the repository secret AUTO_RELEASE_TOKEN) to be non-empty, removes
+checkout-persisted Git authorization, configures a repository-local Git
+credential helper backed by the same `gh` identity, cross-checks that
+`git credential fill` resolves the same credential as GH_TOKEN, and verifies
+`gh` can read the target repository with push permission. Any failure stops the
+workflow before the cutter runs. Secret values are never printed or passed as
+command arguments.
+
+`--check-repository` performs the non-mutating repository prerequisite check: a
+GET of the repository Actions secrets endpoint lists secret names only and
+reports whether AUTO_RELEASE_TOKEN is configured.
+"""
+import argparse
+import hmac
+import json
+import os
+import re
+import subprocess
+import sys
+
+CONTRIBUTING = ".github/CONTRIBUTING.md"
+REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+GIT_HELPER = "!gh auth git-credential"
+
+
+def fail(message):
+    print("release-identity: %s" % message, file=sys.stderr)
+    return 1
+
+
+def clean_env(token=None):
+    env = dict(os.environ)
+    env.pop("GITHUB_TOKEN", None)
+    env.pop("GH_ENTERPRISE_TOKEN", None)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    if token is not None:
+        env["GH_TOKEN"] = token
+    return env
+
+
+def run(args, env, input_text=None):
+    return subprocess.run(
+        args, input=input_text, env=env, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, universal_newlines=True)
+
+
+def valid_repo(repo):
+    return bool(repo and REPO_RE.match(repo))
+
+
+def unset_local(env, key):
+    run(["git", "config", "--local", "--unset-all", key], env)
+
+
+def configure_git(env):
+    # Never inherit checkout's persisted default GITHUB_TOKEN authorization.
+    unset_local(env, "http.https://github.com/.extraheader")
+    unset_local(env, "credential.helper")
+    unset_local(env, "credential.https://github.com.helper")
+    for value in ("", GIT_HELPER):
+        proc = run(
+            ["git", "config", "--local", "--add",
+             "credential.https://github.com.helper", value],
+            env)
+        if proc.returncode != 0:
+            return (proc.stderr or proc.stdout).strip()
+    return None
+
+
+def git_credential_password(env):
+    proc = run(["git", "credential", "fill"], env,
+               input_text="protocol=https\nhost=github.com\n\n")
+    if proc.returncode != 0:
+        return None, (proc.stderr or proc.stdout).strip()
+    for line in proc.stdout.splitlines():
+        if line.startswith("password="):
+            return line[len("password="):], ""
+    return None, ""
+
+
+def verify_gh(repo, env):
+    proc = run(["gh", "api", "repos/%s" % repo], env)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        return (
+            "cannot read repository %s with AUTO_RELEASE_TOKEN via gh: %s. "
+            "Configure AUTO_RELEASE_TOKEN with repository access and required "
+            "scopes (see %s)." % (repo, detail, CONTRIBUTING))
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError:
+        return (
+            "gh api repos/%s returned invalid JSON for AUTO_RELEASE_TOKEN" % repo)
+    if not isinstance(data, dict):
+        return (
+            "gh api repos/%s returned unexpected JSON for AUTO_RELEASE_TOKEN" % repo)
+    full_name = data.get("full_name")
+    if not isinstance(full_name, str) or full_name.lower() != repo.lower():
+        return (
+            "the AUTO_RELEASE_TOKEN identity resolved repository %r instead of %s"
+            % (full_name, repo))
+    permissions = data.get("permissions")
+    if not isinstance(permissions, dict) or not permissions.get("push"):
+        return (
+            "AUTO_RELEASE_TOKEN has no push permission on %s; use a PAT or GitHub "
+            "App installation token able to push branches and tags, open and merge "
+            "pull requests, and read required checks (see %s)." % (repo, CONTRIBUTING))
+    return None
+
+
+def initialize(repo, token):
+    env = clean_env(token)
+    helper_error = configure_git(env)
+    if helper_error:
+        return fail(
+            "could not configure the Git credential helper for https://github.com: %s"
+            % helper_error)
+    credential, detail = git_credential_password(env)
+    if credential is None:
+        hint = " (%s)" % detail if detail else ""
+        return fail(
+            "Git credential helper did not provide a credential for "
+            "https://github.com%s; AUTO_RELEASE_TOKEN must be usable by "
+            "`gh auth git-credential` (see %s)." % (hint, CONTRIBUTING))
+    if not hmac.compare_digest(
+            credential.encode("utf-8"), token.encode("utf-8")):
+        return fail(
+            "Git credential helper credential does not match "
+            "GH_TOKEN/AUTO_RELEASE_TOKEN; configure Git and gh to use the same "
+            "approved release identity (see %s)." % CONTRIBUTING)
+    problem = verify_gh(repo, env)
+    if problem:
+        return fail(problem)
+    print(
+        "release-identity: initialized approved release identity for %s "
+        "(Git credential helper and gh resolve the same identity)" % repo)
+    return 0
+
+
+def missing_token_message():
+    return (
+        "AUTO_RELEASE_TOKEN is not configured: GH_TOKEN is empty. Add the "
+        "repository Actions secret AUTO_RELEASE_TOKEN with a PAT or GitHub App "
+        "installation token that can push branches and tags, open and merge pull "
+        "requests, and read required checks (see %s)." % CONTRIBUTING)
+
+
+def check_repository(repo):
+    env = dict(os.environ)
+    proc = run(
+        ["gh", "api", "--paginate", "repos/%s/actions/secrets" % repo,
+         "--jq", ".secrets[].name"],
+        env)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        return fail(
+            "cannot list repository Actions secrets for %s to verify "
+            "AUTO_RELEASE_TOKEN: %s. Authenticate gh with actions read access "
+            "(see %s)." % (repo, detail, CONTRIBUTING))
+    names = {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+    if "AUTO_RELEASE_TOKEN" not in names:
+        return fail(
+            "repository secret AUTO_RELEASE_TOKEN is not configured for %s. "
+            "Add it as a repository Actions secret that can push branches and "
+            "tags, open and merge pull requests, and read required checks "
+            "(see %s)." % (repo, CONTRIBUTING))
+    print(
+        "release-identity: repository secret AUTO_RELEASE_TOKEN is configured "
+        "for %s" % repo)
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Initialize and validate the approved auto-release identity.")
+    parser.add_argument(
+        "--check-repository", action="store_true",
+        help="non-mutating check that AUTO_RELEASE_TOKEN is configured")
+    parser.add_argument(
+        "--repo", default="",
+        help="repository owner/name (defaults to GITHUB_REPOSITORY)")
+    args = parser.parse_args()
+    repo = (args.repo or os.environ.get("GITHUB_REPOSITORY", "")).strip()
+    if not valid_repo(repo):
+        return fail(
+            "a repository owner/name is required: pass --repo or set "
+            "GITHUB_REPOSITORY")
+    if args.check_repository:
+        return check_repository(repo)
+    token = os.environ.get("GH_TOKEN", "")
+    if not token.strip():
+        return fail(missing_token_message())
+    return initialize(repo, token)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
