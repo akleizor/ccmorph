@@ -1777,7 +1777,7 @@ def test_router_help_prints_the_router_page_and_changes_nothing(box, argv, enabl
 
 ROUTER_DISPATCH_HELP = [
     ['router', 'dispatch', '--help'], ['router', 'dispatch', '-h'],
-    ['router', 'dispatch', 'fix the parser', '--tier', '-h'],
+    ['router', 'dispatch', 'fix the parser', '--domain', '-h'],
     ['router', 'dispatch', '--profile', '--help', '--', '--tools', 'Read'],
 ]
 
@@ -1793,6 +1793,7 @@ def test_router_dispatch_help_prints_its_flags_and_runs_nothing(box, argv):
     assert result.returncode == 0, result.stderr
     assert result.stdout.startswith('usage: ccmorph router dispatch '), result.stdout
     assert '--no-decider' in result.stdout
+    assert '--tier' not in result.stdout, result.stdout
     assert state_files(box.state) == before
     assert not (box.home / '.local/state/ccmorph/router').exists()
     assert box.log() == ''
@@ -1852,7 +1853,9 @@ ROUTER_REFUSED = [
     (['router', 'dispatch', '--bogus', 'fix the parser'], "unknown option '--bogus'"),
     (['router', 'dispatch', 'fix the parser', '--bogus'], "unknown option '--bogus'"),
     (['router', 'dispatch', '--tier=top', 'fix the parser'], "unknown option '--tier=top'"),
-    (['router', 'dispatch', 'fix the parser', '--tier'], '--tier needs a value'),
+    (['router', 'dispatch', 'fix the parser', '--tier', 'mid'], "unknown option '--tier'"),
+    (['router', 'task', '--tier=top', 'fix the parser'], "unknown option '--tier=top'"),
+    (['router', 'task', 'fix the parser', '--tier', 'mid'], "unknown option '--tier'"),
     (['router', 'dispatch', '--profile', '--dry-run', 'fix the parser'],
      "--profile needs a value, not the option '--dry-run'"),
     (['router', 'dispatch', '--timeout', '300', 'fix the parser'],
@@ -2009,11 +2012,10 @@ def _case_unread_budget_and_api(box):
     return 'aapi'
 
 
-def _case_only_mid_empty(box):
-    _seed_status_fixture(box, {'asub': 'type=sub\n'},
-                         [{'profile': 'asub', 'windows': [_window(.2)]}],
-                         cfg={'only': {'mid': []}})
-    return 'asub'
+def _case_text_only(box):
+    _seed_status_fixture(box, {'aapi': _api_conf('gpt-text')},
+                         cfg={'labels': {'gpt-text': {'vision': False}}})
+    return 'aapi'
 
 
 def _case_skipped_profiles(box):
@@ -2070,7 +2072,7 @@ STATUS_PREVIEW_CASES = [
     ('ahead of pace still beats per-call', _case_ahead_of_pace),
     ('unread subscription beats api and budget', _case_unread_subscription),
     ('unread budget ties api, name decides', _case_unread_budget_and_api),
-    ('empty only-mid leaves flat writing eligible', _case_only_mid_empty),
+    ('text-only model is eligible for writing', _case_text_only),
     ('reserved disabled backed-off model-less lose', _case_skipped_profiles),
     ('opus-only spent window is not a sonnet pick', _case_opus_only_spent),
     ('cheaper api wins on price, later row', _case_two_api_prices),
@@ -2197,18 +2199,18 @@ def test_router_status_decision_1212(box, case):
 
     # The preview is the existing selector, not a second one: the same
     # writing task through dispatch's dry-run decides the same profile.
-    # The dry-run reserves a route and writes labels, so it stays outside the
-    # status state-diff windows above.
     if expected != 'none — no matching profile':
         dry = box.run('router', 'dispatch', '--dry-run', '--no-decider', '--json',
                       '--domain', 'writing', 'summarize notes')
         assert dry.returncode == 0, dry.stderr
         assert json.loads(dry.stdout)['pick']['profile'] == expected, dry.stdout
-    if case[0] == 'empty only-mid leaves flat writing eligible':
-        tiered = box.run('router', 'dispatch', '--dry-run', '--no-decider', '--json',
-                         '--domain', 'code', '--tier', 'mid', 'fix a bug')
-        assert tiered.returncode == 3, (tiered.stdout, tiered.stderr)
-        assert json.loads(tiered.stdout)['pick'] is None, tiered.stdout
+    if case[0] == 'text-only model is eligible for writing':
+        vision = box.run('router', 'dispatch', '--dry-run', '--no-decider', '--json',
+                         '--domain', 'vision', 'describe the image')
+        assert vision.returncode == 3, (vision.stdout, vision.stderr)
+        decision = json.loads(vision.stdout)
+        assert decision['pick'] is None, decision
+        assert 'aapi: no vision' in decision['dropped'], decision
 
 
 def test_router_status_legend_links_pace_to_priority_1212(box):
@@ -2250,19 +2252,17 @@ def test_router_status_with_no_profiles_keeps_no_decision_or_legend_1212(box):
 # --- dispatch --dry-run writes no route bookkeeping ---------------------------
 
 def _seed_dryrun_fixture(box):
-    """Three API profiles: apiter declares gpt-terra in its sonnet (mid) slot,
-    apimini declares gpt-mini in its haiku (small) slot so apiter wins on
-    writing via its ceiling prior, and apioff is disabled so --explain and
-    --json exercise both shortlist and dropped entries. A fresh quota snapshot
-    means no quota subprocess and no network; a `ccmorph` sentinel on PATH logs
-    every worker run."""
-    box.conf('apiter', _api_conf('gpt-terra') + 'env.ANTHROPIC_DEFAULT_SONNET_MODEL=gpt-terra\n')
-    box.conf('apimini', _api_conf('gpt-mini') + 'env.ANTHROPIC_DEFAULT_HAIKU_MODEL=gpt-mini\n')
+    """Configured model order puts apiter ahead of apimini; disabling apioff
+    exercises both shortlist and dropped entries. A fresh quota snapshot
+    avoids quota subprocesses and network calls; a `ccmorph` sentinel on PATH
+    logs every worker run."""
+    box.conf('apiter', _api_conf('gpt-terra'))
+    box.conf('apimini', _api_conf('gpt-mini'))
     box.conf('apioff', _api_conf('gpt-off'))
     store = _router_state(box)
     store.mkdir(parents=True, exist_ok=True)
     (box.state / 'router.json').write_text(
-        json.dumps({'benchmarks_file': _write_empty_benchmarks(box)}))
+        json.dumps({'benchmarks_file': _write_empty_benchmarks(box), 'order': ['gpt-terra']}))
     (store / 'quota.json').write_text(json.dumps({'read_at': time.time(), 'entries': []}))
     worker = box.home / 'bin/ccmorph'
     worker.write_text('#!/bin/sh\necho "run $*" >> "$HOME/worker.log"\nprintf \'haiku-answer\\n\'\n')
@@ -2324,12 +2324,11 @@ def test_router_dispatch_dry_run_leaves_no_route(box, enabled, history, mode):
             assert set(d) <= {'pick', 'task', 'shortlist', 'dropped', 'notes'}, sorted(d)
             assert d['pick']['profile'] == 'apiter' and d['pick']['model'] == 'gpt-terra', d['pick']
             assert d['pick']['effort'] == 'medium', d['pick']
-            assert d['task']['domain'] == 'code' and d['task']['tier'] == 'mid', d['task']
+            assert d['task'] == {'domain': 'code'}, d['task']
             assert [o['profile'] for o in d['shortlist']] == ['apiter', 'apimini'], d['shortlist']
             assert 'apioff: disabled' in d['dropped'], d['dropped']
         else:
-            assert '→ apiter · gpt-terra · effort medium' in out, out
-            assert 'code/mid · api · λ 1.00 (api)' in out, out
+            assert out.splitlines()[0] == '→ apiter · gpt-terra · effort medium · code · api · λ 1.00 (api)', out
         if mode == ('--explain',):
             assert 'dropped: apioff: disabled' in out, out
             assert 'apiter · gpt-terra · λ 1.00 (api)' in out, out

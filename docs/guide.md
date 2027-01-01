@@ -823,9 +823,9 @@ refusal or server error also carries `gateway_probe_error` with the HTTP `status
 
 The subagent router (`ccmorph router`) is disabled by default. When enabled,
 new `ccmorph run` sessions route Claude Code `Agent` subagent calls across
-your configured profiles. Every enabled route passes `Authorize` policy checks
-(`disabled`, `advisor_only`, and tier ceiling) — including aliases, `model=`,
-agent frontmatter, and profile-only pins, even on `free` profiles.
+your configured profiles. Automatic routes and partial pins pass `Authorize`
+policy checks (`disabled`, `reserved`, and `advisor_only`), including aliases,
+`model=`, agent frontmatter, and profile-only pins, even on `free` profiles.
 
 There is no implicit fallback to the parent session. Missing eligible
 candidates or a configured classifier/decider failure deny the route (fail
@@ -843,15 +843,15 @@ before the subagent sees the prompt):
 ```
 
 - Only a **full explicit** `@ccmorph <profile>/<model>` bypasses `Authorize`
-  policy (`disabled`, `advisor_only`, tier ceiling), and it must still be
+  policy (`disabled`, `reserved`, `advisor_only`), and it must still be
   served — otherwise it fails closed (`deny` / 502) without falling back.
 - A profile-only pin (`@ccmorph <profile>`), alias, `model=`, or agent
   frontmatter remains subject to `Authorize` policy, even on `free` profiles.
-- A domain/tier hint (`@ccmorph <domain>[/<tier>] [effort=<level>]`, or
-  `domain=... tier=... effort=...`) steers automatic selection and skips the
-  classifier when provided. Every domain (`code`, `mechanical`, `writing`,
-  `vision`, `design`, `search`) accepts `small`, `mid`, or `top`; omitting the
-  tier defaults to `mid` stakes (`code` and `mechanical` default to `mid`).
+- A domain hint (`@ccmorph <domain> [effort=<level>]`, or
+  `domain=... [effort=...]`) steers automatic selection and skips the
+  classifier. Seven task-angle domains (`mechanical`, `code`, `architecture`,
+  `design`, `writing`, `vision`, `search`) jointly choose `(model, effort)`
+  from benchmark curves, or lock `effort` when specified.
 - Directives apply only while routing is enabled.
 
 ### Configuration and control
@@ -889,11 +889,12 @@ ccmorph router dispatch --dry-run --explain "fix the bug in auth handler"
   ahead of pace → `λ = clamp(1 - R, 0, 1)`; `free` → `λ = 0`; `api` and unread
   `budget` → `λ = 1`), reading age, and a read-only preview pick (`--refresh`
   sweeps live). There is no pool reconciliation.
-- `dispatch --dry-run --explain` shows the classified domain/tier, shortlisted
-  candidates, and skip reasons without launching a worker.
+- `dispatch --dry-run --explain` shows the selected model and effort, task
+  domain, shortlist, and skip reasons without launching a worker.
 - `dispatch` runs headlessly with `--strict-mcp-config` and `disableAllHooks`
-  enabled, rejects child overrides, and retries preflight failures only at the
-  same or lower tier.
+  enabled and rejects child overrides. After a retryable preflight failure,
+  the router can try another eligible route. An effort failure can retry the
+  same model at a different effort if effort was not specified.
 - Outcomes append to `outcomes.jsonl`. Runtime health and tri-state
   `image_gen`/`vision` capability entries (7-day cache) live in a single atomic
   `state.json` map with TTL expiry and no probe leases.
@@ -903,9 +904,11 @@ ccmorph router dispatch --dry-run --explain "fix the bug in auth handler"
 - Benchmarks load from the shipped `share/benchmarks.json` snapshot, with
   optional local file or URL overrides (`--benchmarks-file PATH`,
   `--benchmarks-url URL`).
-- Candidate scoring combines `price` (scaled by `λ`), `time`, `cold`, and
-  `family`. Candidates within `tieBand` of the best score form a tie band,
-  broken by bounded UCB exploration within ties.
+- Configured model order takes precedence. Within that order, the router
+  scores eligible model and effort pairs by expected cost to solve: token cost
+  scaled by `λ`, plus the time cost of rework and waiting, divided by estimated
+  solve probability. Near ties favor behind-pace runway, then higher solve
+  probability and a warm cache.
 
 ## What is isolated, and what is shared
 

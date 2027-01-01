@@ -1245,20 +1245,19 @@ auto-loaded into Claude Code sessions. Every enabled route goes through `Authori
 
 - **Policy gate (`Authorize`).** Aliases, `model=`, subagent frontmatter
   `model`, and profile-only pins (`@ccmorph <profile>`) are all subject to
-  `disabled`, `advisor_only`, and tier ceiling checks — even on `free`
+  `disabled`, `reserved`, and `advisor_only` checks — even on `free`
   profiles.
 - **Only bypass.** A full explicit `@ccmorph <profile>/<model> [effort=<level>]`
-  line in `prompt` bypasses policy (`disabled`, `advisor_only`, tier ceiling),
+  line in `prompt` bypasses policy (`disabled`, `reserved`, `advisor_only`),
   but the target must still be served — otherwise the route denies loudly with
   no fallback. `PreToolUse` strips the `@ccmorph` directive line from
   `updatedInput`.
-- **Domain/tier hint.** `@ccmorph <domain>[/<tier>] [effort=<level>]` (or
-  `domain=... tier=... effort=...`) steers automatic selection and skips the
-  task classifier when both domain and tier are provided. All six domains
-  (`code`, `mechanical`, `writing`, `vision`, `design`, `search`) accept
-  `small|mid|top` tiers (default `mid`) and rank authorized routes by expected
-  cost to solve `(λ·C + W_tier) / P(success)` after superseding older versions
-  per model series.
+- **Domain hint.** `@ccmorph <domain> [effort=<level>]` (or
+  `domain=... [effort=...]`) steers automatic selection and skips the task
+  classifier. Seven task-angle domains (`mechanical`, `code`, `architecture`,
+  `design`, `writing`, `vision`, `search`) jointly rank `(model, effort)` pairs
+  by expected cost to solve `(λ·C + TimeValue·(rework + wait)) / P(success)`
+  after superseding older versions per model series.
 - **Fail closed.** There is no implicit fallback to the parent session or its
   native aliases. Missing eligible candidates or a configured
   classifier/decider failure deny the route.

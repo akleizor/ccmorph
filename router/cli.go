@@ -20,14 +20,14 @@ const SetHelp = `usage: ccmorph router set <profile> [--class free|subscription|
 const TaskHelp = `usage: ccmorph router dispatch [--dry-run] [flags] [brief] [-- worker flags]
        ccmorph router task [flags] [brief]
 Read the brief from words or stdin. task and --dry-run never run a worker.
-  --domain D --tier small|mid|top --lang L --effort E --ruler M
+  --domain D --lang L --effort E --ruler M
   --profile P --model M --family F   constrain selection, not policy
   --refresh --no-decider --json --explain
   --cwd DIR --id ID --budget USD    worker directory, task tag and spend cap
   -- --mcp-config FILE              attach servers to the isolated worker`
 
 func (rt routerRuntime) status(c Config, refresh, jsonOut bool, out io.Writer) error {
-	r := Request{domain: "writing", effort: "medium", mode: requestMode{preview: true, refresh: refresh, noJudge: true}}
+	r := Request{domain: "writing", mode: requestMode{preview: true, refresh: refresh, noJudge: true}}
 	s, err := rt.inventoryContext(context.Background(), c, r, time.Now())
 	if err != nil {
 		return err
@@ -160,7 +160,7 @@ func parseMainArgs(verb string, args []string) (job, map[string]string, string) 
 	var words []string
 	var vals map[string]*string
 	if task {
-		vals = map[string]*string{"--domain": &j.req.domain, "--tier": &j.req.tier, "--lang": &j.req.lang, "--effort": &j.req.effort, "--ruler": &j.req.ruler,
+		vals = map[string]*string{"--domain": &j.req.domain, "--lang": &j.req.lang, "--effort": &j.req.effort, "--ruler": &j.req.ruler,
 			"--profile": &j.req.profile, "--model": &j.req.model, "--family": &j.req.family, "--cwd": &j.cwd, "--id": &j.id, "--budget": &j.budget}
 	}
 	for len(args) > 0 {
@@ -224,7 +224,7 @@ func (rt routerRuntime) runPreview(verb string, c Config, j job, jsonOut, explai
 	}
 	if !jsonOut {
 		o := d.Pick
-		fmt.Fprintf(stdout, "→ %s · %s · effort %s · %s · %s · λ %.2f (%s)\n", o.Profile, o.Model, o.Effort, strings.TrimSuffix(j.req.domain+"/"+j.req.tier, "/"), o.Class, o.Lambda, cmp.Or(o.Window, o.Class))
+		fmt.Fprintf(stdout, "→ %s · %s · effort %s · %s · %s · λ %.2f (%s)\n", o.Profile, o.Model, o.Effort, j.req.domain, o.Class, o.Lambda, cmp.Or(o.Window, o.Class))
 		if explain {
 			for _, a := range d.Shortlist {
 				fmt.Fprintf(stdout, "  %s · %s · λ %.2f (%s) · $%.4f\n", a.Profile, a.Model, a.Lambda, cmp.Or(a.Window, a.Class), a.Cost)

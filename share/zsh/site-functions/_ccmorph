@@ -47,7 +47,7 @@ case "${words[2]}" in
     if (( CURRENT == 3 )); then
       compadd -- on off set status task dispatch hook; return
     elif (( CURRENT == 4 )) && [[ "${words[3]}" == (dispatch|task) ]]; then
-      compadd -- --domain --tier --lang; return
+      compadd -- --domain --lang; return
     elif (( CURRENT == 4 )) && [[ "${words[3]}" == set && "${words[CURRENT]}" == --* ]]; then
       compadd -- --benchmarks-file --benchmarks-url --ruler; return
     elif (( CURRENT == 4 )) && [[ "${words[3]}" == (on|off|set) ]]; then

@@ -93,7 +93,6 @@ type outcome struct {
 	Model     string `json:"model"`
 	Effort    string `json:"effort"`
 	Domain    string `json:"domain"`
-	Tier      string `json:"tier"`
 	Start     int64  `json:"ts"`
 	End       int64  `json:"finished"`
 	Failure   string `json:"failure,omitempty"`
@@ -104,7 +103,7 @@ type outcome struct {
 
 func (d Decision) start(id string, attempt int) outcome {
 	o := d.Pick
-	return outcome{ID: id, Attempt: attempt, Profile: o.Profile, Model: o.Model, Effort: o.Effort, Domain: d.Task.Domain, Tier: d.Task.Tier, Start: time.Now().Unix()}
+	return outcome{ID: id, Attempt: attempt, Profile: o.Profile, Model: o.Model, Effort: o.Effort, Domain: d.Task.Domain, Start: time.Now().Unix()}
 }
 func (v outcome) settle(m map[string]record) error {
 	key := v.Profile + "/" + v.Model
@@ -112,7 +111,7 @@ func (v outcome) settle(m map[string]record) error {
 	case v.provider || v.Failure == "auth" || v.Failure == "balance":
 		key = v.Profile
 	case v.Failure == "effort":
-		key += "/" + v.Effort
+		key = effortKey(v.Profile, v.Model, v.Effort)
 	}
 	s := m[key]
 	switch v.Failure {

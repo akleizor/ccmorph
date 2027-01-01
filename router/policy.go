@@ -1,7 +1,6 @@
 package router
 
 import (
-	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -11,17 +10,6 @@ import (
 	"github.com/akleizor/ccmorph/util/modelid"
 )
 
-var tiers = []string{"small", "mid", "top"}
-
-func aliasTier(alias string) string {
-	words := modelid.TierWords()
-	if i := slices.Index(words, alias); i >= 0 {
-		return tiers[min(2, len(words)-1-i)]
-	}
-	return ""
-}
-
-func level(t string) int { return slices.Index(tiers, t) }
 func servedClass(override string, f map[string]string) string {
 	switch override {
 	case "free", "subscription", "budget":
@@ -38,19 +26,23 @@ func servedClass(override string, f map[string]string) string {
 }
 
 type Request struct {
-	prompt, domain, tier, lang, effort, ruler string
-	profile, model, family, home, homeModel   string
-	mode                                      requestMode
-	maxTier                                   string
-	exclude                                   map[string]bool
-	snap                                      snapshot
+	prompt, domain, lang, effort, ruler     string
+	profile, model, family, home, homeModel string
+	mode                                    requestMode
+	exclude                                 map[string]bool
+	snap                                    snapshot
 }
 
 type requestMode struct {
 	fullPin, edge, native, preview, refresh, noJudge bool
 }
 
+func effortKey(profile, model, effort string) string { return profile + "/" + model + "/" + effort }
+
 func (o Option) key() string { return o.Profile + "/" + o.Model }
+func (o Option) effortKey(effort string) string {
+	return effortKey(o.Profile, o.Model, effort)
+}
 func (o Option) matches(m string) bool {
 	m = modelid.TrimWindowMarker(m)
 	if modelid.IsTier(m) {
@@ -78,20 +70,20 @@ func (o Option) blocked(list []string, fragment bool) bool {
 }
 
 // staticDrop evaluates policy checks that do not depend on o.Label.
-func staticDrop(c Config, r Request, o *Option) string {
+func staticDrop(c Config, r Request, o *Option, pinned bool) string {
 	o.Effort = r.effort
 	p, e := c.Profiles[o.Profile], r.snap.entries[o.Profile]
 	pace(o, e, r.snap.now)
 	switch {
 	case !slices.Contains([]string{"sub", "token", "apikey", "provider"}, o.details.kind):
 		return "unsupported profile"
-	case r.exclude[o.key()] || quotaUnavailable(e):
+	case r.exclude[o.key()] || o.Effort != "" && r.exclude[o.effortKey(o.Effort)] || quotaUnavailable(e):
 		return "unavailable"
 	case r.backingOff(*o):
 		return "backoff"
 	case o.details.spent:
 		return "spent"
-	case r.mode.fullPin && r.profile != "" && r.model != "":
+	case pinned:
 		return ""
 	case p.Disabled:
 		return "disabled"
@@ -106,8 +98,10 @@ func staticDrop(c Config, r Request, o *Option) string {
 }
 
 func (r Request) backingOff(o Option) bool {
-	key := o.key()
-	return r.snap.state[o.Profile].Until > r.snap.now || r.snap.state[key].Until > r.snap.now || r.snap.state[key+"/"+o.Effort].Until > r.snap.now
+	if r.snap.state[o.Profile].Until > r.snap.now || r.snap.state[o.key()].Until > r.snap.now {
+		return true
+	}
+	return o.Effort != "" && r.snap.state[o.effortKey(o.Effort)].Until > r.snap.now
 }
 
 func quotaUnavailable(e quota.Entry) bool {
@@ -125,12 +119,8 @@ func matchesRequestFilter(r Request, o Option) bool {
 	return r.family == "" || o.Label.Family == r.family
 }
 
-func labelDrop(c Config, r Request, o Option, maxTier int, only []string, limited bool) string {
+func labelDrop(c Config, r Request, o Option) string {
 	switch {
-	case level(o.Label.Tier) > maxTier || maxTier < 0 || o.Label.Tier != "" && level(o.Label.Tier) < 0:
-		return "tier ceiling"
-	case limited && !slices.Contains(only, o.Model):
-		return "not on only list"
 	case o.Label.ImageGen != nil && *o.Label.ImageGen:
 		return "image generation only"
 	case r.domain == "vision" && o.Label.Vision != nil && !*o.Label.Vision:
@@ -146,19 +136,14 @@ func labelDrop(c Config, r Request, o Option, maxTier int, only []string, limite
 func Authorize(c Config, r Request) ([]Option, []string) {
 	var allowed []Option
 	var dropped []string
-	maxTier := min(level(cmp.Or(r.maxTier, "top")), level(cmp.Or(r.tier, "top")))
-	if cap := c.TierCap[r.domain]; cap != "" {
-		maxTier = min(maxTier, level(cap))
-	}
-	only, limited := c.Only[r.tier]
 	pinned := r.mode.fullPin && r.profile != "" && r.model != ""
 	for _, o := range r.snap.routes {
 		if !matchesRequestFilter(r, o) {
 			continue
 		}
-		reason := staticDrop(c, r, &o)
+		reason := staticDrop(c, r, &o, pinned)
 		if reason == "" && !pinned {
-			reason = labelDrop(c, r, o, maxTier, only, limited)
+			reason = labelDrop(c, r, o)
 		}
 		if reason != "" {
 			dropped = append(dropped, fmt.Sprintf("%s: %s", o.Profile, reason))

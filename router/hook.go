@@ -55,25 +55,28 @@ func directive(r *Request) error {
 				return bad
 			}
 			if metrics[name] != "" {
+				if slash {
+					return bad
+				}
 				if _, err := fields(name); err == nil {
 					return bad
 				}
-				r.domain, r.tier = name, value
-				seen["domain"], seen["tier"] = true, slash
+				r.domain = name
+				seen["domain"] = true
 			} else {
 				r.profile, r.model = name, value
 				seen["profile"], seen["model"] = true, slash
 			}
 			continue
 		}
-		ptr := map[string]*string{"profile": &r.profile, "model": &r.model, "domain": &r.domain, "tier": &r.tier, "effort": &r.effort}[k]
+		ptr := map[string]*string{"profile": &r.profile, "model": &r.model, "domain": &r.domain, "effort": &r.effort}[k]
 		if ptr == nil || seen[k] || v == "" {
 			return bad
 		}
 		*ptr = v
 		seen[k] = true
 	}
-	if r.profile != "" && (r.domain != "" || r.tier != "") ||
+	if r.profile != "" && r.domain != "" ||
 		r.profile == "" && (r.domain == "" || r.model != "" || metrics[r.domain] == "") {
 		return bad
 	}
