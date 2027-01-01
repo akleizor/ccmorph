@@ -23,6 +23,21 @@ group, and conftest.py turns xdist on once it is installed; about 35 s). These
 are light and run bare.
 Use isolated test homes.
 
+## Release identity
+
+Protected-main auto-release needs a repository Actions secret named `AUTO_RELEASE_TOKEN`: a PAT or GitHub App installation token that can push branches and tags, open and merge pull requests, and read required checks. The default `GITHUB_TOKEN` is not a fallback for opening the release pull request: PR CI it triggers waits for human approval and cannot merge unattended.
+
+The `auto-release` workflow's "Initialize release identity" preflight runs before the cutter and stops with an actionable diagnostic when `AUTO_RELEASE_TOKEN` is missing, when Git and `gh` resolve different credentials, or when `gh` cannot read the repository with push permission. It removes checkout-persisted authorization, configures the repository-local Git credential helper from the approved identity, and cross-checks Git and `gh` without printing the credential.
+
+Verify the repository prerequisite without cutting a release or exposing a credential:
+
+```sh
+gh auth status
+scripts/ci/release-identity --check-repository --repo akleizor/ccmorph
+```
+
+This is a non-mutating read: it lists repository Actions secret names via a GET request (authenticate `gh` with permission to read Actions secrets) and reports only whether `AUTO_RELEASE_TOKEN` is configured.
+
 ## Rules
 
 - Every patch ships with a regression test in `tests/` that fails before the
