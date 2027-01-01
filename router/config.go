@@ -164,7 +164,7 @@ func (rt routerRuntime) inventoryContext(ctx context.Context, c Config, r Reques
 	for _, path := range util.ValidConfs(paths.ProfileRoot()) {
 		names = append(names, strings.TrimSuffix(filepath.Base(path), ".conf"))
 	}
-	s.entries = rt.readings(ctx, names, now, r.mode.refresh, r.mode.preview || r.mode.native)
+	s.entries = rt.readings(ctx, names, now, r.mode.refresh, r.mode.preview)
 	if err := ctx.Err(); err != nil {
 		return s, err
 	}

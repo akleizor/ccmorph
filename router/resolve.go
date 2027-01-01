@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -34,7 +33,7 @@ type judge struct {
 
 var invalid = errors.New("classifier failed or returned invalid data")
 
-func classifierRequest(j *judge, key, text string) (url, header, cred string, body object, err error) {
+func classifierRequest(j *judge, text string) (url, header, cred string, body object, err error) {
 	f, err := fields(j.Profile)
 	if err != nil || f["type"] != "apikey" {
 		return "", "", "", nil, invalid
@@ -52,9 +51,6 @@ func classifierRequest(j *judge, key, text string) (url, header, cred string, bo
 		return "", "", "", nil, invalid
 	}
 	system := "Classify task as JSON {domain:code|mechanical|writing|search|design|vision,tier:small|mid|top}. JSON only."
-	if key == "model" {
-		system = "Classify model ID as JSON with family, tier (small|mid|top), vision and image_gen (booleans for image input and image-only generation). JSON only."
-	}
 	body = object{"model": model, "max_tokens": 128, "system": system, "messages": []object{{"role": "user", "content": text}}}
 	return url, header, cred, body, nil
 }
@@ -72,18 +68,13 @@ func ask(ctx context.Context, c Config, key, text string, dst any) error {
 		questions[name] = object{"type": "choice", "criteria": criteria, "instructions": "Select the best " + name}
 	}
 	choice("tier", "small mid top")
-	if key == "task" {
-		choice("domain", "code mechanical writing search design vision")
-	} else {
-		choice("vision", "yes no")
-		choice("image_gen", "yes no")
-	}
+	choice("domain", "code mechanical writing search design vision")
 	j := cmp.Or(c.Decider, c.Classifier)
 	var url, header, cred string
 	var body object
 	if c.Decider == nil {
 		var err error
-		url, header, cred, body, err = classifierRequest(j, key, text)
+		url, header, cred, body, err = classifierRequest(j, text)
 		if err != nil {
 			return err
 		}
@@ -173,63 +164,20 @@ func labels(c Config, o Option, state map[string]record) Label {
 	return Label{cmp.Or(fixed.Family, cached.Family, family), cmp.Or(fixed.Tier, tier, cached.Tier), cmp.Or(fixed.Vision, cached.Vision), cmp.Or(fixed.ImageGen, cached.ImageGen)}
 }
 
-func classifyRoutes(ctx context.Context, c Config, r *Request) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	metric := taskMetric(*r)
-	if metric == "" || tiered(r.domain) && level(r.tier) < 0 {
-		return nil
-	}
-	minimum := floor(c, *r, metric)
-	dirty := map[string]record{}
-	for i, o := range r.snap.routes {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if !eligibleForLabel(c, *r, o) {
-			continue
-		}
-		if score, _ := r.snap.scores[index(o.Model)].metric(metric, r.effort); score < minimum {
-			continue
-		}
-		key := "label:" + o.Model
-		hit := r.snap.state[key]
-		r.snap.routes[i].Label = labels(c, o, r.snap.state)
-		if hit.Until > r.snap.now || hit.Label == nil && r.snap.routes[i].Label.Tier != "" {
-			continue
-		}
-		var l Label
-		if err := ask(ctx, c, "model", o.Model, &l); err != nil || level(l.Tier) < 0 {
-			return cmp.Or(ctx.Err(), invalid)
-		}
-		rec := record{Until: r.snap.now + week, Label: &l}
-		r.snap.state[key] = rec
-		dirty[key] = rec
-		r.snap.routes[i].Label = labels(c, o, r.snap.state)
-	}
-	if !r.mode.preview && len(dirty) > 0 {
-		_ = changeState(r.snap.now, func(m map[string]record) error {
-			maps.Copy(m, dirty)
-			return nil
-		})
-	}
-	return nil
-}
-
 func classifyTask(ctx context.Context, c Config, r *Request) error {
-	if r.domain != "" && (!tiered(r.domain) || r.tier != "") {
+	needsTier := r.domain == "" || r.domain == "code" || r.domain == "mechanical"
+	if r.domain != "" && (!needsTier || r.tier != "") {
 		return nil
 	}
 	var t Task
 	if err := ask(ctx, c, "task", r.prompt, &t); err != nil {
 		return cmp.Or(ctx.Err(), invalid)
 	}
-	if metrics[t.Domain] == "" || tiered(t.Domain) && level(t.Tier) < 0 {
+	if metrics[t.Domain] == "" || (t.Domain == "code" || t.Domain == "mechanical") && level(t.Tier) < 0 {
 		return cmp.Or(ctx.Err(), invalid)
 	}
 	r.domain = cmp.Or(r.domain, t.Domain)
-	if tiered(r.domain) {
+	if level(t.Tier) >= 0 {
 		r.tier = cmp.Or(r.tier, t.Tier)
 	}
 	return nil
@@ -249,14 +197,15 @@ func (rt routerRuntime) resolve(ctx context.Context, c Config, r *Request) (Deci
 		}
 	}
 	r.domain = cmp.Or(r.domain, "code")
-	if tiered(r.domain) {
+	if r.domain == "code" || r.domain == "mechanical" {
 		r.tier = cmp.Or(r.tier, "mid")
-	} else if r.tier != "" {
-		return Decision{}, errors.New("flat domain cannot have a tier")
+	} else if r.tier != "" && level(r.tier) < 0 {
+		return Decision{}, errors.New("invalid tier")
 	}
 	if r.lang == "" && strings.ContainsFunc(r.prompt, func(v rune) bool { return unicode.Is(unicode.Han, v) }) {
 		r.lang = "zh"
 	}
+	explicitEffort := r.effort != ""
 	r.effort = cmp.Or(r.effort, map[string]string{"small": "low", "top": "high"}[r.tier], "medium")
 	if !slices.Contains(profile.Efforts(), r.effort) {
 		return Decision{}, errors.New("invalid effort")
@@ -269,25 +218,14 @@ func (rt routerRuntime) resolve(ctx context.Context, c Config, r *Request) (Deci
 		return Decision{}, err
 	}
 	r.snap = s
-	if judgeOn {
-		if err := classifyRoutes(ctx, c, r); err != nil {
-			return Decision{}, err
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return Decision{}, err
-	}
 	d, err := Decide(c, *r)
 	for err != nil && r.maxTier != "" && level(r.tier) > 0 {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return Decision{}, ctxErr
 		}
 		r.tier = tiers[level(r.tier)-1]
-		r.effort = map[string]string{"small": "low", "mid": "medium"}[r.tier]
-		if judgeOn {
-			if cerr := classifyRoutes(ctx, c, r); cerr != nil {
-				return Decision{}, cerr
-			}
+		if !explicitEffort {
+			r.effort = map[string]string{"small": "low", "mid": "medium"}[r.tier]
 		}
 		d, err = Decide(c, *r)
 	}

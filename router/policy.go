@@ -115,19 +115,6 @@ func quotaUnavailable(e quota.Entry) bool {
 		strings.Contains(e.Error, "401") || strings.Contains(e.Error, "not signed in") || quota.BalanceDepleted(e.Balance)
 }
 
-func eligibleForLabel(c Config, r Request, o Option) bool {
-	if r.profile != "" && o.Profile != r.profile || r.model != "" && !o.matches(r.model) {
-		return false
-	}
-	if staticDrop(c, r, &o) != "" {
-		return false
-	}
-	if only, limited := c.Only[r.tier]; limited && !slices.Contains(only, o.Model) {
-		return false
-	}
-	return true
-}
-
 func matchesRequestFilter(r Request, o Option) bool {
 	if r.profile != "" && o.Profile != r.profile {
 		return false

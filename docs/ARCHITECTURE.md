@@ -1254,9 +1254,11 @@ auto-loaded into Claude Code sessions. Every enabled route goes through `Authori
   `updatedInput`.
 - **Domain/tier hint.** `@ccmorph <domain>[/<tier>] [effort=<level>]` (or
   `domain=... tier=... effort=...`) steers automatic selection and skips the
-  task classifier when the hint is complete. The router's `tiered()` rule separates
-  tiered domains (`code`, `mechanical`) from flat domains (`writing`, `vision`, `design`,
-  `search`).
+  task classifier when both domain and tier are provided. All six domains
+  (`code`, `mechanical`, `writing`, `vision`, `design`, `search`) accept
+  `small|mid|top` tiers (default `mid`) and rank authorized routes by expected
+  cost to solve `(λ·C + W_tier) / P(success)` after superseding older versions
+  per model series.
 - **Fail closed.** There is no implicit fallback to the parent session or its
   native aliases. Missing eligible candidates or a configured
   classifier/decider failure deny the route.

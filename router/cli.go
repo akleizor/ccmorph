@@ -72,10 +72,10 @@ func (rt routerRuntime) status(c Config, refresh, jsonOut bool, out io.Writer) e
 	if d.Pick != nil {
 		pick = d.Pick.Profile + " · " + d.Pick.Model
 	}
-	fmt.Fprintf(out, "  picks in order: configured model order, expected cost, runway, capability, warm cache.\n  first pick %s (writing, no decider): %s\n", word, pick)
+	fmt.Fprintf(out, "  picks in order: configured model order, expected cost-to-solve, runway, capability, warm cache.\n  first pick %s (writing, no decider): %s\n", word, pick)
 	fmt.Fprintln(out, `legend: free (no plan), subscription (a paid plan), budget (a monthly cap) or api (a key billed per call).
   Runway R is (1-used)/(1-elapsed). R >= 1 means behind pace (λ = 0, free to burn).
-  Costs within max($0.01, 5%) tie and pick the largest runway R first among behind-pace plans.
+  Costs within max($0.01, 2%) tie and pick the largest runway R first among behind-pace plans.
   Actual picks also depend on the task and session. Free and API are not quota-paced.
   reserved keeps it for you alone, disabled is off, unavailable is in a backoff.`)
 	return nil

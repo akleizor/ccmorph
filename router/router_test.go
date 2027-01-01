@@ -171,15 +171,13 @@ func TestClassDefaults(t *testing.T) {
 		}
 	}
 }
-func TestLabelOverrideAndSevenDayRefresh(t *testing.T) {
+func TestLabelOverrideBeatsCachedState(t *testing.T) {
 	const model = "muse-glimmer-1.5"
 	const key = "label:" + model
+	var calls int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req struct{ State map[string]string }
-		if json.NewDecoder(r.Body).Decode(&req) != nil || req.State["model"] != model {
-			t.Errorf("unexpected classification: %v", req)
-		}
-		io.WriteString(w, `{"answers":{"tier":{"choice":"mid"},"vision":{"choice":"no"},"image_gen":{"choice":"yes"}}}`)
+		calls++
+		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer server.Close()
 	hookSetup(t, Config{Decider: &judge{URL: server.URL}, Labels: map[string]Label{"local/" + model: {ImageGen: ptr(false), Vision: ptr(true)}}}, map[string]string{"local": "type=apikey\nbase_url=https://local.test\nmodel=" + model + "\n"})
@@ -188,31 +186,19 @@ func TestLabelOverrideAndSevenDayRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	old := Label{ImageGen: ptr(true), Vision: ptr(false), Tier: "small"}
-	for _, tc := range []struct {
-		name   string
-		expiry int64
-		tier   string
-	}{{"six days", 86400, "small"}, {"seven days", 0, "mid"}} {
-		t.Run(tc.name, func(t *testing.T) {
-			now := time.Now().Unix()
-			if err := save(data("state.json"), map[string]record{key: {Label: &old, Until: now + tc.expiry}}); err != nil {
-				t.Fatal(err)
-			}
-			d, err := newRouterRuntime(nil).resolve(context.Background(), c, &Request{domain: "vision"})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if o := d.Pick; o.key() != "local/"+model || o.Label.Tier != tc.tier || *o.Label.ImageGen || !*o.Label.Vision {
-				t.Fatalf("bad override: %+v", o)
-			}
-			var m map[string]record
-			if err := read(data("state.json"), &m); err != nil {
-				t.Fatal(err)
-			}
-			if rec := m[key]; rec.Label.Tier != tc.tier || !*rec.Label.ImageGen || *rec.Label.Vision || tc.expiry == 0 && rec.Until < now+week {
-				t.Fatalf("cache: %+v", rec)
-			}
-		})
+	now := time.Now().Unix()
+	if err := save(data("state.json"), map[string]record{key: {Label: &old, Until: now + 86400}}); err != nil {
+		t.Fatal(err)
+	}
+	d, err := newRouterRuntime(nil).resolve(context.Background(), c, &Request{domain: "vision"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o := d.Pick; o.key() != "local/"+model || o.Label.Tier != "small" || *o.Label.ImageGen || !*o.Label.Vision {
+		t.Fatalf("bad override: %+v", o)
+	}
+	if calls != 0 {
+		t.Fatalf("expected 0 per-model decider calls, got %d", calls)
 	}
 }
 func TestConfiguredClassifierAndHint(t *testing.T) {
@@ -528,10 +514,6 @@ func writeDeciderLabels(w http.ResponseWriter, model string) {
 	writeDeciderAnswer(w, map[string]string{"tier": tier, "vision": "no", "image_gen": "no"})
 }
 
-func writeDeciderTask(w http.ResponseWriter) {
-	writeDeciderAnswer(w, map[string]string{"domain": "code", "tier": "mid"})
-}
-
 func TestResolveBindsDeciderRequestToContext(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -539,7 +521,6 @@ func TestResolveBindsDeciderRequestToContext(t *testing.T) {
 		req  Request
 	}{
 		{"task", Config{Enabled: true}, Request{prompt: "work"}},
-		{"model", Config{Enabled: true}, Request{prompt: "fix bug", domain: "code", tier: "mid", mode: requestMode{preview: true}}},
 		{"benchmark", Config{Enabled: true}, Request{prompt: "fix bug", domain: "code", tier: "mid", mode: requestMode{preview: true, noJudge: true}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -867,15 +848,9 @@ func TestDispatchDeadlineSharesAcrossFallback(t *testing.T) {
 	started := make(chan struct{}, 1)
 	canceled := make(chan struct{}, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		state := deciderRequestState(r)
-		model := state["model"]
-		if model == "" {
-			writeDeciderTask(w)
-			return
-		}
 		if _, err := os.Stat(marker); err != nil {
-			first.Do(func() { time.Sleep(2 * time.Second) })
-			writeDeciderLabels(w, model)
+			first.Do(func() { time.Sleep(3 * time.Second) })
+			io.WriteString(w, `{"models":[{"id":"claude-sonnet-5-5","eng":55}]}`)
 			return
 		}
 		select {
@@ -894,16 +869,25 @@ func TestDispatchDeadlineSharesAcrossFallback(t *testing.T) {
 	}))
 	defer srv.Close()
 	e := worker(t, Config{
-		Timeout: 6.0,
-		Decider: &judge{URL: srv.URL},
-		Labels:  map[string]Label{"alpha": {}, "beta": {}, "gamma": {}},
+		Timeout:    5.0,
+		Benchmarks: benchmarkSources{BenchmarksURL: srv.URL},
+		Labels:     map[string]Label{"alpha": {}, "beta": {}, "gamma": {}},
 	}, `if test "$2" = alpha; then
-  rm -f "$XDG_STATE_HOME/ccmorph/router/state.json"
+  rm -f "$XDG_STATE_HOME/ccmorph/router/benchmarks.json"
   touch "$HOME/failed"
   printf '%s\n' '{"type":"result","is_error":true,"result":"429 rate limit","num_turns":0,"usage":{"input_tokens":0}}'
   exit 1
 fi
 printf '%s\n' '{"type":"result","result":"done","usage":{"output_tokens":3}}'`)
+	c, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Benchmarks.BenchmarksFile = ""
+	c.Benchmarks.BenchmarksURL = srv.URL
+	if err := save(ConfigPath(), c); err != nil {
+		t.Fatal(err)
+	}
 	marker = filepath.Join(e.home, "failed")
 	start := time.Now()
 	runCLI(t, 124, "dispatch", "--domain", "code", "--tier", "mid", "work")
@@ -911,14 +895,14 @@ printf '%s\n' '{"type":"result","result":"done","usage":{"output_tokens":3}}'`)
 	select {
 	case <-started:
 	default:
-		t.Fatal("fallback route resolution did not make a decider request")
+		t.Fatal("fallback route resolution did not make a benchmark request")
 	}
 	select {
 	case <-canceled:
 	case <-time.After(2 * time.Second):
-		t.Fatal("fallback decider request was not canceled at the original deadline")
+		t.Fatal("fallback request was not canceled at the original deadline")
 	}
-	if elapsed > 7500*time.Millisecond {
+	if elapsed > 6500*time.Millisecond {
 		t.Fatalf("fallback took %v; it did not share the original deadline", elapsed)
 	}
 	b, err := os.ReadFile(filepath.Join(e.home, "launches"))
@@ -1196,7 +1180,7 @@ func TestAdvisorOnlyMatchesModelNameNotTierAlias(t *testing.T) {
 	}
 }
 
-func TestResolveSkipsDeciderForIneligibleAndBelowFloorModels(t *testing.T) {
+func TestResolveSkipsPerModelDeciderCalls(t *testing.T) {
 	var seen []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -1206,13 +1190,7 @@ func TestResolveSkipsDeciderForIneligibleAndBelowFloorModels(t *testing.T) {
 		if m := body.State["model"]; m != "" {
 			seen = append(seen, m)
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"answers": map[string]any{
-				"tier":      map[string]string{"choice": "mid"},
-				"vision":    map[string]string{"choice": "no"},
-				"image_gen": map[string]string{"choice": "no"},
-			},
-		})
+		_ = json.NewEncoder(w).Encode(map[string]any{"answers": map[string]any{}})
 	}))
 	defer srv.Close()
 
@@ -1252,8 +1230,8 @@ func TestResolveSkipsDeciderForIneligibleAndBelowFloorModels(t *testing.T) {
 	if d.Pick == nil || d.Pick.key() != "live/eligible-model" {
 		t.Fatalf("unexpected pick: %+v", d.Pick)
 	}
-	if len(seen) != 1 || seen[0] != "eligible-model" {
-		t.Fatalf("decider must only classify eligible above-floor models, got %v", seen)
+	if len(seen) != 0 {
+		t.Fatalf("resolve must not make per-model decider HTTP calls, got %v", seen)
 	}
 }
 
@@ -1407,7 +1385,7 @@ func TestDispatchDryRunBenchmarkLookup(t *testing.T) {
 		wantProfile string
 		wantModel   string
 	}{
-		{name: "mechanical_small", domain: "mechanical", tier: "small", wantProfile: "qwen", wantModel: qwenModel},
+		{name: "mechanical_small", domain: "mechanical", tier: "small", wantProfile: "glm", wantModel: glmModel},
 		{name: "code_small", domain: "code", tier: "small", wantProfile: "qwen", wantModel: qwenModel},
 		{name: "code_mid", domain: "code", tier: "mid", wantProfile: "deepseek", wantModel: dsModel},
 		{name: "mechanical_mid", domain: "mechanical", tier: "mid", wantProfile: "deepseek", wantModel: dsModel},
