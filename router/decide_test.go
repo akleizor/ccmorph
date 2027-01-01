@@ -826,6 +826,30 @@ func TestDecide_BenchmarkFloorEloVariantsEffort(t *testing.T) {
 			wantScore: 0,
 			wantCost:  1.35,
 		},
+		{
+			name: "writing_normalizes_suite_cost_and_uses_effort_variant",
+			cfg:  Config{},
+			req: func() Request {
+				r := baseReq("writing", "",
+					route("p", "gemini-4-neon", "api", "top", "gemini", 3, 15),
+					route("p", "qwen3-8-max", "api", "top", "qwen", 2, 6),
+				)
+				r.effort = "medium"
+				r.snap.state = warmState("p/gemini-4-neon", "p/qwen3-8-max")
+				r.snap.scores["sonnet"] = benchmark{ID: "claude-sonnet-5-5", WritingElo: 1464, PriceIn: 2, PriceOut: 10, CostPerTask: 12.25,
+					Variants: []benchmark{{Effort: "medium", CostPerTask: 4.0}}}
+				r.snap.scores["gemini4neon"] = benchmark{ID: "gemini-4-neon", WritingElo: 1530, PriceIn: 3, PriceOut: 15, CostPerTask: 7.52,
+					Variants: []benchmark{{Effort: "medium", CostPerTask: 2.0}}}
+				r.snap.scores["qwen38max"] = benchmark{ID: "qwen3-8-max", WritingElo: 1484, PriceIn: 2, PriceOut: 6}
+				// Bench scale at medium: sonnet 4/4=1.0, neon 2/6=0.333 -> median 2/3 M tokens.
+				// neon: (2.0 / (2/3)) * 0.05 = 0.15; qwen (no CostPerTask): 3.0 * 0.05 = 0.15.
+				// Same cost -> higher WritingElo (neon 1530 > qwen 1484) wins.
+				return r
+			},
+			wantKey:   "p/gemini-4-neon",
+			wantScore: 1530,
+			wantCost:  0.4,
+		},
 	}
 
 	for _, tc := range cases {

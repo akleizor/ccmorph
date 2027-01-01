@@ -7,6 +7,7 @@
 
 ## Unreleased
 
+- Normalize benchmark `costPerTask` onto the per-task token scale in `router`, apply effort-variant `costPerTask` on flat domains (`writing`, `vision`, `design`, `search`), and fail loudly when a `@ccmorph <domain>` directive is used while automatic routing is disabled.
 - Remove silent effort auto-clamping (`quirks/effort.go` 400 regex rewrite, `acpbridge` effort ladder/clamp, and translator `max`→`xhigh` / Gemini `XHIGH`→`HIGH` / `gemini-2.5` budget hardcodes) so unsupported effort levels fail loudly per `INTENT.md` promise 2; move `thought_level` into `agyadapter`'s `Backend.EffortConfigID`, and fall back to the target profile's default effort whenever `hop`, `reload`, or `--resume` replaces an unserved model with the target's default.
 - Document that bridge teardown kills surviving members of the driver's process group as soon as the driver is confirmed to have exited.
 - Document that `CCMORPH_PRELAUNCH` kills any surviving descendants in its process group when the script exits.

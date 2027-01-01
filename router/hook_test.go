@@ -375,6 +375,12 @@ func TestHookPrePolicyDecisions(t *testing.T) {
 			wantDeny: true, wantSubstr: "disabled",
 		},
 		{
+			name:     "deny-domain-hint-router-off",
+			cfg:      Config{Enabled: false},
+			input:    map[string]any{"prompt": "@ccmorph writing\nrun"},
+			wantDeny: true, wantSubstr: "automatic router is disabled",
+		},
+		{
 			name:     "deny-profile-only-free-advisor-only",
 			cfg:      Config{Enabled: true, Profiles: map[string]Policy{"free": {Class: "free"}}, AdvisorOnly: []string{"free-model"}},
 			input:    map[string]any{"prompt": "@ccmorph free\nrun"},
