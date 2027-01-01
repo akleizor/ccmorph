@@ -125,6 +125,12 @@ func labelDrop(c Config, r Request, o Option) string {
 		return "image generation only"
 	case r.domain == "vision" && o.Label.Vision != nil && !*o.Label.Vision:
 		return "no vision"
+	case r.domain == "vision" && !r.mode.fullPin && o.Label.Vision == nil && r.snap.scores[index(o.Model)].VisionElo == 0:
+		// GH-2350: unknown capability with no measured vision score cannot
+		// serve. Drop it here, before series dedup, so a newer unknown version
+		// never displaces the only vision-eligible route on its line; full
+		// pins keep unknown-capability routes.
+		return "no vision"
 	case r.domain == "search" && len(c.Domains[r.domain]) > 0 && !slices.Contains(c.Domains[r.domain], o.Label.Family):
 		return "no search"
 	}

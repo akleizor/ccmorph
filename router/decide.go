@@ -747,9 +747,6 @@ func pickEffort(c Config, r Request, dc decideCtx, o Option, b benchmark) (Optio
 				continue
 			}
 		}
-		if r.domain == "vision" && o.Label.Vision == nil && score == 0 && !r.mode.fullPin {
-			return Option{}, "no vision"
-		}
 		cand.Score = score
 		cand.price(c, r, dc, cpt, benchBlended, prob)
 		if !hasBest || cand.Cost < best.Cost || (cand.Cost == best.Cost && cand.details.prob > best.details.prob) {

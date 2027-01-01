@@ -527,6 +527,56 @@ func TestDecide_SeriesDedupAndImputation(t *testing.T) {
 	})
 }
 
+// GH-2350: series dedup must not drop the only vision-eligible route. Vision
+// eligibility is filtered before dedupSeries so ranking receives eligible
+// routes only, while full pins keep unknown-capability routes.
+func TestNightScoutSeriesVision(t *testing.T) {
+	cases := []struct {
+		name        string
+		pin         bool
+		modePin     bool
+		scoreF2     bool
+		visionFalse bool
+		wantKey     string
+	}{
+		{name: "only_vision_eligible_older_version_is_picked", wantKey: "test/fixture-1"},
+		{name: "both_vision_eligible_keeps_newest", scoreF2: true, wantKey: "test/fixture-2"},
+		{name: "full_pin_keeps_unknown_newest", pin: true, wantKey: "test/fixture-2"},
+		{name: "mode_pin_without_profile_model_keeps_unknown_newest", modePin: true, wantKey: "test/fixture-2"},
+		{name: "explicit_no_vision_newest_still_uses_scored_older", visionFalse: true, wantKey: "test/fixture-1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			newest := testRoute("test", "fixture-2", "api", "other", 10, 20)
+			if tc.visionFalse {
+				newest.Label.Vision = ptr(false)
+			}
+			r := testRequest("vision",
+				testRoute("test", "fixture-1", "api", "other", 10, 20),
+				newest,
+			)
+			r.snap.state = warmState("test/fixture-1", "test/fixture-2")
+			r.snap.scores[index("fixture-1")] = benchmark{ID: "fixture-1", VisionElo: 1278.3}
+			if tc.scoreF2 {
+				r.snap.scores[index("fixture-2")] = benchmark{ID: "fixture-2", VisionElo: 1300.0}
+			}
+			if tc.pin {
+				r.profile, r.model, r.mode.fullPin = "test", "fixture-2", true
+			}
+			if tc.modePin {
+				r.mode.fullPin = true
+			}
+			d, err := Decide(Config{}, r)
+			if err != nil {
+				t.Fatalf("Decide err = %v (dropped %v)", err, d.Dropped)
+			}
+			if d.Pick.key() != tc.wantKey {
+				t.Fatalf("pick = %s, want %s (dropped %v)", d.Pick.key(), tc.wantKey, d.Dropped)
+			}
+		})
+	}
+}
+
 func TestDecide_OrderAndDomainPolicy(t *testing.T) {
 	cases := []struct {
 		name     string
