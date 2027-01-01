@@ -39,7 +39,6 @@ func newRouterRuntime(quotaInput func([]string) string) routerRuntime {
 
 type Label struct {
 	Family   string `json:"family,omitempty"`
-	Tier     string `json:"tier,omitempty"`
 	Vision   *bool  `json:"vision,omitempty"`
 	ImageGen *bool  `json:"image_gen,omitempty"`
 }
@@ -54,9 +53,7 @@ type Config struct {
 	Profiles       map[string]Policy   `json:"profiles,omitempty"`
 	Labels         map[string]Label    `json:"labels,omitempty"`
 	Domains        map[string][]string `json:"domains,omitempty"`
-	Only           map[string][]string `json:"only,omitempty"`
 	Order          []string            `json:"order,omitempty"`
-	TierCap        map[string]string   `json:"tier_cap,omitempty"`
 	DisabledModels []string            `json:"disabled_models,omitempty"`
 	AdvisorOnly    []string            `json:"advisor_only,omitempty"`
 	TimeValue      float64             `json:"time_value,omitempty"`

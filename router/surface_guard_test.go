@@ -270,20 +270,20 @@ func sameSliceOptionAndStrings(results *ast.FieldList) bool {
 // an error, never an empty success the caller could misread as "allowed".
 func TestAuthorizeFailsClosed(t *testing.T) {
 	t.Run("unknown_profile_kind_denied", func(t *testing.T) {
-		supported := route("p1", "model-a", "api", "mid", "fam", 1, 1)
-		if allowed, drops := Authorize(Config{}, baseReq("code", "mid", supported)); len(allowed) != 1 {
+		supported := testRoute("p1", "model-a", "api", "fam", 1, 1)
+		if allowed, drops := Authorize(Config{}, testRequest("code", supported)); len(allowed) != 1 {
 			t.Fatalf("baseline: a supported kind must pass the chokepoint, allowed=%v drops=%v", allowed, drops)
 		}
 		unknown := supported
 		unknown.details.kind = "carrier-pigeon"
-		allowed, drops := Authorize(Config{}, baseReq("code", "mid", unknown))
+		allowed, drops := Authorize(Config{}, testRequest("code", unknown))
 		if len(allowed) != 0 {
 			t.Fatalf("Authorize opened for an unknown profile kind: allowed=%v", allowed)
 		}
 		assertDropped(t, drops, "unsupported profile")
 	})
 	t.Run("empty_candidates_denied_not_silent", func(t *testing.T) {
-		d, err := Decide(Config{}, baseReq("code", "mid"))
+		d, err := Decide(Config{}, testRequest("code"))
 		if err == nil || !strings.Contains(err.Error(), "no authorized candidates") {
 			t.Fatalf("Decide with no routes: err=%v, want a no authorized candidates denial", err)
 		}

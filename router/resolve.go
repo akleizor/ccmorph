@@ -50,7 +50,7 @@ func classifierRequest(j *judge, text string) (url, header, cred string, body ob
 	if err != nil || cred == "" || model == "" {
 		return "", "", "", nil, invalid
 	}
-	system := "Classify task as JSON {domain:code|mechanical|writing|search|design|vision,tier:small|mid|top}. JSON only."
+	system := "Classify task as JSON {domain:mechanical|code|architecture|design|writing|vision|search}. JSON only."
 	body = object{"model": model, "max_tokens": 128, "system": system, "messages": []object{{"role": "user", "content": text}}}
 	return url, header, cred, body, nil
 }
@@ -67,8 +67,7 @@ func ask(ctx context.Context, c Config, key, text string, dst any) error {
 		}
 		questions[name] = object{"type": "choice", "criteria": criteria, "instructions": "Select the best " + name}
 	}
-	choice("tier", "small mid top")
-	choice("domain", "code mechanical writing search design vision")
+	choice("domain", "mechanical code architecture design writing vision search")
 	j := cmp.Or(c.Decider, c.Classifier)
 	var url, header, cred string
 	var body object
@@ -136,12 +135,7 @@ func ask(ctx context.Context, c Config, key, text string, dst any) error {
 	}
 	result := object{}
 	for k := range questions {
-		v := reply.Answers[k].Choice
-		if k == "domain" || k == "tier" {
-			result[k] = v
-		} else if v == "yes" || v == "no" {
-			result[k] = v == "yes"
-		}
+		result[k] = reply.Answers[k].Choice
 	}
 	b, _ = json.Marshal(result)
 	return json.Unmarshal(b, dst)
@@ -151,35 +145,24 @@ func labels(c Config, o Option, state map[string]record) Label {
 	fixed := cmp.Or(c.Labels[o.key()], c.Labels[o.Model], c.Labels[base(o.Model)])
 	cached := cmp.Or(state["label:"+o.Model].Label, &Label{})
 	family, _, _ := strings.Cut(filepath.Base(base(o.Model)), "-")
-	tier := aliasTier(o.Model)
-	if tier != "" {
+	if modelid.IsTier(o.Model) {
 		family = "claude"
 	}
-	for _, a := range modelid.TierWords() {
-		if strings.HasPrefix(base(o.Model), "claude-"+a+"-") || len(o.details.aliases) == 1 && a == o.details.aliases[0] {
-			tier = aliasTier(a)
-			break
-		}
-	}
-	return Label{cmp.Or(fixed.Family, cached.Family, family), cmp.Or(fixed.Tier, tier, cached.Tier), cmp.Or(fixed.Vision, cached.Vision), cmp.Or(fixed.ImageGen, cached.ImageGen)}
+	return Label{cmp.Or(fixed.Family, cached.Family, family), cmp.Or(fixed.Vision, cached.Vision), cmp.Or(fixed.ImageGen, cached.ImageGen)}
 }
 
 func classifyTask(ctx context.Context, c Config, r *Request) error {
-	needsTier := r.domain == "" || r.domain == "code" || r.domain == "mechanical"
-	if r.domain != "" && (!needsTier || r.tier != "") {
+	if r.domain != "" {
 		return nil
 	}
 	var t Task
 	if err := ask(ctx, c, "task", r.prompt, &t); err != nil {
 		return cmp.Or(ctx.Err(), invalid)
 	}
-	if metrics[t.Domain] == "" || (t.Domain == "code" || t.Domain == "mechanical") && level(t.Tier) < 0 {
+	if metrics[t.Domain] == "" {
 		return cmp.Or(ctx.Err(), invalid)
 	}
-	r.domain = cmp.Or(r.domain, t.Domain)
-	if level(t.Tier) >= 0 {
-		r.tier = cmp.Or(r.tier, t.Tier)
-	}
+	r.domain = t.Domain
 	return nil
 }
 
@@ -197,17 +180,10 @@ func (rt routerRuntime) resolve(ctx context.Context, c Config, r *Request) (Deci
 		}
 	}
 	r.domain = cmp.Or(r.domain, "code")
-	if r.domain == "code" || r.domain == "mechanical" {
-		r.tier = cmp.Or(r.tier, "mid")
-	} else if r.tier != "" && level(r.tier) < 0 {
-		return Decision{}, errors.New("invalid tier")
-	}
 	if r.lang == "" && strings.ContainsFunc(r.prompt, func(v rune) bool { return unicode.Is(unicode.Han, v) }) {
 		r.lang = "zh"
 	}
-	explicitEffort := r.effort != ""
-	r.effort = cmp.Or(r.effort, map[string]string{"small": "low", "top": "high"}[r.tier], "medium")
-	if !slices.Contains(profile.Efforts(), r.effort) {
+	if r.effort != "" && !slices.Contains(profile.Efforts(), r.effort) {
 		return Decision{}, errors.New("invalid effort")
 	}
 	s, err := rt.inventoryContext(ctx, c, *r, now)
@@ -219,16 +195,6 @@ func (rt routerRuntime) resolve(ctx context.Context, c Config, r *Request) (Deci
 	}
 	r.snap = s
 	d, err := Decide(c, *r)
-	for err != nil && r.maxTier != "" && level(r.tier) > 0 {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return Decision{}, ctxErr
-		}
-		r.tier = tiers[level(r.tier)-1]
-		if !explicitEffort {
-			r.effort = map[string]string{"small": "low", "mid": "medium"}[r.tier]
-		}
-		d, err = Decide(c, *r)
-	}
 	if err == nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return Decision{}, ctxErr

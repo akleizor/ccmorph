@@ -94,9 +94,9 @@ func TestCommands(t *testing.T) {
 	}
 	runCLI(t, 0, "on")
 	runCLI(t, 0, "set", "free", "--class", "free", "--reserved")
-	runCLI(t, 0, "set", "--ruler", "code:mid=alpha", "--ruler", "writing=beta", "--classifier", "other:lite")
+	runCLI(t, 0, "set", "--ruler", "code=alpha", "--ruler", "writing=beta", "--classifier", "other:lite")
 	c, err := LoadConfig()
-	if err != nil || !c.Enabled || !c.Profiles["free"].Reserved || c.Profiles["free"].Class != "free" || c.Rulers["code:mid"] != "alpha" || c.Rulers["writing"] != "beta" || c.Classifier.Model != "lite" {
+	if err != nil || !c.Enabled || !c.Profiles["free"].Reserved || c.Profiles["free"].Class != "free" || c.Rulers["code"] != "alpha" || c.Rulers["writing"] != "beta" || c.Classifier.Model != "lite" {
 		t.Fatalf("saved config: %+v %v", c, err)
 	}
 	runCLI(t, 0, "set", "--classifier", "off")
@@ -128,7 +128,7 @@ func TestCommands(t *testing.T) {
 	if !slices.Equal(quotaProfiles[0], []string{"acct", "free", "freetop", "other"}) {
 		t.Fatalf("quota input received profiles %v", quotaProfiles[0])
 	}
-	if !strings.Contains(runCLI(t, 0, "task", "--explain", "@ccmorph code/mid\nwork"), "dropped: acct: disabled") {
+	if !strings.Contains(runCLI(t, 0, "task", "--explain", "@ccmorph code\nwork"), "dropped: acct: disabled") {
 		t.Fatal("missing exclusion")
 	}
 	if _, err := os.Stat(filepath.Join(e.state, "ccmorph/router/outcomes.jsonl")); !os.IsNotExist(err) {
@@ -144,8 +144,8 @@ func TestRouterFlatJSON(t *testing.T) {
 	}{
 		{"config", `{"enabled":true,"timeout":1,"benchmarks_file":"bench.json","benchmarks_url":"https://example.test/bench","rulers":{"writing":"model"}}`, &Config{}},
 		{"empty config", `{"enabled":false}`, &Config{}},
-		{"outcome", `{"dispatch_id":"id","attempt":1,"profile":"route","model":"model","effort":"low","domain":"code","tier":"mid","ts":1,"finished":2,"input_tokens":10,"output_tokens":0,"cache_creation_input_tokens":3,"cache_read_input_tokens":4}`, &outcome{}},
-		{"option", `{"profile":"route","model":"model","class":"free","effort":"low","family":"demo","tier":"mid","vision":false,"image_gen":true,"lambda":0,"runway":2,"runway_window":"month","expected_cost":0,"benchmark_score":42,"warm":false,"observations":1}`, &Option{}},
+		{"outcome", `{"dispatch_id":"id","attempt":1,"profile":"route","model":"model","effort":"low","domain":"code","ts":1,"finished":2,"input_tokens":10,"output_tokens":0,"cache_creation_input_tokens":3,"cache_read_input_tokens":4}`, &outcome{}},
+		{"option", `{"profile":"route","model":"model","class":"free","effort":"low","family":"demo","vision":false,"image_gen":true,"lambda":0,"runway":2,"runway_window":"month","expected_cost":0,"benchmark_score":42,"warm":false,"observations":1}`, &Option{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := json.Unmarshal([]byte(tc.wire), tc.dst); err != nil {
@@ -185,7 +185,7 @@ func TestLabelOverrideBeatsCachedState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := Label{ImageGen: ptr(true), Vision: ptr(false), Tier: "small"}
+	old := Label{ImageGen: ptr(true), Vision: ptr(false), Family: "cached"}
 	now := time.Now().Unix()
 	if err := save(data("state.json"), map[string]record{key: {Label: &old, Until: now + 86400}}); err != nil {
 		t.Fatal(err)
@@ -194,7 +194,7 @@ func TestLabelOverrideBeatsCachedState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if o := d.Pick; o.key() != "local/"+model || o.Label.Tier != "small" || *o.Label.ImageGen || !*o.Label.Vision {
+	if o := d.Pick; o.key() != "local/"+model || o.Label.Family != "cached" || *o.Label.ImageGen || !*o.Label.Vision {
 		t.Fatalf("bad override: %+v", o)
 	}
 	if calls != 0 {
@@ -206,13 +206,13 @@ func TestConfiguredClassifierAndHint(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if kind == "decider" {
-					io.WriteString(w, `{"answers":{"domain":{"choice":"code"},"tier":{"choice":"small"}}}`)
+					io.WriteString(w, `{"answers":{"domain":{"choice":"mechanical"}}}`)
 					return
 				}
 				if r.URL.Path != "/v1/messages" || r.Header.Get("x-api-key") != "fixture" {
 					t.Errorf("wrong classifier request")
 				}
-				io.WriteString(w, `{"content":[{"type":"text","text":"{\"domain\":\"code\",\"tier\":\"small\"}"}]}`)
+				io.WriteString(w, `{"content":[{"type":"text","text":"{\"domain\":\"mechanical\"}"}]}`)
 			}))
 			defer server.Close()
 			conf := map[string]string{"acct": "type=apikey\nbase_url=" + server.URL + "\napi_key=fixture\nmodel=claude-haiku-4-5\n"}
@@ -229,7 +229,7 @@ func TestConfiguredClassifierAndHint(t *testing.T) {
 			runCLI(t, 3, "task", "work")
 			_, msg, _ := hookRun(t, "pre", object{"tool_name": "Agent", "tool_input": object{"prompt": "work"}})
 			hookAssertDenied(t, msg, "classifier")
-			runCLI(t, 0, "task", "@ccmorph code/small\nwork")
+			runCLI(t, 0, "task", "@ccmorph code\nwork")
 		})
 	}
 }
@@ -260,11 +260,8 @@ func worker(t *testing.T, c Config, body string) hookEnv {
 	if c.Labels == nil {
 		c.Labels = map[string]Label{}
 	}
-	for n, tier := range map[string]string{"alpha": "mid", "beta": "small", "gamma": "top"} {
+	for _, n := range []string{"alpha", "beta", "gamma"} {
 		conf[n] = "type=apikey\nbase_url=https://invalid.test\nmodel=" + n + "\n"
-		if _, ok := c.Labels[n]; !ok {
-			c.Labels[n] = Label{Tier: tier}
-		}
 	}
 	c.Order = []string{"alpha", "gamma", "beta"}
 	e := hookSetup(t, c, conf)
@@ -283,7 +280,7 @@ test "$CCMORPH_ROUTER_WORKER" = 1
 	return e
 }
 func TestDispatchRefusesBeforeSpawn(t *testing.T) {
-	e := worker(t, Config{DisabledModels: []string{"alpha"}}, "exit 1")
+	e := worker(t, Config{DisabledModels: []string{"alpha", "gamma"}}, "exit 1")
 	for _, args := range [][]string{{"--model", "other"}, {"--model=other"}, {"--fallback-model", "other"}, {"--settings", `{"model":"other"}`}, {"--settings=/file"}, {"--setting-sources", "user"}, {"--setting-sources=user,project"}, {"--agent", "other"}, {"--effort", "max"}, {"--mcp-config", "--model"}, {"--", "-p"}} {
 		runCLI(t, 2, append([]string{"dispatch", "work", "--"}, args...)...)
 		runCLI(t, 2, append([]string{"dispatch", "--dry-run", "work", "--"}, args...)...)
@@ -490,30 +487,6 @@ printf '%s\n' '{"type":"result","result":"done","usage":{"output_tokens":3}}'`)
 	}
 }
 
-func deciderRequestState(r *http.Request) map[string]string {
-	var req struct {
-		State map[string]string `json:"state"`
-	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
-	return req.State
-}
-
-func writeDeciderAnswer(w http.ResponseWriter, answers map[string]string) {
-	encoded := map[string]any{}
-	for k, v := range answers {
-		encoded[k] = map[string]string{"choice": v}
-	}
-	_ = json.NewEncoder(w).Encode(map[string]any{"answers": encoded})
-}
-
-func writeDeciderLabels(w http.ResponseWriter, model string) {
-	tier := map[string]string{"alpha": "mid", "beta": "small", "gamma": "top"}[model]
-	if tier == "" {
-		tier = "mid"
-	}
-	writeDeciderAnswer(w, map[string]string{"tier": tier, "vision": "no", "image_gen": "no"})
-}
-
 func TestResolveBindsDeciderRequestToContext(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -521,13 +494,16 @@ func TestResolveBindsDeciderRequestToContext(t *testing.T) {
 		req  Request
 	}{
 		{"task", Config{Enabled: true}, Request{prompt: "work"}},
-		{"benchmark", Config{Enabled: true}, Request{prompt: "fix bug", domain: "code", tier: "mid", mode: requestMode{preview: true, noJudge: true}}},
+		{"benchmark", Config{Enabled: true}, Request{prompt: "fix bug", domain: "code", mode: requestMode{preview: true, noJudge: true}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			started := make(chan struct{}, 1)
 			canceled := make(chan struct{}, 1)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				_ = deciderRequestState(r)
+				// Drain the request so net/http can observe the client closing the connection.
+				if _, err := io.Copy(io.Discard, r.Body); err != nil {
+					return
+				}
 				select {
 				case started <- struct{}{}:
 				default:
@@ -548,15 +524,6 @@ func TestResolveBindsDeciderRequestToContext(t *testing.T) {
 				cfg.Benchmarks.BenchmarksURL = srv.URL
 			} else {
 				cfg.Decider = &judge{URL: srv.URL}
-			}
-			if tc.name == "model" {
-				benchPath := filepath.Join(t.TempDir(), "benchmarks.json")
-				if err := os.WriteFile(benchPath, []byte(`{"models":[{"id":"acct-model","eng":55}]}`), 0600); err != nil {
-					t.Fatal(err)
-				}
-				cfg.Benchmarks.BenchmarksFile = benchPath
-				cfg.Benchmarks.BenchmarksURL = ""
-				cfg.Profiles = map[string]Policy{"acct": {Class: "free"}}
 			}
 			hookSetup(t, cfg, map[string]string{"acct": "type=apikey\nbase_url=https://invalid.test\nmodel=acct-model\n"})
 			ctx, cancel := context.WithCancel(context.Background())
@@ -620,7 +587,7 @@ func TestDispatchDeadlineCancelsStalledBenchmarkFetch(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	runCLI(t, 124, "dispatch", "--domain", "code", "--tier", "mid", "work")
+	runCLI(t, 124, "dispatch", "--domain", "code", "work")
 	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
 		t.Fatalf("dispatch took %v; benchmark fetch ignored the 500ms deadline", elapsed)
 	}
@@ -728,7 +695,7 @@ func TestDispatchDeadlineCancelsStalledQuotaRefresh(t *testing.T) {
 	rt := newRouterRuntime(func([]string) string { return "alpha\tgateway\t" + url + "\t\tkey\n" })
 	arm := withDispatchDeadlineAfterStart(t, &rt, started)
 	start := time.Now()
-	runRouterCLI(t, rt.main, 124, "dispatch", "--refresh", "--domain", "code", "--tier", "mid", "work")
+	runRouterCLI(t, rt.main, 124, "dispatch", "--refresh", "--domain", "code", "work")
 	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
 		t.Fatalf("dispatch took %v; quota refresh ignored the 500ms deadline", elapsed)
 	}
@@ -769,7 +736,7 @@ func TestDispatchDeadlineStartsAfterQuotaProbeStarted(t *testing.T) {
 	})
 	arm := withDispatchDeadlineAfterStart(t, &rt, started)
 	start := time.Now()
-	runRouterCLI(t, rt.main, 124, "dispatch", "--refresh", "--domain", "code", "--tier", "mid", "work")
+	runRouterCLI(t, rt.main, 124, "dispatch", "--refresh", "--domain", "code", "work")
 	total := time.Since(start)
 	elapsed, armed := arm.since()
 	if !armed {
@@ -800,9 +767,8 @@ func TestDispatchDeadlineCancelsStalledDecider(t *testing.T) {
 	started := make(chan struct{}, 1)
 	canceled := make(chan struct{}, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		state := deciderRequestState(r)
-		if state["task"] == "" {
-			writeDeciderLabels(w, state["model"])
+		// Drain the request so net/http can observe the client closing the connection.
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
 			return
 		}
 		select {
@@ -890,7 +856,7 @@ printf '%s\n' '{"type":"result","result":"done","usage":{"output_tokens":3}}'`)
 	}
 	marker = filepath.Join(e.home, "failed")
 	start := time.Now()
-	runCLI(t, 124, "dispatch", "--domain", "code", "--tier", "mid", "work")
+	runCLI(t, 124, "dispatch", "--domain", "code", "work")
 	elapsed := time.Since(start)
 	select {
 	case <-started:
@@ -931,9 +897,8 @@ func TestDispatchFractionalTimeoutPrecision(t *testing.T) {
 		started := make(chan struct{}, 1)
 		canceled := make(chan struct{}, 1)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			state := deciderRequestState(r)
-			if state["task"] == "" {
-				writeDeciderLabels(w, state["model"])
+			// Drain the request so net/http can observe the client closing the connection.
+			if _, err := io.Copy(io.Discard, r.Body); err != nil {
 				return
 			}
 			select {
@@ -1018,7 +983,7 @@ printf '%%s\n' '{"type":"result","result":"done","usage":{"output_tokens":3}}'
 				t.Fatalf("outcomes: %+v", rows)
 			}
 			if tc.want == 0 {
-				if len(lines) != 2 || !strings.HasPrefix(lines[1], "run beta --model beta ") || result != "done\n" || !slices.Equal([]int{rows[0].Attempt, rows[1].Attempt}, []int{1, 2}) {
+				if len(lines) != 2 || !strings.HasPrefix(lines[1], "run gamma --model gamma ") || result != "done\n" || !slices.Equal([]int{rows[0].Attempt, rows[1].Attempt}, []int{1, 2}) {
 					t.Fatalf("bad retry: %s %s %+v", b, result, rows)
 				}
 			} else if len(lines) != 1 {
@@ -1109,34 +1074,6 @@ printf '%%s\n' '{"type":"result","result":"recovered","usage":{"output_tokens":3
 	}
 }
 
-func TestResolveSkipsDeciderForKnownTierModels(t *testing.T) {
-	var modelCalls int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			State map[string]string `json:"state"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		if body.State["model"] != "" {
-			modelCalls++
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"answers": map[string]any{"domain": map[string]string{"choice": "code"}, "tier": map[string]string{"choice": "mid"}}})
-	}))
-	defer srv.Close()
-	cfg := Config{
-		Enabled:  true,
-		Decider:  &judge{URL: srv.URL},
-		Profiles: map[string]Policy{"alpha": {Class: "free"}},
-	}
-	hookSetup(t, cfg, map[string]string{"alpha": "type=apikey\napi_key=k\nmodel=claude-sonnet-4-6\n"})
-	req := Request{prompt: "fix bug", domain: "code", tier: "mid", mode: requestMode{preview: true}}
-	if _, err := newRouterRuntime(nil).resolve(context.Background(), cfg, &req); err != nil {
-		t.Fatalf("Resolve failed: %v", err)
-	}
-	if modelCalls != 0 {
-		t.Fatalf("known-tier Claude model must not trigger decider model calls, got %d", modelCalls)
-	}
-}
-
 func TestAdvisorOnlyMatchesModelNameNotTierAlias(t *testing.T) {
 	benchPath := filepath.Join(t.TempDir(), "benchmarks.json")
 	if err := os.WriteFile(benchPath, []byte(`{"models":[{"id":"claude-sonnet-5-5","eng":34},{"id":"workhorse-1","eng":40}]}`), 0600); err != nil {
@@ -1159,7 +1096,7 @@ func TestAdvisorOnlyMatchesModelNameNotTierAlias(t *testing.T) {
 			"env.ANTHROPIC_DEFAULT_HAIKU_MODEL=vendor/workhorse-1\n",
 		"first": "type=apikey\napi_key=test-key\n",
 	})
-	d, err := newRouterRuntime(nil).resolve(context.Background(), cfg, &Request{prompt: "fix bug", domain: "code", tier: "mid", mode: requestMode{preview: true, noJudge: true}})
+	d, err := newRouterRuntime(nil).resolve(context.Background(), cfg, &Request{prompt: "fix bug", domain: "code", mode: requestMode{preview: true, noJudge: true}})
 	if err != nil {
 		t.Fatalf("Resolve failed: %v", err)
 	}
@@ -1222,7 +1159,7 @@ func TestResolveSkipsPerModelDeciderCalls(t *testing.T) {
 			"discovered_models=eligible-model:128000,weak-model:128000,banned-model:128000,astra-advisor:128000\n",
 		"off": "type=apikey\nbase_url=https://off.test\nmodel=disabled-prof-model\n",
 	})
-	req := Request{prompt: "fix bug", domain: "code", tier: "mid", mode: requestMode{preview: true}}
+	req := Request{prompt: "fix bug", domain: "code", mode: requestMode{preview: true}}
 	d, err := newRouterRuntime(nil).resolve(context.Background(), cfg, &req)
 	if err != nil {
 		t.Fatalf("Resolve failed: %v", err)
@@ -1324,33 +1261,26 @@ func TestDispatchDryRunBenchmarkLookup(t *testing.T) {
 		solModel  = "gpt-6.2-sol"
 	)
 	confs := map[string]string{
-		"qwen":     "type=apikey\nmodel=" + qwenModel + "\n",
-		"glm":      "type=apikey\nmodel=" + glmModel + "\n",
-		"deepseek": "type=apikey\nmodel=" + dsModel + "\n",
-		"ms":       "type=apikey\nmodel=" + msModel + "\n",
-		"sol":      "type=apikey\nmodel=" + solModel + "\n",
+		"qwen":     "type=apikey\nbase_url=https://invalid.test\nmodel=" + qwenModel + "\n",
+		"glm":      "type=apikey\nbase_url=https://invalid.test\nmodel=" + glmModel + "\n",
+		"deepseek": "type=apikey\nbase_url=https://invalid.test\nmodel=" + dsModel + "\n",
+		"ms":       "type=apikey\nbase_url=https://invalid.test\nmodel=" + msModel + "\n",
+		"sol":      "type=apikey\nbase_url=https://invalid.test\nmodel=" + solModel + "\n",
 	}
-	labels := map[string]Label{
-		"qwen/" + qwenModel:   {Tier: "small"},
-		"glm/" + glmModel:     {Tier: "small"},
-		"deepseek/" + dsModel: {Tier: "mid"},
-		"ms/" + msModel:       {Tier: "mid"},
-		"sol/" + solModel:     {Tier: "mid"},
-	}
-	e := hookSetup(t, Config{Labels: labels}, confs)
+	e := hookSetup(t, Config{}, confs)
 	var outcomes []outcome
 	for _, c := range []struct {
-		profile, model, tier string
+		profile, model string
 	}{
-		{"qwen", qwenModel, "small"},
-		{"glm", glmModel, "small"},
-		{"deepseek", dsModel, "mid"},
-		{"ms", msModel, "mid"},
-		{"sol", solModel, "mid"},
+		{"qwen", qwenModel},
+		{"glm", glmModel},
+		{"deepseek", dsModel},
+		{"ms", msModel},
+		{"sol", solModel},
 	} {
-		for _, domain := range []string{"code", "mechanical"} {
+		for _, domain := range []string{"mechanical", "code", "architecture"} {
 			for i := 0; i < 3; i++ {
-				outcomes = append(outcomes, settled(c.profile, c.model, domain, c.tier, 100, 160, 50000, 0, 50000, 0))
+				outcomes = append(outcomes, settled(c.profile, c.model, domain, "", 100, 160, 50000, 0, 50000, 0))
 			}
 		}
 	}
@@ -1371,34 +1301,35 @@ func TestDispatchDryRunBenchmarkLookup(t *testing.T) {
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
-	raw, err := os.ReadFile(filepath.Join("..", "share", "benchmarks.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(e.benchmarks, raw, 0o600); err != nil {
+	if err := os.WriteFile(e.benchmarks, []byte(benchmarkLookupFixture), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	cases := []struct {
 		name        string
 		domain      string
-		tier        string
+		wantEffort  string
 		wantProfile string
 		wantModel   string
 	}{
-		{name: "mechanical_small", domain: "mechanical", tier: "small", wantProfile: "glm", wantModel: glmModel},
-		{name: "code_small", domain: "code", tier: "small", wantProfile: "qwen", wantModel: qwenModel},
-		{name: "code_mid", domain: "code", tier: "mid", wantProfile: "deepseek", wantModel: dsModel},
-		{name: "mechanical_mid", domain: "mechanical", tier: "mid", wantProfile: "deepseek", wantModel: dsModel},
+		{name: "mechanical", domain: "mechanical", wantEffort: "low", wantProfile: "glm", wantModel: glmModel},
+		{name: "code", domain: "code", wantEffort: "high", wantProfile: "deepseek", wantModel: dsModel},
+		{name: "architecture", domain: "architecture", wantEffort: "medium", wantProfile: "sol", wantModel: solModel},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			out := runCLI(t, 0, "dispatch", "--dry-run", "--json", "--domain", tc.domain, "--tier", tc.tier, "work")
+			out := runCLI(t, 0, "dispatch", "--dry-run", "--json", "--domain", tc.domain, "work")
 			var d Decision
 			if err := json.Unmarshal([]byte(out), &d); err != nil {
 				t.Fatalf("decode decision %q: %v", out, err)
 			}
-			if d.Pick == nil || d.Pick.Profile != tc.wantProfile || d.Pick.Model != tc.wantModel {
-				t.Fatalf("pick = %+v, want %s/%s", d.Pick, tc.wantProfile, tc.wantModel)
+			if d.Task.Domain != tc.domain {
+				t.Fatalf("task domain = %q, want %q", d.Task.Domain, tc.domain)
+			}
+			if d.Pick == nil || d.Pick.Profile != tc.wantProfile || d.Pick.Model != tc.wantModel || d.Pick.Effort != tc.wantEffort {
+				t.Fatalf("pick = %+v, want %s/%s effort=%s", d.Pick, tc.wantProfile, tc.wantModel, tc.wantEffort)
+			}
+			if d.Pick.Samples != 3 {
+				t.Fatalf("samples = %d, want 3 matching settled turns", d.Pick.Samples)
 			}
 		})
 	}
@@ -1491,7 +1422,7 @@ func TestHookFrontierLLMRefusalMatchesRefusalHandling(t *testing.T) {
 				"session_id":  "s1",
 				"tool_name":   "Agent",
 				"tool_use_id": id,
-				"tool_input":  map[string]any{"prompt": "@ccmorph code/mid\nfix bug"},
+				"tool_input":  map[string]any{"prompt": "@ccmorph code\nfix bug"},
 			})
 			if code != 0 {
 				t.Fatalf("pre exit %d (stderr=%q)", code, stderr)
@@ -1538,6 +1469,47 @@ func TestHookFrontierLLMRefusalMatchesRefusalHandling(t *testing.T) {
 			rows := hookOutcomes(t, env)
 			if len(rows) != 1 || rows[0].ID != id || rows[0].Failure != tc.wantFailure || rows[0].End == 0 {
 				t.Fatalf("outcomes = %+v, want single %s outcome", rows, tc.wantFailure)
+			}
+		})
+	}
+}
+
+func TestDispatchEffortPreflightFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		flags                   []string
+		wantProfile, wantEffort string
+	}{
+		{name: "automatic_retries_same_model", wantProfile: "alpha", wantEffort: "medium"},
+		{name: "explicit_effort_retries_another_model", flags: []string{"--effort", "high"}, wantProfile: "gamma", wantEffort: "high"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := worker(t, Config{}, `if test "$2" = alpha && test "$7" = high; then
+  printf '%s\n' '{"type":"result","is_error":true,"result":"unsupported effort","num_turns":0,"usage":{"input_tokens":0}}'
+  exit 1
+fi
+printf '%s\n' '{"type":"result","result":"done","usage":{"output_tokens":3}}'`)
+			const bench = `{"models":[{"id":"alpha","variants":[{"effort":"high","eng":75},{"effort":"medium","eng":60}]}]}`
+			if err := os.WriteFile(e.benchmarks, []byte(bench), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			args := append([]string{"dispatch", "--domain", "code"}, tc.flags...)
+			if got := runCLI(t, 0, append(args, "work")...); got != "done\n" {
+				t.Fatalf("worker result = %q, want done", got)
+			}
+			state := hookState(t, e)
+			if got := state["alpha/alpha/high"].Until; got == 0 || state["alpha/alpha"].Until != 0 || state["alpha"].Until != 0 {
+				t.Fatalf("backoff must be scoped to alpha/alpha/high, got %+v", state)
+			}
+			rows := hookOutcomes(t, e)
+			if len(rows) != 2 {
+				t.Fatalf("outcomes = %+v, want one failed attempt and one successful retry", rows)
+			}
+			if first := rows[0]; first.Attempt != 1 || first.Profile != "alpha" || first.Model != "alpha" || first.Effort != "high" || !first.Preflight || first.Failure != "effort" {
+				t.Fatalf("first attempt = %+v, want alpha/alpha/high effort preflight rejection", first)
+			}
+			if retry := rows[1]; retry.Attempt != 2 || retry.Profile != tc.wantProfile || retry.Model != tc.wantProfile || retry.Effort != tc.wantEffort || retry.Failure != "" {
+				t.Fatalf("retry = %+v, want successful %s/%s/%s", retry, tc.wantProfile, tc.wantProfile, tc.wantEffort)
 			}
 		})
 	}

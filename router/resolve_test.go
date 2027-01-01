@@ -153,3 +153,35 @@ func classifierProxy(t *testing.T, targets map[string]string, hits *atomic.Int32
 	t.Cleanup(srv.Close)
 	return srv.URL
 }
+
+func TestClassifyTaskRequestsOnlyDomain(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			State     map[string]string `json:"state"`
+			Questions map[string]struct {
+				Type     string            `json:"type"`
+				Criteria map[string]string `json:"criteria"`
+			} `json:"questions"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Errorf("decode decider request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		domain := request.Questions["domain"]
+		if len(request.Questions) != 1 || domain.Type != "choice" || len(domain.Criteria) != 7 || request.State["task"] != "design a protocol" {
+			t.Errorf("unexpected decider request: %+v", request)
+		}
+		for _, name := range []string{"mechanical", "code", "architecture", "design", "writing", "vision", "search"} {
+			if domain.Criteria[name] != name {
+				t.Errorf("domain choices missing %q: %v", name, domain.Criteria)
+			}
+		}
+		_, _ = io.WriteString(w, `{"answers":{"domain":{"choice":"architecture"}}}`)
+	}))
+	t.Cleanup(srv.Close)
+	r := Request{prompt: "design a protocol"}
+	if err := classifyTask(t.Context(), Config{Decider: &judge{URL: srv.URL}}, &r); err != nil || r.domain != "architecture" || r.effort != "" {
+		t.Fatalf("classified domain=%q effort=%q error=%v, want architecture and automatic effort", r.domain, r.effort, err)
+	}
+}

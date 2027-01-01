@@ -79,8 +79,8 @@ def test_tab_after_a_profile_verb_offers_the_profile_names(home, verb):
     ("ccmorph models context ", PROFILES),
     ("ccmorph models probe ", PROFILES),
     ("ccmorph router ", ["dispatch", "hook", "off", "on", "set", "status", "task"]),
-    ("ccmorph router dispatch ", ["--domain", "--lang", "--tier"]),
-    ("ccmorph router task ", ["--domain", "--lang", "--tier"]),
+    ("ccmorph router dispatch ", ["--domain", "--lang"]),
+    ("ccmorph router task ", ["--domain", "--lang"]),
     ("ccmorph set work ", ["effort", "model"]),
     ("ccmorph run work --add-dir ", ["<files>"]),
 ])

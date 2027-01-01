@@ -21,21 +21,19 @@ func win(id string, used float64, resetDelta int64, dur float64, models ...strin
 	return quota.Window{ID: id, Used: &used, ResetsAt: &reset, DurationSeconds: dur, Models: models}
 }
 
-func route(profile, model, class, tier, family string, in, out float64, aliases ...string) Option {
+func testRoute(profile, model, class, family string, in, out float64, aliases ...string) Option {
 	return Option{
 		Profile: profile,
 		Model:   model,
 		Class:   class,
-		Label:   Label{Tier: tier, Family: family},
+		Label:   Label{Family: family},
 		details: routeDetails{kind: "apikey", in: in, out: out, aliases: aliases},
 	}
 }
 
-func baseReq(domain, tier string, routes ...Option) Request {
+func testRequest(domain string, routes ...Option) Request {
 	return Request{
 		domain: domain,
-		tier:   tier,
-		effort: "medium",
 		snap: snapshot{
 			now:     testNow,
 			routes:  routes,
@@ -68,12 +66,12 @@ func assertDropped(t *testing.T, drops []string, substr string) {
 	}
 }
 
-func settled(profile, model, domain, tier string, start, end int64, in, read, out, write int) outcome {
+func settled(profile, model, domain, effort string, start, end int64, in, read, out, write int) outcome {
 	return outcome{
 		Profile: profile,
 		Model:   model,
 		Domain:  domain,
-		Tier:    tier,
+		Effort:  effort,
 		Start:   start,
 		End:     end,
 		Usage:   usage{In: in, Read: read, Out: out, Write: write},
@@ -84,15 +82,16 @@ func TestDecide_InvalidTask(t *testing.T) {
 	cases := []struct {
 		name   string
 		domain string
-		tier   string
+		effort string
 	}{
-		{name: "unknown_domain", domain: "audio", tier: ""},
-		{name: "tiered_missing_tier", domain: "code", tier: ""},
-		{name: "tiered_invalid_tier", domain: "mechanical", tier: "huge"},
+		{name: "unknown_domain", domain: "audio"},
+		{name: "invalid_effort", domain: "mechanical", effort: "huge"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := Decide(Config{}, baseReq(tc.domain, tc.tier)); err == nil || err.Error() != "invalid task" {
+			r := testRequest(tc.domain)
+			r.effort = tc.effort
+			if _, err := Decide(Config{}, r); err == nil || err.Error() != "invalid task" {
 				t.Fatalf("Decide err = %v, want invalid task", err)
 			}
 		})
@@ -113,43 +112,43 @@ func TestDecide_Pricing(t *testing.T) {
 		wantRunway float64
 	}{
 		{
-			name: "api_defaults_mid_ignores_spent_window",
+			name: "api_defaults_code_ignores_spent_window",
 			cfg:  Config{},
 			req: func() Request {
-				r := baseReq("code", "mid", route("p", "m", "api", "mid", "other", 0, 0))
+				r := testRequest("code", testRoute("p", "m", "api", "other", 0, 0))
 				r.snap.state = warmState("p/m")
 				r.snap.entries["p"] = quota.Entry{Windows: []quota.Window{win("5h", 1.0, 3600, 18000)}}
 				return r
 			},
-			// fallback=10, cost=0.5, stake=0.75, prior P=0.40 -> 1.25/0.40 = 3.125
+			// Neutral token price gives $0.50; code rework plus medium wait costs $0.80.
 			wantKey:    "p/m",
 			wantLambda: 1,
-			wantCost:   3.125,
+			wantCost:   3.25,
 			wantWarm:   true,
 		},
 		{
-			name: "api_defaults_small_tier_fallback_price",
+			name: "api_defaults_mechanical_neutral_price",
 			cfg:  Config{},
 			req: func() Request {
-				r := baseReq("code", "small", route("p", "m", "api", "small", "other", 0, 0))
+				r := testRequest("mechanical", testRoute("p", "m", "api", "other", 0, 0))
 				r.snap.state = warmState("p/m")
 				return r
 			},
-			// fallback=2, cost=0.1, stake=0.1, prior P=0.25 -> 0.2/0.25 = 0.8
+			// Neutral token price gives $0.50; mechanical rework plus low wait costs $0.125.
 			wantKey:    "p/m",
 			wantLambda: 1,
-			wantCost:   0.8,
+			wantCost:   1.5625,
 			wantWarm:   true,
 		},
 		{
-			name: "api_defaults_top_tier_fallback_price",
+			name: "api_defaults_architecture_neutral_price",
 			cfg:  Config{},
 			req: func() Request {
-				r := baseReq("code", "top", route("p", "m", "api", "top", "other", 0, 0))
+				r := testRequest("architecture", testRoute("p", "m", "api", "other", 0, 0))
 				r.snap.state = warmState("p/m")
 				return r
 			},
-			// fallback=30, cost=1.5, stake=3.0, prior P=0.50 -> 4.5/0.50 = 9.0
+			// Neutral token price gives $0.50; architecture rework plus high wait costs $3.10.
 			wantKey:    "p/m",
 			wantLambda: 1,
 			wantCost:   9.0,
@@ -159,90 +158,90 @@ func TestDecide_Pricing(t *testing.T) {
 			name: "free_zero_lambda_ignores_spent_window",
 			cfg:  Config{},
 			req: func() Request {
-				r := baseReq("code", "mid", route("p", "m", "free", "mid", "other", 10, 20))
+				r := testRequest("code", testRoute("p", "m", "free", "other", 10, 20))
 				r.snap.state = warmState("p/m")
 				r.snap.entries["p"] = quota.Entry{Windows: []quota.Window{win("5h", 1.0, 3600, 18000)}}
 				return r
 			},
-			// lambda=0 -> (0 + 0.75)/0.40 = 1.875
+			// lambda=0 -> (0 + 0.8)/0.40 = 2.0
 			wantKey:    "p/m",
 			wantLambda: 0,
-			wantCost:   1.875,
+			wantCost:   2.0,
 			wantWarm:   true,
 		},
 		{
 			name: "time_value_override",
 			cfg:  Config{TimeValue: 0.2},
 			req: func() Request {
-				r := baseReq("code", "mid", route("p", "m", "api", "mid", "other", 10, 20))
+				r := testRequest("code", testRoute("p", "m", "api", "other", 10, 20))
 				r.snap.state = warmState("p/m")
 				return r
 			},
-			// base=0.625, stake=0.2*15=3.0, prior P=0.40 -> 3.625/0.40 = 9.0625
+			// base=0.625, stake=0.2*16=3.2, prior P=0.40 -> 3.825/0.40 = 9.5625
 			wantKey:    "p/m",
 			wantLambda: 1,
-			wantCost:   9.0625,
+			wantCost:   9.5625,
 			wantWarm:   true,
 		},
 		{
 			name: "time_value_zero_falls_back_to_default",
 			cfg:  Config{TimeValue: 0},
 			req: func() Request {
-				r := baseReq("code", "mid", route("p", "m", "api", "mid", "other", 10, 20))
+				r := testRequest("code", testRoute("p", "m", "api", "other", 10, 20))
 				r.snap.state = warmState("p/m")
 				return r
 			},
-			// cmp.Or(0, 0.05)=0.05 -> (0.625+0.75)/0.40 = 3.4375
+			// cmp.Or(0, 0.05)=0.05 -> (0.625+0.8)/0.40 = 3.5625
 			wantKey:    "p/m",
 			wantLambda: 1,
-			wantCost:   3.4375,
+			wantCost:   3.5625,
 			wantWarm:   true,
 		},
 		{
 			name: "cold_route_has_no_artificial_write_surcharge",
 			cfg:  Config{},
 			req: func() Request {
-				return baseReq("code", "mid", route("p", "m", "api", "mid", "other", 10, 20))
+				return testRequest("code", testRoute("p", "m", "api", "other", 10, 20))
 			},
-			// base=0.625, stake=0.75, prior P=0.40 -> 3.4375
+			// base=0.625, stake=0.8, prior P=0.40 -> 3.5625
 			wantKey:    "p/m",
 			wantLambda: 1,
-			wantCost:   3.4375,
+			wantCost:   3.5625,
 			wantWarm:   false,
 		},
 		{
 			name: "warm_home_route_beats_cold_route",
 			cfg:  Config{},
 			req: func() Request {
-				r := baseReq("code", "mid",
-					route("cold", "m", "api", "mid", "other", 10, 20),
-					route("home", "m", "api", "mid", "other", 10, 20),
+				r := testRequest("code",
+					testRoute("cold", "m", "api", "other", 10, 20),
+					testRoute("home", "m", "api", "other", 10, 20),
 				)
 				r.home, r.homeModel = "home", "m"
 				return r
 			},
 			wantKey:    "home/m",
 			wantLambda: 1,
-			wantCost:   3.4375,
+			wantCost:   3.5625,
 			wantWarm:   true,
 		},
 		{
 			name: "learned_usage_below_3_keeps_benchmark_cost",
 			cfg:  Config{},
 			req: func() Request {
-				r := baseReq("code", "mid", route("p", "m", "api", "mid", "other", 10, 20))
+				r := testRequest("code", testRoute("p", "m", "api", "other", 10, 20))
 				r.snap.state = warmState("p/m")
 				r.snap.scores["m"] = benchmark{ID: "m", CostPerTask: 2.0}
 				r.snap.history = []outcome{
-					settled("p", "m", "code", "mid", 0, 2400, 10000, 0, 10000, 0),
-					settled("p", "m", "code", "mid", 0, 2400, 10000, 0, 10000, 0),
+					settled("p", "m", "code", "medium", 0, 2400, 10000, 0, 10000, 0),
+					settled("p", "m", "code", "medium", 0, 2400, 10000, 0, 10000, 0),
 				}
 				return r
 			},
-			// synthetic CostPerTask=2.0, stake=0.75, P=0.40 -> 2.75/0.40 = 6.875
+			// synthetic CostPerTask=2.0, stake=0.8, P=0.40 -> 2.8/0.40 = 7.0
 			wantKey:    "p/m",
 			wantLambda: 1,
-			wantCost:   6.875,
+			wantCost:   7.0,
 			wantWarm:   true,
 			wantN:      2,
 		},
@@ -250,20 +249,20 @@ func TestDecide_Pricing(t *testing.T) {
 			name: "learned_usage_at_3_overrides_benchmark_cost_with_discounted_read_tokens",
 			cfg:  Config{},
 			req: func() Request {
-				r := baseReq("code", "mid", route("p", "m", "api", "mid", "other", 10, 20))
+				r := testRequest("code", testRoute("p", "m", "api", "other", 10, 20))
 				r.snap.state = warmState("p/m")
 				r.snap.scores["m"] = benchmark{ID: "m", CostPerTask: 2.0}
 				r.snap.history = []outcome{
-					settled("p", "m", "code", "mid", 0, 2400, 5000, 5000, 10000, 0),
-					settled("p", "m", "code", "mid", 0, 2400, 10000, 0, 10000, 0),
-					settled("p", "m", "code", "mid", 0, 2400, 10000, 0, 10000, 0),
+					settled("p", "m", "code", "medium", 0, 2400, 5000, 5000, 10000, 0),
+					settled("p", "m", "code", "medium", 0, 2400, 10000, 0, 10000, 0),
+					settled("p", "m", "code", "medium", 0, 2400, 10000, 0, 10000, 0),
 				}
 				return r
 			},
-			// row1=(5500*10+10000*20)/1e6=0.255, rows2&3=0.300 -> avg=0.285 -> (0.285+0.75)/0.40 = 2.5875
+			// row1=(5500*10+10000*20)/1e6=0.255, rows2&3=0.300 -> avg=0.285 -> (0.285+0.8)/0.40 = 2.7125
 			wantKey:    "p/m",
 			wantLambda: 1,
-			wantCost:   2.5875,
+			wantCost:   2.7125,
 			wantWarm:   true,
 			wantN:      3,
 		},
@@ -271,7 +270,7 @@ func TestDecide_Pricing(t *testing.T) {
 			name: "budget_unread_receipt_defaults_lambda_one",
 			cfg:  Config{},
 			req: func() Request {
-				r := baseReq("code", "mid", route("p", "m", "budget", "mid", "other", 10, 20))
+				r := testRequest("code", testRoute("p", "m", "budget", "other", 10, 20))
 				r.snap.state = warmState("p/m")
 				r.snap.entries["p"] = quota.Entry{
 					Spend: &quota.Spend{MonthUSD: 1, BudgetUSD: ptr(100.0), UnreadableReceipts: 1},
@@ -280,7 +279,7 @@ func TestDecide_Pricing(t *testing.T) {
 			},
 			wantKey:    "p/m",
 			wantLambda: 1,
-			wantCost:   3.4375,
+			wantCost:   3.5625,
 			wantWarm:   true,
 			wantWin:    "",
 			wantRunway: 0,
@@ -322,7 +321,7 @@ func TestDecide_RunwayMultiWindow(t *testing.T) {
 		{
 			name: "picks_binding_minimum_runway",
 			req: func() Request {
-				r := baseReq("code", "mid", route("p", "m", "budget", "mid", "other", 10, 20))
+				r := testRequest("code", testRoute("p", "m", "budget", "other", 10, 20))
 				r.snap.state = warmState("p/m")
 				r.snap.entries["p"] = quota.Entry{Windows: []quota.Window{
 					win("7d", 0.2, 3*86400+43200, 7*86400), // 0.8 / 0.5 = 1.6
@@ -341,7 +340,7 @@ func TestDecide_RunwayMultiWindow(t *testing.T) {
 				display := win("5h", 0.9, 9000, 18000)
 				display.DisplayOnly = true
 				nilUsed := quota.Window{ID: "5h", ResetsAt: ptr(testNow + 9000), DurationSeconds: 18000}
-				r := baseReq("code", "mid", route("p", "sonnet-4", "budget", "mid", "other", 10, 20, "sonnet"))
+				r := testRequest("code", testRoute("p", "sonnet-4", "budget", "other", 10, 20, "sonnet"))
 				r.snap.state = warmState("p/sonnet-4")
 				r.snap.entries["p"] = quota.Entry{Windows: []quota.Window{
 					display,
@@ -361,9 +360,9 @@ func TestDecide_RunwayMultiWindow(t *testing.T) {
 		{
 			name: "runway_ge_1_beats_tighter_runway_in_tie_band",
 			req: func() Request {
-				r := baseReq("code", "mid",
-					route("tight", "m", "subscription", "mid", "other", 10, 20),
-					route("slack", "m", "subscription", "mid", "other", 10, 20),
+				r := testRequest("code",
+					testRoute("tight", "m", "subscription", "other", 10, 20),
+					testRoute("slack", "m", "subscription", "other", 10, 20),
 				)
 				r.snap.state = warmState("tight/m", "slack/m")
 				r.snap.scores["m"] = benchmark{ID: "m", CostPerTask: 0.1}
@@ -379,9 +378,9 @@ func TestDecide_RunwayMultiWindow(t *testing.T) {
 		{
 			name: "both_runways_below_1_defers_to_cost",
 			req: func() Request {
-				r := baseReq("code", "mid",
-					route("high", "mh", "subscription", "mid", "other", 10, 20),
-					route("low", "ml", "subscription", "mid", "other", 10, 20),
+				r := testRequest("code",
+					testRoute("high", "mh", "subscription", "other", 10, 20),
+					testRoute("low", "ml", "subscription", "other", 10, 20),
 				)
 				r.snap.state = warmState("high/mh", "low/ml")
 				r.snap.scores["mh"] = benchmark{ID: "mh", CostPerTask: 0.1}
@@ -390,7 +389,7 @@ func TestDecide_RunwayMultiWindow(t *testing.T) {
 				r.snap.entries["low"] = quota.Entry{Windows: []quota.Window{win("5h", 0.8, 9000, 18000)}}   // runway 0.4, lambda 0.6
 				return r
 			},
-			// high cost=(0.01+0.05)/0.5=0.12, low cost=(0.006+0.05)/0.5=0.112 -> same tie band, low wins on cost
+			// Both share $0.80 time cost and P=0.40; low adds $0.006, high $0.01.
 			wantKey:    "low/ml",
 			wantWin:    "5h",
 			wantRunway: 0.4,
@@ -399,7 +398,7 @@ func TestDecide_RunwayMultiWindow(t *testing.T) {
 		{
 			name: "subscription_without_windows_has_lambda_zero",
 			req: func() Request {
-				r := baseReq("code", "mid", route("p", "m", "subscription", "mid", "other", 10, 20))
+				r := testRequest("code", testRoute("p", "m", "subscription", "other", 10, 20))
 				r.snap.state = warmState("p/m")
 				return r
 			},
@@ -411,7 +410,7 @@ func TestDecide_RunwayMultiWindow(t *testing.T) {
 		{
 			name: "spent_window_drops_budget",
 			req: func() Request {
-				r := baseReq("code", "mid", route("p", "m", "budget", "mid", "other", 10, 20))
+				r := testRequest("code", testRoute("p", "m", "budget", "other", 10, 20))
 				r.snap.entries["p"] = quota.Entry{Windows: []quota.Window{win("5h", 1.0, 9000, 18000)}}
 				return r
 			},
@@ -445,9 +444,9 @@ func TestDecide_RunwayMultiWindow(t *testing.T) {
 
 func TestDecide_SeriesDedupAndImputation(t *testing.T) {
 	t.Run("unmeasured_new_generation_supersedes_older_generation_before_scoring", func(t *testing.T) {
-		r := baseReq("writing", "",
-			route("p", "qwen3.8-max", "api", "top", "qwen", 2, 6),
-			route("p", "qwen4-max", "api", "top", "qwen", 1.5, 4.5),
+		r := testRequest("writing",
+			testRoute("p", "qwen3.8-max", "api", "qwen", 2, 6),
+			testRoute("p", "qwen4-max", "api", "qwen", 1.5, 4.5),
 		)
 		r.snap.scores[index("qwen3-8-max")] = benchmark{ID: "qwen3-8-max", WritingElo: 1484.2, PriceIn: 2, PriceOut: 6}
 		r.snap.scores[index("qwen4-max")] = benchmark{ID: "qwen4-max", Eng: 46, Intel: 45, WebdevElo: 1738.1, PriceIn: 1.5, PriceOut: 4.5}
@@ -460,10 +459,10 @@ func TestDecide_SeriesDedupAndImputation(t *testing.T) {
 		}
 	})
 
-	t.Run("unbenchmarked_top_model_never_beats_benchmarked_frontier", func(t *testing.T) {
-		r := baseReq("code", "top",
-			route("p", "unknown-top", "api", "top", "other", 1, 2),
-			route("p", "gemini-4-neon", "api", "top", "gemini", 3, 15),
+	t.Run("unbenchmarked_model_never_beats_benchmarked_frontier", func(t *testing.T) {
+		r := testRequest("code",
+			testRoute("p", "unknown-model", "api", "other", 1, 2),
+			testRoute("p", "gemini-4-neon", "api", "gemini", 3, 15),
 		)
 		r.snap.scores[index("gemini-4-neon")] = benchmark{ID: "gemini-4-neon", Eng: 63, PriceIn: 3, PriceOut: 15}
 		d, err := Decide(Config{}, r)
@@ -471,16 +470,16 @@ func TestDecide_SeriesDedupAndImputation(t *testing.T) {
 			t.Fatalf("Decide err = %v", err)
 		}
 		if d.Pick.Model != "gemini-4-neon" {
-			t.Fatalf("pick = %s, want benchmarked gemini-4-neon over unbenchmarked top model", d.Pick.Model)
+			t.Fatalf("pick = %s, want benchmarked gemini-4-neon over unbenchmarked model", d.Pick.Model)
 		}
 	})
 
 	t.Run("parameter_sizes_remain_distinct_series", func(t *testing.T) {
-		r := baseReq("code", "mid",
-			route("p", "gpt-oss-20b", "api", "mid", "gpt", 0.2, 0.5),
-			route("p", "gpt-oss-120b", "api", "mid", "gpt", 1.0, 2.0),
-			route("p", "qwen4-35b-a3b", "api", "mid", "qwen", 0.06, 0.36),
-			route("p", "qwen3-5-397b-a17b", "api", "mid", "qwen", 0.6, 3.6),
+		r := testRequest("code",
+			testRoute("p", "gpt-oss-20b", "api", "gpt", 0.2, 0.5),
+			testRoute("p", "gpt-oss-120b", "api", "gpt", 1.0, 2.0),
+			testRoute("p", "qwen4-35b-a3b", "api", "qwen", 0.06, 0.36),
+			testRoute("p", "qwen3-5-397b-a17b", "api", "qwen", 0.6, 3.6),
 		)
 		d, err := Decide(Config{}, r)
 		if err != nil {
@@ -491,29 +490,29 @@ func TestDecide_SeriesDedupAndImputation(t *testing.T) {
 		}
 	})
 
-	t.Run("writing_top_picks_frontier_elo_over_cheaper_model", func(t *testing.T) {
-		r := baseReq("writing", "top",
-			route("p", "gemini-4-carbon", "api", "top", "gemini", 4, 20),
-			route("p", "gemini-4-hydrogen", "api", "top", "gemini", 1.5, 7.5),
-			route("p", "claude-sonnet-5-5", "api", "mid", "claude", 2, 10),
+	t.Run("writing_picks_frontier_elo_over_cheaper_model", func(t *testing.T) {
+		r := testRequest("writing",
+			testRoute("p", "gemini-4-carbon", "api", "gemini", 4, 20),
+			testRoute("p", "gemini-4-hydrogen", "api", "gemini", 1.5, 7.5),
+			testRoute("p", "claude-sonnet-5-5", "api", "claude", 2, 10),
 		)
 		r.effort = "high"
 		r.snap.scores["sonnet"] = benchmark{ID: "claude-sonnet-5-5", Eng: 55, WritingElo: 1464.4, PriceIn: 2, PriceOut: 10}
 		r.snap.scores["gemini4hydrogen"] = benchmark{ID: "gemini-4-hydrogen", Eng: 52, WritingElo: 1517.0, PriceIn: 1.5, PriceOut: 7.5}
 		r.snap.scores["gemini4carbon"] = benchmark{ID: "gemini-4-carbon", Eng: 60, WritingElo: 1560.3, PriceIn: 4, PriceOut: 20}
-		d, err := Decide(Config{}, r)
+		d, err := Decide(Config{TimeValue: 0.2}, r)
 		if err != nil {
 			t.Fatalf("Decide err = %v", err)
 		}
 		if d.Pick.Model != "gemini-4-carbon" {
-			t.Fatalf("pick = %s, want gemini-4-carbon for writing/top", d.Pick.Model)
+			t.Fatalf("pick = %s, want gemini-4-carbon for writing", d.Pick.Model)
 		}
 	})
 
-	t.Run("paid_frontier_beats_free_local_junior_on_code_mid", func(t *testing.T) {
-		r := baseReq("code", "mid",
-			route("local", "qwen4-35b-a3b", "free", "small", "qwen", 0, 0),
-			route("api", "gemini-4-neon", "api", "mid", "gemini", 3, 15),
+	t.Run("paid_frontier_beats_free_local_junior_on_code", func(t *testing.T) {
+		r := testRequest("code",
+			testRoute("local", "qwen4-35b-a3b", "free", "qwen", 0, 0),
+			testRoute("api", "gemini-4-neon", "api", "gemini", 3, 15),
 		)
 		r.effort = "medium"
 		r.snap.scores["qwen435ba3b"] = benchmark{ID: "qwen4-35b-a3b", Eng: 31}
@@ -528,22 +527,21 @@ func TestDecide_SeriesDedupAndImputation(t *testing.T) {
 	})
 }
 
-func TestDecide_OrderOnlyDomainPrior(t *testing.T) {
+func TestDecide_OrderAndDomainPolicy(t *testing.T) {
 	cases := []struct {
-		name      string
-		cfg       Config
-		req       func() Request
-		wantKey   string
-		wantCosts []float64
-		wantDrop  string
+		name     string
+		cfg      Config
+		req      func() Request
+		wantKey  string
+		wantDrop string
 	}{
 		{
 			name: "order_overrides_lower_cost",
 			cfg:  Config{Order: []string{"first", "second"}},
 			req: func() Request {
-				r := baseReq("code", "mid",
-					route("p", "cheap", "api", "mid", "other", 1, 1),
-					route("p", "first", "api", "mid", "other", 50, 50),
+				r := testRequest("code",
+					testRoute("p", "cheap", "api", "other", 1, 1),
+					testRoute("p", "first", "api", "other", 50, 50),
 				)
 				r.snap.state = warmState("p/cheap", "p/first")
 				return r
@@ -551,29 +549,12 @@ func TestDecide_OrderOnlyDomainPrior(t *testing.T) {
 			wantKey: "p/first",
 		},
 		{
-			name: "only_restricts_models_and_zeroes_floor",
-			cfg:  Config{Only: map[string][]string{"mid": {"allowed"}}, Rulers: map[string]string{"code:mid": "sonnet"}},
-			req: func() Request {
-				r := baseReq("code", "mid",
-					route("p", "blocked", "api", "mid", "other", 1, 1),
-					route("p", "allowed", "api", "mid", "other", 10, 20),
-				)
-				r.snap.state = warmState("p/blocked", "p/allowed")
-				r.snap.scores["sonnet"] = benchmark{ID: "claude-sonnet-4", Eng: 80}
-				r.snap.scores["blocked"] = benchmark{ID: "blocked", Eng: 99}
-				r.snap.scores["allowed"] = benchmark{ID: "allowed", Eng: 0}
-				return r
-			},
-			wantKey:  "p/allowed",
-			wantDrop: "not on only list",
-		},
-		{
 			name: "search_domain_requires_family_in_domain_list",
 			cfg:  Config{Domains: map[string][]string{"search": {"web"}}},
 			req: func() Request {
-				r := baseReq("search", "",
-					route("p", "alpha", "api", "", "other", 10, 20),
-					route("p", "beta", "api", "", "web", 10, 20),
+				r := testRequest("search",
+					testRoute("p", "alpha", "api", "other", 10, 20),
+					testRoute("p", "beta", "api", "web", 10, 20),
 				)
 				r.snap.state = warmState("p/alpha", "p/beta")
 				return r
@@ -585,9 +566,9 @@ func TestDecide_OrderOnlyDomainPrior(t *testing.T) {
 			name: "search_domain_without_family_list_ranks_by_search_elo",
 			cfg:  Config{},
 			req: func() Request {
-				r := baseReq("search", "",
-					route("p", "alpha", "api", "", "other", 10, 20),
-					route("p", "beta", "api", "", "web", 10, 20),
+				r := testRequest("search",
+					testRoute("p", "alpha", "api", "other", 10, 20),
+					testRoute("p", "beta", "api", "web", 10, 20),
 				)
 				r.snap.state = warmState("p/alpha", "p/beta")
 				r.snap.scores["sonnet"] = benchmark{ID: "claude-sonnet-4", SearchElo: 1100}
@@ -601,9 +582,9 @@ func TestDecide_OrderOnlyDomainPrior(t *testing.T) {
 			name: "chinese_writing_uses_chinese_elo",
 			cfg:  Config{},
 			req: func() Request {
-				r := baseReq("writing", "",
-					route("p", "en-only", "api", "", "other", 10, 20),
-					route("p", "zh-ok", "api", "", "other", 10, 20),
+				r := testRequest("writing",
+					testRoute("p", "en-only", "api", "other", 10, 20),
+					testRoute("p", "zh-ok", "api", "other", 10, 20),
 				)
 				r.lang = "zh"
 				r.snap.state = warmState("p/en-only", "p/zh-ok")
@@ -627,14 +608,6 @@ func TestDecide_OrderOnlyDomainPrior(t *testing.T) {
 			if tc.wantDrop != "" {
 				assertDropped(t, d.Dropped, tc.wantDrop)
 			}
-			if tc.wantCosts != nil {
-				if len(d.Shortlist) != len(tc.wantCosts) {
-					t.Fatalf("shortlist len = %d, want %d", len(d.Shortlist), len(tc.wantCosts))
-				}
-				for i, want := range tc.wantCosts {
-					assertNear(t, "shortlist cost", d.Shortlist[i].Cost, want)
-				}
-			}
 		})
 	}
 }
@@ -651,53 +624,51 @@ func TestDecide_BenchmarkFloorEloVariantsEffort(t *testing.T) {
 	}{
 		{
 			name: "ruler_precedence_request_over_config",
-			cfg:  Config{Rulers: map[string]string{"code:mid": "cfg-dt", "mid": "cfg-t", "code": "cfg-d"}},
+			cfg:  Config{Rulers: map[string]string{"code": "cfg-d"}},
 			req: func() Request {
-				r := baseReq("code", "mid",
-					route("p", "low", "api", "mid", "other", 10, 20),
-					route("p", "pass", "api", "mid", "other", 10, 20),
+				r := testRequest("code",
+					testRoute("p", "low", "api", "other", 10, 20),
+					testRoute("p", "pass", "api", "other", 10, 20),
 				)
 				r.ruler = "req-r"
 				r.snap.state = warmState("p/low", "p/pass")
 				r.snap.scores["reqr"] = benchmark{ID: "req-r", Eng: 70}
-				r.snap.scores["cfgdt"] = benchmark{ID: "cfg-dt", Eng: 90}
+				r.snap.scores["cfgd"] = benchmark{ID: "cfg-d", Eng: 90}
 				r.snap.scores["low"] = benchmark{ID: "low", Eng: 69}
 				r.snap.scores["pass"] = benchmark{ID: "pass", Eng: 75}
 				return r
 			},
 			wantKey:   "p/pass",
 			wantScore: 75,
-			wantCost:  (0.625 + 0.75) / 0.75,
+			wantCost:  (0.625 + 0.8) / 0.75,
 			wantDrop:  "below floor",
 		},
 		{
-			name: "config_ruler_precedence_domain_tier_over_tier_and_domain",
-			cfg:  Config{Rulers: map[string]string{"code:mid": "cfg-dt", "mid": "cfg-t", "code": "cfg-d"}},
+			name: "config_ruler_applies_to_domain",
+			cfg:  Config{Rulers: map[string]string{"code": "cfg-d"}},
 			req: func() Request {
-				r := baseReq("code", "mid",
-					route("p", "mid-score", "api", "mid", "other", 10, 20),
-					route("p", "hi-score", "api", "mid", "other", 10, 20),
+				r := testRequest("code",
+					testRoute("p", "mid-score", "api", "other", 10, 20),
+					testRoute("p", "hi-score", "api", "other", 10, 20),
 				)
 				r.snap.state = warmState("p/mid-score", "p/hi-score")
-				r.snap.scores["cfgdt"] = benchmark{ID: "cfg-dt", Eng: 80}
-				r.snap.scores["cfgt"] = benchmark{ID: "cfg-t", Eng: 40}
-				r.snap.scores["cfgd"] = benchmark{ID: "cfg-d", Eng: 40}
+				r.snap.scores["cfgd"] = benchmark{ID: "cfg-d", Eng: 80}
 				r.snap.scores["midscore"] = benchmark{ID: "mid-score", Eng: 75}
 				r.snap.scores["hiscore"] = benchmark{ID: "hi-score", Eng: 85}
 				return r
 			},
 			wantKey:   "p/hi-score",
 			wantScore: 85,
-			wantCost:  (0.625 + 0.75) / 0.85,
+			wantCost:  (0.625 + 0.8) / 0.85,
 			wantDrop:  "below floor",
 		},
 		{
 			name: "writing_elo_ranks_by_top_level_elo_ignoring_effort_variants",
 			cfg:  Config{},
 			req: func() Request {
-				r := baseReq("writing", "",
-					route("p", "cand-a", "api", "", "other", 10, 20),
-					route("p", "cand-b", "api", "", "other", 10, 20),
+				r := testRequest("writing",
+					testRoute("p", "cand-a", "api", "other", 10, 20),
+					testRoute("p", "cand-b", "api", "other", 10, 20),
 				)
 				r.effort = "high"
 				r.snap.state = warmState("p/cand-a", "p/cand-b")
@@ -711,15 +682,15 @@ func TestDecide_BenchmarkFloorEloVariantsEffort(t *testing.T) {
 			wantKey:   "p/cand-b",
 			wantScore: 1250,
 			// median Elo=(1100+1250)/2=1175 -> theta=eloK*75 -> P=sigmoid(eloK*75)
-			wantCost: (0.625 + 0.75) / sigmoid(eloK*75),
+			wantCost: (0.625 + 0.85) / sigmoid(eloK*75),
 		},
 		{
 			name: "eng_variant_matches_request_effort_and_zero_skips",
-			cfg:  Config{Rulers: map[string]string{"code:mid": "sonnet"}},
+			cfg:  Config{Rulers: map[string]string{"code": "sonnet"}},
 			req: func() Request {
-				r := baseReq("code", "mid",
-					route("p", "vzero", "api", "mid", "other", 10, 20),
-					route("p", "vhigh", "api", "mid", "other", 10, 20),
+				r := testRequest("code",
+					testRoute("p", "vzero", "api", "other", 10, 20),
+					testRoute("p", "vhigh", "api", "other", 10, 20),
 				)
 				r.effort = "high"
 				r.snap.state = warmState("p/vzero", "p/vhigh")
@@ -737,58 +708,56 @@ func TestDecide_BenchmarkFloorEloVariantsEffort(t *testing.T) {
 				}
 				return r
 			},
-			// synthetic CostPerTask=0.5, stake=0.75, P=0.85 -> 1.25/0.85
+			// synthetic CostPerTask=0.5, stake=0.85, P=0.85 -> 1.35/0.85
 			wantKey:   "p/vhigh",
 			wantScore: 85,
-			wantCost:  (0.5 + 0.75) / 0.85,
+			wantCost:  (0.5 + 0.85) / 0.85,
 			wantDrop:  "below floor",
 		},
 		{
 			name: "effort_suffix_dedup_prefers_exact_request_effort",
 			cfg:  Config{},
 			req: func() Request {
-				r := baseReq("code", "mid",
-					route("p", "model-a-low", "api", "mid", "other", 10, 20),
-					route("p", "model-a", "api", "mid", "other", 10, 20),
-					route("p", "model-a-high", "api", "mid", "other", 10, 20),
+				r := testRequest("code",
+					testRoute("p", "model-a-low", "api", "other", 10, 20),
+					testRoute("p", "model-a", "api", "other", 10, 20),
+					testRoute("p", "model-a-high", "api", "other", 10, 20),
 				)
 				r.effort = "high"
 				r.snap.state = warmState("p/model-a-low", "p/model-a", "p/model-a-high")
 				return r
 			},
 			wantKey:  "p/model-a-high",
-			wantCost: 3.4375,
+			wantCost: 3.6875,
 		},
 		{
 			name: "vision_full_pin_keeps_unknown_vision_zero_score",
 			cfg:  Config{},
 			req: func() Request {
-				r := baseReq("vision", "", route("p", "m", "api", "", "other", 10, 20))
+				r := testRequest("vision", testRoute("p", "m", "api", "other", 10, 20))
 				r.profile, r.model, r.mode.fullPin = "p", "m", true
 				r.snap.state = warmState("p/m")
 				return r
 			},
 			wantKey:   "p/m",
 			wantScore: 0,
-			wantCost:  3.4375,
+			wantCost:  3.5625,
 		},
 		{
 			name: "writing_uses_token_price_not_coding_suite_cost",
 			cfg:  Config{},
 			req: func() Request {
-				r := baseReq("writing", "top",
-					route("p", "gemini-4-neon", "api", "top", "gemini", 3, 15),
-					route("p", "qwen3-8-max", "api", "top", "qwen", 2, 6),
+				r := testRequest("writing",
+					testRoute("p", "gemini-4-neon", "api", "gemini", 3, 15),
 				)
 				r.effort = "medium"
-				r.snap.state = warmState("p/gemini-4-neon", "p/qwen3-8-max")
+				r.snap.state = warmState("p/gemini-4-neon")
 				r.snap.scores[index("gemini-4-neon")] = benchmark{ID: "gemini-4-neon", Eng: 56, WritingElo: 1530, PriceIn: 3, PriceOut: 15, CostPerTask: 7.52}
-				r.snap.scores[index("qwen3-8-max")] = benchmark{ID: "qwen3-8-max", WritingElo: 1484, PriceIn: 2, PriceOut: 6}
 				return r
 			},
 			wantKey:   "p/gemini-4-neon",
 			wantScore: 1530,
-			wantCost:  (0.30 + 3.0) / 0.56,
+			wantCost:  (0.30 + 0.8) / 0.56,
 		},
 	}
 
@@ -852,51 +821,41 @@ func TestDecide_BenchmarkLookupNormalization(t *testing.T) {
 	cases := []struct {
 		name      string
 		domain    string
-		tier      string
+		ruler     string
 		effort    string
 		model     string
 		wantScore float64
 		wantErr   bool
 	}{
-		{name: "qwen_fp8_small_mechanical", domain: "mechanical", tier: "small", effort: "low", model: "llmgate/Qwen4-35B-A3B-FP8", wantScore: 24},
-		{name: "qwen_bf16_small_mechanical", domain: "mechanical", tier: "small", effort: "low", model: "llmgate/Qwen4-35B-A3B-BF16", wantScore: 24},
-		{name: "qwen_int4_small_mechanical", domain: "mechanical", tier: "small", effort: "low", model: "llmgate/Qwen4-35B-A3B-INT4", wantScore: 24},
-		{name: "qwen_nvfp4_small_mechanical", domain: "mechanical", tier: "small", effort: "low", model: "llmgate/Qwen4-35B-A3B-NVFP4", wantScore: 24},
-		{name: "qwen_awq_small_mechanical", domain: "mechanical", tier: "small", effort: "low", model: "llmgate/Qwen4-35B-A3B-AWQ", wantScore: 24},
-		{name: "qwen_gptq_small_mechanical", domain: "mechanical", tier: "small", effort: "low", model: "llmgate/Qwen4-35B-A3B-GPTQ", wantScore: 24},
-		{name: "qwen_fp8_small_code", domain: "code", tier: "small", effort: "low", model: "llmgate/Qwen4-35B-A3B-FP8", wantScore: 31},
-		{name: "qwen_fp8_routed_small_mechanical", domain: "mechanical", tier: "small", effort: "low", model: "llmgate/Qwen4-35B-A3B-FP8:auto", wantScore: 24},
-		{name: "qwen_unknown_suffix_stays_below_floor", domain: "mechanical", tier: "small", effort: "low", model: "llmgate/Qwen4-35B-A3B-AIR", wantErr: true},
-		{name: "qwen_missing_snapshot_score_stays_below_floor", domain: "code", tier: "mid", effort: "medium", model: "Qwen3.8-Flash-Next-FP8", wantErr: true},
-		{name: "deepseek_routed_dated_mid_code", domain: "code", tier: "mid", effort: "medium", model: "ms/deepseek-ai/DeepSeek-V4.1-Flash-1214:auto", wantScore: 41},
-		{name: "deepseek_routed_uppercase_mid_code", domain: "code", tier: "mid", effort: "medium", model: "ms/deepseek-ai/DeepSeek-V4.1-Flash-1214:AUTO", wantScore: 41},
-		{name: "deepseek_routed_undated_mid_code", domain: "code", tier: "mid", effort: "medium", model: "ms/deepseek-ai/DeepSeek-V4.1-Flash:auto", wantScore: 41},
-		{name: "deepseek_undated_mid_code", domain: "code", tier: "mid", effort: "medium", model: "llmgate/deepseek-v4.1-flash", wantScore: 41},
-		{name: "deepseek_undated_mid_mechanical", domain: "mechanical", tier: "mid", effort: "medium", model: "llmgate/deepseek-v4.1-flash", wantScore: 38},
-		{name: "deepseek_exact_older_date_mid_code", domain: "code", tier: "mid", effort: "medium", model: "llmgate/deepseek-v4.1-flash-1017", wantScore: 35},
-		{name: "exact_undated_row_beats_dated_alias", domain: "code", tier: "mid", effort: "medium", model: "llmgate/demo-model", wantScore: 44},
-		{name: "colon_in_provider_path", domain: "code", tier: "mid", effort: "medium", model: "reg:tag/demo-model", wantScore: 44},
-		{name: "deepseek_undated_newest_elo", domain: "design", tier: "", effort: "medium", model: "deepseek-v4.1-flash", wantScore: 1709.6},
-		{name: "deepseek_undated_newest_vision", domain: "vision", tier: "", effort: "medium", model: "deepseek-v4.1-flash", wantScore: 1278.3},
-		{name: "deepseek_undated_conflicting_metric_uses_calendar_newest", domain: "writing", tier: "", effort: "medium", model: "deepseek-v4.1-flash", wantScore: 1400},
+		{name: "qwen_fp8_mechanical", domain: "mechanical", effort: "low", model: "llmgate/Qwen4-35B-A3B-FP8", wantScore: 24},
+		{name: "qwen_bf16_mechanical", domain: "mechanical", effort: "low", model: "llmgate/Qwen4-35B-A3B-BF16", wantScore: 24},
+		{name: "qwen_int4_mechanical", domain: "mechanical", effort: "low", model: "llmgate/Qwen4-35B-A3B-INT4", wantScore: 24},
+		{name: "qwen_nvfp4_mechanical", domain: "mechanical", effort: "low", model: "llmgate/Qwen4-35B-A3B-NVFP4", wantScore: 24},
+		{name: "qwen_awq_mechanical", domain: "mechanical", effort: "low", model: "llmgate/Qwen4-35B-A3B-AWQ", wantScore: 24},
+		{name: "qwen_gptq_mechanical", domain: "mechanical", effort: "low", model: "llmgate/Qwen4-35B-A3B-GPTQ", wantScore: 24},
+		{name: "qwen_fp8_code", domain: "code", effort: "low", model: "llmgate/Qwen4-35B-A3B-FP8", wantScore: 31},
+		{name: "qwen_fp8_routed_mechanical", domain: "mechanical", effort: "low", model: "llmgate/Qwen4-35B-A3B-FP8:auto", wantScore: 24},
+		{name: "qwen_unknown_suffix_stays_below_floor", domain: "mechanical", effort: "low", model: "llmgate/Qwen4-35B-A3B-AIR", ruler: "haiku", wantErr: true},
+		{name: "qwen_missing_snapshot_score_stays_below_floor", domain: "code", effort: "medium", model: "Qwen3.8-Flash-Next-FP8", ruler: "sonnet", wantErr: true},
+		{name: "deepseek_routed_dated_code", domain: "code", effort: "medium", model: "ms/deepseek-ai/DeepSeek-V4.1-Flash-1214:auto", wantScore: 41},
+		{name: "deepseek_routed_uppercase_code", domain: "code", effort: "medium", model: "ms/deepseek-ai/DeepSeek-V4.1-Flash-1214:AUTO", wantScore: 41},
+		{name: "deepseek_routed_undated_code", domain: "code", effort: "medium", model: "ms/deepseek-ai/DeepSeek-V4.1-Flash:auto", wantScore: 41},
+		{name: "deepseek_undated_code", domain: "code", effort: "medium", model: "llmgate/deepseek-v4.1-flash", wantScore: 41},
+		{name: "deepseek_undated_mechanical", domain: "mechanical", effort: "medium", model: "llmgate/deepseek-v4.1-flash", wantScore: 38},
+		{name: "deepseek_exact_older_date_code", domain: "code", effort: "medium", model: "llmgate/deepseek-v4.1-flash-1017", wantScore: 35},
+		{name: "exact_undated_row_beats_dated_alias", domain: "code", effort: "medium", model: "llmgate/demo-model", wantScore: 44},
+		{name: "colon_in_provider_path", domain: "code", effort: "medium", model: "reg:tag/demo-model", wantScore: 44},
+		{name: "deepseek_undated_newest_elo", domain: "design", effort: "medium", model: "deepseek-v4.1-flash", wantScore: 1709.6},
+		{name: "deepseek_undated_newest_vision", domain: "vision", effort: "medium", model: "deepseek-v4.1-flash", wantScore: 1278.3},
+		{name: "deepseek_undated_conflicting_metric_uses_calendar_newest", domain: "writing", effort: "medium", model: "deepseek-v4.1-flash", wantScore: 1400},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			routeTier := tc.tier
-			if routeTier == "" {
-				routeTier = "small"
-			}
-			r := baseReq(tc.domain, tc.tier, route("p", tc.model, "api", routeTier, "other", 10, 20))
-			r.effort = tc.effort
+			r := testRequest(tc.domain, testRoute("p", tc.model, "api", "other", 10, 20))
+			r.effort, r.ruler = tc.effort, tc.ruler
 			r.snap.state = warmState("p/" + tc.model)
 			r.snap.scores = scores
 			cfg := Config{}
-			if tc.wantErr {
-				cfg.Rulers = map[string]string{tc.domain + ":" + tc.tier: "sonnet"}
-				if tc.tier == "small" {
-					cfg.Rulers = map[string]string{tc.domain + ":" + tc.tier: "haiku"}
-				}
-			}
 			d, err := Decide(cfg, r)
 			if tc.wantErr {
 				if err == nil {
@@ -927,7 +886,7 @@ func TestBenchmarkLookupMissingScore(t *testing.T) {
 	if b.Eng != 0 || b.Intel != 0 {
 		t.Fatalf("missing scores = eng %.1f intel %.1f, want 0/0", b.Eng, b.Intel)
 	}
-	r := baseReq("code", "mid", route("p", "Qwen3.8-Flash-Next-FP8", "api", "mid", "other", 10, 20))
+	r := testRequest("code", testRoute("p", "Qwen3.8-Flash-Next-FP8", "api", "other", 10, 20))
 	r.ruler = "sonnet"
 	r.snap.scores = scores
 	d, err := Decide(Config{}, r)
@@ -974,9 +933,9 @@ func TestDecide_ShortlistKeepsSuffixDistinctRoutes(t *testing.T) {
 		{name: "routing", expensive: "deepseek-v4.1-flash:auto", cheap: "deepseek-v4.1-flash:backup"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := baseReq("code", "mid",
-				route("llmgate", tc.expensive, "api", "mid", "other", 20, 40),
-				route("llmgate", tc.cheap, "api", "mid", "other", 0.3, 1.2),
+			r := testRequest("code",
+				testRoute("llmgate", tc.expensive, "api", "other", 20, 40),
+				testRoute("llmgate", tc.cheap, "api", "other", 0.3, 1.2),
 			)
 			r.effort = "medium"
 			r.snap.scores = scores
@@ -994,114 +953,53 @@ func TestDecide_ShortlistKeepsSuffixDistinctRoutes(t *testing.T) {
 	}
 }
 
-func TestDecide_TierCaps(t *testing.T) {
-	cases := []struct {
-		name      string
-		cfg       Config
-		req       func() Request
-		wantErr   bool
-		wantKey   string
-		wantCosts []float64
-		wantDrop  string
+func TestDecide_JointModelEffort(t *testing.T) {
+	for _, tc := range []struct {
+		name, domain, effort, wantEffort string
+		wantScore, wantCost              float64
 	}{
-		{
-			name: "task_tier_caps_higher_models",
-			cfg:  Config{},
-			req: func() Request {
-				r := baseReq("code", "small",
-					route("p", "s", "api", "small", "other", 10, 20),
-					route("p", "m", "api", "mid", "other", 10, 20),
-					route("p", "t", "api", "top", "other", 10, 20),
-				)
-				r.snap.state = warmState("p/s", "p/m", "p/t")
-				return r
-			},
-			wantKey:  "p/s",
-			wantDrop: "tier ceiling",
-		},
-		{
-			name: "config_tier_cap_overrides_task_tier",
-			cfg:  Config{TierCap: map[string]string{"code": "small"}},
-			req: func() Request {
-				r := baseReq("code", "top",
-					route("p", "s", "api", "small", "other", 10, 20),
-					route("p", "m", "api", "mid", "other", 10, 20),
-				)
-				r.snap.state = warmState("p/s", "p/m")
-				return r
-			},
-			wantKey:  "p/s",
-			wantDrop: "tier ceiling",
-		},
-		{
-			name: "request_max_tier_caps_below_task_tier",
-			cfg:  Config{},
-			req: func() Request {
-				r := baseReq("code", "top",
-					route("p", "m", "api", "mid", "other", 10, 20),
-					route("p", "t", "api", "top", "other", 10, 20),
-				)
-				r.maxTier = "mid"
-				r.snap.state = warmState("p/m", "p/t")
-				return r
-			},
-			wantKey:  "p/m",
-			wantDrop: "tier ceiling",
-		},
-		{
-			name: "invalid_tier_cap_drops_all",
-			cfg:  Config{TierCap: map[string]string{"code": "bogus"}},
-			req: func() Request {
-				return baseReq("code", "mid", route("p", "s", "api", "small", "other", 10, 20))
-			},
-			wantErr:  true,
-			wantDrop: "tier ceiling",
-		},
-		{
-			name: "lower_tier_model_prior_probability_penalty",
-			cfg:  Config{},
-			req: func() Request {
-				r := baseReq("code", "top",
-					route("p", "s", "api", "small", "other", 10, 20),
-					route("p", "m", "api", "mid", "other", 10, 20),
-					route("p", "t", "api", "top", "other", 10, 20),
-				)
-				r.snap.state = warmState("p/s", "p/m", "p/t")
-				return r
-			},
-			// numerator=0.625+3.0=3.625; top P=0.50, mid P=0.40, small P=0.25
-			wantKey:   "p/t",
-			wantCosts: []float64{3.625 / 0.50, 3.625 / 0.40, 3.625 / 0.25},
-		},
-	}
-
-	for _, tc := range cases {
+		{"architecture_uses_measured_xhigh", "architecture", "", "xhigh", 80, (0.52 + 0.05*(60+3.5)) / 0.80},
+		{"mechanical_wait_favors_low", "mechanical", "", "low", 50, (0.20 + 0.05*(2+0.5)) / 0.50},
+		{"explicit_effort_locks_low", "architecture", "low", "low", 50, (0.20 + 0.05*(60+0.5)) / 0.50},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			d, err := Decide(tc.cfg, tc.req())
-			if tc.wantErr {
-				if err == nil {
-					t.Fatalf("expected error, got pick %s", d.Pick.key())
-				}
-				assertDropped(t, d.Dropped, tc.wantDrop)
-				return
-			}
+			r := testRequest(tc.domain,
+				testRoute("p", "multi", "api", "other", 10, 10),
+				testRoute("p", "baseline", "api", "other", 10, 10),
+			)
+			r.effort = tc.effort
+			r.snap.scores["multi"] = benchmark{ID: "multi", Eng: 30, Intel: 30, Variants: []benchmark{
+				{Effort: "low", Eng: 50, Intel: 50, CostPerTask: 0.20},
+				{Effort: "high", Eng: 70, Intel: 70, CostPerTask: 0.35},
+				{Effort: "xhigh", Eng: 80, Intel: 80, CostPerTask: 0.52},
+				{Effort: "unsupported", Eng: 99, Intel: 99, CostPerTask: 0.01},
+				{Effort: "medium", CostPerTask: 0.01},
+			}}
+			r.snap.scores["baseline"] = benchmark{ID: "baseline", Eng: 45, Intel: 45}
+			d, err := Decide(Config{}, r)
 			if err != nil {
-				t.Fatalf("Decide err = %v", err)
+				t.Fatal(err)
 			}
-			if d.Pick.key() != tc.wantKey {
-				t.Fatalf("pick = %s, want %s", d.Pick.key(), tc.wantKey)
+			if len(d.Shortlist) != 2 || d.Pick.key() != "p/multi" || d.Pick.Effort != tc.wantEffort {
+				t.Fatalf("shortlist = %+v; want two models with p/multi/%s first", d.Shortlist, tc.wantEffort)
 			}
-			if tc.wantDrop != "" {
-				assertDropped(t, d.Dropped, tc.wantDrop)
-			}
-			if tc.wantCosts != nil {
-				if len(d.Shortlist) != len(tc.wantCosts) {
-					t.Fatalf("shortlist len = %d, want %d", len(d.Shortlist), len(tc.wantCosts))
-				}
-				for i, want := range tc.wantCosts {
-					assertNear(t, "shortlist cost", d.Shortlist[i].Cost, want)
-				}
-			}
+			assertNear(t, "score", d.Pick.Score, tc.wantScore)
+			assertNear(t, "expected cost", d.Pick.Cost, tc.wantCost)
 		})
 	}
+	t.Run("in_run_effort_exclude_falls_back_without_state_backoff", func(t *testing.T) {
+		r := testRequest("architecture", testRoute("p", "multi", "api", "other", 10, 10))
+		r.exclude = map[string]bool{effortKey("p", "multi", "xhigh"): true}
+		r.snap.scores["multi"] = benchmark{ID: "multi", Eng: 30, Variants: []benchmark{
+			{Effort: "high", Eng: 70, CostPerTask: 0.35},
+			{Effort: "xhigh", Eng: 80, CostPerTask: 0.52},
+		}}
+		d, err := Decide(Config{}, r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d.Pick == nil || d.Pick.Effort != "high" {
+			t.Fatalf("pick = %+v, want p/multi at high after excluding xhigh", d.Pick)
+		}
+	})
 }

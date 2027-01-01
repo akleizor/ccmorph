@@ -315,11 +315,10 @@ func (rt routerRuntime) dispatch(c Config, j job, out, stderr io.Writer) int {
 		}
 		if run.outcome.Preflight && attempt < 3 && !j.req.mode.fullPin &&
 			slices.Contains([]string{"quota", "auth", "balance", "model", "effort", "transient"}, run.outcome.Failure) {
-			j.req.exclude[o.key()] = true
-			j.req.maxTier = cmp.Or(o.Label.Tier, j.req.tier, "top")
-			if level(j.req.tier) > level(j.req.maxTier) {
-				j.req.tier = j.req.maxTier
-				j.req.effort = ""
+			if run.outcome.Failure == "effort" && j.req.effort == "" {
+				j.req.exclude[o.effortKey(o.Effort)] = true
+			} else {
+				j.req.exclude[o.key()] = true
 			}
 			continue
 		}

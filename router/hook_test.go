@@ -43,9 +43,9 @@ func hookDefaultConfs() map[string]string {
 
 func hookDefaultLabels() map[string]Label {
 	return map[string]Label{
-		"free/free-model":        {Family: "demo", Tier: "mid"},
-		"freetop/free-top-model": {Family: "demo", Tier: "top"},
-		"other/other-model":      {Family: "other", Tier: "mid"},
+		"free/free-model":        {Family: "demo"},
+		"freetop/free-top-model": {Family: "demo"},
+		"other/other-model":      {Family: "other"},
 	}
 }
 
@@ -306,20 +306,8 @@ func TestHookPrePolicyDecisions(t *testing.T) {
 			wantDeny: true, wantSubstr: "advisor only",
 		},
 		{
-			name:     "deny-alias-over-tier",
-			cfg:      Config{Enabled: true},
-			input:    map[string]any{"prompt": "do work", "model": "opus"},
-			wantDeny: true, wantSubstr: "tier ceiling",
-		},
-		{
-			name:     "deny-explicit-model-over-tier",
-			cfg:      Config{Enabled: true},
-			input:    map[string]any{"prompt": "do work", "model": "claude-opus-4-6"},
-			wantDeny: true, wantSubstr: "tier ceiling",
-		},
-		{
 			name:     "deny-explicit-model-includes-pin-hint",
-			cfg:      Config{Enabled: true},
+			cfg:      Config{Enabled: true, DisabledModels: []string{"claude-opus-4-6"}},
 			input:    map[string]any{"prompt": "do work", "model": "claude-opus-4-6"},
 			wantDeny: true, wantSubstr: "@ccmorph <profile>/<model>",
 		},
@@ -329,13 +317,6 @@ func TestHookPrePolicyDecisions(t *testing.T) {
 			frontmatter: [2]string{"reviewer", `"claude-sonnet-4-6" # pinned`},
 			input:       map[string]any{"prompt": "review", "subagent_type": "reviewer"},
 			wantDeny:    true, wantSubstr: "advisor only",
-		},
-		{
-			name:        "deny-frontmatter-over-tier",
-			cfg:         Config{Enabled: true},
-			frontmatter: [2]string{"architect", "opus"},
-			input:       map[string]any{"prompt": "design", "subagent_type": "architect"},
-			wantDeny:    true, wantSubstr: "tier ceiling",
 		},
 		{
 			name:     "deny-auto-no-eligible",
@@ -350,11 +331,12 @@ func TestHookPrePolicyDecisions(t *testing.T) {
 			wantDeny: true, wantSubstr: "unknown fork model",
 		},
 		{
-			name:       "deny-fork-over-tier",
-			cfg:        Config{Enabled: true},
-			transcript: "claude-opus-4-6",
-			input:      map[string]any{"prompt": "fork work", "subagent_type": "fork"},
-			wantDeny:   true, wantSubstr: "tier ceiling",
+			name:        "allow-fork-with-served-model",
+			cfg:         Config{Enabled: true},
+			transcript:  "claude-opus-4-6",
+			input:       map[string]any{"prompt": "fork work", "subagent_type": "fork"},
+			wantNoModel: true,
+			wantEffort:  "medium",
 		},
 		{
 			name:     "deny-profile-only-disabled",
@@ -387,12 +369,6 @@ func TestHookPrePolicyDecisions(t *testing.T) {
 			wantDeny: true, wantSubstr: "advisor only",
 		},
 		{
-			name:     "deny-profile-only-free-over-tier",
-			cfg:      Config{Enabled: true, Profiles: map[string]Policy{"freetop": {Class: "free"}}},
-			input:    map[string]any{"prompt": "@ccmorph freetop\nrun"},
-			wantDeny: true, wantSubstr: "tier ceiling",
-		},
-		{
 			name:     "deny-full-pin-unserved",
 			cfg:      Config{Enabled: true},
 			useProxy: true,
@@ -418,7 +394,6 @@ func TestHookPrePolicyDecisions(t *testing.T) {
 				Enabled:     true,
 				Profiles:    map[string]Policy{"freetop": {Class: "free", Disabled: true}},
 				AdvisorOnly: []string{"free-top-model"},
-				TierCap:     map[string]string{"code": "small"},
 			},
 			useProxy:    true,
 			input:       map[string]any{"prompt": "@ccmorph freetop/free-top-model effort=high\nrun"},
@@ -508,8 +483,8 @@ func TestHookSameProfileNativeAliasAndEffort(t *testing.T) {
 		wantModel  string
 		wantPrompt string
 	}{
-		{"small-explicit-effort", "tu-small", "@ccmorph code/small effort=high\nfix typo", "haiku", "high", "claude-haiku-4-5", "fix typo"},
-		{"mid-default-effort", "tu-mid", "@ccmorph code/mid\nfix parser", "sonnet", "medium", "claude-sonnet-4-6", "fix parser"},
+		{"explicit-effort", "tu-explicit", "@ccmorph code effort=high\nfix typo", "haiku", "high", "claude-haiku-4-5", "fix typo"},
+		{"default-effort", "tu-default", "@ccmorph code\nfix parser", "haiku", "medium", "claude-haiku-4-5", "fix parser"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			code, out, stderr := hookRun(t, "pre", map[string]any{
@@ -658,7 +633,7 @@ func TestHookSettlement(t *testing.T) {
 			"session_id":  session,
 			"tool_name":   "Agent",
 			"tool_use_id": id,
-			"tool_input":  map[string]any{"prompt": "@ccmorph code/mid\nfix bug"},
+			"tool_input":  map[string]any{"prompt": "@ccmorph code\nfix bug", "model": "claude-sonnet-4-6"},
 		})
 		if code != 0 {
 			t.Fatalf("pre exit %d (stderr=%q)", code, stderr)
@@ -1114,4 +1089,30 @@ wait "$child"
 		t.Error("edge switch did not stop within 1s of the deadline")
 	}
 	waitForRouterProcessGone(t, pid, "remote control child", syscall.SIGKILL)
+}
+
+func TestDirectiveDomainAndEffort(t *testing.T) {
+	hookSetup(t, Config{}, nil)
+	for _, tc := range []struct {
+		name, line, domain, effort, wantErr string
+	}{
+		{name: "automatic", line: "@ccmorph architecture", domain: "architecture"},
+		{name: "explicit_effort", line: "@ccmorph code effort=high", domain: "code", effort: "high"},
+		{name: "removed_slash_tier", line: "@ccmorph code/top", wantErr: "invalid or ambiguous @ccmorph directive"},
+		{name: "removed_tier_key", line: "@ccmorph code tier=top", wantErr: "invalid or ambiguous @ccmorph directive"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := Request{prompt: tc.line + "\nwork"}
+			err := directive(&r)
+			if tc.wantErr != "" {
+				if err == nil || err.Error() != tc.wantErr {
+					t.Fatalf("directive error = %v, want %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || r.domain != tc.domain || r.effort != tc.effort || r.prompt != "work" || r.mode.fullPin {
+				t.Fatalf("directive = %+v, error %v; want domain %q, effort %q, work prompt and no pin", r, err, tc.domain, tc.effort)
+			}
+		})
+	}
 }
