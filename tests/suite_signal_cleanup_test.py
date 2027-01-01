@@ -135,6 +135,17 @@ BYSTANDER_SCRIPT = (
     "time.sleep(300)\n"
 )
 
+# A worker that leaves a live child behind in its own process group, records
+# the child's pid and exits before the child does.
+ORPHANING_WORKER_SCRIPT = (
+    "import os, subprocess, sys\n"
+    "child = subprocess.Popen([sys.executable, '-I', '-c', "
+    "'import time; time.sleep(300)'])\n"
+    "with open(sys.argv[1], 'w') as f:\n"
+    "    f.write(str(child.pid))\n"
+    "os._exit(0)\n"
+)
+
 
 def _unread(fd):
     return int.from_bytes(fcntl.ioctl(fd, termios.FIONREAD, b"\0\0\0\0"), sys.byteorder)
@@ -318,9 +329,13 @@ class Case:
             "worker is not sitting inside a builtin print on a saturated pipe")
 
     def teardown(self):
-        if self.worker is not None and self.worker.poll() is None:
-            os.killpg(os.getpgid(self.worker.pid), signal.SIGKILL)
         if self.worker is not None:
+            # The worker leads its own session, so its pid remains the group id
+            # after it exits and its children keep living in that group.
+            try:
+                os.killpg(self.worker.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
             try:
                 self.worker.wait(timeout=HANG_TIMEOUT)
             except subprocess.TimeoutExpired:
@@ -434,3 +449,56 @@ def test_an_ordinary_exit_keeps_its_status_and_removes_the_registered_home(
             f"(stderr: {err.decode(errors='replace')[:400]})")
     finally:
         case.teardown()
+
+
+def test_teardown_reaps_a_background_child_after_the_worker_has_exited(tmp_path):
+    case = Case(tmp_path, "exit0")
+    pid_file = tmp_path / "background_pid"
+    child_pid = None
+    try:
+        case.worker = subprocess.Popen(
+            [sys.executable, "-I", "-c", ORPHANING_WORKER_SCRIPT, str(pid_file)],
+            start_new_session=True)
+        assert wait_until(
+            lambda: pid_file.exists() and pid_file.read_text().strip().isdigit(),
+            HANG_TIMEOUT), "the worker never recorded its background child"
+        child_pid = int(pid_file.read_text().strip())
+        assert case.worker.wait(timeout=HANG_TIMEOUT) == 0
+        assert case.worker.poll() is not None
+        assert os.getpgid(child_pid) == case.worker.pid
+        assert _gone_or_zombie(child_pid) is False, (
+            f"the background child {child_pid} left before teardown: "
+            f"{_proc_detail(child_pid)}")
+        case.child_pid = None
+        case.grand_pid = None
+        case.teardown()
+        assert wait_until(lambda: _gone_or_zombie(child_pid), HANG_TIMEOUT), (
+            f"teardown left the background child {child_pid} alive after the "
+            "worker exited: its process group was not signalled")
+    finally:
+        if child_pid is not None:
+            try:
+                os.kill(child_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        case.teardown()
+
+
+@pytest.mark.parametrize(
+    "refusal", [ProcessLookupError, PermissionError],
+    ids=["group-gone", "group-not-permitted"])
+def test_teardown_suppresses_a_process_group_that_cannot_be_signalled(
+        tmp_path, monkeypatch, refusal):
+    case = Case(tmp_path, "exit0")
+    case.worker = subprocess.Popen(
+        [sys.executable, "-I", "-c", "pass"], start_new_session=True)
+    assert case.worker.wait(timeout=HANG_TIMEOUT) == 0
+    calls = []
+
+    def refuse(pgid, sig):
+        calls.append((pgid, sig))
+        raise refusal
+
+    monkeypatch.setattr(os, "killpg", refuse)
+    case.teardown()
+    assert calls == [(case.worker.pid, signal.SIGKILL)]
