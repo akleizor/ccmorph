@@ -24,9 +24,17 @@ import (
 
 const TimeValue = 0.05
 
-var metrics = map[string]string{"code": "eng", "mechanical": "intel", "writing": "writingElo", "vision": "visionElo", "design": "webdevElo", "search": "searchElo"}
+const (
+	eloK              = math.Ln10 / 400
+	imputationPenalty = 0.15
+)
 
-func tiered(d string) bool { return d == "code" || d == "mechanical" }
+var (
+	metrics     = map[string]string{"code": "eng", "mechanical": "intel", "writing": "writingElo", "vision": "visionElo", "design": "webdevElo", "search": "searchElo"}
+	eloMetrics  = []string{"writingElo", "chineseElo", "visionElo", "webdevElo", "searchElo"}
+	tierMinutes = map[string]float64{"small": 2, "mid": 15, "top": 60}
+	tierPriors  = map[string]float64{"small": 0.25, "mid": 0.40, "top": 0.50}
+)
 
 type Task struct {
 	Domain string `json:"domain"`
@@ -49,11 +57,11 @@ type Option struct {
 }
 
 type routeDetails struct {
-	aliases        []string
-	kind           string
-	spent          bool
-	in, out, bonus float64
-	order, rank    int
+	aliases       []string
+	kind          string
+	spent         bool
+	in, out, prob float64
+	order         int
 }
 type Decision struct {
 	Task      Task     `json:"task"`
@@ -132,13 +140,28 @@ func (b benchmark) metric(metric, effort string) (float64, float64) {
 		"visionElo": b.VisionElo, "webdevElo": b.WebdevElo, "searchElo": b.SearchElo}[metric], b.CostPerTask
 }
 
-// benchmarkScale is the median implied benchmark volume (in millions of tokens)
-// across unique models in scores that carry both CostPerTask and token prices,
-// so suite-scale CostPerTask values normalize onto the same per-task USD unit
-// as token-price fallbacks and measured history.
-func benchmarkScale(scores map[string]benchmark, effort string) float64 {
+func median(xs []float64) float64 {
+	if len(xs) == 0 {
+		return 0
+	}
+	slices.Sort(xs)
+	mid := len(xs) / 2
+	if len(xs)%2 == 1 {
+		return xs[mid]
+	}
+	return (xs[mid-1] + xs[mid]) / 2
+}
+
+func logit(p float64) float64 {
+	p = min(0.99, max(0.01, p))
+	return math.Log(p / (1 - p))
+}
+
+func sigmoid(x float64) float64 { return 1 / (1 + math.Exp(-x)) }
+
+func uniqueBenchmarks(scores map[string]benchmark) []benchmark {
 	seen := make(map[string]bool, len(scores))
-	var scales []float64
+	rows := make([]benchmark, 0, len(scores))
 	for _, b := range scores {
 		if b.ID != "" {
 			if seen[b.ID] {
@@ -146,32 +169,117 @@ func benchmarkScale(scores map[string]benchmark, effort string) float64 {
 			}
 			seen[b.ID] = true
 		}
-		blended := (3*b.PriceIn + b.PriceOut) / 4
-		if blended <= 0 {
-			continue
-		}
-		_, cpt := b.metric("", effort)
-		if cpt > 0 {
-			scales = append(scales, cpt/blended)
-		}
+		rows = append(rows, b)
 	}
-	if len(scales) == 0 {
-		return 0
-	}
-	slices.Sort(scales)
-	mid := len(scales) / 2
-	if len(scales)%2 == 1 {
-		return scales[mid]
-	}
-	return (scales[mid-1] + scales[mid]) / 2
+	return rows
 }
 
-var version = regexp.MustCompile(`\d+(?:[.-]\d+)*`)
-var digits = regexp.MustCompile(`\d+`)
-var punctuation = regexp.MustCompile(`[^a-z0-9]`)
-var precision = regexp.MustCompile(`(?i)[-_](?:(?:nv|mx)?fp\d+|bf16|int\d+|awq|gptq)$`)
-var routing = regexp.MustCompile(`:[^:/\\]+$`)
-var dateSuffix = regexp.MustCompile(`[-_.](\d{8}|\d{4})$`)
+// benchmarkScale is the median implied benchmark volume (in millions of tokens)
+// from top-level CostPerTask and token prices across unique models in rows, so
+// suite-scale CostPerTask values normalize onto the same per-task USD unit as
+// token-price fallbacks and measured history without mixing effort variants.
+func benchmarkScale(rows []benchmark) float64 {
+	var scales []float64
+	for _, b := range rows {
+		blended := (3*b.PriceIn + b.PriceOut) / 4
+		if blended > 0 && b.CostPerTask > 0 {
+			scales = append(scales, b.CostPerTask/blended)
+		}
+	}
+	return median(scales)
+}
+
+// calibrateElo aligns each Arena Elo metric onto the natural log-odds scale of
+// eng (falling back to intel, then centering the metric's own median at 0).
+func calibrateElo(rows []benchmark) map[string]float64 {
+	offsets := make(map[string]float64, len(eloMetrics))
+	for _, m := range eloMetrics {
+		var engDiffs, intelDiffs, raw []float64
+		for _, b := range rows {
+			v, _ := b.metric(m, "")
+			if v <= 0 {
+				continue
+			}
+			s := eloK * v
+			raw = append(raw, s)
+			if b.Eng > 0 {
+				engDiffs = append(engDiffs, s-logit(b.Eng/100))
+			}
+			if b.Intel > 0 {
+				intelDiffs = append(intelDiffs, s-logit(b.Intel/100))
+			}
+		}
+		switch {
+		case len(engDiffs) > 0:
+			offsets[m] = median(engDiffs)
+		case len(intelDiffs) > 0:
+			offsets[m] = median(intelDiffs)
+		default:
+			offsets[m] = median(raw)
+		}
+	}
+	return offsets
+}
+
+func solveProb(b benchmark, metric, effort string, cal map[string]float64, labelTier string) (prob, score float64) {
+	score, _ = b.metric(metric, effort)
+	if score > 0 {
+		if metric == "eng" || metric == "intel" {
+			return sigmoid(logit(score / 100)), score
+		}
+		return sigmoid(eloK*score - cal[metric]), score
+	}
+	var thetas []float64
+	for _, k := range []string{"eng", "intel"} {
+		if v, _ := b.metric(k, effort); v > 0 {
+			thetas = append(thetas, logit(v/100))
+		}
+	}
+	for _, k := range eloMetrics {
+		if v, _ := b.metric(k, ""); v > 0 {
+			thetas = append(thetas, eloK*v-cal[k])
+		}
+	}
+	if len(thetas) > 0 {
+		return sigmoid(median(thetas) - imputationPenalty), 0
+	}
+	return cmp.Or(tierPriors[labelTier], 0.40), 0
+}
+
+var (
+	version     = regexp.MustCompile(`\d+(?:\.\d+)*`)
+	paramToken  = regexp.MustCompile(`^a?\d+(?:\.\d+)?[bmkt]$`)
+	digits      = regexp.MustCompile(`\d+`)
+	punctuation = regexp.MustCompile(`[^a-z0-9]`)
+	precision   = regexp.MustCompile(`(?i)[-_](?:(?:nv|mx)?fp\d+|bf16|int\d+|awq|gptq)$`)
+	routing     = regexp.MustCompile(`:[^:/\\]+$`)
+	dateSuffix  = regexp.MustCompile(`[-_.](\d{8}|\d{4})$`)
+)
+
+// seriesKey normalizes version numbers inside a model name while keeping
+// parameter-count tokens (8b, 70b, 35b, a3b, 128k, 1m) intact so distinct
+// model sizes never collapse onto one line.
+func seriesKey(m string) string {
+	b := base(m)
+	prefix, name := "", b
+	if slash := strings.LastIndexByte(b, '/'); slash >= 0 {
+		prefix, name = b[:slash+1], b[slash+1:]
+	}
+	parts := strings.Split(name, "-")
+	out := make([]string, 0, len(parts))
+	for _, tok := range parts {
+		if paramToken.MatchString(tok) {
+			out = append(out, tok)
+			continue
+		}
+		t := version.ReplaceAllString(tok, "#")
+		if t == "#" && len(out) > 0 && strings.HasSuffix(out[len(out)-1], "#") {
+			continue
+		}
+		out = append(out, t)
+	}
+	return prefix + strings.Join(out, "-")
+}
 
 func base(m string) string {
 	v, _ := agymodel.StripAgyEffortSuffix(modelid.TrimWindowMarker(m))
@@ -374,25 +482,24 @@ func benchmarks(ctx context.Context, c Config, refresh bool) map[string]benchmar
 	}
 	return out
 }
-func floor(c Config, r Request, metric string) float64 {
-	if _, ok := c.Only[r.tier]; ok || r.model != "" {
+func explicitFloor(c Config, r Request, metric string) float64 {
+	if _, ok := c.Only[r.tier]; ok || r.model != "" || r.mode.fullPin {
 		return 0
 	}
 	id := cmp.Or(r.ruler, c.Rulers[r.domain+":"+r.tier], c.Rulers[r.tier], c.Rulers[r.domain])
-	if id != "" {
-		score, _ := r.snap.scores[index(id)].metric(metric, r.effort)
-		return score
+	if id == "" {
+		return 0
 	}
-	for _, alias := range []string{"haiku", "sonnet", "opus"}[level(cmp.Or(r.tier, "mid")):] {
-		if v, _ := r.snap.scores[alias].metric(metric, r.effort); v > 0 {
-			return v
-		}
-	}
-	return 0
+	score, _ := r.snap.scores[index(id)].metric(metric, r.effort)
+	return score
 }
 
-// Shrink sparse task estimates toward one global observation. Cache creation
-// is accounted for separately, only on cold routes.
+func stake(c Config, tier string) float64 {
+	mins := cmp.Or(tierMinutes[tier], tierMinutes["mid"])
+	return cmp.Or(c.TimeValue, TimeValue) * mins
+}
+
+// Shrink sparse task estimates toward one global observation.
 type mean struct{ sum, n float64 }
 
 func (m *mean) add(v float64) { m.sum += v; m.n++ }
@@ -402,57 +509,45 @@ func (m mean) estimate(all mean, prior float64) float64 {
 	}
 	return (m.sum + prior) / (m.n + 1)
 }
-func (o *Option) price(c Config, r Request, cost, benchScale float64) {
-	var task, all [3]mean
+
+func (o *Option) price(c Config, r Request, cost, benchBlended, benchScale, prob float64) {
+	var task, all mean
 	var measured mean
 	for _, v := range r.snap.history {
 		same := v.Domain == r.domain && v.Tier == r.tier
+		effIn := float64(v.Usage.In) + 0.1*float64(v.Usage.Read)
 		if same && v.Model == o.Model && v.Profile == o.Profile {
 			o.Samples++
-			if v.Usage.In+v.Usage.Out+v.Usage.Read > 0 {
-				measured.add((float64(v.Usage.In+v.Usage.Read)*o.details.in + float64(v.Usage.Out)*o.details.out) / 1e6)
+			if effIn+float64(v.Usage.Out) > 0 {
+				measured.add((effIn*o.details.in + float64(v.Usage.Out)*o.details.out) / 1e6)
 			}
 		}
-		for i, x := range []float64{min(30, float64(v.End-v.Start)/60), float64(v.Usage.In + v.Usage.Out + v.Usage.Read), float64(v.Usage.Write)} {
-			if x > 0 {
-				all[i].add(x)
-				if same {
-					task[i].add(x)
-				}
+		if x := effIn + float64(v.Usage.Out); x > 0 {
+			all.add(x)
+			if same {
+				task.add(x)
 			}
 		}
 	}
-	wait := task[0].estimate(all[0], 1)
-	tokens := task[1].estimate(all[1], 50000)
+	tokens := task.estimate(all, 50000)
 	blended := (3*o.details.in + o.details.out) / 4
+	useSuiteCost := r.domain == "code" || r.domain == "mechanical"
 	switch {
 	case measured.n >= 3:
 		cost = measured.sum / measured.n
-	case cost > 0 && benchScale > 0:
-		cost = (cost / benchScale) * tokens / 1e6
-	case cost == 0:
+	case useSuiteCost && cost > 0 && benchScale > 0:
+		if benchBlended > 0 {
+			cost = blended * ((cost / benchBlended) / benchScale) * tokens / 1e6
+		} else {
+			cost = (cost / benchScale) * tokens / 1e6
+		}
+	case useSuiteCost && cost > 0:
+		// Synthetic benchmark fixture without token prices: keep raw CostPerTask.
+	default:
 		cost = blended * tokens / 1e6
 	}
-	if !o.Warm {
-		wait += .25
-		cost += 1.25 * o.details.in * task[2].estimate(all[2], 50000) / 1e6
-	}
-	o.Cost = (o.Lambda*cost + cmp.Or(c.TimeValue, TimeValue)*wait) / o.quality(r.tier)
-	o.details.bonus = math.Sqrt(2 * math.Log(float64(len(r.snap.history)+2)) / float64(o.Samples+1))
-}
-
-func (o Option) quality(taskTier string) float64 {
-	if gap := level(taskTier) - level(o.Label.Tier); o.Label.Tier != "" && gap > 0 {
-		return 1 / float64(2+gap)
-	}
-	switch o.details.rank {
-	case 0:
-		return .75
-	case 1:
-		return 2.0 / 3
-	default:
-		return .5
-	}
+	o.details.prob = prob
+	o.Cost = (o.Lambda*cost + stake(c, r.tier)) / prob
 }
 
 func position(order []string, v string) int {
@@ -472,7 +567,7 @@ func effortRank(m, want string) int {
 	efforts := profile.Efforts()
 	return 2 + int(math.Abs(float64(slices.Index(efforts, e)-slices.Index(efforts, want))))
 }
-func tieBand(cost float64) float64 { return max(.01, .05*cost) }
+func tieBand(cost float64) float64 { return max(.01, .02*cost) }
 
 func taskMetric(r Request) string {
 	m := metrics[r.domain]
@@ -482,45 +577,22 @@ func taskMetric(r Request) string {
 	return m
 }
 
-// Decide only reads its arguments. Anchor each tie band at its minimum,
-// never use pairwise epsilon comparisons (which are non-transitive).
-func Decide(c Config, r Request) (Decision, error) {
-	d := Decision{Task: Task{r.domain, r.tier}}
-	metric := taskMetric(r)
-	if metric == "" || tiered(r.domain) && level(r.tier) < 0 {
-		return d, errors.New("invalid task")
-	}
-	minimum := floor(c, r, metric)
-	opts, drops := Authorize(c, r)
-	d.Dropped = drops
-	scales := map[string]float64{}
-	lines := map[string]int{}
+// dedupSeries keeps only the newest version (or closest effort suffix) per
+// profile/series before scoring, so an unmeasured new generation is never
+// displaced by an older generation on the same line.
+func dedupSeries(c Config, r Request, opts []Option) []Option {
+	lines := make(map[string]int, len(opts))
+	kept := make([]Option, 0, len(opts))
 	for _, o := range opts {
-		b := r.snap.scores[index(o.Model)]
-		score, cost := b.metric(metric, o.Effort)
-		if score < minimum || r.domain == "vision" && o.Label.Vision == nil && score == 0 && !r.mode.fullPin {
-			d.Dropped = append(d.Dropped, o.key()+": below floor")
-			continue
-		}
-		o.Score = score
-		o.details.order, o.details.rank = position(c.Order, o.Model), position(c.Domains[r.domain], o.Label.Family)
-		o.Warm = r.snap.state[o.key()].Warm > r.snap.now || r.home == o.Profile && o.matches(r.homeModel)
-		fallback := cmp.Or(map[string]float64{"small": 2, "top": 30}[r.tier], 10)
-		o.details.in, o.details.out = cmp.Or(o.details.in, b.PriceIn, fallback), cmp.Or(o.details.out, b.PriceOut, fallback)
-		scale, ok := scales[o.Effort]
-		if !ok {
-			scale = benchmarkScale(r.snap.scores, o.Effort)
-			scales[o.Effort] = scale
-		}
-		o.price(c, r, cost, scale)
-		line := o.Profile + "/" + version.ReplaceAllString(base(o.Model), "#")
+		o.details.order = position(c.Order, o.Model)
+		line := o.Profile + "/" + seriesKey(o.Model)
 		i, ok := lines[line]
 		if !ok {
-			lines[line] = len(d.Shortlist)
-			d.Shortlist = append(d.Shortlist, o)
+			lines[line] = len(kept)
+			kept = append(kept, o)
 			continue
 		}
-		prev := d.Shortlist[i]
+		prev := kept[i]
 		preferred := newer(base(o.Model), base(prev.Model))
 		if base(o.Model) == base(prev.Model) {
 			preferred = effortRank(o.Model, r.effort) < effortRank(prev.Model, r.effort)
@@ -528,7 +600,47 @@ func Decide(c Config, r Request) (Decision, error) {
 		if o.details.order > prev.details.order || o.details.order == prev.details.order && !preferred {
 			continue
 		}
-		d.Shortlist[i] = o
+		kept[i] = o
+	}
+	return kept
+}
+
+// Decide only reads its arguments. Ranks authorized routes by expected cost to
+// solve (λ*C + W_tier) / P(success), anchoring near-tie bands at each band's
+// minimum so comparisons stay transitive.
+func Decide(c Config, r Request) (Decision, error) {
+	d := Decision{Task: Task{r.domain, r.tier}}
+	metric := taskMetric(r)
+	tierRequired := r.domain == "code" || r.domain == "mechanical"
+	if metric == "" || (tierRequired && level(r.tier) < 0) || (r.tier != "" && level(r.tier) < 0) {
+		return d, errors.New("invalid task")
+	}
+	minimum := explicitFloor(c, r, metric)
+	opts, drops := Authorize(c, r)
+	d.Dropped = drops
+	opts = dedupSeries(c, r, opts)
+	rows := uniqueBenchmarks(r.snap.scores)
+	scale := benchmarkScale(rows)
+	cal := calibrateElo(rows)
+	for _, o := range opts {
+		b := r.snap.scores[index(o.Model)]
+		_, cpt := b.metric(metric, o.Effort)
+		prob, score := solveProb(b, metric, o.Effort, cal, o.Label.Tier)
+		if minimum > 0 && score < minimum {
+			d.Dropped = append(d.Dropped, o.key()+": below floor")
+			continue
+		}
+		if r.domain == "vision" && o.Label.Vision == nil && score == 0 && !r.mode.fullPin {
+			d.Dropped = append(d.Dropped, o.key()+": no vision")
+			continue
+		}
+		o.Score = score
+		o.Warm = r.snap.state[o.key()].Warm > r.snap.now || r.home == o.Profile && o.matches(r.homeModel)
+		fallback := cmp.Or(map[string]float64{"small": 2, "top": 30}[r.tier], 10)
+		o.details.in, o.details.out = cmp.Or(o.details.in, b.PriceIn, fallback), cmp.Or(o.details.out, b.PriceOut, fallback)
+		benchBlended := (3*b.PriceIn + b.PriceOut) / 4
+		o.price(c, r, cpt, benchBlended, scale, prob)
+		d.Shortlist = append(d.Shortlist, o)
 	}
 	if len(d.Shortlist) == 0 {
 		return d, errors.New(strings.Join(append([]string{"no authorized candidates"}, d.Dropped...), "; "))
@@ -547,8 +659,8 @@ func Decide(c Config, r Request) (Decision, error) {
 				return cmp.Compare(b.Runway, a.Runway)
 			}
 			warm := map[bool]int{true: 1}
-			return cmp.Or(cmp.Compare(a.details.rank, b.details.rank), cmp.Compare(b.Score, a.Score), cmp.Compare(warm[b.Warm], warm[a.Warm]),
-				cmp.Compare(a.Cost, b.Cost), cmp.Compare(level(a.Label.Tier), level(b.Label.Tier)), cmp.Compare(b.details.bonus, a.details.bonus), cmp.Compare(a.key(), b.key()))
+			return cmp.Or(cmp.Compare(b.details.prob, a.details.prob), cmp.Compare(warm[b.Warm], warm[a.Warm]),
+				cmp.Compare(a.Cost, b.Cost), cmp.Compare(a.key(), b.key()))
 		})
 		rest = rest[n:]
 	}

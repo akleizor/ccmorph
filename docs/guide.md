@@ -849,9 +849,9 @@ before the subagent sees the prompt):
   frontmatter remains subject to `Authorize` policy, even on `free` profiles.
 - A domain/tier hint (`@ccmorph <domain>[/<tier>] [effort=<level>]`, or
   `domain=... tier=... effort=...`) steers automatic selection and skips the
-  classifier when provided. Tiered domains (`code`, `mechanical`) accept
-  `small`, `mid`, or `top`; flat domains (`writing`, `vision`, `design`,
-  `search`) reject a tier.
+  classifier when provided. Every domain (`code`, `mechanical`, `writing`,
+  `vision`, `design`, `search`) accepts `small`, `mid`, or `top`; omitting the
+  tier defaults to `mid` stakes (`code` and `mechanical` default to `mid`).
 - Directives apply only while routing is enabled.
 
 ### Configuration and control
