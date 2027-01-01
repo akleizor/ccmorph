@@ -33,7 +33,7 @@ override MAIN_COMMIT := $(call exact_commit,$(MAIN_REF))
 DIST := dist
 TARBALL := $(DIST)/ccmorph-$(TAG).tar.gz
 
-.PHONY: help build test-harness test test-go test-go-vet test-go-race test-go-default test-go-umask test-go-proxy test-go-session test-go-tier test-go-legacyhome test-file verify gate check gate-launch gate-configure gate-py check-psgrace check-coverage boundaries deadcode check-version tag-on-main dist release clean
+.PHONY: help build shim test-harness test test-go test-go-vet test-go-race test-go-default test-go-umask test-go-proxy test-go-session test-go-tier test-go-legacyhome test-file verify gate check gate-launch gate-configure gate-py check-psgrace check-coverage boundaries deadcode check-version tag-on-main dist release clean
 
 help:
 	@echo "ccmorph $(VERSION)"
@@ -44,6 +44,11 @@ help:
 	@echo "  make boundaries     check the Go import boundaries"
 	@echo "  make check-version  version, changelog and tag must agree"
 	@echo "  make release        verify, then build $(TARBALL) + the stable ccmorph.tar.gz"
+
+# Alias kept for callers (the landing gate, verify-eval) that build with `make shim`.
+# It must stay phony and delegate to build, or make matches the tracked shim/
+# directory as an existing target and builds nothing.
+shim: build
 
 # The compiled binaries used by the source checkout and tests.
 # macOS keys privacy grants to an ad-hoc binary's hash, so each build asks again;

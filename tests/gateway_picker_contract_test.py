@@ -8,6 +8,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -383,10 +384,51 @@ def shim_checkout(tmp_path, go_body, codesign_body):
     return checkout, env
 
 
-def run_make_build(checkout, env):
-    return subprocess.run(['make', '-C', str(checkout), 'build',
+def run_make(checkout, env, target):
+    return subprocess.run(['make', '-C', str(checkout), target,
                            'CCMORPH_CODESIGN_IDENTITY=test-identity'],
                           env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT)
+
+
+def run_make_build(checkout, env):
+    return run_make(checkout, env, 'build')
+
+
+def test_make_shim_target_builds_the_core_in_a_fresh_checkout_issue_2342(tmp_path):
+    """`make shim` is the build the landing gate and verify-eval run. A tracked
+    `shim/` directory matched make's implicit rule and satisfied `make shim`
+    without building anything (#2342): on a checkout whose shim/ directory is
+    present, `make shim` must still build bin/ccmorph and its bundled driver."""
+    checkout, env = shim_checkout(tmp_path, 'printf core > "$out"\n', 'exit 0\n')
+    (checkout / 'shim').mkdir()  # tracked directory on origin/main; shadows an implicit target
+    r = run_make(checkout, env, 'shim')
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (checkout / 'bin/ccmorph').read_text() == 'core'
+    assert (checkout / 'libexec/ccmorph-driver-agy').read_text() == 'core'
+
+
+def test_make_shim_then_verify_doctor_in_a_fresh_checkout_issue_2342(tmp_path):
+    """The acceptance command in a fresh checkout: `make shim` then
+    `verify-ccmorph --changed cli/doctor.go` exits 0 with doctor.json passed
+    true (#2342). Without the shim target, make treats the tracked shim/
+    directory as up to date, builds no binary, and the driver fails at 0.0 s."""
+    go_body = ("printf '%s\\n' '#!/bin/sh' "
+               "'printf \"work\\nclaude executable\\nendpoint\\n\"' > \"$out\"; "
+               "chmod +x \"$out\"\n")
+    checkout, env = shim_checkout(tmp_path, go_body, 'exit 0\n')
+    (checkout / 'shim').mkdir()
+    shutil.copytree(ROOT / '.agents/skills/verify-ccmorph',
+                    checkout / '.agents/skills/verify-ccmorph')
+    r = run_make(checkout, env, 'shim')
+    assert r.returncode == 0, r.stdout + r.stderr
+    evidence = tmp_path / 'evidence'
+    p = subprocess.run(
+        [sys.executable, str(checkout / '.agents/skills/verify-ccmorph/bin/verify-ccmorph'),
+         '--changed', 'cli/doctor.go', '--evidence', str(evidence)],
+        cwd=checkout, env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT)
+    assert p.returncode == 0, p.stdout + p.stderr
+    doc = json.loads((evidence / 'doctor.json').read_text())
+    assert doc['passed'] is True, doc
 
 
 def test_make_shim_publishes_the_core_only_after_signing_it(tmp_path):
