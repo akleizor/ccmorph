@@ -174,6 +174,9 @@ func (rt routerRuntime) pre(c Config, ev event) (object, error) {
 		return nil, err
 	}
 	if !c.Enabled && r.profile == "" {
+		if r.domain != "" {
+			return nil, errors.New("automatic router is disabled; enable it with 'ccmorph router on' or pin '@ccmorph <profile>/<model>'")
+		}
 		return nil, nil
 	}
 	if in == nil {

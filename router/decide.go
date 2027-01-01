@@ -118,12 +118,52 @@ type benchmark struct {
 
 func (b benchmark) metric(metric, effort string) (float64, float64) {
 	for _, v := range b.Variants {
-		if v.Effort == effort && (metric == "eng" && v.Eng != 0 || metric == "intel" && v.Intel != 0) {
-			b.Eng, b.Intel, b.CostPerTask = v.Eng, v.Intel, cmp.Or(v.CostPerTask, b.CostPerTask)
+		if v.Effort != effort {
+			continue
+		}
+		if v.CostPerTask > 0 {
+			b.CostPerTask = v.CostPerTask
+		}
+		if metric == "eng" && v.Eng != 0 || metric == "intel" && v.Intel != 0 {
+			b.Eng, b.Intel = v.Eng, v.Intel
 		}
 	}
 	return map[string]float64{"eng": b.Eng, "intel": b.Intel, "writingElo": b.WritingElo, "chineseElo": b.ChineseElo,
 		"visionElo": b.VisionElo, "webdevElo": b.WebdevElo, "searchElo": b.SearchElo}[metric], b.CostPerTask
+}
+
+// benchmarkScale is the median implied benchmark volume (in millions of tokens)
+// across unique models in scores that carry both CostPerTask and token prices,
+// so suite-scale CostPerTask values normalize onto the same per-task USD unit
+// as token-price fallbacks and measured history.
+func benchmarkScale(scores map[string]benchmark, effort string) float64 {
+	seen := make(map[string]bool, len(scores))
+	var scales []float64
+	for _, b := range scores {
+		if b.ID != "" {
+			if seen[b.ID] {
+				continue
+			}
+			seen[b.ID] = true
+		}
+		blended := (3*b.PriceIn + b.PriceOut) / 4
+		if blended <= 0 {
+			continue
+		}
+		_, cpt := b.metric("", effort)
+		if cpt > 0 {
+			scales = append(scales, cpt/blended)
+		}
+	}
+	if len(scales) == 0 {
+		return 0
+	}
+	slices.Sort(scales)
+	mid := len(scales) / 2
+	if len(scales)%2 == 1 {
+		return scales[mid]
+	}
+	return (scales[mid-1] + scales[mid]) / 2
 }
 
 var version = regexp.MustCompile(`\d+(?:[.-]\d+)*`)
@@ -362,7 +402,7 @@ func (m mean) estimate(all mean, prior float64) float64 {
 	}
 	return (m.sum + prior) / (m.n + 1)
 }
-func (o *Option) price(c Config, r Request, cost float64) {
+func (o *Option) price(c Config, r Request, cost, benchScale float64) {
 	var task, all [3]mean
 	var measured mean
 	for _, v := range r.snap.history {
@@ -383,11 +423,15 @@ func (o *Option) price(c Config, r Request, cost float64) {
 		}
 	}
 	wait := task[0].estimate(all[0], 1)
+	tokens := task[1].estimate(all[1], 50000)
 	blended := (3*o.details.in + o.details.out) / 4
-	if measured.n >= 3 {
+	switch {
+	case measured.n >= 3:
 		cost = measured.sum / measured.n
-	} else if cost == 0 {
-		cost = blended * task[1].estimate(all[1], 50000) / 1e6
+	case cost > 0 && benchScale > 0:
+		cost = (cost / benchScale) * tokens / 1e6
+	case cost == 0:
+		cost = blended * tokens / 1e6
 	}
 	if !o.Warm {
 		wait += .25
@@ -449,6 +493,7 @@ func Decide(c Config, r Request) (Decision, error) {
 	minimum := floor(c, r, metric)
 	opts, drops := Authorize(c, r)
 	d.Dropped = drops
+	scales := map[string]float64{}
 	lines := map[string]int{}
 	for _, o := range opts {
 		b := r.snap.scores[index(o.Model)]
@@ -462,7 +507,12 @@ func Decide(c Config, r Request) (Decision, error) {
 		o.Warm = r.snap.state[o.key()].Warm > r.snap.now || r.home == o.Profile && o.matches(r.homeModel)
 		fallback := cmp.Or(map[string]float64{"small": 2, "top": 30}[r.tier], 10)
 		o.details.in, o.details.out = cmp.Or(o.details.in, b.PriceIn, fallback), cmp.Or(o.details.out, b.PriceOut, fallback)
-		o.price(c, r, cost)
+		scale, ok := scales[o.Effort]
+		if !ok {
+			scale = benchmarkScale(r.snap.scores, o.Effort)
+			scales[o.Effort] = scale
+		}
+		o.price(c, r, cost, scale)
 		line := o.Profile + "/" + version.ReplaceAllString(base(o.Model), "#")
 		i, ok := lines[line]
 		if !ok {
