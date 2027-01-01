@@ -74,6 +74,29 @@ func ConfigPath() string           { return configPath(paths.ProfileRoot()) }
 func data(name string) string      { return filepath.Join(paths.StateDir(), "router", name) }
 func LoadConfig() (Config, error)  { return loadConfig(ConfigPath()) }
 
+// retiredTierRestrictions are the saved authorization filters #2348 removed
+// with the difficulty tiers. The decoder no longer reads them, so a config
+// that still carries one would silently route without the limit its owner
+// saved: refuse the load, name each key, and let nothing be picked until a
+// person re-saves the intent. ccmorph never rewrites these keys itself.
+func retiredTierRestrictions(raw []byte) []string {
+	var retired struct {
+		TierCap json.RawMessage `json:"tier_cap"`
+		Only    json.RawMessage `json:"only"`
+	}
+	if err := json.Unmarshal(raw, &retired); err != nil {
+		return nil // the decode above produced the loud error for this config
+	}
+	var gone []string
+	if retired.TierCap != nil {
+		gone = append(gone, `"tier_cap"`)
+	}
+	if retired.Only != nil {
+		gone = append(gone, `"only"`)
+	}
+	return gone
+}
+
 func loadConfig(path string) (Config, error) {
 	raw, err := paths.ReadRegularFile(path)
 	if errors.Is(err, os.ErrNotExist) && !paths.Lexists(path) {
@@ -88,6 +111,9 @@ func loadConfig(path string) (Config, error) {
 	}
 	if c == nil {
 		return Config{}, fmt.Errorf("decode %s: expected a JSON object", path)
+	}
+	if gone := retiredTierRestrictions(raw); len(gone) > 0 {
+		return Config{}, fmt.Errorf("decode %s: retired tier restrictions: %s. Difficulty tiers were removed, and a saved limit must fail loud rather than route without it; delete these keys and express the limit with \"domains\" family lists and \"disabled_models\" (see docs/guide.md)", path, strings.Join(gone, " and "))
 	}
 	return *c, nil
 }

@@ -877,6 +877,14 @@ When configured, `"decider"` in `router.json` takes precedence over
 `"classifier"`. If a configured classifier or decider fails, routing denies
 rather than falling back to keyword rules.
 
+The saved tier restrictions `"tier_cap"` and `"only"` were removed with the
+difficulty tiers (#2348). A `router.json` that still carries either key is
+refused at load — routing stays off and the error names the key, rather than
+routing with a saved limit quietly dropped — and ccmorph never rewrites those
+keys for you. Delete the key to recover; to keep a model away from routing use
+`"disabled_models"` (top level or per profile), to confine a domain to
+particular families use `"domains"`, and to prefer a sequence use `"order"`.
+
 ### Checking and headless dispatch
 
 ```sh
