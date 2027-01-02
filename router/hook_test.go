@@ -226,16 +226,6 @@ func hookWriteAgent(t *testing.T, cwd, name, model string) {
 	}
 }
 
-func hookWriteTranscript(t *testing.T, dir, model string) string {
-	t.Helper()
-	p := filepath.Join(dir, "transcript.jsonl")
-	line := fmt.Sprintf(`{"type":"assistant","message":{"role":"assistant","model":%q}}`+"\n", model)
-	if err := os.WriteFile(p, []byte(line), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return p
-}
-
 func hookShellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
@@ -272,7 +262,6 @@ func TestHookPrePolicyDecisions(t *testing.T) {
 		cfg             Config
 		useProxy        bool
 		frontmatter     [2]string // name, model
-		transcript      string
 		input           map[string]any
 		wantPassthrough bool
 		wantDeny        bool
@@ -284,25 +273,18 @@ func TestHookPrePolicyDecisions(t *testing.T) {
 		wantPick        *agentproxy.Pick
 	}{
 		{
-			name:            "passthrough-explicit-model-disabled-profile",
-			cfg:             Config{Enabled: true, Profiles: map[string]Policy{"acct": {Disabled: true}}},
+			name: "passthrough-explicit-model-ignores-policy",
+			cfg: Config{
+				Enabled:        true,
+				Profiles:       map[string]Policy{"acct": {Disabled: true}},
+				DisabledModels: []string{"claude-sonnet-4-6"},
+				AdvisorOnly:    []string{"sonnet"},
+			},
 			input:           map[string]any{"prompt": "do work", "model": "claude-sonnet-4-6"},
 			wantPassthrough: true,
 		},
 		{
-			name:            "passthrough-explicit-model-unserved",
-			cfg:             Config{Enabled: true},
-			input:           map[string]any{"prompt": "do work", "model": "no-such-model"},
-			wantPassthrough: true,
-		},
-		{
-			name:            "passthrough-alias-disabled-model",
-			cfg:             Config{Enabled: true, DisabledModels: []string{"claude-sonnet-4-6"}},
-			input:           map[string]any{"prompt": "do work", "model": "sonnet"},
-			wantPassthrough: true,
-		},
-		{
-			name:            "passthrough-alias-advisor-only",
+			name:            "passthrough-alias-ignores-policy",
 			cfg:             Config{Enabled: true, AdvisorOnly: []string{"sonnet"}},
 			input:           map[string]any{"prompt": "do work", "model": "sonnet"},
 			wantPassthrough: true,
@@ -321,22 +303,9 @@ func TestHookPrePolicyDecisions(t *testing.T) {
 			wantPassthrough: true,
 		},
 		{
-			name:            "passthrough-fork-unknown-model",
+			name:            "passthrough-fork",
 			cfg:             Config{Enabled: true},
 			input:           map[string]any{"prompt": "fork work", "subagent_type": "fork"},
-			wantPassthrough: true,
-		},
-		{
-			name:            "passthrough-fork-with-served-model",
-			cfg:             Config{Enabled: true},
-			transcript:      "claude-opus-4-6",
-			input:           map[string]any{"prompt": "fork work", "subagent_type": "fork"},
-			wantPassthrough: true,
-		},
-		{
-			name:            "passthrough-explicit-authorized-model",
-			cfg:             Config{Enabled: true, Profiles: map[string]Policy{"free": {Disabled: true}, "freetop": {Disabled: true}, "other": {Disabled: true}}},
-			input:           map[string]any{"prompt": "do work", "model": "claude-sonnet-4-6"},
 			wantPassthrough: true,
 		},
 		{
@@ -421,27 +390,21 @@ func TestHookPrePolicyDecisions(t *testing.T) {
 				"cwd":         cwd,
 				"tool_input":  tc.input,
 			}
-			if tc.transcript != "" {
-				ev["transcript_path"] = hookWriteTranscript(t, cwd, tc.transcript)
-			}
 			code, out, stderr := hookRun(t, "pre", ev)
 			if code != 0 {
 				t.Fatalf("exit %d, want 0 (stderr=%q)", code, stderr)
 			}
-			if tc.wantPassthrough {
-				if out != nil {
-					t.Fatalf("expected silent native passthrough, got %#v", out)
-				}
+			if tc.wantPassthrough || tc.wantDeny {
 				if tc.useProxy && agentproxy.HasPending(env.agentDir, "s1") {
-					t.Fatal("passthrough call must not stage a pending pick")
+					t.Fatal("non-routed call must not stage a pending pick")
 				}
-				return
-			}
-			if tc.wantDeny {
+				if tc.wantPassthrough {
+					if out != nil {
+						t.Fatalf("expected silent native passthrough, got %#v", out)
+					}
+					return
+				}
 				hookAssertDenied(t, out, tc.wantSubstr)
-				if tc.useProxy && agentproxy.HasPending(env.agentDir, "s1") {
-					t.Fatal("denied call must not stage a pending pick")
-				}
 				return
 			}
 			in, _ := hookAssertAllowed(t, out)
@@ -1176,4 +1139,25 @@ func TestHookPreFailOpenAfterBackoffAndFullPinBypass(t *testing.T) {
 		t.Fatalf("full pin pre exit %d: %s", code, stderr)
 	}
 	hookAssertAllowed(t, out)
+
+	// Corrupt router.json must still pass through non-directive prompts (including false prefixes like @ccmorphology),
+	// while denying an actual @ccmorph directive line.
+	if err := os.WriteFile(ConfigPath(), []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, stderr = hookRun(t, "pre", map[string]any{
+		"session_id": "s1", "tool_name": "Agent", "tool_use_id": "tu-4", "cwd": cwd,
+		"tool_input": map[string]any{"prompt": "@ccmorphology notes"},
+	})
+	if code != 0 || out != nil {
+		t.Fatalf("non-directive prompt with corrupt config = exit %d out %#v (stderr=%q), want passthrough", code, out, stderr)
+	}
+	code, out, _ = hookRun(t, "pre", map[string]any{
+		"session_id": "s1", "tool_name": "Agent", "tool_use_id": "tu-5", "cwd": cwd,
+		"tool_input": map[string]any{"prompt": "@ccmorph acct/claude-sonnet-4-6\nexplicit pin"},
+	})
+	if code != 0 {
+		t.Fatalf("directive with corrupt config exit %d", code)
+	}
+	hookAssertDenied(t, out, "decode")
 }

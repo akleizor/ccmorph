@@ -39,16 +39,25 @@ type event struct {
 }
 
 func str(m object, k string) string { v, _ := m[k].(string); return v }
-func directive(r *Request) error {
-	line, body, _ := strings.Cut(r.prompt, "\n")
+
+func directiveLine(prompt string) ([]string, string, bool) {
+	line, body, _ := strings.Cut(prompt, "\n")
 	parts := strings.Fields(line)
 	if len(parts) == 0 || parts[0] != "@ccmorph" {
+		return nil, "", false
+	}
+	return parts[1:], body, true
+}
+
+func directive(r *Request) error {
+	args, body, ok := directiveLine(r.prompt)
+	if !ok {
 		return nil
 	}
 	bad := errors.New("invalid or ambiguous @ccmorph directive")
 	r.prompt = body
 	seen := make(map[string]bool)
-	for i, w := range parts[1:] {
+	for i, w := range args {
 		k, v, kv := strings.Cut(w, "=")
 		if !kv && i == 0 {
 			name, value, slash := strings.Cut(w, "/")
@@ -130,18 +139,19 @@ func resolveEdgeTarget(ctx context.Context, word, account, bridge string, port i
 	}
 }
 
-func applyPrePick(r Request, ev event, in object, o *Option, model, account, bridge string, port int, fork bool) error {
+func applyPrePick(r Request, ev event, src object, o *Option, model, account, bridge string, port int, fork bool) (object, error) {
+	in := maps.Clone(src)
 	in["prompt"], in["effort"] = r.prompt, o.Effort
 	direct := !r.mode.edge && r.home == o.Profile
 	switch {
 	case direct && !r.mode.fullPin && model != "" && o.matches(model): // authorized native passthrough
-		return nil
+		return in, nil
 	case direct && !fork && len(o.details.aliases) > 0:
 		in["model"] = o.details.aliases[0]
 		if slices.Contains(o.details.aliases, r.model) {
 			in["model"] = r.model
 		}
-		return nil
+		return in, nil
 	default:
 		dir, word := os.Getenv(agentproxy.DirEnv), o.Profile
 		if r.mode.edge {
@@ -149,25 +159,25 @@ func applyPrePick(r Request, ev event, in object, o *Option, model, account, bri
 			var err error
 			word, err = resolveEdgeTarget(context.Background(), word, account, bridge, port)
 			if err != nil {
-				return err
+				return nil, err
 			}
 		}
 		if dir == "" {
-			return errors.New("no agent proxy or edge")
+			return nil, errors.New("no agent proxy or edge")
 		}
 		delete(in, "model")
 		if modelid.IsTier(o.Model) {
 			if fork || os.Getenv(modelid.TierEnvKey(o.Model)) != "" {
-				return errors.New("need a concrete model")
+				return nil, errors.New("need a concrete model")
 			}
 			in["model"] = o.Model
 		}
 		marker := agentproxy.NewPinMarker()
 		if err := agentproxy.LeaveMarkedPick(dir, ev.Session, marker, agentproxy.Pick{Word: word, Model: o.Model, Strict: true}); err != nil {
-			return err
+			return nil, err
 		}
 		in["prompt"] = agentproxy.AppendPinMarker(r.prompt, marker)
-		return nil
+		return in, nil
 	}
 }
 
@@ -194,14 +204,18 @@ func (rt routerRuntime) pre(c Config, ev event) (object, error) {
 		return nil, nil
 	}
 	name := str(in, "subagent_type")
+	fork := name == "fork"
+	// Plain native Agent calls with fork or an explicit model belong to Claude
+	// Code itself; never police or deny them (check fork before frontmatter I/O).
+	if !hasPin && !hasHint && fork {
+		return nil, nil
+	}
 	model := str(in, "model")
 	if model == "" || model == "inherit" {
 		model = frontmatter(ev.Cwd, name)
 	}
-	fork := name == "fork"
-	// Plain native Agent calls with an explicit model or fork belong to Claude
-	// Code itself; never police or deny them.
-	if !hasPin && !hasHint && (fork || model != "" && model != "inherit") {
+	explicitModel := model != "" && model != "inherit"
+	if !hasPin && !hasHint && explicitModel {
 		return nil, nil
 	}
 	account := filepath.Base(os.Getenv("CLAUDE_CONFIG_DIR"))
@@ -212,14 +226,14 @@ func (rt routerRuntime) pre(c Config, ev event) (object, error) {
 	if r.mode.edge {
 		r.home = agentproxy.EdgeSessionProfile(bridge, ev.Session, account, port)
 	}
-	if !r.mode.fullPin && model != "" && model != "inherit" {
+	if !r.mode.fullPin && explicitModel {
 		r.model = model
 		r.profile = cmp.Or(r.profile, r.home)
 	}
-	updated := maps.Clone(in)
 	d, err := rt.resolve(context.Background(), c, &r)
+	var updated object
 	if err == nil {
-		err = applyPrePick(r, ev, updated, d.Pick, model, account, bridge, port, fork)
+		updated, err = applyPrePick(r, ev, in, d.Pick, model, account, bridge, port, fork)
 	}
 	if err != nil {
 		if hasPin {
@@ -311,14 +325,15 @@ func (rt routerRuntime) hook(verb string, in io.Reader, out io.Writer) error {
 		c, e := LoadConfig()
 		var msg object
 		if e != nil {
-			if strings.HasPrefix(strings.TrimLeft(str(ev.Input, "prompt"), " \t"), "@ccmorph") {
-				err = e
+			if _, _, ok := directiveLine(str(ev.Input, "prompt")); !ok {
+				return nil
 			}
+			msg = object{"permissionDecision": "deny", "permissionDecisionReason": "ccmorph: " + e.Error()}
 		} else {
 			msg, err = rt.pre(c, ev)
-		}
-		if err != nil {
-			msg = object{"permissionDecision": "deny", "permissionDecisionReason": "ccmorph: " + err.Error()}
+			if err != nil {
+				msg = object{"permissionDecision": "deny", "permissionDecisionReason": "ccmorph: " + err.Error()}
+			}
 		}
 		if msg == nil {
 			return nil
