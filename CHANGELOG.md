@@ -15,6 +15,24 @@
 - Document that bridge teardown kills surviving members of the driver's process group as soon as the driver is confirmed to have exited.
 - Document that `CCMORPH_PRELAUNCH` kills any surviving descendants in its process group when the script exits.
 
+## v0.6.81 — 2027-01-02
+
+- fix(quirks,acpbridge,translator,cli): remove silent effort auto-clamp and drop stale effort on model fallback (#2326)
+- fix(translator): send budget-shaped thinking config to Gemini 2.5 (#2330)
+- fix(ci): lint-go fails the boundaries-deadcode step on the children's wait statuses (#2327)
+- fix(ci): release through protected main after required checks (#2328)
+- fix(build): make shim build bin/ccmorph in a fresh checkout (#2342)
+- fix(router): normalize benchmark costPerTask scale and fail loud on disabled domain directives (#2346)
+- feat(router): replace hard-floor cost sorting with expected cost-to-solve (#2347)
+- feat(router): replace difficulty tiers with task domains and joint (model, effort) selection (#2348)
+- fix(release): preflight approved identity before protected-main cut (#2349)
+- fix(router): fail closed on removed saved tier restrictions (#2351)
+- fix(router): drop vision-ineligible routes before series dedup (#2350)
+- fix(suite): kill the worker process group even after it exits (#2357)
+- fix(tests): bound child.zsh lifetime and always killpg worker group on teardown (#2360)
+- fix(router): soft-demote temporary backoff and let full pins bypass backoff (#2361)
+- fix(router): never deny plain native Agent calls in PreToolUse (#2362)
+
 ## v0.6.80 — 2026-12-31
 
 - **Complete exit resume hint & `--resume` effort inheritance**: include `--model`, `--dangerously-skip-permissions` (or `--permission-mode <mode>`), and `--effort` in `ccmorph: resume:` output to match Claude Code's native resume line, and restore the transcript's recorded effort level on bare `--resume` via tail-first `ops.ResumeEffort` (#2313).
