@@ -123,9 +123,12 @@ func (v outcome) settle(m map[string]record) error {
 			m[v.Profile] = p
 		}
 	case "model", "effort":
-		s.Until = v.End + week
+		s.Failures, s.Until = 0, v.End+week
 	default:
 		minutes := [...]int64{15, 60, 240, 1440}
+		if v.Failure == "transient" {
+			minutes = [...]int64{2, 5, 15, 60}
+		}
 		s.Until = v.End + 60*minutes[min(s.Failures, 3)]
 		s.Failures++
 	}
