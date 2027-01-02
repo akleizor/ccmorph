@@ -1054,7 +1054,7 @@ func TestDecide_JointModelEffort(t *testing.T) {
 	})
 }
 
-func TestDecide_SoftBackoffAndExplicitPin(t *testing.T) {
+func TestDecide_BackoffAndExplicitPin(t *testing.T) {
 	t.Run("prefers_healthy_route_when_available", func(t *testing.T) {
 		r := testRequest("code",
 			testRoute("llmgate", "carbon", "free", "gemini", 0, 0),
@@ -1073,34 +1073,21 @@ func TestDecide_SoftBackoffAndExplicitPin(t *testing.T) {
 		assertDropped(t, d.Dropped, "backoff")
 	})
 
-	t.Run("rescues_soft_backoff_when_only_candidate", func(t *testing.T) {
+	t.Run("full_pin_bypasses_backoff", func(t *testing.T) {
 		r := testRequest("code", testRoute("llmgate", "carbon", "free", "gemini", 0, 0))
 		r.profile, r.model = "llmgate", "carbon"
 		r.snap.state["llmgate/carbon"] = record{Until: r.snap.now + 120, Failures: 1}
-		d, err := Decide(Config{}, r)
-		if err != nil {
-			t.Fatalf("sole soft-backed-off route must not fail closed: %v", err)
-		}
-		if d.Pick == nil || d.Pick.key() != "llmgate/carbon" {
-			t.Fatalf("pick = %+v, want llmgate/carbon", d.Pick)
-		}
-	})
-
-	t.Run("hard_capability_backoff_fails_closed_unless_full_pin", func(t *testing.T) {
-		r := testRequest("code", testRoute("llmgate", "missing", "free", "gemini", 0, 0))
-		r.profile, r.model = "llmgate", "missing"
-		r.snap.state["llmgate/missing"] = record{Until: r.snap.now + week, Failures: 0}
 		if _, err := Decide(Config{}, r); err == nil || !strings.Contains(err.Error(), "backoff") {
-			t.Fatalf("unpinned hard capability rejection err = %v, want backoff denial", err)
+			t.Fatalf("unpinned backed-off route err = %v, want backoff drop", err)
 		}
 		r.mode.fullPin = true
 		d, err := Decide(Config{}, r)
-		if err != nil || d.Pick == nil || d.Pick.key() != "llmgate/missing" {
-			t.Fatalf("full pin over backoff: pick=%+v err=%v, want llmgate/missing", d.Pick, err)
+		if err != nil || d.Pick == nil || d.Pick.key() != "llmgate/carbon" {
+			t.Fatalf("full pin over backoff: pick=%+v err=%v, want llmgate/carbon", d.Pick, err)
 		}
 	})
 
-	t.Run("settle_transient_short_backoff_and_model_clears_failures", func(t *testing.T) {
+	t.Run("settle_transient_uses_short_backoff", func(t *testing.T) {
 		t.Setenv("XDG_STATE_HOME", t.TempDir())
 		if err := os.MkdirAll(filepath.Dir(data("outcomes.jsonl")), 0o700); err != nil {
 			t.Fatal(err)
@@ -1113,13 +1100,6 @@ func TestDecide_SoftBackoffAndExplicitPin(t *testing.T) {
 		rec := m["llmgate/carbon"]
 		if rec.Failures != 1 || rec.Until != now+120 {
 			t.Fatalf("transient first backoff = %+v, want Failures=1 Until=%d", rec, now+120)
-		}
-		if err := (outcome{Profile: "llmgate", Model: "carbon", End: now + 10, Failure: "model"}).settle(m); err != nil {
-			t.Fatal(err)
-		}
-		rec = m["llmgate/carbon"]
-		if rec.Failures != 0 || rec.Until != now+10+week {
-			t.Fatalf("model rejection after transient = %+v, want Failures=0 Until=%d", rec, now+10+week)
 		}
 	})
 }

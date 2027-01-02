@@ -7,9 +7,9 @@ description: Route subagent work through ccmorph's router, which jointly picks t
 
 You decide whether to delegate. The router decides where it runs.
 
-Use Claude Code's native **Agent** tool for subagent work and leave its `model` and `effort` unset. The router's `PreToolUse` hook picks the best profile, model and effort automatically: same-profile picks set the native model alias and effort, and cross-profile picks route transparently through ccmorph's agent proxy (or Remote Control edge) while keeping native Agent streaming, background execution, worktree isolation and `SendMessage`. When automatic routing is enabled and no eligible profile qualifies, `PreToolUse` denies rather than passing through.
+Use Claude Code's native **Agent** tool for subagent work and leave its `model` and `effort` unset. The router's `PreToolUse` hook picks the best profile, model and effort automatically: same-profile picks set the native model alias and effort, and cross-profile picks route transparently through ccmorph's agent proxy (or Remote Control edge) while keeping native Agent streaming, background execution, worktree isolation and `SendMessage`. Plain `Agent` calls never fail with a synthetic hook error: if `model` or `subagent_type: "fork"` is set, or if automatic routing cannot select or stage a route (no eligible candidates, backoff, classifier outage), `PreToolUse` passes through so Claude Code runs the call natively.
 
-Explicit `model`, alias, or frontmatter values and profile-only `@ccmorph` pins are checked by routing (including disabled, reserved, and advisor rules); only a full `profile/model` pin is exempt from autorouting checks.
+Only explicit `@ccmorph <profile>[/<model>]` directives fail closed when the requested target cannot be served or staged; a full `profile/model` pin bypasses policy (`disabled`, `reserved`, `advisor_only`, and local `backoff`).
 
 To pin a specific `(profile, model, effort)` on a native **Agent** call — including non-alias gateway models, explicit second opinions, or `subagent_type: "fork"` — put a `@ccmorph` directive on the first line of `prompt`:
 

@@ -735,7 +735,7 @@ func pickEffort(c Config, r Request, dc decideCtx, o Option, b benchmark) (Optio
 			dropReason = cmp.Or(dropReason, "unavailable")
 			continue
 		}
-		if !(r.mode.fullPin && r.effort != "") && r.effortBackingOff(cand) {
+		if !r.mode.fullPin && r.backingOff(cand) {
 			dropReason = cmp.Or(dropReason, "backoff")
 			continue
 		}

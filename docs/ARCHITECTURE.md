@@ -1258,9 +1258,13 @@ auto-loaded into Claude Code sessions. Every enabled route goes through `Authori
   `design`, `writing`, `vision`, `search`) jointly rank `(model, effort)` pairs
   by expected cost to solve `(λ·C + TimeValue·(rework + wait)) / P(success)`
   after superseding older versions per model series.
-- **Fail closed.** There is no implicit fallback to the parent session or its
-  native aliases. Missing eligible candidates or a configured
-  classifier/decider failure deny the route.
+- **Fail-open on plain native `Agent`; fail-closed on explicit pins.** Plain
+  native `Agent` calls (no `@ccmorph` directive) are never denied by
+  `PreToolUse`: calls carrying `model=`, frontmatter `model:`, or
+  `subagent_type: "fork"` pass straight through, and any automatic routing,
+  classifier, or staging failure falls back to native Claude Code execution so
+  the wrapper never invents synthetic hook errors. Only explicit
+  `@ccmorph <profile>[/<model>]` pins fail closed when unservable or unstaged.
 
 For standalone CLI delegation outside Claude Code, `ccmorph router dispatch`
 runs headlessly via `ccmorph run <profile> --model <id>` with
@@ -1361,12 +1365,16 @@ under the bridge, kept across restarts so running sessions keep trusting it.
 
 One route, in order:
 
-1. **Classification.** Caller-provided domain/tier, else the configured decider
-   or classifier. If a configured classifier/decider fails, deny (fail closed).
+1. **Classification.** Caller-provided domain, else the configured decider
+   or classifier. On standalone `router task`/`dispatch`, a classifier failure
+   exits non-zero; on plain native `PreToolUse:Agent`, it passes through to
+   native Claude Code.
 2. **Candidates & `Authorize`.** Every ccmorph profile is considered. Unknown
    profile class defaults to `api` (`λ = 1`). All routes except a full explicit
-   `@ccmorph <profile>/<model>` pass `Authorize` (`disabled`, `advisor_only`,
-   tier ceiling), even on `free` profiles. Missing eligible candidates deny.
+   `@ccmorph <profile>/<model>` pass `Authorize` (`disabled`, `reserved`,
+   `advisor_only`, `backoff`), even on `free` profiles. On standalone
+   `router dispatch`, missing eligible candidates return an error; on plain
+   native `PreToolUse:Agent`, they pass through untouched.
 3. **Quota.** Read directly from `ccmorph quota`'s profile/model windows — no
    `pools.json` and no pool identity reconciliation. Active covering windows
    compute runway `R = (1 - used) / (1 - elapsed)` and shadow price

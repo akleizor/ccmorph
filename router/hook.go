@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -172,23 +173,35 @@ func applyPrePick(r Request, ev event, in object, o *Option, model, account, bri
 
 func (rt routerRuntime) pre(c Config, ev event) (object, error) {
 	in := ev.Input
+	if in == nil {
+		return nil, nil
+	}
 	r := Request{prompt: str(in, "prompt"), effort: str(in, "effort"), mode: requestMode{native: true}}
 	if err := directive(&r); err != nil {
 		return nil, err
 	}
-	if !c.Enabled && r.profile == "" {
-		if r.domain != "" {
+	hasPin, hasHint := r.profile != "", r.domain != ""
+	if str(in, "resume") != "" {
+		if hasPin || hasHint {
+			return nil, errors.New("cannot reroute a resumed agent")
+		}
+		return nil, nil
+	}
+	if !c.Enabled && !hasPin {
+		if hasHint {
 			return nil, errors.New("automatic router is disabled; enable it with 'ccmorph router on' or pin '@ccmorph <profile>/<model>'")
 		}
 		return nil, nil
 	}
-	if in == nil {
-		return nil, errors.New("missing agent input")
+	name := str(in, "subagent_type")
+	model := str(in, "model")
+	if model == "" || model == "inherit" {
+		model = frontmatter(ev.Cwd, name)
 	}
-	if str(in, "resume") != "" {
-		if r.profile != "" || r.domain != "" {
-			return nil, errors.New("cannot reroute a resumed agent")
-		}
+	fork := name == "fork"
+	// Plain native Agent calls with an explicit model or fork belong to Claude
+	// Code itself; never police or deny them.
+	if !hasPin && !hasHint && (fork || model != "" && model != "inherit") {
 		return nil, nil
 	}
 	account := filepath.Base(os.Getenv("CLAUDE_CONFIG_DIR"))
@@ -199,41 +212,34 @@ func (rt routerRuntime) pre(c Config, ev event) (object, error) {
 	if r.mode.edge {
 		r.home = agentproxy.EdgeSessionProfile(bridge, ev.Session, account, port)
 	}
-	name := str(in, "subagent_type")
-	model := str(in, "model")
-	if model == "" || model == "inherit" {
-		model = frontmatter(ev.Cwd, name)
-	}
-	fork := name == "fork"
-	if fork && r.profile == "" {
-		if r.homeModel == "" || model != "" && model != "inherit" {
-			return nil, errors.New("unknown fork model or conflicting model override")
-		}
-		model = r.homeModel
-	}
 	if !r.mode.fullPin && model != "" && model != "inherit" {
 		r.model = model
 		r.profile = cmp.Or(r.profile, r.home)
 	}
+	updated := maps.Clone(in)
 	d, err := rt.resolve(context.Background(), c, &r)
+	if err == nil {
+		err = applyPrePick(r, ev, updated, d.Pick, model, account, bridge, port, fork)
+	}
 	if err != nil {
-		if !r.mode.fullPin && (r.model != "" || r.profile != "") {
-			return nil, fmt.Errorf("%w (for an explicit model pin, leave model unset and put '@ccmorph <profile>/<model>' on line 1 of prompt)", err)
+		if hasPin {
+			return nil, err
 		}
-		return nil, err
+		if hasHint {
+			in["prompt"] = r.prompt
+			return object{"updatedInput": in}, nil
+		}
+		return nil, nil
 	}
 	o := d.Pick
-	if err := applyPrePick(r, ev, in, o, model, account, bridge, port, fork); err != nil {
-		return nil, err
-	}
 	if ev.ID != "" {
 		v := d.start(ev.ID, 1)
-		err = changeState(v.Start, func(m map[string]record) error {
+		_ = changeState(v.Start, func(m map[string]record) error {
 			m["pending:"+ev.ID] = record{Until: v.Start + week, Pending: &v, Session: ev.Session}
 			return nil
 		})
 	}
-	return object{"updatedInput": in, "additionalContext": "router: " + o.key() + " · effort " + o.Effort}, err
+	return object{"updatedInput": updated, "additionalContext": "router: " + o.key() + " · effort " + o.Effort}, nil
 }
 
 type hookResp struct {
@@ -299,10 +305,16 @@ func (rt routerRuntime) hook(verb string, in io.Reader, out io.Writer) error {
 		return nil
 	}
 	if verb == "pre" {
+		if err != nil {
+			return nil
+		}
 		c, e := LoadConfig()
 		var msg object
-		err = cmp.Or(err, e)
-		if err == nil {
+		if e != nil {
+			if strings.HasPrefix(strings.TrimLeft(str(ev.Input, "prompt"), " \t"), "@ccmorph") {
+				err = e
+			}
+		} else {
 			msg, err = rt.pre(c, ev)
 		}
 		if err != nil {

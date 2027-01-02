@@ -288,8 +288,10 @@ func TestConfiguredClassifierAndHint(t *testing.T) {
 			}
 			server.Close()
 			runCLI(t, 3, "task", "work")
-			_, msg, _ := hookRun(t, "pre", object{"tool_name": "Agent", "tool_input": object{"prompt": "work"}})
-			hookAssertDenied(t, msg, "classifier")
+			code, msg, stderr := hookRun(t, "pre", object{"tool_name": "Agent", "tool_input": object{"prompt": "work"}})
+			if code != 0 || msg != nil {
+				t.Fatalf("classifier outage on plain native Agent must pass through, got exit %d out %#v (stderr=%q)", code, msg, stderr)
+			}
 			runCLI(t, 0, "task", "@ccmorph code\nwork")
 		})
 	}
