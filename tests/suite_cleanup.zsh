@@ -47,7 +47,7 @@ typeset -gi _ccm_test_sweep_exit_grace=6
 # How long (seconds) TERM gets before KILL. A count of sleeps stretches with
 # each look, exactly as the verdict's did, and a TERM-ignoring child under a
 # slow look would hold the suite far past this budget.
-typeset -gi _ccm_test_sweep_kill_grace=4
+typeset -gi _ccm_test_sweep_kill_grace="${CCMORPH_TEST_SWEEP_KILL_GRACE:-4}"
 # The stat field ps reports, or the same field from /proc when a sandbox
 # denies process tools: a zombie holds nothing open, and the sweep must be
 # able to say so even where ps is not answerable.
@@ -339,21 +339,30 @@ _ccm_test_sweep_homes() {
     # child whose parent has gone, and the child itself must not be read as
     # gone with it.
     tracked+=($_ccm_test_leaked $_ccm_test_kids)
-    if _ccm_test_toolblind $$; then
-      tracked+=(${(f)"$(_ccm_test_closure_of $_ccm_test_leaked $_ccm_test_kids $tracked)"})
-    else
-      tracked+=(${(f)"$(_ccm_test_descendants_of $_ccm_test_leaked $_ccm_test_kids $tracked)"})
+    if (( $#_ccm_test_leaked || $#_ccm_test_kids )); then
+      if _ccm_test_toolblind $$; then
+        tracked+=(${(f)"$(_ccm_test_closure_of $_ccm_test_leaked $_ccm_test_kids $tracked)"})
+      else
+        tracked+=(${(f)"$(_ccm_test_descendants_of $_ccm_test_leaked $_ccm_test_kids $tracked)"})
+      fi
     fi
     tracked=(${(u)tracked})
     if (( ! $#_ccm_test_leaked && ! $#_ccm_test_kids && $#tracked )); then
       tracked=(${(f)"$(_ccm_test_pids_alive $tracked)"})
     fi
-    command sleep 0.1
+    (( $#_ccm_test_leaked || $#_ccm_test_kids || $#tracked )) || break
+    if (( pass == 1 && patience > 10 )); then
+      command sleep 0.02
+    elif (( pass == 2 && patience > 10 )); then
+      command sleep 0.15
+    else
+      command sleep 0.1
+    fi
     _ccm_test_collect_leaks $from
   done
   # The last look may predate the deadline: take one more so a child that
   # left on the very edge is not convicted on a stale sighting.
-  (( polled )) && _ccm_test_collect_leaks $from
+  (( polled && ( $#_ccm_test_leaked || $#_ccm_test_kids || $#tracked ) )) && _ccm_test_collect_leaks $from
   # A remembered child still alive is a leftover too: merge it so the print,
   # the TERM and the ladder treat it like one.
   tracked=(${(f)"$(_ccm_test_pids_alive $tracked)"})

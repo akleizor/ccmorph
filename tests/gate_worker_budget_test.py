@@ -136,6 +136,19 @@ def test_gate_zsh_share_and_parallel_phase_fit_host_cores(cpus):
             assert py + go <= cpus
 
 
+def test_gate_zsh_share_uses_otherwise_idle_go_budget_on_18_cores():
+    budget = _budget_module()
+    py, go = budget.gate_budget(18)
+    zsh = budget.gate_zsh_workers(18)
+    variants, workers, p = budget.test_go_budget(go)
+    go_concurrency = variants * (workers - 1 + p)
+    assert zsh >= 8, f"18-core gate needs >=8 zsh shards to stay under 60 s, got {zsh}"
+    assert py >= 4, f"18-core gate needs >=4 pytest workers to stay under 60 s, got {py}"
+    assert py + go_concurrency + zsh == 18, (
+        f"18-core gate stranded {18 - (py + go_concurrency + zsh)} idle cores: "
+        f"py={py} go={go} (concurrency={go_concurrency}) zsh={zsh}")
+
+
 @pytest.mark.parametrize("workers", [18, 8, 4, 3, 2, 1])
 def test_coverage_split_keeps_combined_workers_within_budget(workers):
     shards, direct_p = _coverage_module().coverage_split(workers)
