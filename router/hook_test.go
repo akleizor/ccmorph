@@ -1116,3 +1116,66 @@ func TestDirectiveDomainAndEffort(t *testing.T) {
 		})
 	}
 }
+
+func TestHookPreSoftBackoffFallbackAndFullPin(t *testing.T) {
+	cfg := Config{Enabled: true, Profiles: map[string]Policy{"free": {Disabled: true}, "freetop": {Disabled: true}, "other": {Disabled: true}}}
+	env := hookSetup(t, cfg, hookDefaultConfs())
+	t.Setenv(agentproxy.DirEnv, env.agentDir)
+	cwd := t.TempDir()
+
+	// Seed a pending Agent on acct/claude-sonnet-4-6, then fail it with a per-request model timeout.
+	code, out, stderr := hookRun(t, "pre", map[string]any{
+		"session_id": "s1", "tool_name": "Agent", "tool_use_id": "tu-1", "cwd": cwd,
+		"tool_input": map[string]any{"prompt": "long task", "model": "claude-sonnet-4-6"},
+	})
+	if code != 0 {
+		t.Fatalf("seed pre exit %d: %s", code, stderr)
+	}
+	hookAssertAllowed(t, out)
+	code, _, stderr = hookRun(t, "fail", map[string]any{
+		"session_id": "s1", "tool_name": "Agent", "tool_use_id": "tu-1",
+		"error": "API Error: The request took too long to process. Processing time exceeded the model timeout length.",
+	})
+	if code != 0 {
+		t.Fatalf("fail hook exit %d: %s", code, stderr)
+	}
+	if rec := hookState(t, env)["acct/claude-sonnet-4-6"]; rec.Failures != 1 || rec.Until <= time.Now().Unix() {
+		t.Fatalf("expected transient soft backoff, got %+v", rec)
+	}
+
+	// Next Agent call matching only the backed-off model must fall back instead of denying PreToolUse.
+	code, out, stderr = hookRun(t, "pre", map[string]any{
+		"session_id": "s1", "tool_name": "Agent", "tool_use_id": "tu-2", "cwd": cwd,
+		"tool_input": map[string]any{"prompt": "retry task", "model": "claude-sonnet-4-6"},
+	})
+	if code != 0 {
+		t.Fatalf("retry pre exit %d: %s", code, stderr)
+	}
+	hookAssertAllowed(t, out)
+
+	// Hard capability rejection (model_not_found) denies unpinned calls, and the suggested @ccmorph full pin overrides it.
+	code, _, stderr = hookRun(t, "fail", map[string]any{
+		"session_id": "s1", "tool_name": "Agent", "tool_use_id": "tu-2",
+		"error": "model_not_found: claude-sonnet-4-6",
+	})
+	if code != 0 {
+		t.Fatalf("model fail hook exit %d: %s", code, stderr)
+	}
+	code, out, _ = hookRun(t, "pre", map[string]any{
+		"session_id": "s1", "tool_name": "Agent", "tool_use_id": "tu-3", "cwd": cwd,
+		"tool_input": map[string]any{"prompt": "unpinned", "model": "claude-sonnet-4-6"},
+	})
+	if code != 0 {
+		t.Fatalf("unpinned pre exit %d", code)
+	}
+	hookAssertDenied(t, out, "backoff")
+
+	code, out, stderr = hookRun(t, "pre", map[string]any{
+		"session_id": "s1", "tool_name": "Agent", "tool_use_id": "tu-4", "cwd": cwd,
+		"tool_input": map[string]any{"prompt": "@ccmorph acct/claude-sonnet-4-6\nexplicit pin"},
+	})
+	if code != 0 {
+		t.Fatalf("full pin pre exit %d: %s", code, stderr)
+	}
+	hookAssertAllowed(t, out)
+}
