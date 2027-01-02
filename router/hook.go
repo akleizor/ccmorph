@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -38,16 +39,25 @@ type event struct {
 }
 
 func str(m object, k string) string { v, _ := m[k].(string); return v }
-func directive(r *Request) error {
-	line, body, _ := strings.Cut(r.prompt, "\n")
+
+func directiveLine(prompt string) ([]string, string, bool) {
+	line, body, _ := strings.Cut(prompt, "\n")
 	parts := strings.Fields(line)
 	if len(parts) == 0 || parts[0] != "@ccmorph" {
+		return nil, "", false
+	}
+	return parts[1:], body, true
+}
+
+func directive(r *Request) error {
+	args, body, ok := directiveLine(r.prompt)
+	if !ok {
 		return nil
 	}
 	bad := errors.New("invalid or ambiguous @ccmorph directive")
 	r.prompt = body
 	seen := make(map[string]bool)
-	for i, w := range parts[1:] {
+	for i, w := range args {
 		k, v, kv := strings.Cut(w, "=")
 		if !kv && i == 0 {
 			name, value, slash := strings.Cut(w, "/")
@@ -129,18 +139,19 @@ func resolveEdgeTarget(ctx context.Context, word, account, bridge string, port i
 	}
 }
 
-func applyPrePick(r Request, ev event, in object, o *Option, model, account, bridge string, port int, fork bool) error {
+func applyPrePick(r Request, ev event, src object, o *Option, model, account, bridge string, port int, fork bool) (object, error) {
+	in := maps.Clone(src)
 	in["prompt"], in["effort"] = r.prompt, o.Effort
 	direct := !r.mode.edge && r.home == o.Profile
 	switch {
 	case direct && !r.mode.fullPin && model != "" && o.matches(model): // authorized native passthrough
-		return nil
+		return in, nil
 	case direct && !fork && len(o.details.aliases) > 0:
 		in["model"] = o.details.aliases[0]
 		if slices.Contains(o.details.aliases, r.model) {
 			in["model"] = r.model
 		}
-		return nil
+		return in, nil
 	default:
 		dir, word := os.Getenv(agentproxy.DirEnv), o.Profile
 		if r.mode.edge {
@@ -148,47 +159,63 @@ func applyPrePick(r Request, ev event, in object, o *Option, model, account, bri
 			var err error
 			word, err = resolveEdgeTarget(context.Background(), word, account, bridge, port)
 			if err != nil {
-				return err
+				return nil, err
 			}
 		}
 		if dir == "" {
-			return errors.New("no agent proxy or edge")
+			return nil, errors.New("no agent proxy or edge")
 		}
 		delete(in, "model")
 		if modelid.IsTier(o.Model) {
 			if fork || os.Getenv(modelid.TierEnvKey(o.Model)) != "" {
-				return errors.New("need a concrete model")
+				return nil, errors.New("need a concrete model")
 			}
 			in["model"] = o.Model
 		}
 		marker := agentproxy.NewPinMarker()
 		if err := agentproxy.LeaveMarkedPick(dir, ev.Session, marker, agentproxy.Pick{Word: word, Model: o.Model, Strict: true}); err != nil {
-			return err
+			return nil, err
 		}
 		in["prompt"] = agentproxy.AppendPinMarker(r.prompt, marker)
-		return nil
+		return in, nil
 	}
 }
 
 func (rt routerRuntime) pre(c Config, ev event) (object, error) {
 	in := ev.Input
+	if in == nil {
+		return nil, nil
+	}
 	r := Request{prompt: str(in, "prompt"), effort: str(in, "effort"), mode: requestMode{native: true}}
 	if err := directive(&r); err != nil {
 		return nil, err
 	}
-	if !c.Enabled && r.profile == "" {
-		if r.domain != "" {
+	hasPin, hasHint := r.profile != "", r.domain != ""
+	if str(in, "resume") != "" {
+		if hasPin || hasHint {
+			return nil, errors.New("cannot reroute a resumed agent")
+		}
+		return nil, nil
+	}
+	if !c.Enabled && !hasPin {
+		if hasHint {
 			return nil, errors.New("automatic router is disabled; enable it with 'ccmorph router on' or pin '@ccmorph <profile>/<model>'")
 		}
 		return nil, nil
 	}
-	if in == nil {
-		return nil, errors.New("missing agent input")
+	name := str(in, "subagent_type")
+	fork := name == "fork"
+	// Plain native Agent calls with fork or an explicit model belong to Claude
+	// Code itself; never police or deny them (check fork before frontmatter I/O).
+	if !hasPin && !hasHint && fork {
+		return nil, nil
 	}
-	if str(in, "resume") != "" {
-		if r.profile != "" || r.domain != "" {
-			return nil, errors.New("cannot reroute a resumed agent")
-		}
+	model := str(in, "model")
+	if model == "" || model == "inherit" {
+		model = frontmatter(ev.Cwd, name)
+	}
+	explicitModel := model != "" && model != "inherit"
+	if !hasPin && !hasHint && explicitModel {
 		return nil, nil
 	}
 	account := filepath.Base(os.Getenv("CLAUDE_CONFIG_DIR"))
@@ -199,41 +226,34 @@ func (rt routerRuntime) pre(c Config, ev event) (object, error) {
 	if r.mode.edge {
 		r.home = agentproxy.EdgeSessionProfile(bridge, ev.Session, account, port)
 	}
-	name := str(in, "subagent_type")
-	model := str(in, "model")
-	if model == "" || model == "inherit" {
-		model = frontmatter(ev.Cwd, name)
-	}
-	fork := name == "fork"
-	if fork && r.profile == "" {
-		if r.homeModel == "" || model != "" && model != "inherit" {
-			return nil, errors.New("unknown fork model or conflicting model override")
-		}
-		model = r.homeModel
-	}
-	if !r.mode.fullPin && model != "" && model != "inherit" {
+	if !r.mode.fullPin && explicitModel {
 		r.model = model
 		r.profile = cmp.Or(r.profile, r.home)
 	}
 	d, err := rt.resolve(context.Background(), c, &r)
+	var updated object
+	if err == nil {
+		updated, err = applyPrePick(r, ev, in, d.Pick, model, account, bridge, port, fork)
+	}
 	if err != nil {
-		if !r.mode.fullPin && (r.model != "" || r.profile != "") {
-			return nil, fmt.Errorf("%w (for an explicit model pin, leave model unset and put '@ccmorph <profile>/<model>' on line 1 of prompt)", err)
+		if hasPin {
+			return nil, err
 		}
-		return nil, err
+		if hasHint {
+			in["prompt"] = r.prompt
+			return object{"updatedInput": in}, nil
+		}
+		return nil, nil
 	}
 	o := d.Pick
-	if err := applyPrePick(r, ev, in, o, model, account, bridge, port, fork); err != nil {
-		return nil, err
-	}
 	if ev.ID != "" {
 		v := d.start(ev.ID, 1)
-		err = changeState(v.Start, func(m map[string]record) error {
+		_ = changeState(v.Start, func(m map[string]record) error {
 			m["pending:"+ev.ID] = record{Until: v.Start + week, Pending: &v, Session: ev.Session}
 			return nil
 		})
 	}
-	return object{"updatedInput": in, "additionalContext": "router: " + o.key() + " · effort " + o.Effort}, err
+	return object{"updatedInput": updated, "additionalContext": "router: " + o.key() + " · effort " + o.Effort}, nil
 }
 
 type hookResp struct {
@@ -299,14 +319,21 @@ func (rt routerRuntime) hook(verb string, in io.Reader, out io.Writer) error {
 		return nil
 	}
 	if verb == "pre" {
+		if err != nil {
+			return nil
+		}
 		c, e := LoadConfig()
 		var msg object
-		err = cmp.Or(err, e)
-		if err == nil {
+		if e != nil {
+			if _, _, ok := directiveLine(str(ev.Input, "prompt")); !ok {
+				return nil
+			}
+			msg = object{"permissionDecision": "deny", "permissionDecisionReason": "ccmorph: " + e.Error()}
+		} else {
 			msg, err = rt.pre(c, ev)
-		}
-		if err != nil {
-			msg = object{"permissionDecision": "deny", "permissionDecisionReason": "ccmorph: " + err.Error()}
+			if err != nil {
+				msg = object{"permissionDecision": "deny", "permissionDecisionReason": "ccmorph: " + err.Error()}
+			}
 		}
 		if msg == nil {
 			return nil

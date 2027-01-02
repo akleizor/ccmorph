@@ -83,7 +83,7 @@ func staticDrop(c Config, r Request, o *Option, pinned bool) string {
 		return "spent"
 	case pinned:
 		return ""
-	case r.hardBackingOff(*o):
+	case r.backingOff(*o):
 		return "backoff"
 	case p.Disabled:
 		return "disabled"
@@ -97,39 +97,11 @@ func staticDrop(c Config, r Request, o *Option, pinned bool) string {
 	return ""
 }
 
-func (r Request) activeRecord(key string) (record, bool) {
-	rec := r.snap.state[key]
-	return rec, rec.Until > r.snap.now
-}
-
-func (r Request) effortBackingOff(o Option) bool {
-	if o.Effort == "" {
-		return false
-	}
-	_, ok := r.activeRecord(o.effortKey(o.Effort))
-	return ok
-}
-
-// hardBackingOff reports permanent capability rejections (unsupported model or
-// effort, recorded with Failures == 0) that stay hard-dropped when not pinned.
-func (r Request) hardBackingOff(o Option) bool {
-	if rec, ok := r.activeRecord(o.Profile); ok && rec.Failures == 0 {
+func (r Request) backingOff(o Option) bool {
+	if r.snap.state[o.Profile].Until > r.snap.now || r.snap.state[o.key()].Until > r.snap.now {
 		return true
 	}
-	if rec, ok := r.activeRecord(o.key()); ok && rec.Failures == 0 {
-		return true
-	}
-	return r.effortBackingOff(o)
-}
-
-// softBackingOff reports temporary health/quota backoffs (Failures > 0): routes
-// are avoided while healthy alternatives exist, but rescued if none do.
-func (r Request) softBackingOff(o Option) bool {
-	if rec, ok := r.activeRecord(o.Profile); ok && rec.Failures > 0 {
-		return true
-	}
-	rec, ok := r.activeRecord(o.key())
-	return ok && rec.Failures > 0
+	return o.Effort != "" && r.snap.state[o.effortKey(o.Effort)].Until > r.snap.now
 }
 
 func quotaUnavailable(e quota.Entry) bool {
@@ -168,7 +140,7 @@ func labelDrop(c Config, r Request, o Option) string {
 // Authorize is the only producer of eligible routes. Only the directive
 // parser can grant an exception; combining two independent filters cannot.
 func Authorize(c Config, r Request) ([]Option, []string) {
-	var allowed, backedOff []Option
+	var allowed []Option
 	var dropped []string
 	pinned := r.mode.fullPin && r.profile != "" && r.model != ""
 	for _, o := range r.snap.routes {
@@ -183,17 +155,7 @@ func Authorize(c Config, r Request) ([]Option, []string) {
 			dropped = append(dropped, fmt.Sprintf("%s: %s", o.Profile, reason))
 			continue
 		}
-		if !pinned && r.softBackingOff(o) {
-			backedOff = append(backedOff, o)
-			continue
-		}
 		allowed = append(allowed, o)
-	}
-	if len(allowed) == 0 && len(backedOff) > 0 {
-		return backedOff, dropped
-	}
-	for _, o := range backedOff {
-		dropped = append(dropped, fmt.Sprintf("%s: backoff", o.Profile))
 	}
 	return allowed, dropped
 }

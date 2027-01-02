@@ -822,14 +822,16 @@ refusal or server error also carries `gateway_probe_error` with the HTTP `status
 ## Subagent router
 
 The subagent router (`ccmorph router`) is disabled by default. When enabled,
-new `ccmorph run` sessions route Claude Code `Agent` subagent calls across
-your configured profiles. Automatic routes and partial pins pass `Authorize`
-policy checks (`disabled`, `reserved`, and `advisor_only`), including aliases,
-`model=`, agent frontmatter, and profile-only pins, even on `free` profiles.
+new `ccmorph run` sessions optimize native Claude Code `Agent` subagent calls
+across your configured profiles. Automatic picks pass `Authorize` policy checks
+(`disabled`, `reserved`, and `advisor_only`), even on `free` profiles.
 
-There is no implicit fallback to the parent session. Missing eligible
-candidates or a configured classifier/decider failure deny the route (fail
-closed).
+Plain native `Agent` calls never fail with a synthetic `PreToolUse` hook error:
+calls that already set `model=`, agent frontmatter `model:`, or
+`subagent_type: "fork"` pass straight through to Claude Code, and if automatic
+routing cannot select or stage a route (no eligible candidates, backoff, or
+classifier failure), `PreToolUse` passes through so Claude Code runs the call
+natively on the current session.
 
 ### Directives on native `Agent`
 
@@ -842,17 +844,20 @@ before the subagent sees the prompt):
 <task prompt>
 ```
 
-- Only a **full explicit** `@ccmorph <profile>/<model>` bypasses `Authorize`
-  policy (`disabled`, `reserved`, `advisor_only`), and it must still be
-  served — otherwise it fails closed (`deny` / 502) without falling back.
-- A profile-only pin (`@ccmorph <profile>`), alias, `model=`, or agent
-  frontmatter remains subject to `Authorize` policy, even on `free` profiles.
+- A **full explicit** `@ccmorph <profile>/<model>` bypasses `Authorize` policy
+  (`disabled`, `reserved`, `advisor_only`, and local `backoff`), and fails
+  closed (`deny` / 502) only if that target cannot be served or staged.
+- A profile-only pin (`@ccmorph <profile>`) remains subject to `Authorize`
+  policy and fails closed if that profile has no eligible route.
 - A domain hint (`@ccmorph <domain> [effort=<level>]`, or
   `domain=... [effort=...]`) steers automatic selection and skips the
   classifier. Seven task-angle domains (`mechanical`, `code`, `architecture`,
   `design`, `writing`, `vision`, `search`) jointly choose `(model, effort)`
-  from benchmark curves, or lock `effort` when specified.
-- Directives apply only while routing is enabled.
+  from benchmark curves, or lock `effort` when specified. If routing is enabled
+  and no candidate qualifies, `PreToolUse` strips the hint and lets Claude Code
+  run the prompt natively.
+- `@ccmorph <profile>[/<model>]` pins work even when automatic routing is off;
+  `@ccmorph <domain>` requires automatic routing to be enabled.
 
 ### Configuration and control
 

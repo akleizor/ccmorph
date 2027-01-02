@@ -226,16 +226,6 @@ func hookWriteAgent(t *testing.T, cwd, name, model string) {
 	}
 }
 
-func hookWriteTranscript(t *testing.T, dir, model string) string {
-	t.Helper()
-	p := filepath.Join(dir, "transcript.jsonl")
-	line := fmt.Sprintf(`{"type":"assistant","message":{"role":"assistant","model":%q}}`+"\n", model)
-	if err := os.WriteFile(p, []byte(line), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return p
-}
-
 func hookShellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
@@ -268,75 +258,62 @@ func TestHookPrePolicyDecisions(t *testing.T) {
 		"other":   {Disabled: true},
 	}
 	tests := []struct {
-		name        string
-		cfg         Config
-		useProxy    bool
-		frontmatter [2]string // name, model
-		transcript  string
-		input       map[string]any
-		wantDeny    bool
-		wantSubstr  string
-		wantModel   string
-		wantNoModel bool
-		wantEffort  string
-		wantPick    *agentproxy.Pick
+		name            string
+		cfg             Config
+		useProxy        bool
+		frontmatter     [2]string // name, model
+		input           map[string]any
+		wantPassthrough bool
+		wantDeny        bool
+		wantSubstr      string
+		wantModel       string
+		wantNoModel     bool
+		wantEffort      string
+		wantPrompt      string
+		wantPick        *agentproxy.Pick
 	}{
 		{
-			name:     "deny-explicit-model-disabled-profile",
-			cfg:      Config{Enabled: true, Profiles: map[string]Policy{"acct": {Disabled: true}}},
-			input:    map[string]any{"prompt": "do work", "model": "claude-sonnet-4-6"},
-			wantDeny: true, wantSubstr: "disabled",
+			name: "passthrough-explicit-model-ignores-policy",
+			cfg: Config{
+				Enabled:        true,
+				Profiles:       map[string]Policy{"acct": {Disabled: true}},
+				DisabledModels: []string{"claude-sonnet-4-6"},
+				AdvisorOnly:    []string{"sonnet"},
+			},
+			input:           map[string]any{"prompt": "do work", "model": "claude-sonnet-4-6"},
+			wantPassthrough: true,
 		},
 		{
-			name:     "deny-explicit-model-unserved",
-			cfg:      Config{Enabled: true},
-			input:    map[string]any{"prompt": "do work", "model": "no-such-model"},
-			wantDeny: true, wantSubstr: "no authorized candidates",
+			name:            "passthrough-alias-ignores-policy",
+			cfg:             Config{Enabled: true, AdvisorOnly: []string{"sonnet"}},
+			input:           map[string]any{"prompt": "do work", "model": "sonnet"},
+			wantPassthrough: true,
 		},
 		{
-			name:     "deny-alias-disabled-model",
-			cfg:      Config{Enabled: true, DisabledModels: []string{"claude-sonnet-4-6"}},
-			input:    map[string]any{"prompt": "do work", "model": "sonnet"},
-			wantDeny: true, wantSubstr: "disabled model",
+			name:            "passthrough-frontmatter-model",
+			cfg:             Config{Enabled: true, AdvisorOnly: []string{"sonnet"}},
+			frontmatter:     [2]string{"reviewer", `"claude-sonnet-4-6" # pinned`},
+			input:           map[string]any{"prompt": "review", "subagent_type": "reviewer"},
+			wantPassthrough: true,
 		},
 		{
-			name:     "deny-alias-advisor-only",
-			cfg:      Config{Enabled: true, AdvisorOnly: []string{"sonnet"}},
-			input:    map[string]any{"prompt": "do work", "model": "sonnet"},
-			wantDeny: true, wantSubstr: "advisor only",
+			name:            "passthrough-auto-no-eligible",
+			cfg:             Config{Enabled: true, Profiles: allDisabled},
+			input:           map[string]any{"prompt": "do work"},
+			wantPassthrough: true,
 		},
 		{
-			name:     "deny-explicit-model-includes-pin-hint",
-			cfg:      Config{Enabled: true, DisabledModels: []string{"claude-opus-4-6"}},
-			input:    map[string]any{"prompt": "do work", "model": "claude-opus-4-6"},
-			wantDeny: true, wantSubstr: "@ccmorph <profile>/<model>",
+			name:            "passthrough-fork",
+			cfg:             Config{Enabled: true},
+			input:           map[string]any{"prompt": "fork work", "subagent_type": "fork"},
+			wantPassthrough: true,
 		},
 		{
-			name:        "deny-frontmatter-advisor-only",
-			cfg:         Config{Enabled: true, AdvisorOnly: []string{"sonnet"}},
-			frontmatter: [2]string{"reviewer", `"claude-sonnet-4-6" # pinned`},
-			input:       map[string]any{"prompt": "review", "subagent_type": "reviewer"},
-			wantDeny:    true, wantSubstr: "advisor only",
-		},
-		{
-			name:     "deny-auto-no-eligible",
-			cfg:      Config{Enabled: true, Profiles: allDisabled},
-			input:    map[string]any{"prompt": "do work"},
-			wantDeny: true, wantSubstr: "no authorized candidates",
-		},
-		{
-			name:     "deny-fork-unknown-model",
-			cfg:      Config{Enabled: true},
-			input:    map[string]any{"prompt": "fork work", "subagent_type": "fork"},
-			wantDeny: true, wantSubstr: "unknown fork model",
-		},
-		{
-			name:        "allow-fork-with-served-model",
-			cfg:         Config{Enabled: true},
-			transcript:  "claude-opus-4-6",
-			input:       map[string]any{"prompt": "fork work", "subagent_type": "fork"},
+			name:        "passthrough-domain-hint-strips-line-when-no-eligible",
+			cfg:         Config{Enabled: true, Profiles: allDisabled},
+			input:       map[string]any{"prompt": "@ccmorph writing\nrun"},
 			wantNoModel: true,
-			wantEffort:  "medium",
+			wantPrompt:  "run",
 		},
 		{
 			name:     "deny-profile-only-disabled",
@@ -382,13 +359,6 @@ func TestHookPrePolicyDecisions(t *testing.T) {
 			wantDeny: true, wantSubstr: "no agent proxy or edge",
 		},
 		{
-			name:       "allow-explicit-authorized-model",
-			cfg:        Config{Enabled: true, Profiles: map[string]Policy{"free": {Disabled: true}, "freetop": {Disabled: true}, "other": {Disabled: true}}},
-			input:      map[string]any{"prompt": "do work", "model": "claude-sonnet-4-6"},
-			wantModel:  "claude-sonnet-4-6",
-			wantEffort: "medium",
-		},
-		{
 			name: "allow-full-pin-bypasses-policy-when-served",
 			cfg: Config{
 				Enabled:     true,
@@ -420,18 +390,21 @@ func TestHookPrePolicyDecisions(t *testing.T) {
 				"cwd":         cwd,
 				"tool_input":  tc.input,
 			}
-			if tc.transcript != "" {
-				ev["transcript_path"] = hookWriteTranscript(t, cwd, tc.transcript)
-			}
 			code, out, stderr := hookRun(t, "pre", ev)
 			if code != 0 {
 				t.Fatalf("exit %d, want 0 (stderr=%q)", code, stderr)
 			}
-			if tc.wantDeny {
-				hookAssertDenied(t, out, tc.wantSubstr)
+			if tc.wantPassthrough || tc.wantDeny {
 				if tc.useProxy && agentproxy.HasPending(env.agentDir, "s1") {
-					t.Fatal("denied call must not stage a pending pick")
+					t.Fatal("non-routed call must not stage a pending pick")
 				}
+				if tc.wantPassthrough {
+					if out != nil {
+						t.Fatalf("expected silent native passthrough, got %#v", out)
+					}
+					return
+				}
+				hookAssertDenied(t, out, tc.wantSubstr)
 				return
 			}
 			in, _ := hookAssertAllowed(t, out)
@@ -442,10 +415,13 @@ func TestHookPrePolicyDecisions(t *testing.T) {
 			} else if in["model"] != tc.wantModel {
 				t.Fatalf("updatedInput.model = %v, want %q", in["model"], tc.wantModel)
 			}
-			if in["effort"] != tc.wantEffort {
+			if tc.wantEffort != "" && in["effort"] != tc.wantEffort {
 				t.Fatalf("updatedInput.effort = %v, want %q", in["effort"], tc.wantEffort)
 			}
 			prompt, _ := in["prompt"].(string)
+			if tc.wantPrompt != "" && prompt != tc.wantPrompt {
+				t.Fatalf("updatedInput.prompt = %q, want %q", prompt, tc.wantPrompt)
+			}
 			if tc.wantPick == nil {
 				if hookMarkerRe.MatchString(prompt) {
 					t.Fatalf("unexpected pin marker in direct native prompt %q", prompt)
@@ -1117,16 +1093,18 @@ func TestDirectiveDomainAndEffort(t *testing.T) {
 	}
 }
 
-func TestHookPreSoftBackoffFallbackAndFullPin(t *testing.T) {
+func TestHookPreFailOpenAfterBackoffAndFullPinBypass(t *testing.T) {
 	cfg := Config{Enabled: true, Profiles: map[string]Policy{"free": {Disabled: true}, "freetop": {Disabled: true}, "other": {Disabled: true}}}
-	env := hookSetup(t, cfg, hookDefaultConfs())
+	env := hookSetup(t, cfg, map[string]string{
+		"acct": "type=apikey\nbase_url=https://gw.example\nmodel=claude-sonnet-4-6\n",
+	})
 	t.Setenv(agentproxy.DirEnv, env.agentDir)
 	cwd := t.TempDir()
 
-	// Seed a pending Agent on acct/claude-sonnet-4-6, then fail it with a per-request model timeout.
+	// Seed an auto-routed Agent on acct/claude-sonnet-4-6, then fail it with a per-request model timeout.
 	code, out, stderr := hookRun(t, "pre", map[string]any{
 		"session_id": "s1", "tool_name": "Agent", "tool_use_id": "tu-1", "cwd": cwd,
-		"tool_input": map[string]any{"prompt": "long task", "model": "claude-sonnet-4-6"},
+		"tool_input": map[string]any{"prompt": "long task"},
 	})
 	if code != 0 {
 		t.Fatalf("seed pre exit %d: %s", code, stderr)
@@ -1140,42 +1118,46 @@ func TestHookPreSoftBackoffFallbackAndFullPin(t *testing.T) {
 		t.Fatalf("fail hook exit %d: %s", code, stderr)
 	}
 	if rec := hookState(t, env)["acct/claude-sonnet-4-6"]; rec.Failures != 1 || rec.Until <= time.Now().Unix() {
-		t.Fatalf("expected transient soft backoff, got %+v", rec)
+		t.Fatalf("expected transient backoff, got %+v", rec)
 	}
 
-	// Next Agent call matching only the backed-off model must fall back instead of denying PreToolUse.
+	// Next plain native Agent call must pass through to native Claude Code instead of denying PreToolUse.
 	code, out, stderr = hookRun(t, "pre", map[string]any{
 		"session_id": "s1", "tool_name": "Agent", "tool_use_id": "tu-2", "cwd": cwd,
-		"tool_input": map[string]any{"prompt": "retry task", "model": "claude-sonnet-4-6"},
+		"tool_input": map[string]any{"prompt": "retry task"},
 	})
-	if code != 0 {
-		t.Fatalf("retry pre exit %d: %s", code, stderr)
+	if code != 0 || out != nil {
+		t.Fatalf("retry pre = exit %d out %#v (stderr=%q), want silent native passthrough", code, out, stderr)
 	}
-	hookAssertAllowed(t, out)
 
-	// Hard capability rejection (model_not_found) denies unpinned calls, and the suggested @ccmorph full pin overrides it.
-	code, _, stderr = hookRun(t, "fail", map[string]any{
-		"session_id": "s1", "tool_name": "Agent", "tool_use_id": "tu-2",
-		"error": "model_not_found: claude-sonnet-4-6",
-	})
-	if code != 0 {
-		t.Fatalf("model fail hook exit %d: %s", code, stderr)
-	}
-	code, out, _ = hookRun(t, "pre", map[string]any{
-		"session_id": "s1", "tool_name": "Agent", "tool_use_id": "tu-3", "cwd": cwd,
-		"tool_input": map[string]any{"prompt": "unpinned", "model": "claude-sonnet-4-6"},
-	})
-	if code != 0 {
-		t.Fatalf("unpinned pre exit %d", code)
-	}
-	hookAssertDenied(t, out, "backoff")
-
+	// Explicit @ccmorph full pin still bypasses local backoff and routes directly.
 	code, out, stderr = hookRun(t, "pre", map[string]any{
-		"session_id": "s1", "tool_name": "Agent", "tool_use_id": "tu-4", "cwd": cwd,
+		"session_id": "s1", "tool_name": "Agent", "tool_use_id": "tu-3", "cwd": cwd,
 		"tool_input": map[string]any{"prompt": "@ccmorph acct/claude-sonnet-4-6\nexplicit pin"},
 	})
 	if code != 0 {
 		t.Fatalf("full pin pre exit %d: %s", code, stderr)
 	}
 	hookAssertAllowed(t, out)
+
+	// Corrupt router.json must still pass through non-directive prompts (including false prefixes like @ccmorphology),
+	// while denying an actual @ccmorph directive line.
+	if err := os.WriteFile(ConfigPath(), []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, stderr = hookRun(t, "pre", map[string]any{
+		"session_id": "s1", "tool_name": "Agent", "tool_use_id": "tu-4", "cwd": cwd,
+		"tool_input": map[string]any{"prompt": "@ccmorphology notes"},
+	})
+	if code != 0 || out != nil {
+		t.Fatalf("non-directive prompt with corrupt config = exit %d out %#v (stderr=%q), want passthrough", code, out, stderr)
+	}
+	code, out, _ = hookRun(t, "pre", map[string]any{
+		"session_id": "s1", "tool_name": "Agent", "tool_use_id": "tu-5", "cwd": cwd,
+		"tool_input": map[string]any{"prompt": "@ccmorph acct/claude-sonnet-4-6\nexplicit pin"},
+	})
+	if code != 0 {
+		t.Fatalf("directive with corrupt config exit %d", code)
+	}
+	hookAssertDenied(t, out, "decode")
 }
