@@ -106,7 +106,11 @@ trap 'print -r -- term >> "$CCMORPH_TEST_REG_OOB/child_receipt"; exit 0' TERM
 print -r -- $$ > "$CCMORPH_TEST_REG_OOB/child_pid"
 zsh -f "$CCMORPH_TEST_REG_OOB/grand.zsh" &
 sleep 0.3
-while :; do sleep 0.1; done
+# Bounded so an orphaned child (pytest SIGKILL'd mid-test) exits on its own
+# well past the suite's hang bound instead of leaking forever. The 0.1 s sleep
+# still wakes at once for the TERM trap during a normal cancellation.
+i=0
+while (( i++ < 3000 )); do sleep 0.1; done
 """
 
 # The stubborn descendant: its TERM is ignored and it waits on a builtin with
@@ -341,8 +345,11 @@ class Case:
             except subprocess.TimeoutExpired:
                 pass
         for pid in (self.child_pid, self.grand_pid):
-            if pid is not None and _alive(pid):
-                os.kill(pid, signal.SIGKILL)
+            if pid is not None:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
         if self.bystander is not None:
             if self.bystander.poll() is None:
                 self.bystander.terminate()
