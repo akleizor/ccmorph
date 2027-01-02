@@ -760,6 +760,24 @@ func TestReachListingTakesTheProfilesProxyRoute(t *testing.T) {
 			t.Fatalf("through the profile's proxy: verdict %+v, want a no-answer naming the gateway", r)
 		}
 	})
+	t.Run("ProbeListingWhyVia and LaunchListing honour via over NO_PROXY", func(t *testing.T) {
+		noProxy(t)
+		p := newStubProxy(t, func(*http.Request) stubReply {
+			return stubReply{status: 200, body: catalogue}
+		})
+		t.Setenv("NO_PROXY", "10.0.0.0/8")
+		body, code, why := ProbeListingWhyVia("http://10.0.0.5:8080", "k", p.URL, nil)
+		if code != "200" || why != "" || !strings.Contains(body, "served-target") {
+			t.Fatalf("ProbeListingWhyVia = (%q, %q, %q), want 200 catalogue via proxy", code, why, body)
+		}
+		lbody, ok := LaunchListing("http://10.0.0.5:8080", "k", p.URL, nil, 2)
+		if !ok || !strings.Contains(lbody, "served-target") {
+			t.Fatalf("LaunchListing = (%v, %q), want catalogue via proxy", ok, lbody)
+		}
+		if p.Hits() != 2 {
+			t.Fatalf("proxy hits = %d, want 2 (ProbeListingWhyVia + LaunchListing)", p.Hits())
+		}
+	})
 }
 
 // GH-260 (gate finding): a TLS connection that could not be made or trusted is

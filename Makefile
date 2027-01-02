@@ -146,6 +146,8 @@ check: gate
 GATE_BUDGET := scripts/ci/gate-budget
 GATE_CPUS ?= $(shell $(GATE_BUDGET) --cpus)
 GATE_PY_WORKERS ?= $(shell $(GATE_BUDGET) --mode gate --cpus-count $(GATE_CPUS) --get py)
+# gate-py standalone gets the whole host; gate passes its pytest share as TEST_PY_WORKERS.
+TEST_PY_WORKERS ?= $(GATE_CPUS)
 GATE_GO_BUDGET ?= $(shell $(GATE_BUDGET) --mode gate --cpus-count $(GATE_CPUS) --get go)
 # test-go standalone gets the whole host; gate passes its Go share as TEST_GO_BUDGET.
 TEST_GO_BUDGET ?= $(GATE_CPUS)
@@ -234,7 +236,7 @@ test-go-legacyhome:
 # within one host-core share.
 gate:
 	@$(MAKE) --no-print-directory -j1 GATE_CPUS=$(GATE_CPUS) GATE_GO_BUDGET=$(GATE_GO_BUDGET) build check-psgrace test-harness boundaries deadcode check-coverage gate-configure
-	@$(MAKE) -j6 GATE_CPUS=$(GATE_CPUS) GATE_PY_WORKERS=$(GATE_PY_WORKERS) TEST_GO_BUDGET=$(GATE_GO_BUDGET) GATE_ZSH_WORKERS=$(GATE_ZSH_WORKERS) GATE_HARNESS_READY=1 $(GATE_PARALLEL_TARGETS)
+	@$(MAKE) -j6 GATE_CPUS=$(GATE_CPUS) TEST_PY_WORKERS=$(GATE_PY_WORKERS) GATE_PY_WORKERS=$(GATE_PY_WORKERS) TEST_GO_BUDGET=$(GATE_GO_BUDGET) GATE_ZSH_WORKERS=$(GATE_ZSH_WORKERS) GATE_HARNESS_READY=1 $(GATE_PARALLEL_TARGETS)
 ifeq ($(GATE_SERIAL_TARGETS),)
 else
 	@$(MAKE) --no-print-directory -j1 GATE_CPUS=$(GATE_CPUS) GATE_ZSH_WORKERS=$(GATE_ZSH_WORKERS) GATE_HARNESS_READY=1 $(GATE_SERIAL_TARGETS)
@@ -247,7 +249,7 @@ gate-configure: test-harness
 	@zsh tests/cli_configure_test.zsh
 
 gate-py: test-harness
-	@CCMORPH_LIB_DIR="$$PWD/lib" CCMORPH_PYTEST_WORKERS=$(GATE_PY_WORKERS) uv run python -m pytest tests/ -q
+	@CCMORPH_LIB_DIR="$$PWD/lib" CCMORPH_PYTEST_WORKERS=$(TEST_PY_WORKERS) uv run python -m pytest tests/ -q
 
 # The named python test files only, with gate-py's runner: test-guard runs a change's own tests through this.
 test-file: test-harness

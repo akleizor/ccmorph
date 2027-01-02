@@ -47,9 +47,15 @@ const (
 )
 
 func listingBody(base, key string, window time.Duration, extra ...string) (string, bool) {
+	return listingBodyVia(base, key, "", nil, window, extra...)
+}
+
+func listingBodyVia(base, key, via string, strip []string, window time.Duration, extra ...string) (string, bool) {
 	res := store.NativeReq{
 		URL:     listingURL(base),
 		Headers: listingHeaders(key, extra...),
+		Via:     probeVia(base, via),
+		Strip:   strip,
 		Connect: listingConnect,
 		Window:  window,
 	}.Do(context.Background())
@@ -61,10 +67,12 @@ func listingBody(base, key string, window time.Duration, extra ...string) (strin
 
 // LaunchListing is the per-launch /v1/models listing: GET <base>/v1/models?limit=1000
 // with x-api-key and Bearer headers, sending anthropic-version, the body
-// undisguised. ok is false on a non-2xx answer or nothing. The ambient HTTPS_PROXY
-// is honoured: it is how a bridge reaches a private endpoint.
-func LaunchListing(base, key string, maxSeconds int) (body string, ok bool) {
-	return listingBody(base, key, time.Duration(maxSeconds)*time.Second, wire.AnthropicVersionHeader)
+// undisguised. ok is false on a non-2xx answer or nothing. When via is
+// non-empty and the target is non-loopback, the profile proxy overrides
+// inherited NO_PROXY exemptions; strip names env keys dropped from ambient
+// proxy lookups.
+func LaunchListing(base, key, via string, strip []string, maxSeconds int) (body string, ok bool) {
+	return listingBodyVia(base, key, via, strip, time.Duration(maxSeconds)*time.Second, wire.AnthropicVersionHeader)
 }
 
 // modelsListing is the full listing that ccmorph models and model-known read:

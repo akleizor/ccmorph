@@ -47,7 +47,7 @@ typeset -gi _ccm_test_sweep_exit_grace=6
 # How long (seconds) TERM gets before KILL. A count of sleeps stretches with
 # each look, exactly as the verdict's did, and a TERM-ignoring child under a
 # slow look would hold the suite far past this budget.
-typeset -gi _ccm_test_sweep_kill_grace=4
+typeset -gF _ccm_test_sweep_kill_grace="${CCMORPH_TEST_KILL_GRACE:-4}"
 # The stat field ps reports, or the same field from /proc when a sandbox
 # denies process tools: a zombie holds nothing open, and the sweep must be
 # able to say so even where ps is not answerable.
@@ -478,7 +478,7 @@ _ccm_test_remove_homes() {
 # ZSH_EVAL_CONTEXT and points $0 at this file too, so only a bare toplevel run
 # can be the exec'd replacement.
 if [[ ${ZSH_EVAL_CONTEXT:-} == toplevel ]]; then
-  typeset -gi _ccm_test_sweep_kill_grace="${4:-$_ccm_test_sweep_kill_grace}"
+  typeset -gF _ccm_test_sweep_kill_grace="${4:-$_ccm_test_sweep_kill_grace}"
   typeset -gi _ccm_test_toolblind_cached="${5:--1}"
   TMPDIR="${6:-/tmp}"
   _ccm_test_homes=("${@:7}")

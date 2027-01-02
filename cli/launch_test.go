@@ -2260,9 +2260,9 @@ func TestLaunchPassWaitsForEveryProcessItStarts(t *testing.T) {
 		t.Setenv(name, "")
 	}
 	savedProbe, savedReach, savedListing := probeListing, reachListing, launchListing
-	probeListing = func(string, string, ...string) (string, string) { return "", "000" }
+	probeListing = func(string, string, string, []string, ...string) (string, string) { return "", "000" }
 	reachListing = func(context.Context, string, string, string, []string, func()) ops.Reach { return ops.Reach{} }
-	launchListing = func(string, string, int) (string, bool) { return "", false }
+	launchListing = func(string, string, string, []string, int) (string, bool) { return "", false }
 	t.Cleanup(func() { probeListing, reachListing, launchListing = savedProbe, savedReach, savedListing })
 	proxy := newStubProxy(t, nil)
 	state, profiles := gatewayProfile(t, "gw983", "type=apikey\nbase_url=http://10.0.0.5:8080\napi_key=k\nenv.CCMORPH_UPSTREAM_PROXY="+proxy.URL)
@@ -2376,7 +2376,7 @@ func TestAGatewayThatRejectsTheKeyRefusesTheLaunchBeforeAnyAdapter(t *testing.T)
 
 			probes := 0
 			old := probeListing
-			probeListing = func(base, key string, headers ...string) (string, string) {
+			probeListing = func(base, key, via string, strip []string, headers ...string) (string, string) {
 				probes++
 				if base != "http://127.0.0.1:18081" || key != "sk-wrong-374" {
 					t.Errorf("the pre-flight asked %q with key %q", base, key)
@@ -2567,7 +2567,7 @@ func TestALoneVersionStaysAPromptOffTheRunVerb(t *testing.T) {
 			t.Setenv("HOME", t.TempDir())
 			t.Setenv("CCMORPH_SUBCOMMAND_LAUNCH", "0")
 			saved := probeListing
-			probeListing = func(string, string, ...string) (string, string) { return "", "000" }
+			probeListing = func(string, string, string, []string, ...string) (string, string) { return "", "000" }
 			t.Cleanup(func() { probeListing = saved })
 			state, profiles := t.TempDir(), t.TempDir()
 			os.MkdirAll(filepath.Join(profiles, "gw650"), 0o755)

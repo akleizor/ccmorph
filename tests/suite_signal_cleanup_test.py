@@ -265,6 +265,7 @@ class Case:
             "ZDOTDIR": str(self.tmp / "fakehome"),
             "TMPDIR": str(self.hometmp),
             "CCMORPH_TEST_SHARD": "0/1",
+            "CCMORPH_TEST_KILL_GRACE": "1",
             "CCMORPH_TEST_REG_MODE": self.mode,
             "CCMORPH_TEST_REG_FULL": self.full or "",
             "CCMORPH_TEST_REG_HOME": str(self.home),

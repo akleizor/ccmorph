@@ -28,10 +28,10 @@ import (
 
 // probeListing is the launch's key pre-flight probe, a package var so a test can
 // answer a listing without a network.
-var probeListing = ops.ProbeListing
+var probeListing = ops.ProbeListingVia
 
 // probeListingWhy is the adapter-refusal route probe, a package var for the same reason.
-var probeListingWhy = ops.ProbeListingWhy
+var probeListingWhy = ops.ProbeListingWhyVia
 
 // reachListing is the launch's reachability probe (#260), a package var so a
 // test can answer it without a network.
@@ -118,6 +118,7 @@ func (flow *launchController) resolveLaunch(name string, interactive, native boo
 	// Fetch /v1/models once per pass so a catalogue that changed since the
 	// previous pass reaches the next pass's picker and model checks.
 	flow.session.routes.adapter.listings = nil
+	flow.session.routes.adapter.via = ""
 	flow.env.claudeArgs.help = nil
 	planner := launchPlanner{session: flow.session}
 	p := launchPlan{name: name, native: native}
@@ -130,6 +131,7 @@ func (flow *launchController) resolveLaunch(name string, interactive, native boo
 		return nil, rc
 	}
 	p.model.defaultID, p.tag = route.defaultModel, route.tag
+	flow.session.routes.adapter.via = route.via
 	p.needsAdapter, p.isProvider = route.needsAdapter, route.isProvider
 	args := p.args
 	subcommand := os.Getenv("CCMORPH_SUBCOMMAND_LAUNCH") == "1"
@@ -601,7 +603,7 @@ func (rp runtimePrep) approveLaunchKey(p launchPlan, penv []string, k string) bo
 		base, _ := wire.EnvGet(penv, "ANTHROPIC_BASE_URL")
 		if !needsAdapter {
 			base, _ = gatewayd.NativeBase(base)
-			if _, code := probeListing(base, k, wire.AnthropicVersionHeader); ops.ProbeVerdict(code) == probeRejected {
+			if _, code := probeListing(base, k, "", gatewayStrip(), wire.AnthropicVersionHeader); ops.ProbeVerdict(code) == probeRejected {
 				rejected, _ := strconv.Atoi(code)
 				l.env.err(listingFailure(name, profile.RedactURL(base), rejected))
 				return false
@@ -609,7 +611,7 @@ func (rp runtimePrep) approveLaunchKey(p launchPlan, penv []string, k string) bo
 		} else {
 			// Doctor's own request for a gateway — no anthropic-version
 			// header — so what doctor calls a rejection, launch does too.
-			body, code := probeListing(base, k)
+			body, code := probeListing(base, k, l.routes.adapter.via, gatewayStrip())
 			switch ops.ProbeVerdict(code) {
 			case probeRejected:
 				rejected, _ := strconv.Atoi(code)

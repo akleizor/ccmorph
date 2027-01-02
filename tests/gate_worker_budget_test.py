@@ -151,7 +151,7 @@ def test_coverage_split_keeps_combined_workers_within_budget(workers):
 def _make_dry_run(target, cpus):
     env = step_subprocess_env(CCMORPH_GATE_CPUS=str(cpus))
     for var in (
-        "GATE_CPUS", "GATE_PY_WORKERS", "GATE_GO_BUDGET", "TEST_GO_BUDGET",
+        "GATE_CPUS", "GATE_PY_WORKERS", "TEST_PY_WORKERS", "GATE_GO_BUDGET", "TEST_GO_BUDGET",
         "GATE_GO_VARIANTS", "GATE_GO_WORKERS", "GATE_GO_P",
         "GATE_ZSH_WORKERS", "GATE_HARNESS_READY", "CCMORPH_TEST_JOBS",
         "MAKEFLAGS", "MFLAGS", "MAKELEVEL", "GNUMAKEFLAGS",
@@ -322,6 +322,14 @@ def test_make_test_go_dry_run_bounds_standalone_concurrency(cpus):
     vet_p = int(_find(r"^go vet -p (\d+) \./\.\.\.$", out, "test-go-vet go vet -p").group(1))
     build_p = int(_find(r"^go build -p (\d+) \./\.\.\.$", out, "test-go-vet go build -p").group(1))
     assert max(vet_p, build_p) <= cpus
+
+
+@pytest.mark.parametrize("cpus", [18, 8, 3])
+def test_make_gate_py_dry_run_uses_all_host_cores_standalone(cpus):
+    out = _make_dry_run("gate-py", cpus)
+    py_workers = int(_find(rf"CCMORPH_PYTEST_WORKERS=(\d+)\s+uv run python -m pytest", out,
+                           "standalone gate-py pytest worker count").group(1))
+    assert py_workers == cpus
 
 
 FAKE_GO = '''#!__PYTHON__

@@ -328,21 +328,44 @@ func awaitReach(answered <-chan store.NativeResp, ticked, stop <-chan time.Time,
 	return res, killed
 }
 
+func probeVia(base, via string) *url.URL {
+	proxy := netroute.Parse(via)
+	if proxy == nil || IsLoopbackURL(listingURL(base)) {
+		return nil
+	}
+	return proxy
+}
+
 // ProbeListing is the never-failing probe behind doctor's route checks and the
 // launch's native key check (#255): the body and HTTP status, "000" when nothing
 // answered.
 func ProbeListing(base, key string, headers ...string) (body, code string) {
-	body, code, _ = ProbeListingWhy(base, key, headers...)
+	return ProbeListingVia(base, key, "", nil, headers...)
+}
+
+// ProbeListingVia is ProbeListing routed through an explicit profile proxy
+// (via) when non-empty and the target is non-loopback, with strip dropped from
+// ambient proxy lookups.
+func ProbeListingVia(base, key, via string, strip []string, headers ...string) (body, code string) {
+	body, code, _ = ProbeListingWhyVia(base, key, via, strip, headers...)
 	return body, code
 }
 
 // ProbeListingWhy is ProbeListing with why: when nothing answered (code "000"
 // or ""), the cause in plain words, "" when WhyUnreachable cannot name it (#260).
 func ProbeListingWhy(base, key string, headers ...string) (body, code, why string) {
+	return ProbeListingWhyVia(base, key, "", nil, headers...)
+}
+
+// ProbeListingWhyVia is ProbeListingWhy routed through via with strip dropped
+// from ambient proxy lookups.
+func ProbeListingWhyVia(base, key, via string, strip []string, headers ...string) (body, code, why string) {
 	start := time.Now()
 	res := store.NativeReq{
 		URL:     listingURL(base),
 		Headers: listingHeaders(key, headers...),
+		Via:     probeVia(base, via),
+		Strip:   strip,
 		Connect: 2 * time.Second,
 		Window:  5 * time.Second,
 	}.Do(context.Background())

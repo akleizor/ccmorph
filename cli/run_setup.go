@@ -58,7 +58,7 @@ func (flow *adapterSession) listing(base, key string) (string, bool) {
 	if v, ok := flow.adapter.listings[mk]; ok && v != "" {
 		return v, true
 	}
-	v, ok := launchListing(base, key, 8)
+	v, ok := launchListing(base, key, flow.adapter.via, gatewayStrip(), 8)
 	v = strings.TrimRight(v, "\n")
 	if !ok {
 		return "", false

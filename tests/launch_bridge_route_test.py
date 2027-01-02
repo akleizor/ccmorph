@@ -386,6 +386,7 @@ def test_managed_reviewer_passes_through_profile_bridge_despite_no_proxy(managed
     bridge_models = [h for h in res["bridge_hits"] if h["method"] == "GET" and h["path"] == "/v1/models" and h["authority"] == authority]
     bridge_infer = [h for h in res["bridge_hits"] if h["method"] == "POST" and h["path"] == "/v1/messages" and h["authority"] == authority and PROMPT in h["body"]]
     assert bridge_reach, "launch reachability probe did not cross the configured bridge\n" + detail
+    assert len(bridge_reach) >= 2, "launch key pre-flight probe bypassed the configured bridge\n" + detail
     assert bridge_models, "launch reach/inventory probes did not cross the configured bridge\n" + detail
     assert len(bridge_infer) == 1, "reviewer inference POST did not cross the configured bridge\n" + detail
 
